@@ -175,6 +175,68 @@ enum FleetAction {
         #[arg(long)]
         json: bool,
     },
+    /// Sessions each host should keep running (the desired state; `set` writes one)
+    Sessions {
+        #[command(subcommand)]
+        action: Option<SessionsAction>,
+        /// Only this host's sessions (`.` is this machine)
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// How each host is reached, for commands run on it from another machine
+    Hosts {
+        #[command(subcommand)]
+        action: Option<HostsAction>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionsAction {
+    /// Create or replace one desired session (replacing every field of an existing row)
+    Set {
+        /// Host the session runs on (`.` is this machine)
+        host: String,
+        /// tmux target: a session name, optionally with a window (`work:claude`)
+        session: String,
+        /// Working directory, as given (`~` allowed)
+        #[arg(long)]
+        dir: String,
+        /// Conversation name
+        #[arg(long)]
+        name: String,
+        /// continue: the project's latest conversation; new; resume: the conversation called NAME
+        #[arg(long, value_enum, default_value = "continue")]
+        start: claudecat::fleet_sessions::Start,
+        /// Appended verbatim to the claude command line (quote the whole value)
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        extra: String,
+        /// Keep the row but do not start the session
+        #[arg(long)]
+        disable: bool,
+    },
+    /// Stop starting a session automatically (a session running now is not stopped)
+    Rm {
+        /// Host the session runs on (`.` is this machine)
+        host: String,
+        session: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostsAction {
+    /// Create or replace how a host is reached
+    Set {
+        /// Host name (`.` is this machine)
+        host: String,
+        /// `local`, or `user@addr[:port]`
+        ssh: String,
+    },
+    /// Forget how a host is reached
+    Rm { host: String },
 }
 
 #[derive(Subcommand)]
@@ -352,6 +414,30 @@ fn main() {
                 need_load,
                 json,
             }) => claudecat::fleet_cmd::pick_cmd(kind, need_mb, need_load, json),
+            Some(FleetAction::Sessions { action, host, json }) => match action {
+                None => claudecat::fleet_cmd::sessions_cmd(host, json),
+                Some(SessionsAction::Set {
+                    host,
+                    session,
+                    dir,
+                    name,
+                    start,
+                    extra,
+                    disable,
+                }) => claudecat::fleet_cmd::sessions_set(
+                    &host, &session, &dir, &name, start, &extra, disable,
+                ),
+                Some(SessionsAction::Rm { host, session }) => {
+                    claudecat::fleet_cmd::sessions_rm(&host, &session)
+                }
+            },
+            Some(FleetAction::Hosts { action, json }) => match action {
+                None => claudecat::fleet_cmd::hosts_cmd(json),
+                Some(HostsAction::Set { host, ssh }) => {
+                    claudecat::fleet_cmd::hosts_set(&host, &ssh)
+                }
+                Some(HostsAction::Rm { host }) => claudecat::fleet_cmd::hosts_rm(&host),
+            },
         }),
         Commands::Scan {
             root,

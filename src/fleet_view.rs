@@ -268,6 +268,29 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
     }
 }
 
+/// Rows of cells, each padded to its column's width (two spaces apart, trailing blanks trimmed).
+/// The first row is the header.
+pub(crate) fn align(cells: &[Vec<String>]) -> String {
+    let n = cells.first().map_or(0, Vec::len);
+    let widths: Vec<usize> = (0..n)
+        .map(|i| cells.iter().map(|c| c[i].len()).max().unwrap_or(0))
+        .collect();
+    cells
+        .iter()
+        .map(|c| {
+            c.iter()
+                .zip(&widths)
+                .map(|(v, w)| format!("{v:<w$}"))
+                .collect::<Vec<_>>()
+                .join("  ")
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
 /// The table of `claudecat fleet`: one line per host. Memory is in GB with one decimal, load and
 /// its headroom in cores. RUN counts the `gate run` jobs and COMP the compiler processes, each on
 /// its own; a dash says the row cannot tell, which is the case for every idle row. Idle rows show

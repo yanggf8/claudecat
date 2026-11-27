@@ -1,5 +1,10 @@
 //! `claudecat fleet ...` end to end against a local stub of Turso's HTTP pipeline endpoint.
 use claudecat::fleet::assemble;
+use claudecat::fleet_sessions::{
+    CREATE_HOSTS_SQL, CREATE_SESSIONS_SQL, DELETE_HOST_SQL, DELETE_SESSION_SQL, SELECT_HOSTS_SQL,
+    SELECT_SESSIONS_SQL, UPSERT_HOST_SQL, UPSERT_SESSION_SQL,
+};
+use claudecat::fleet_store::NO_CONFIG;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -65,9 +70,9 @@ fn db_row(host: &str, age: u64, st: Result<Value, String>) -> Vec<Value> {
     ]
 }
 
-/// Serve the pipeline endpoint on 127.0.0.1: SELECTs get `rows`, anything else succeeds,
-/// unless `status_code` says to fail every call.
-fn stub(rows: Vec<Vec<Value>>, status_code: u16) -> Stub {
+/// Serve the pipeline endpoint on 127.0.0.1, answering each request body with `reply` (as the
+/// status line `status_code`); every (authorization header, body) is recorded.
+fn serve(status_code: u16, reply: impl Fn(&Value) -> Value + Send + 'static) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -111,20 +116,8 @@ fn stub(rows: Vec<Vec<Value>>, status_code: u16) -> Stub {
                 .to_owned();
             let body: Value =
                 serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
-            let is_select = body.to_string().contains("SELECT host");
-            seen.lock().unwrap().push((auth, body));
-            let reply = if is_select {
-                json!({"results":[
-                    {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
-                    {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":rows}}},
-                    {"type":"ok","response":{"type":"close"}}]})
-            } else {
-                json!({"results":[
-                    {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
-                    {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
-                    {"type":"ok","response":{"type":"close"}}]})
-            }
-            .to_string();
+            seen.lock().unwrap().push((auth, body.clone()));
+            let reply = reply(&body).to_string();
             let _ = write!(
                 stream,
                 "HTTP/1.1 {status_code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
@@ -133,6 +126,85 @@ fn stub(rows: Vec<Vec<Value>>, status_code: u16) -> Stub {
         }
     });
     Stub { url, requests }
+}
+
+/// SELECTs get `rows`, anything else succeeds, unless `status_code` says to fail every call.
+fn stub(rows: Vec<Vec<Value>>, status_code: u16) -> Stub {
+    serve(status_code, move |body| {
+        let is_select = body.to_string().contains("SELECT host");
+        if is_select {
+            json!({"results":[
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":rows}}},
+                {"type":"ok","response":{"type":"close"}}]})
+        } else {
+            json!({"results":[
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"close"}}]})
+        }
+    })
+}
+
+/// A stub that answers every execute statement, whatever the pipeline holds, with `result(sql)`.
+fn routed(result: impl Fn(&str) -> Value + Send + 'static) -> Stub {
+    serve(200, move |body| {
+        let results: Vec<Value> = body["requests"]
+            .as_array()
+            .map(|requests| {
+                requests
+                    .iter()
+                    .map(|r| match r["type"].as_str() {
+                        Some("execute") => json!({"type":"ok","response":{"type":"execute",
+                            "result": result(r["stmt"]["sql"].as_str().unwrap_or_default())}}),
+                        _ => json!({"type":"ok","response":{"type":"close"}}),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        json!({"results": results})
+    })
+}
+
+/// The result of a SELECT that returned `rows`.
+fn selected(rows: Vec<Value>) -> Value {
+    json!({"cols": [], "rows": rows})
+}
+
+/// The result of a statement that changed `n` rows.
+fn written(n: u64) -> Value {
+    json!({"cols": [], "rows": [], "affected_row_count": n})
+}
+
+/// A `claudecat_fleet_sessions` row as Turso returns it (integers are decimal strings).
+fn session_cells(host: &str, session: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"text","value":host}),
+        json!({"type":"text","value":session}),
+        json!({"type":"text","value":"~/c/agent-portal-tpm"}),
+        json!({"type":"text","value":"Bsr nuc"}),
+        json!({"type":"text","value":"continue"}),
+        json!({"type":"text","value":"--remote-control finance-engineering"}),
+        json!({"type":"integer","value":"1"}),
+        json!({"type":"text","value":"2026-11-20T00:00:00Z"}),
+    ]
+}
+
+/// A table line with its column padding reduced to one space, so cells compare as words.
+fn squeeze(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The statements of the `call`-th request a stub served.
+fn statements(s: &Stub, call: usize) -> Vec<Value> {
+    s.requests.lock().unwrap()[call].1["requests"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn this_host() -> String {
+    claudecat::host::resolve_host().unwrap()
 }
 
 fn run(stub: &Stub, args: &[&str]) -> Output {
@@ -983,6 +1055,366 @@ fn pick_needs_a_pools_worth_of_memory_from_a_machine_that_reports_no_capacity() 
     assert_eq!(hosts(&v), ["old"]);
     assert_eq!(v[0]["mem_headroom_mb"], 2000);
     assert_eq!(v[0]["load_headroom"], 5.5);
+}
+
+#[test]
+fn sessions_table_lists_host_session_start_name_dir_extra_enabled() {
+    let s = routed(|sql| {
+        if sql.starts_with("SELECT") {
+            selected(vec![
+                Value::Array(session_cells("gpu", "bsrgpu:claude")),
+                // a row with a missing cell is skipped, not fatal
+                Value::Array(session_cells("nuc", "odd")[..3].to_vec()),
+                Value::Array(session_cells("nuc", "bsrnuc")),
+            ])
+        } else {
+            written(0)
+        }
+    });
+    let o = run(&s, &["fleet", "sessions"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let lines: Vec<String> = text(&o.stdout).lines().map(squeeze).collect();
+    assert_eq!(
+        lines,
+        [
+            "HOST SESSION START NAME DIR EXTRA ENABLED",
+            "gpu bsrgpu:claude continue Bsr nuc ~/c/agent-portal-tpm --remote-control finance-engineering 1",
+            "nuc bsrnuc continue Bsr nuc ~/c/agent-portal-tpm --remote-control finance-engineering 1",
+        ]
+    );
+    // the table is created and read in one pipeline, ordered by host then session
+    let statements = statements(&s, 0);
+    assert_eq!(statements.len(), 3);
+    assert_eq!(statements[0]["stmt"]["sql"], CREATE_SESSIONS_SQL);
+    assert_eq!(statements[1]["stmt"]["sql"], SELECT_SESSIONS_SQL);
+    assert_eq!(statements[2], json!({"type":"close"}));
+}
+
+#[test]
+fn sessions_json_lists_every_field() {
+    let s = routed(|_| selected(vec![Value::Array(session_cells("gpu", "bsrgpu:claude"))]));
+    let o = run(&s, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        v,
+        json!([{
+            "host": "gpu",
+            "session": "bsrgpu:claude",
+            "dir": "~/c/agent-portal-tpm",
+            "name": "Bsr nuc",
+            "start": "continue",
+            "extra": "--remote-control finance-engineering",
+            "enabled": true,
+            "updated_at": "2026-11-20T00:00:00Z",
+        }])
+    );
+}
+
+#[test]
+fn sessions_host_dot_reads_only_this_machine() {
+    let s = routed(|_| selected(vec![]));
+    let o = run(&s, &["fleet", "sessions", "--host", "."]);
+    // nothing recorded: the hint and exit 1, as for an empty `fleet` table
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        text(&o.stderr).trim(),
+        "fleet sessions: none recorded; add one with `claudecat fleet sessions set <host> <session> --dir D --name N`"
+    );
+    let stmt = &statements(&s, 0)[1]["stmt"];
+    assert!(stmt["sql"].as_str().unwrap().contains("WHERE host = ?"));
+    assert_eq!(stmt["args"], json!([{"type":"text","value":this_host()}]));
+}
+
+#[test]
+fn sessions_set_upserts_the_whole_row_and_confirms_in_one_line() {
+    let s = routed(|_| written(1));
+    let o = run(
+        &s,
+        &[
+            "fleet",
+            "sessions",
+            "set",
+            ".",
+            "bsrgpu:claude",
+            "--dir",
+            "~/c/agent-portal-tpm",
+            "--name",
+            "Bsr nuc",
+            "--start",
+            "new",
+            "--extra",
+            "--remote-control finance-engineering",
+            "--disable",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stdout).trim(),
+        format!(
+            "saved: {} bsrgpu:claude start=new dir='~/c/agent-portal-tpm' name='Bsr nuc' extra='--remote-control finance-engineering' enabled=0",
+            this_host()
+        )
+    );
+    let first = statements(&s, 0);
+    assert_eq!(first.len(), 3);
+    assert_eq!(first[0]["stmt"]["sql"], CREATE_SESSIONS_SQL);
+    let stmt = &first[1]["stmt"];
+    assert_eq!(stmt["sql"], UPSERT_SESSION_SQL);
+    // `.` is stored as this machine's name; everything else is bound as given
+    assert_eq!(stmt["args"][0]["value"], this_host());
+    assert_eq!(stmt["args"][1]["value"], "bsrgpu:claude");
+    assert_eq!(stmt["args"][2]["value"], "~/c/agent-portal-tpm");
+    assert_eq!(stmt["args"][3]["value"], "Bsr nuc");
+    assert_eq!(stmt["args"][4]["value"], "new");
+    assert_eq!(
+        stmt["args"][5]["value"],
+        "--remote-control finance-engineering"
+    );
+    assert_eq!(stmt["args"][6], json!({"type":"integer","value":"0"}));
+    let updated_at = stmt["args"][7]["value"].as_str().unwrap();
+    assert_eq!(updated_at.len(), 20, "{updated_at}");
+    assert!(updated_at.ends_with('Z'), "{updated_at}");
+    assert_eq!(first[2], json!({"type":"close"}));
+
+    // the defaults: continue, no extra, enabled
+    let o = run(
+        &s,
+        &[
+            "fleet", "sessions", "set", "nuc", "bsrnuc", "--dir", "/srv/x", "--name", "Bsr nuc",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout).lines().count(), 1);
+    assert_eq!(
+        text(&o.stdout).trim(),
+        "saved: nuc bsrnuc start=continue dir='/srv/x' name='Bsr nuc' enabled=1"
+    );
+    let args = &statements(&s, 1)[1]["stmt"]["args"];
+    assert_eq!(args[4]["value"], "continue");
+    assert_eq!(args[5]["value"], "");
+    assert_eq!(args[6], json!({"type":"integer","value":"1"}));
+
+    let seen = s.requests.lock().unwrap();
+    assert_eq!(seen[0].0, "Bearer TOPSECRET-TOKEN");
+    assert!(!text(&o.stdout).contains("TOPSECRET"));
+    assert!(!text(&o.stderr).contains("TOPSECRET"));
+}
+
+#[test]
+fn sessions_set_rejects_bad_input_before_touching_turso() {
+    let s = routed(|_| written(1));
+    let cases: [(&[&str], i32, &str); 4] = [
+        (
+            &["a b", "--dir", "/x", "--name", "n"],
+            1,
+            "fleet sessions set: SESSION must be non-empty and contain no whitespace",
+        ),
+        (
+            &["s", "--dir", "/x", "--name", ""],
+            1,
+            "fleet sessions set: --name must not be empty",
+        ),
+        (
+            &["s", "--dir", " ", "--name", "n"],
+            1,
+            "fleet sessions set: --dir must not be empty",
+        ),
+        (
+            &["s", "--dir", "/x", "--name", "n", "--start", "attach"],
+            2,
+            "invalid value 'attach' for '--start <START>'",
+        ),
+    ];
+    for (args, code, want) in cases {
+        let mut all = vec!["fleet", "sessions", "set", "nuc"];
+        all.extend_from_slice(args);
+        let o = run(&s, &all);
+        assert_eq!(o.status.code(), Some(code), "{args:?}: {}", text(&o.stderr));
+        assert!(
+            text(&o.stderr).contains(want),
+            "{args:?}: {}",
+            text(&o.stderr)
+        );
+    }
+    assert!(s.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn sessions_rm_of_a_missing_row_exits_1() {
+    let s = routed(|_| written(0));
+    let o = run(&s, &["fleet", "sessions", "rm", "nuc", "bsrgpu:claude"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        text(&o.stderr).trim(),
+        "fleet sessions rm: no session bsrgpu:claude on host nuc"
+    );
+    assert!(o.stdout.is_empty());
+    assert!(!text(&o.stderr).contains("TOPSECRET"));
+    // the row goes by key, with the table created first
+    let statements = statements(&s, 0);
+    assert_eq!(statements[0]["stmt"]["sql"], CREATE_SESSIONS_SQL);
+    assert_eq!(statements[1]["stmt"]["sql"], DELETE_SESSION_SQL);
+    assert_eq!(
+        statements[1]["stmt"]["args"],
+        json!([{"type":"text","value":"nuc"}, {"type":"text","value":"bsrgpu:claude"}])
+    );
+}
+
+#[test]
+fn sessions_rm_of_an_existing_row_exits_0() {
+    let s = routed(|_| written(1));
+    let o = run(&s, &["fleet", "sessions", "rm", ".", "bsrgpu:claude"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stdout).trim(),
+        format!(
+            "removed: {} bsrgpu:claude (no future automatic start; a running session is not stopped)",
+            this_host()
+        )
+    );
+    assert_eq!(
+        statements(&s, 0)[1]["stmt"]["args"][0]["value"],
+        this_host()
+    );
+}
+
+#[test]
+fn hosts_table_and_json_list_how_each_host_is_reached() {
+    fn host_cells(host: &str, ssh: &str) -> Vec<Value> {
+        vec![
+            json!({"type":"text","value":host}),
+            json!({"type":"text","value":ssh}),
+            json!({"type":"text","value":"2026-11-20T00:00:00Z"}),
+        ]
+    }
+    let s = routed(|_| {
+        selected(vec![
+            Value::Array(host_cells("nuc", "local")),
+            Value::Array(host_cells("gpu", "yanggf@100.69.52.22:2222")),
+            // not a row of cells: skipped
+            json!("odd"),
+        ])
+    });
+    let o = run(&s, &["fleet", "hosts"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stdout),
+        "HOST  SSH\nnuc   local\ngpu   yanggf@100.69.52.22:2222\n"
+    );
+    let o = run(&s, &["fleet", "hosts", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        v,
+        json!([
+            {"host": "nuc", "ssh": "local", "updated_at": "2026-11-20T00:00:00Z"},
+            {"host": "gpu", "ssh": "yanggf@100.69.52.22:2222", "updated_at": "2026-11-20T00:00:00Z"},
+        ])
+    );
+    let statements = statements(&s, 0);
+    assert_eq!(statements[0]["stmt"]["sql"], CREATE_HOSTS_SQL);
+    assert_eq!(statements[1]["stmt"]["sql"], SELECT_HOSTS_SQL);
+}
+
+#[test]
+fn hosts_set_stores_the_destination_and_rm_removes_the_host() {
+    let s = routed(|_| written(1));
+    let o = run(
+        &s,
+        &["fleet", "hosts", "set", "gpu", "yanggf@100.69.52.22:2222"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stdout).trim(),
+        "saved: gpu ssh=yanggf@100.69.52.22:2222"
+    );
+    let o = run(&s, &["fleet", "hosts", "set", ".", "local"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stdout).trim(),
+        format!("saved: {} ssh=local", this_host())
+    );
+    let first = statements(&s, 0);
+    assert_eq!(first[0]["stmt"]["sql"], CREATE_HOSTS_SQL);
+    let stmt = &first[1]["stmt"];
+    assert_eq!(stmt["sql"], UPSERT_HOST_SQL);
+    assert_eq!(stmt["args"][0]["value"], "gpu");
+    assert_eq!(stmt["args"][1]["value"], "yanggf@100.69.52.22:2222");
+    let updated_at = stmt["args"][2]["value"].as_str().unwrap();
+    assert_eq!(updated_at.len(), 20, "{updated_at}");
+    assert!(updated_at.ends_with('Z'), "{updated_at}");
+    assert_eq!(
+        statements(&s, 1)[1]["stmt"]["args"][0]["value"],
+        this_host()
+    );
+
+    let o = run(&s, &["fleet", "hosts", "rm", "gpu"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout).trim(), "removed: gpu");
+    let statements = statements(&s, 2);
+    assert_eq!(statements[0]["stmt"]["sql"], CREATE_HOSTS_SQL);
+    assert_eq!(statements[1]["stmt"]["sql"], DELETE_HOST_SQL);
+    assert_eq!(
+        statements[1]["stmt"]["args"],
+        json!([{"type":"text","value":"gpu"}])
+    );
+    assert!(!text(&o.stdout).contains("TOPSECRET"));
+
+    let gone = routed(|_| written(0));
+    let o = run(&gone, &["fleet", "hosts", "rm", "gpu"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(text(&o.stderr).trim(), "fleet hosts rm: no such host: gpu");
+}
+
+#[test]
+fn hosts_set_rejects_a_bad_ssh_destination_before_touching_turso() {
+    let s = routed(|_| written(1));
+    for bad in [
+        "100.93.98.4",
+        "yanggf @100.93.98.4",
+        "yanggf@100.93.98.4 2222",
+    ] {
+        let o = run(&s, &["fleet", "hosts", "set", "gpu", bad]);
+        assert_eq!(o.status.code(), Some(1), "{bad}: {}", text(&o.stderr));
+        let err = text(&o.stderr);
+        assert!(
+            err.trim().starts_with(
+                "fleet hosts set: ssh must be `local` or `user@host[:port]` without whitespace"
+            ),
+            "{err}"
+        );
+    }
+    assert!(s.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn sessions_and_hosts_without_config_print_the_one_step_fix_and_exit_1() {
+    let t = tempfile::tempdir().unwrap();
+    let commands = [
+        &["fleet", "sessions"][..],
+        &["fleet", "sessions", "--json"][..],
+        &["fleet", "hosts"][..],
+        &[
+            "fleet", "sessions", "set", "nuc", "s", "--dir", "/x", "--name", "n",
+        ][..],
+        &["fleet", "sessions", "rm", "nuc", "s"][..],
+        &["fleet", "hosts", "set", "nuc", "local"][..],
+        &["fleet", "hosts", "rm", "nuc"][..],
+    ];
+    for args in commands {
+        let o = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+            .args(args)
+            .env_remove("CLAUDECAT_FLEET_URL")
+            .env_remove("CLAUDECAT_FLEET_TOKEN")
+            .env("CORT_MEMORY_DIR", t.path())
+            .env("HOME", t.path())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert_eq!(text(&o.stderr).trim(), NO_CONFIG, "{args:?}");
+        assert!(o.stdout.is_empty(), "{args:?}");
+    }
 }
 
 fn wait_for(s: &Stub, n: usize) -> usize {

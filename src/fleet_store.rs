@@ -123,8 +123,13 @@ pub fn resolve_config(env: &dyn Fn(&str) -> Option<String>) -> Result<Config, St
     }
 }
 
-fn text_arg(v: &str) -> Value {
+pub(crate) fn text_arg(v: &str) -> Value {
     json!({"type": "text", "value": v})
+}
+
+/// The pipeline API carries an integer as a decimal string.
+pub(crate) fn int_arg(v: i64) -> Value {
+    json!({"type": "integer", "value": v.to_string()})
 }
 
 pub fn upsert_request(host: &str, updated_at: &str, payload: &str) -> Value {
@@ -134,7 +139,7 @@ pub fn upsert_request(host: &str, updated_at: &str, payload: &str) -> Value {
     }})
 }
 
-fn execute(sql: &str) -> Value {
+pub(crate) fn execute(sql: &str) -> Value {
     json!({"type": "execute", "stmt": {"sql": sql}})
 }
 
@@ -156,7 +161,7 @@ pub struct Store<'a, H: Http> {
 
 impl<H: Http> Store<'_, H> {
     /// Send `statements` (plus a close) in one pipeline call; returns one result per statement.
-    fn pipeline(&self, statements: Vec<Value>) -> Result<Vec<Value>, String> {
+    pub(crate) fn pipeline(&self, statements: Vec<Value>) -> Result<Vec<Value>, String> {
         let n = statements.len();
         let mut requests = statements;
         requests.push(json!({"type": "close"}));

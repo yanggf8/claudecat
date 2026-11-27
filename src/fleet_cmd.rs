@@ -1,4 +1,8 @@
 //! The `claudecat fleet` subcommands.
+use crate::fleet_sessions::{
+    check_key, check_non_empty, check_ssh, render_hosts_table, render_sessions_table, HostRow,
+    SessionRow, Start,
+};
 use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
 use crate::fleet_view::{pick, render_table, summarize, Need, Pool, Summary};
 use std::io::Write;
@@ -136,6 +140,190 @@ pub fn pick_cmd(
         }
     }
     0
+}
+
+/// A store for an explicit `fleet` command, with the default timeout.
+fn open_store() -> Result<Store<'static, UreqHttp>, String> {
+    Ok(Store {
+        config: config()?,
+        http: &UreqHttp,
+        timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+    })
+}
+
+/// Run `f` against Turso. A config problem prints as it is (the NO_CONFIG message); a failing
+/// statement prints as `fleet <what>: ...`.
+fn with_store<T>(
+    what: &str,
+    f: impl FnOnce(&Store<'static, UreqHttp>) -> Result<T, String>,
+) -> Result<T, String> {
+    let store = open_store()?;
+    f(&store).map_err(|e| format!("fleet {what}: {e}"))
+}
+
+/// The host a command names: `.` is this machine, anything else is stored as given.
+fn host_arg(host: &str) -> Result<String, String> {
+    if host == "." {
+        crate::host::resolve_host()
+            .ok_or_else(|| "cannot determine this machine's host name for `.`".to_owned())
+    } else {
+        check_key("host", host).map(|()| host.to_owned())
+    }
+}
+
+/// `updated_at`, the same clock `fleet push` stamps `collected_at` with.
+fn now() -> String {
+    crate::fleet::rfc3339_utc(crate::gate::unix_now())
+}
+
+/// Every desired session, or only one host's: a table, or JSON.
+pub fn sessions_cmd(host: Option<String>, json: bool) -> i32 {
+    let host = match host.map(|h| host_arg(&h)).transpose() {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet sessions: {e}")),
+    };
+    let rows = match with_store("sessions", |s| s.list_sessions(host.as_deref())) {
+        Ok(r) => r,
+        Err(e) => return fail(&e),
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+        );
+    } else if rows.is_empty() {
+        return fail(
+            "fleet sessions: none recorded; add one with `claudecat fleet sessions set <host> <session> --dir D --name N`",
+        );
+    } else {
+        print!("{}", render_sessions_table(&rows));
+    }
+    0
+}
+
+/// Create or replace one desired session. The row is replaced whole, so a session disabled with
+/// `--disable` is enabled again by a later `set` without it.
+pub fn sessions_set(
+    host: &str,
+    session: &str,
+    dir: &str,
+    name: &str,
+    start: Start,
+    extra: &str,
+    disable: bool,
+) -> i32 {
+    let what = "sessions set";
+    let valid = check_key("SESSION", session)
+        .and_then(|()| check_non_empty("--name", name))
+        .and_then(|()| check_non_empty("--dir", dir))
+        .and_then(|()| host_arg(host));
+    let row = SessionRow {
+        host: match valid {
+            Ok(h) => h,
+            Err(e) => return fail(&format!("fleet {what}: {e}")),
+        },
+        session: session.to_owned(),
+        dir: dir.to_owned(),
+        name: name.to_owned(),
+        start,
+        extra: extra.to_owned(),
+        enabled: !disable,
+        updated_at: now(),
+    };
+    if let Err(e) = with_store(what, |s| s.upsert_session(&row)) {
+        return fail(&e);
+    }
+    let extra = if row.extra.is_empty() {
+        String::new()
+    } else {
+        format!(" extra='{}'", row.extra)
+    };
+    println!(
+        "saved: {} {} start={} dir='{}' name='{}'{extra} enabled={}",
+        row.host,
+        row.session,
+        row.start.as_str(),
+        row.dir,
+        row.name,
+        u8::from(row.enabled)
+    );
+    0
+}
+
+/// Delete one desired session. That stops future automatic starts only: a tmux session that is
+/// running now keeps running.
+pub fn sessions_rm(host: &str, session: &str) -> i32 {
+    let what = "sessions rm";
+    let host = match check_key("SESSION", session).and_then(|()| host_arg(host)) {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    match with_store(what, |s| s.remove_session(&host, session)) {
+        Ok(true) => {
+            println!("removed: {host} {session} (no future automatic start; a running session is not stopped)");
+            0
+        }
+        Ok(false) => fail(&format!(
+            "fleet {what}: no session {session} on host {host}"
+        )),
+        Err(e) => fail(&e),
+    }
+}
+
+/// Every known host and how it is reached: a table, or JSON.
+pub fn hosts_cmd(json: bool) -> i32 {
+    let rows = match with_store("hosts", |s| s.list_hosts()) {
+        Ok(r) => r,
+        Err(e) => return fail(&e),
+    };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+        );
+    } else if rows.is_empty() {
+        return fail(
+            "fleet hosts: none recorded; add one with `claudecat fleet hosts set <host> local`",
+        );
+    } else {
+        print!("{}", render_hosts_table(&rows));
+    }
+    0
+}
+
+/// Record how a host is reached: `local`, or `user@host[:port]`.
+pub fn hosts_set(host: &str, ssh: &str) -> i32 {
+    let what = "hosts set";
+    let row = HostRow {
+        host: match check_ssh(ssh).and_then(|()| host_arg(host)) {
+            Ok(h) => h,
+            Err(e) => return fail(&format!("fleet {what}: {e}")),
+        },
+        ssh: ssh.to_owned(),
+        updated_at: now(),
+    };
+    if let Err(e) = with_store(what, |s| s.upsert_host(&row)) {
+        return fail(&e);
+    }
+    println!("saved: {} ssh={}", row.host, row.ssh);
+    0
+}
+
+/// Forget how a host is reached.
+pub fn hosts_rm(host: &str) -> i32 {
+    let what = "hosts rm";
+    let host = match host_arg(host) {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    match with_store(what, |s| s.remove_host(&host)) {
+        Ok(true) => {
+            println!("removed: {host}");
+            0
+        }
+        Ok(false) => fail(&format!("fleet {what}: no such host: {host}")),
+        Err(e) => fail(&e),
+    }
 }
 
 /// Whether the last push (unix seconds, from the stamp file) is old enough to push again. A stamp
