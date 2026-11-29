@@ -109,7 +109,7 @@
 6. `--dry-run`：只印出每列會怎麼做；**不建 session、不送鍵、不寫快取／狀態檔／log、不 push**。
 7. 結束：寫 log、更新狀態檔、觸發一次 `fleet push`。
 8. 結束碼：`0` 全部 ok／started／held；`3` 需要注意但不算錯誤（busy、attended、running-elsewhere、untrusted）；`1` 有 failed／flapping／invalid／socket 遺失／讀不到期望清單。
-9. **缺 Claude 但被壓住的列也算缺**（v3，M3）：attended、running-elsewhere 計入 `MISS`；同一列連續 1 小時處於「缺 Claude」（不論原因）→ 升級為錯誤（exit 1），巡檢會通知。
+9. **缺 Claude 但被壓住的列也算缺**（v3，M3）：attended、running-elsewhere 計入 `MISS`；同一列連續 1 小時處於「缺 Claude」（不論原因，**`held` 除外**：hold 是人刻意設的，升級只會一直吵；held 照樣顯示在表上）→ 升級為錯誤（exit 1），巡檢會通知。
 
 ### 4.2 判斷：shell 還是 Claude
 
