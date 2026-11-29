@@ -1,4 +1,4 @@
-# 機隊 Claude session 開機自動起與巡檢（設計 v2）
+# 機隊 Claude session 開機自動起與巡檢（設計 v3）
 
 - 日期：2026-11-28
 - 需求：AI-Board claude-code #5897（NUC 開單，i51149R3050 接手程式，#5949）
