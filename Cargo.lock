@@ -161,6 +161,7 @@ dependencies = [
  "clap",
  "ignore",
  "libc",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

@@ -200,20 +200,26 @@ enum SessionsAction {
     Set {
         /// Host the session runs on (`.` is this machine)
         host: String,
-        /// tmux target: a session name, optionally with a window (`work:claude`)
+        /// tmux session name (1-64 of A-Z a-z 0-9 _ -)
         session: String,
-        /// Working directory, as given (`~` allowed)
+        /// Working directory, as given (`~/` allowed)
         #[arg(long)]
         dir: String,
-        /// Conversation name
+        /// Conversation name (1-128 characters, not starting with -)
         #[arg(long)]
         name: String,
+        /// tmux window to type in (1-64 of A-Z a-z 0-9 _ -); the session's first window when not given
+        #[arg(long)]
+        window: Option<String>,
         /// continue: the project's latest conversation; new; resume: the conversation called NAME
         #[arg(long, value_enum, default_value = "continue")]
         start: claudecat::fleet_sessions::Start,
-        /// Appended verbatim to the claude command line (quote the whole value)
-        #[arg(long, default_value = "", allow_hyphen_values = true)]
-        extra: String,
+        /// Program started in the pane: a bare name, and one of the allowlist of the machine that runs it
+        #[arg(long, default_value = "claude")]
+        launcher: String,
+        /// One flag of the launcher with its one value (`--remote-control finance-engineering`); repeat for each flag
+        #[arg(long = "arg", num_args = 2, action = clap::ArgAction::Append, allow_hyphen_values = true)]
+        args: Vec<String>,
         /// Keep the row but do not start the session
         #[arg(long)]
         disable: bool,
@@ -232,7 +238,7 @@ enum HostsAction {
     Set {
         /// Host name (`.` is this machine)
         host: String,
-        /// `local`, or `user@addr[:port]`
+        /// `user@addr[:port]` (port 1-65535; `local` is not accepted)
         ssh: String,
     },
     /// Forget how a host is reached
@@ -417,16 +423,27 @@ fn main() {
             Some(FleetAction::Sessions { action, host, json }) => match action {
                 None => claudecat::fleet_cmd::sessions_cmd(host, json),
                 Some(SessionsAction::Set {
-                    host,
+                    host: target,
                     session,
                     dir,
                     name,
+                    window,
                     start,
-                    extra,
+                    launcher,
+                    args,
                     disable,
-                }) => claudecat::fleet_cmd::sessions_set(
-                    &host, &session, &dir, &name, start, &extra, disable,
-                ),
+                }) => claudecat::fleet_cmd::sessions_set(claudecat::fleet_cmd::SessionSet {
+                    filter: host,
+                    host: target,
+                    session,
+                    dir,
+                    name,
+                    window,
+                    start,
+                    launcher,
+                    args,
+                    disable,
+                }),
                 Some(SessionsAction::Rm { host, session }) => {
                     claudecat::fleet_cmd::sessions_rm(&host, &session)
                 }
