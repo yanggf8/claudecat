@@ -254,7 +254,7 @@ claudecat 是公開 repo，不依賴 AI-Board。巡檢機的定時器 `OnFailure
 | NUC | ainews、claw | ? | ? | ? | 11/28 在跑、不在原單 |
 | gpu | bsrgpu:claude | ? | Bsr gpu | continue | 目錄待 mgpu |
 | ThinkPad | bsrthink、fethink、wfthink | ? | ? | ? | 待 ThinkPad |
-| i51149R3050 | llm4c、fethink | ~/.claude-code-router、~/b/finance-engineering | ? | ? | 不在原單，待用戶 |
+| i51149R3050 | — | — | — | — | 不納入（用戶 2026-11-30：llm4c、fethink 都不用） |
 | Mac | — | — | — | — | 不納入 |
 
 ## 8. 風險
