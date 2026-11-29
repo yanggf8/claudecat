@@ -128,10 +128,20 @@ pub fn parse_clients(out: &str) -> Result<Vec<Client>, String> {
 /// too, but that is another instant: between it and the write to the pty a person's keystroke, a
 /// copy-mode or a new pane can land, and only tmux is there to see that.
 ///
-/// What is left of the race, and is not closed: a keystroke that lands between tmux evaluating
-/// the guard and writing the line to the pty. It is one write of a few hundred bytes, a
-/// millisecond or so, against the minutes a person is away from a pane.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What is left of the race, and is not closed:
+///
+/// - A keystroke that lands between tmux evaluating the guard and writing the line to the pty.
+///   It is one write of a few hundred bytes, a millisecond or so, against the minutes a person
+///   is away from a pane.
+/// - tmux cannot see which process group is in the foreground of a pane. A job whose process is
+///   a shell as well (a subshell, a script) is a name like the pane's own shell to it, so the
+///   job that comes to the foreground of a pane after the last reading of `/proc` and before
+///   tmux's write is seen by nobody. That reading is the last thing ensure does before the send
+///   (the attempt is written down before it; no file is synced and nothing is asked over the
+///   network after it), so the window is the making of one tmux client, a few milliseconds.
+///   Narrower still where somebody is attached: the keys that started such a job are activity,
+///   and the attached branch refuses a session with activity since the cutoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Guard {
     /// The pane's process as it was read: the pane was not closed and made anew since.
     pub pane_pid: u32,
@@ -143,8 +153,14 @@ pub struct Guard {
     /// only when nothing happened in it for the whole quarter of an hour: stricter than the
     /// client's own `client_activity` the row was judged by, and a session that keeps printing
     /// under an idle client is left alone (`attended`). On a tmux without `session_activity`
-    /// (older than 3.1) an attached session is always left alone.
+    /// (older than 3.1) an attached session is always left alone: an empty activity is refused,
+    /// not read as an old one.
+    ///
+    /// The comparison is tmux's `<=` on two moments as epoch seconds. Both have ten digits
+    /// until 2286, so they sort the same way read as numbers or as a string of digits.
     pub idle_since: u64,
+    /// The pane's process as the last reading of the tree named it (`comm`).
+    pub comm: String,
 }
 
 /// Whether a send's keys went.
@@ -176,22 +192,22 @@ pub fn guard_condition(guard: &Guard) -> String {
         same("pane_dead", "0"),
         same("pane_pid", &guard.pane_pid.to_string()),
         format!(
-            "#{{||:{},#{{<=:#{{session_activity}},{}}}}}",
+            "#{{||:{},#{{&&:{},#{{<=:#{{session_activity}},{}}}}}}}",
             same("session_attached", "0"),
+            // an activity that cannot be read is not an old one: without this term an empty
+            // one compared as 0 and let the keys go into an attached session
+            "#{!=:#{session_activity},}",
             // tmux counts in signed 64 bits: a moment beyond them is any moment at all
             i64::try_from(guard.idle_since).unwrap_or(i64::MAX / 2)
         ),
     ];
     if cfg!(target_os = "linux") {
-        // `pane_current_command` is the name of the process in front, as tmux guesses it from
-        // the path it was started with: not what the tree says (`-zsh`, a wrapper), but right
-        // often enough to be an extra guard on Linux, where it is read from /proc.
-        let shell = ["bash", "zsh", "sh"]
-            .iter()
-            .map(|s| same("pane_current_command", s))
-            .reduce(|a, b| format!("#{{||:{a},{b}}}"))
-            .unwrap();
-        terms.push(shell);
+        // `pane_current_command` is tmux's name for the process in front of the pane, which on
+        // Linux it reads from /proc. For a pane at its prompt it is the shell's `comm` (`sh`,
+        // `bash`, `zsh` for a login shell, whatever argv[0] says; measured on tmux 3.4). It has
+        // to be exactly the one the tree read: a job whose process is a shell too (a subshell, a
+        // script, `bash` typed into zsh) is another name, where any shell's name let it pass.
+        terms.push(same("pane_current_command", &guard.comm));
     }
     terms
         .into_iter()
@@ -498,9 +514,16 @@ impl RealTmux<'_> {
         let status = child.wait().map_err(|e| format!("tmux: {e}"))?;
         waited?;
         let left = || budget.saturating_sub(began.elapsed());
-        // what came by the deadline is had by the deadline; a pipe still open after it is not waited for
-        let _ = out_done.recv_timeout(left());
-        let _ = err_done.recv_timeout(left());
+        // Both pipes have to have come to their end by the deadline. A child of tmux's that
+        // inherited one and did not close it may be writing still, so what came is not known
+        // to be whole: none of it is used. (It used to be, which made half a report.)
+        let closed = |told| matches!(told, Ok(()));
+        if !(closed(out_done.recv_timeout(left())) && closed(err_done.recv_timeout(left()))) {
+            return Err(format!(
+                "tmux did not finish writing within {} ms: a pipe it wrote to is still open, so what came is not known to be whole and none of it is used",
+                budget.as_millis()
+            ));
+        }
         let read = |buffer: &Arc<Mutex<Vec<u8>>>| buffer.lock().unwrap().clone();
         Ok(Output {
             status,
@@ -1067,6 +1090,7 @@ mod tests {
         let guard = Guard {
             pane_pid: 42,
             idle_since: 1_700_000_000,
+            comm: "bash".to_owned(),
         };
         assert_eq!(tmux.send("%3", line, &guard), Ok(Sent::Typed));
         // one word for tmux whatever the line holds: each quote of its own is `'\''`
@@ -1077,7 +1101,7 @@ mod tests {
         let condition = guard_condition(&guard);
         assert_eq!(
             condition,
-            "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},42},#{&&:#{||:#{==:#{session_attached},0},#{<=:#{session_activity},1700000000}},#{||:#{||:#{==:#{pane_current_command},bash},#{==:#{pane_current_command},zsh}},#{==:#{pane_current_command},sh}}}}}}"
+            "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},42},#{&&:#{||:#{==:#{session_attached},0},#{&&:#{!=:#{session_activity},},#{<=:#{session_activity},1700000000}}},#{==:#{pane_current_command},bash}}}}}"
         );
         assert_eq!(
             recorded(&record),
@@ -1241,7 +1265,8 @@ mod tests {
     fn a_grandchild_holding_the_pipe_does_not_hold_a_listing_past_its_deadline() {
         let t = tempfile::tempdir().unwrap();
         let record = t.path().join("tmux.args");
-        // the child answers at once and exits; a child of its own keeps the pipe open
+        // the child answers at once and exits; a child of its own keeps the pipe open past the
+        // deadline. What came may be half of a listing, so none of it is used: an error
         let holder = RealTmux {
             program: PathBuf::from("sh"),
             socket: vec![fake(&record, "(sleep 4 &) ; printf 'partial\\n'", 0)
@@ -1251,13 +1276,10 @@ mod tests {
             child: ChildWatch::new(),
         };
         let began = Instant::now();
-        let listed = holder.listed(
-            holder
-                .within(&["list-panes"], Duration::from_millis(300))
-                .unwrap(),
-            "list-panes",
-        );
-        assert_eq!(listed, Ok(Some("partial\n".to_owned())));
+        let err = holder
+            .within(&["list-panes"], Duration::from_millis(300))
+            .unwrap_err();
+        assert!(err.contains("still open"), "{err}");
         assert!(
             began.elapsed() < Duration::from_secs(2),
             "{:?}",
@@ -1344,6 +1366,8 @@ mod tests {
                 .args(["-f", "/dev/null", "-L", &self.0, "kill-server"])
                 .stderr(Stdio::null())
                 .status();
+            // the socket file outlives the server that made it: the tests leave none behind
+            let _ = fs::remove_file(socket_file(&self.0));
         }
     }
 
@@ -1448,13 +1472,32 @@ mod tests {
                 &line,
                 &Guard {
                     pane_pid: pane.pane_pid,
-                    idle_since: u64::MAX
+                    idle_since: u64::MAX,
+                    comm: comm.trim().to_owned(),
                 }
             ),
             Ok(Sent::Typed)
         );
         assert!(wait_until(|| out.exists()), "the line was not run");
         assert_eq!(fs::read_to_string(&out).unwrap(), "typed");
+        // tmux's own word for the pane's process has to be the one the tree read, not any
+        // shell's name: a guard that names another shell is refused, and nothing is typed
+        let other = t.path().join("other");
+        let line = format!(
+            "printf 'typed' > {}",
+            crate::fleet_sessions::quote(other.to_str().unwrap())
+        );
+        let another = Guard {
+            pane_pid: pane.pane_pid,
+            idle_since: u64::MAX,
+            comm: "bash".to_owned(),
+        };
+        assert_eq!(tmux.send(&pane.pane_id, &line, &another), Ok(Sent::Refused));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !other.exists(),
+            "typed although the guard named another process"
+        );
         tmux.new_window(&pane.session_id, "w2", "/tmp").unwrap();
         let panes = tmux.panes().unwrap();
         assert_eq!(
@@ -1526,6 +1569,7 @@ mod tests {
         let guard = Guard {
             pane_pid: pane.pane_pid,
             idle_since: u64::MAX,
+            comm: "sh".to_owned(),
         };
         assert_eq!(tmux.send(&pane.pane_id, &line, &guard), Ok(Sent::Typed));
         assert!(wait_until(|| out.exists()), "the line was not run");
@@ -1538,11 +1582,172 @@ mod tests {
         let gone = Guard {
             pane_pid: pane.pane_pid + 1,
             idle_since: u64::MAX,
+            comm: "sh".to_owned(),
         };
         assert_eq!(tmux.send(&pane.pane_id, &line, &gone), Ok(Sent::Refused));
         // in copy-mode: refused as well
         tmux.checked(&["copy-mode", "-t", &pane.pane_id]).unwrap();
         assert_eq!(tmux.send(&pane.pane_id, &line, &guard), Ok(Sent::Refused));
         assert!(!out.exists(), "a refused send typed all the same");
+    }
+
+    #[test]
+    fn a_listing_whose_pipe_stays_open_past_the_deadline_is_an_error_not_half_a_report() {
+        // a tmux that wrote one pane whole, then forked and left without closing its stdout:
+        // the rest of the listing may still be coming, so the one pane is not the report
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("tmux.args");
+        let answer = "case \" $* \" in *\" list-clients \"*) exit 0;; esac; printf '$0 @0 %%0 100 0 0 0 0 1\\nbsr\\n\\nsh\\n'";
+        let half = RealTmux {
+            program: PathBuf::from("sh"),
+            socket: vec![fake(&record, &format!("{answer}; (sleep 4 &)"), 0)
+                .to_string_lossy()
+                .into_owned()],
+            scope: &DirectScope,
+            child: ChildWatch::new(),
+        };
+        let began = Instant::now();
+        let err = half
+            .within(&half.listing(), Duration::from_millis(300))
+            .unwrap_err();
+        assert!(err.contains("still open"), "{err}");
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        // and so the report is an error, never the one pane
+        let err = half.report_view(Duration::from_millis(300)).unwrap_err();
+        assert!(err.contains("still open"), "{err}");
+        // the same output with its pipe closed is the whole report
+        let whole = RealTmux {
+            program: PathBuf::from("sh"),
+            socket: vec![fake(&record, answer, 0).to_string_lossy().into_owned()],
+            scope: &DirectScope,
+            child: ChildWatch::new(),
+        };
+        assert_eq!(
+            whole
+                .report_view(Duration::from_secs(2))
+                .map(|(p, c)| (p.len(), c.len())),
+            Ok((1, 0))
+        );
+    }
+
+    /// Where a private server of these tests has its socket.
+    fn socket_file(name: &str) -> PathBuf {
+        let base =
+            std::env::var_os("TMUX_TMPDIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+        // SAFETY: `geteuid` has no preconditions.
+        base.join(format!("tmux-{}/{name}", unsafe { libc::geteuid() }))
+    }
+
+    #[test]
+    fn a_private_server_leaves_no_socket_file_behind() {
+        // two dead `claudecat-test-*` sockets were left in /tmp/tmux-<uid> by every run of
+        // the tests that start a server of their own here
+        let t = tempfile::tempdir().unwrap();
+        let Some((server, tmux)) = private(&t.path().join("home")) else {
+            eprintln!("SKIP: tmux is not installed");
+            return;
+        };
+        let file = socket_file(&server.0);
+        assert!(tmux.server_pid().unwrap().is_some());
+        assert!(file.exists(), "no socket at {}", file.display());
+        drop(server);
+        assert!(
+            !file.exists(),
+            "the socket file outlived its server: {}",
+            file.display()
+        );
+    }
+
+    /// Whether tmux itself, on a real server, would run the keys for `guard` on `pane`: the
+    /// condition as `guard_condition` writes it, with its atoms for the clients attached to
+    /// the session and its last activity replaced by `attached` and `activity` (a number, or a
+    /// format that comes to nothing, as `session_activity` does where there is none).
+    fn holds(tmux: &RealTmux, pane: &Pane, guard: &Guard, attached: &str, activity: &str) -> bool {
+        let condition = guard_condition(guard)
+            .replace("#{session_attached}", attached)
+            .replace("#{session_activity}", activity);
+        let said = tmux
+            .checked(&[
+                "if-shell",
+                "-F",
+                "-t",
+                &pane.pane_id,
+                &condition,
+                "display-message -p YES",
+                "display-message -p NO",
+            ])
+            .unwrap();
+        assert!(matches!(said.trim(), "YES" | "NO"), "{said:?}");
+        said.trim() == "YES"
+    }
+
+    #[test]
+    fn an_attached_session_whose_activity_cannot_be_read_is_left_alone_as_one_active_since_the_cutoff(
+    ) {
+        // found by the review of batch 2: `#{<=:,<moment>}` is true, so an attached session
+        // whose activity could not be read passed the guard, which is the one case it is for
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let Some((_server, tmux)) = private(&home) else {
+            eprintln!("SKIP: tmux is not installed");
+            return;
+        };
+        tmux.start_session("bsr", home.to_str().unwrap()).unwrap();
+        let pane = tmux
+            .panes()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.session == "bsr")
+            .unwrap();
+        assert!(wait_idle(pane.pane_pid));
+        let comm = fs::read_to_string(format!("/proc/{}/comm", pane.pane_pid)).unwrap();
+        let activity: u64 = tmux
+            .checked(&[
+                "display-message",
+                "-p",
+                "-t",
+                &pane.pane_id,
+                "#{session_activity}",
+            ])
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let guard = |idle_since: u64| Guard {
+            pane_pid: pane.pane_pid,
+            idle_since,
+            comm: comm.trim().to_owned(),
+        };
+        let real = ("#{session_attached}", "#{session_activity}");
+        // nobody attached (the atoms as they are): typed into, whatever the session's activity
+        for idle_since in [0, activity - 3600, activity + 3600] {
+            assert!(
+                holds(&tmux, &pane, &guard(idle_since), real.0, real.1),
+                "unattached, idle_since {idle_since}"
+            );
+        }
+        // attached, and active since the cutoff: left alone
+        assert!(
+            !holds(&tmux, &pane, &guard(activity - 3600), "1", real.1),
+            "typed into an attached session somebody used since the cutoff"
+        );
+        // attached, last activity before the cutoff: typed into
+        assert!(
+            holds(&tmux, &pane, &guard(activity + 3600), "1", real.1),
+            "an attached session idle for long enough was left alone"
+        );
+        // attached, and the activity cannot be read: left alone, whatever the cutoff
+        for idle_since in [0, activity + 3600, u64::MAX] {
+            assert!(
+                !holds(&tmux, &pane, &guard(idle_since), "1", "#{claudecat_nothing}"),
+                "typed into an attached session whose activity cannot be read, idle_since {idle_since}"
+            );
+        }
+        // with nobody attached the activity is not asked for
+        assert!(holds(&tmux, &pane, &guard(0), "0", "#{claudecat_nothing}"));
     }
 }

@@ -88,6 +88,30 @@ impl ProcSnapshot {
             .collect()
     }
 
+    /// This uid's `claude` processes whose working directory cannot be read: where they run
+    /// cannot be told, so neither can that they are not in a given directory.
+    pub fn claudes_unreadable(&self) -> Vec<u32> {
+        self.procs
+            .iter()
+            .filter(|(_, p)| is_claude_comm(&p.comm) && p.cwd.is_none())
+            .map(|(&pid, _)| pid)
+            .collect()
+    }
+
+    /// The processes, other than `pid` itself, in the foreground group of `pid`'s terminal: a
+    /// job started without job control stays in its shell's group, behind a prompt that looks
+    /// idle. None when `pid` is gone or has no terminal.
+    pub fn others_in_foreground(&self, pid: u32) -> Vec<u32> {
+        let Some(tpgid) = self.procs.get(&pid).and_then(|p| p.tpgid) else {
+            return Vec::new();
+        };
+        self.procs
+            .iter()
+            .filter(|(&other, p)| other != pid && p.pgid == tpgid)
+            .map(|(&other, _)| other)
+            .collect()
+    }
+
     /// Whether `pid`'s process group is the foreground group of its terminal: the shell has
     /// nothing in front of it. A process without a terminal is in front of nobody, so it is not
     /// one. It does not say that the prompt is empty (4.2).
@@ -312,6 +336,43 @@ mod tests {
             !t.has_default_socket_tmux(),
             "a server on a named socket is not one"
         );
+    }
+
+    #[test]
+    fn a_claude_whose_directory_cannot_be_read_is_told_apart_and_a_shared_foreground_group_is_seen()
+    {
+        let mut s = S::new();
+        s.own(10, 1, "zsh");
+        s.own(11, 1, "claude");
+        s.own(12, 1, "claude");
+        s.procs.get_mut(&12).unwrap().cwd = Some("/b".to_owned());
+        let s = s.done();
+        assert_eq!(s.claudes_unreadable(), vec![11], "only the unreadable one");
+        assert_eq!(
+            s.claudes(),
+            vec![(11, "?".to_owned()), (12, "/b".to_owned())]
+        );
+        // a shell alone in the foreground group of its terminal
+        let mut t = S::new();
+        t.own(20, 1, "bash");
+        // a job of a group of its own, as a shell with job control starts them: not in the shell's
+        t.add(21, 20, "bash", 21, 20);
+        let alone = t.done();
+        assert!(alone.is_foreground(20));
+        assert!(alone.others_in_foreground(20).is_empty(), "{alone:?}");
+        // a job started without job control stays in the shell's group, behind an idle prompt
+        t.add(22, 20, "sleep", 20, 20);
+        let shared = t.done();
+        assert!(shared.is_foreground(20), "the shell is still in front");
+        assert_eq!(shared.others_in_foreground(20), vec![22]);
+        // seen from the job of its own group: the shell's group is in front of its terminal
+        assert_eq!(shared.others_in_foreground(21), vec![20, 22]);
+        // gone, or with no terminal: no group to share
+        assert!(shared.others_in_foreground(99).is_empty());
+        let mut u = S::new();
+        u.own(30, 1, "zsh");
+        u.procs.get_mut(&30).unwrap().tpgid = None;
+        assert!(u.done().others_in_foreground(30).is_empty());
     }
 
     #[test]
@@ -550,6 +611,21 @@ mod tests {
         assert_eq!(s.foreground_program(10).as_deref(), Some("zcode"));
         assert_eq!(s.claudes(), vec![(21, work.to_string_lossy().into_owned())]);
         assert_eq!(s.ppids.get(&21), Some(&20));
+        assert!(s.claudes_unreadable().is_empty());
+        // a claude whose directory cannot be read is not dropped from the scan: it is told apart
+        entry(&root, 40, "claude", 10, 40, 20, None, "claude");
+        entry(&root, 41, "sleep", 10, 41, 20, None, "sleep");
+        let s = ProcFs {
+            root: root.clone(),
+            uid,
+        }
+        .snapshot();
+        assert_eq!(
+            s.claudes_unreadable(),
+            vec![40],
+            "a process of another name is no claude"
+        );
+        assert_eq!(s.claudes().len(), 2);
         // `-L x`, `-S p` and `--socket-name=` are a server of another socket
         assert!(s.procs[&30].default_socket_tmux);
         for pid in [31, 32, 33] {

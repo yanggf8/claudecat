@@ -181,6 +181,9 @@ pub const FAILED: &str = "failed";
 pub const FLAPPING: &str = "flapping";
 pub const INVALID: &str = "invalid";
 pub const ELSEWHERE: &str = "running-elsewhere";
+/// A claude of this uid runs in a directory that cannot be read: whether it is the row's cannot
+/// be told, so a second one is not started (exit 3, as `running-elsewhere`).
+pub const INDETERMINATE: &str = "indeterminate";
 pub const UNTRUSTED: &str = "untrusted";
 pub const DISABLED: &str = "disabled";
 
@@ -201,12 +204,13 @@ pub struct RowOutcome {
 }
 
 /// 4.1 step 8: `0` all ok, started or held; `3` what needs a person but is no error (busy,
-/// attended, running elsewhere, untrusted); `1` failed, flapping, invalid, or missing for an hour.
+/// attended, running elsewhere, indeterminate, untrusted); `1` failed, flapping, invalid, or
+/// missing for an hour.
 pub fn exit_code(rows: &[RowOutcome]) -> i32 {
     let any = |states: &[&'static str]| rows.iter().any(|r| states.contains(&r.state));
     if rows.iter().any(|r| r.long_missing) || any(&[FAILED, FLAPPING, INVALID]) {
         1
-    } else if any(&[BUSY, ATTENDED, ELSEWHERE, UNTRUSTED]) {
+    } else if any(&[BUSY, ATTENDED, ELSEWHERE, INDETERMINATE, UNTRUSTED]) {
         3
     } else {
         0
@@ -242,9 +246,15 @@ pub struct StateFile {
 impl StateFile {
     /// The file as it is, when it is this boot's: anything else, a new boot's clean slate.
     pub fn load(path: &Path, boot: &str) -> StateFile {
-        StateFile::read(path)
+        let mut state = StateFile::read(path)
             .filter(|state| state.boot == boot)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // This boot's file from its first save on. The attempt is written down before the keys
+        // go, long before the end of the run sets it (`finish`): filed under no boot, the next
+        // run read the file as another boot's, and a crash after the first attempt of a boot
+        // lost it.
+        state.boot = boot.to_owned();
+        state
     }
 
     /// The file as it is, whatever boot wrote it; unreadable or malformed is empty.
@@ -545,15 +555,22 @@ pub struct DesiredSession {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<String>,
     pub enabled: bool,
-    /// ok, missing, failed, attended, held, busy, invalid, running-elsewhere or disabled.
+    /// ok, missing, failed, attended, held, busy, invalid, running-elsewhere, indeterminate or
+    /// disabled.
     pub state: String,
 }
 
 /// The `MISS` figure: missing and failed rows, and those kept from their Claude by a person or
-/// by a copy running elsewhere (4.1 step 9).
+/// by a copy running elsewhere (4.1 step 9). A row the host check cannot make up its mind about
+/// has no Claude of its own and was not started: it misses all the same.
 pub fn miss_count(rows: &[DesiredSession]) -> usize {
     rows.iter()
-        .filter(|d| matches!(d.state.as_str(), "missing" | FAILED | ATTENDED | ELSEWHERE))
+        .filter(|d| {
+            matches!(
+                d.state.as_str(),
+                "missing" | FAILED | ATTENDED | ELSEWHERE | INDETERMINATE
+            )
+        })
         .count()
 }
 
@@ -572,6 +589,9 @@ enum Judged {
     ClaudeHere,
     /// The pid, and the tmux session it is in (`None`: none).
     Elsewhere(u32, Option<String>),
+    /// The pid of a claude whose directory cannot be read, below no pane of this session: the
+    /// host's answer cannot be told (4.1 step 5.4).
+    Indeterminate(u32),
     Attended,
     Held,
     Busy(String),
@@ -673,6 +693,12 @@ impl View<'_> {
                 return Judged::Elsewhere(pid, tmux_session_for(pid, &self.procs.ppids, &panes));
             }
         }
+        // A claude of this uid in a directory that cannot be read may be in that one, under
+        // another session or none: to type would be to risk a second one beside it. One below
+        // a pane of this session was answered above (5.3).
+        if let Some(&pid) = self.procs.claudes_unreadable().first() {
+            return Judged::Indeterminate(pid);
+        }
         // 5.5 someone using it: attached and typing in the last quarter of an hour, a hold
         if self.clients.iter().any(|c| {
             c.session == row.session && self.now.saturating_sub(c.activity) < self.attended_window
@@ -692,20 +718,8 @@ impl View<'_> {
             return Judged::Busy("the pane is dead".to_owned());
         }
         // 4.2: an idle shell, by the process tree from `#{pane_pid}` down
-        let Some(comm) = self.procs.comm(pane.pane_pid) else {
-            return Judged::Busy("the pane's process is gone".to_owned());
-        };
-        if !Shell::from_comm(comm).is_supported() {
-            return Judged::Busy(format!(
-                "`{comm}` is in the pane; the line is written for bash, zsh and sh only"
-            ));
-        }
-        if !self.procs.is_foreground(pane.pane_pid) {
-            let program = self
-                .procs
-                .foreground_program(pane.pane_pid)
-                .unwrap_or_else(|| "a program that is not below the pane".to_owned());
-            return Judged::Busy(format!("{program} is in the foreground of the pane"));
+        if let Err(judged) = idle_shell(self.procs, pane.pane_pid) {
+            return judged;
         }
         Judged::Start(Some(Target {
             session_id: pane.session_id.clone(),
@@ -713,6 +727,43 @@ impl View<'_> {
             pane_pid: pane.pane_pid,
         }))
     }
+}
+
+/// 4.2 for the pane's process tree alone, from one reading: the pane's process is a shell the
+/// line is written for, it is the foreground process group of its terminal with no other
+/// process in that group, and nothing below it is Claude Code. `Ok`: the shell's `comm`, the
+/// name tmux is given to check against. `Err`: what is there instead.
+///
+/// tmux cannot see which process group is in the foreground of a pane. A job whose process is a
+/// shell too (a subshell, a script) is not told from the pane's own shell by tmux's guard; this
+/// reading is what sees it, so it is taken as the last thing before the keys.
+fn idle_shell(procs: &ProcSnapshot, pane_pid: u32) -> Result<String, Judged> {
+    if procs.has_claude_below(pane_pid) {
+        return Err(Judged::ClaudeHere);
+    }
+    let Some(comm) = procs.comm(pane_pid) else {
+        return Err(Judged::Busy("the pane's process is gone".to_owned()));
+    };
+    if !Shell::from_comm(comm).is_supported() {
+        return Err(Judged::Busy(format!(
+            "`{comm}` is in the pane; the line is written for bash, zsh and sh only"
+        )));
+    }
+    if !procs.is_foreground(pane_pid) {
+        let program = procs
+            .foreground_program(pane_pid)
+            .unwrap_or_else(|| "a program that is not below the pane".to_owned());
+        return Err(Judged::Busy(format!(
+            "{program} is in the foreground of the pane"
+        )));
+    }
+    let others = procs.others_in_foreground(pane_pid);
+    if !others.is_empty() {
+        return Err(Judged::Busy(format!(
+            "another process of the pane's terminal is in the foreground group with its shell (pid {others:?}): a job started without job control, not a prompt nobody is at"
+        )));
+    }
+    Ok(comm.to_owned())
 }
 
 /// The same, owned, from one reading of the machine. `quiet`: tmux is not asked (a dry run
@@ -749,6 +800,12 @@ fn settled(outcome: &mut RowOutcome, judged: &Judged) -> bool {
                     .as_deref()
                     .map(|s| format!("`{}`", printable(s)))
                     .unwrap_or_else(|| "no tmux session at all".to_owned())
+            ),
+        ),
+        Judged::Indeterminate(pid) => (
+            INDETERMINATE,
+            format!(
+                "pid {pid} runs claude in a directory that cannot be read, so it cannot be told whether it is this one: a second one is not started"
             ),
         ),
         Judged::Attended => (
@@ -931,10 +988,25 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         }
     }
     outcome.attempted = true;
+    // 5.6, the last reading before the keys (4.2): the pane's process tree once more, read
+    // after the attempt is written down, which syncs a file and is slow. tmux cannot see which
+    // process group is in the foreground of a pane, so this reading is the only one that sees a
+    // job whose process is a shell too. From here to the keys nothing is read or written: no
+    // file is synced, nothing is asked of Turso. The window that is left is written at `Guard`.
+    let comm = match idle_shell(&env.procs.snapshot(), target.pane_pid) {
+        Ok(comm) => comm,
+        Err(judged) => {
+            // nothing was typed: the attempt written down is taken back when the run ends, as
+            // after a refusal by tmux's own guard
+            let _ = settled(&mut outcome, &judged);
+            return outcome;
+        }
+    };
     // tmux's own guard at the instant of the keys (the race that is left is written at `Guard`)
     let guard = Guard {
         pane_pid: target.pane_pid,
         idle_since: now.saturating_sub(timing.attended_window),
+        comm,
     };
     match env.tmux.send(&target.pane_id, &command, &guard) {
         Ok(Sent::Typed) => {}
@@ -1314,7 +1386,7 @@ pub fn run(env: &Env) -> i32 {
         if outcome.long_missing {
             if matches!(
                 outcome.state,
-                FAILED | FLAPPING | ATTENDED | ELSEWHERE | BUSY | UNTRUSTED
+                FAILED | FLAPPING | ATTENDED | ELSEWHERE | INDETERMINATE | BUSY | UNTRUSTED
             ) {
                 outcome
                     .detail
@@ -1413,7 +1485,7 @@ fn finish(
         entry.last_at = Some(now);
         if matches!(
             o.state,
-            FAILED | FLAPPING | ATTENDED | ELSEWHERE | BUSY | UNTRUSTED
+            FAILED | FLAPPING | ATTENDED | ELSEWHERE | INDETERMINATE | BUSY | UNTRUSTED
         ) && entry.missing_since.is_none()
         {
             entry.missing_since = Some(now);
@@ -1542,6 +1614,7 @@ fn state_name(view: &View, state: &StateFile, l: &Listed) -> &'static str {
         }
         Judged::ClaudeHere => OK,
         Judged::Elsewhere(..) => ELSEWHERE,
+        Judged::Indeterminate(_) => INDETERMINATE,
         Judged::Attended => ATTENDED,
         Judged::Held => HELD,
         Judged::Busy(_) => BUSY,
@@ -1860,10 +1933,14 @@ mod tests {
         /// What the next `send` answers: `attended`, `busy` (the world changes at that instant
         /// and tmux's own guard says no), or nothing.
         refuse: Cell<&'static str>,
-        guards: RefCell<Vec<(String, u32, u64)>>,
+        guards: RefCell<Vec<(String, u32, u64, String)>>,
         /// What the state file says of a row as the keys go: (failures, attempting).
         at_send: RefCell<Vec<(u32, Option<u64>)>>,
         state_path: RefCell<Option<PathBuf>>,
+        /// The run stops where the keys go: a crash after the attempt was written down.
+        crash: Cell<bool>,
+        /// For each reading of the tree, whether an attempt was on disk as it was read.
+        readings: RefCell<Vec<bool>>,
     }
 
     impl W {
@@ -1888,6 +1965,8 @@ mod tests {
                 guards: RefCell::new(Vec::new()),
                 at_send: RefCell::new(Vec::new()),
                 state_path: RefCell::new(None),
+                crash: Cell::new(false),
+                readings: RefCell::new(Vec::new()),
             }
         }
 
@@ -2039,12 +2118,41 @@ mod tests {
             pid
         }
 
-        fn guards(&self) -> Vec<(String, u32, u64)> {
+        fn guards(&self) -> Vec<(String, u32, u64, String)> {
             self.guards.borrow().clone()
         }
 
         fn at_send(&self) -> Vec<(u32, Option<u64>)> {
             self.at_send.borrow().clone()
+        }
+
+        fn readings(&self) -> Vec<bool> {
+            self.readings.borrow().clone()
+        }
+
+        /// A job the pane's shell started without job control: in the shell's own process
+        /// group, behind a prompt that looks idle.
+        fn job(&self, shell: u32, comm: &str) -> u32 {
+            let pid = 1000 + self.id();
+            let pgid = self.procs.borrow().procs[&shell].pgid;
+            self.proc(pid, shell, comm, pgid, pgid, None);
+            pid
+        }
+
+        /// A claude of this uid under no pane, in a directory that cannot be read.
+        fn claude_unreadable(&self) -> u32 {
+            let pid = 1000 + self.id();
+            self.proc(pid, 1, "claude", pid, pid, None);
+            pid
+        }
+
+        /// Whether an attempt is written down in the state file.
+        fn attempt_written(&self) -> bool {
+            self.state_path
+                .borrow()
+                .as_ref()
+                .and_then(|path| StateFile::read(path))
+                .is_some_and(|s| s.rows.values().any(|e| e.attempting.is_some()))
         }
 
         fn calls(&self) -> Vec<String> {
@@ -2118,10 +2226,12 @@ mod tests {
 
         fn send(&self, pane_id: &str, line: &str, guard: &Guard) -> Result<Sent, String> {
             self.0.calls.borrow_mut().push(format!("send {pane_id}"));
-            self.0
-                .guards
-                .borrow_mut()
-                .push((pane_id.to_owned(), guard.pane_pid, guard.idle_since));
+            self.0.guards.borrow_mut().push((
+                pane_id.to_owned(),
+                guard.pane_pid,
+                guard.idle_since,
+                guard.comm.clone(),
+            ));
             let at_send = self
                 .0
                 .state_path
@@ -2133,6 +2243,9 @@ mod tests {
                 .at_send
                 .borrow_mut()
                 .push(at_send.unwrap_or((0, None)));
+            if self.0.crash.get() {
+                panic!("a run that stopped between the attempt and its end");
+            }
             match self.0.refuse.get() {
                 // a client attaches, or the pane goes into copy-mode, at the very instant of the keys
                 "attended" => {
@@ -2171,7 +2284,18 @@ mod tests {
                 .map(|p| p.pane_pid)
                 .unwrap_or(1);
             if !self.0.never_spawns.get() {
-                let cwd = self.0.spawns.borrow_mut().pop().flatten();
+                // where the pane's shell is, as the line says; a pane made without a directory
+                // gets one of its own. Its cwd can always be read: a claude whose cannot be is
+                // `W::claude_unreadable`, and stops every other row of the host
+                let cwd = self.0.spawns.borrow_mut().pop().flatten().or_else(|| {
+                    self.0
+                        .procs
+                        .borrow()
+                        .procs
+                        .get(&pid)
+                        .and_then(|p| p.cwd.clone())
+                        .or_else(|| Some(format!("/nowhere/{pane_id}")))
+                });
                 self.0.prog(pid, "claude", cwd.as_deref());
             }
             Ok(Sent::Typed)
@@ -2208,6 +2332,7 @@ mod tests {
 
     impl ProcTree for FakeProc {
         fn snapshot(&self) -> ProcSnapshot {
+            self.0.readings.borrow_mut().push(self.0.attempt_written());
             let mut later = self.0.later_procs.borrow_mut();
             if later.len() > 1 {
                 return later.remove(0);
@@ -2285,7 +2410,12 @@ mod tests {
         no_claudecat_dir: bool,
         /// The runtime directory is left as made, 0755.
         loose_runtime: bool,
+        /// The run stops where the keys go, after the attempt was written down: a crash.
+        crash: bool,
     }
+
+    /// What a run that stopped where the keys go gives as its code.
+    const CRASHED: i32 = -1;
 
     struct H {
         tmp: tempfile::TempDir,
@@ -2412,6 +2542,8 @@ mod tests {
             self.reads.set(0);
             self.pushes.set(0);
             self.clock.0.set(self.now.get());
+            self.w.crash.set(o.crash);
+            self.w.readings.borrow_mut().clear();
             let (tmux, procs) = (FakeTmux(Rc::clone(&self.w)), FakeProc(Rc::clone(&self.w)));
             let allow = Allow::default();
             let said = RefCell::new(Vec::new());
@@ -2446,7 +2578,12 @@ mod tests {
                 }),
                 say: &|l| said.borrow_mut().push(l.to_owned()),
             };
-            let code = run(&env);
+            // a crash is a panic where the keys go, caught as a crash leaves nothing to clean up
+            let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&env))) {
+                Ok(code) => code,
+                Err(_) if o.crash => CRASHED,
+                Err(e) => std::panic::resume_unwind(e),
+            };
             (code, said.into_inner())
         }
     }
@@ -3873,7 +4010,12 @@ mod tests {
         // tmux was given the pane as it was read, and what counts as unattended
         assert_eq!(
             h.w.guards(),
-            [("%1".to_owned(), h.w.pane_pid("%1"), h.now.get() - 15 * 60)]
+            [(
+                "%1".to_owned(),
+                h.w.pane_pid("%1"),
+                h.now.get() - 15 * 60,
+                "bash".to_owned(),
+            )]
         );
         // the pane went into copy-mode under it: busy
         let h = H::new();
@@ -4108,6 +4250,181 @@ mod tests {
         .into_iter()
         .map(|d| (d.session, d.state))
         .collect()
+    }
+
+    #[test]
+    fn an_attempt_written_down_on_the_first_run_of_a_boot_is_found_by_the_next_run_after_a_crash() {
+        // the state file's boot was written only at the end of a run, so an attempt that the
+        // first run of a boot wrote down was filed under no boot, and the next run threw it away
+        let h = H::new();
+        h.w.never_spawns.set(true);
+        h.push(my_rows(&["bsr"]));
+        let paths = h.paths(&Opts::default());
+        assert!(!paths.state().exists(), "there is a state file already");
+        let (code, _) = h.run(&Opts {
+            crash: true,
+            ..Opts::default()
+        });
+        assert_eq!(code, CRASHED);
+        let saved = StateFile::read(&paths.state()).expect("the attempt was written down");
+        let entry = saved.rows.values().next().unwrap();
+        assert_eq!(
+            (entry.failures, entry.attempting),
+            (1, Some(h.now.get())),
+            "{saved:?}"
+        );
+        // the next run finds it: the keys it types are the second attempt, and after that no
+        // more go in this boot
+        let first = h.now.get();
+        h.later();
+        let (code, said) = h.run(&Opts::default());
+        // as the keys went in the run that stopped, and as they go now: the second attempt
+        assert_eq!(
+            h.w.at_send(),
+            [(1, Some(first)), (2, Some(h.now.get()))],
+            "the first attempt was not counted: {said:?}"
+        );
+        assert_eq!(code, 1, "{said:?}");
+        assert!(said.iter().any(|l| l.contains("(failure 2)")), "{said:?}");
+        let (_, said) = h.run(&Opts::default());
+        assert!(said.iter().any(|l| l.contains("twice")), "{said:?}");
+        assert_eq!(h.w.sent().len(), 1, "{said:?}");
+    }
+
+    #[test]
+    fn the_tree_is_read_once_more_right_before_the_keys_after_the_attempt_is_written_down() {
+        // tmux cannot see which process group is in the foreground of a pane, so a job whose
+        // process is a shell as well would pass its guard. The tree is read once more, after
+        // the attempt is written down (a synced file: slow), and the keys follow at once.
+        let h = H::new();
+        h.w.pane("bsr", "0", "bash", None);
+        let shell = h.w.pane_pid("%1");
+        let idle = h.w.procs.borrow().clone();
+        h.w.prog(shell, "bash", None); // a subshell, in the foreground of the pane a moment later
+        let busy = h.w.procs.borrow().clone();
+        *h.w.procs.borrow_mut() = idle.clone();
+        h.w.later_procs
+            .borrow_mut()
+            .extend([idle.clone(), idle, busy]);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, state(&said, "bsr")), (3, "busy"), "{said:?}");
+        assert!(
+            h.w.sent().is_empty() && h.w.claude_pids().is_empty(),
+            "typed into a pane whose foreground is another job: {said:?}"
+        );
+        // the reading that refused came after the attempt was on disk
+        assert_eq!(h.w.readings(), [false, false, true], "{said:?}");
+        // and the attempt written down for keys that never went is taken back
+        let after = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        assert_eq!(
+            after.rows.values().next().map(|e| (
+                e.failures,
+                e.attempting,
+                e.last_result.as_deref()
+            )),
+            Some((0, None, Some("busy"))),
+            "{after:?}"
+        );
+        // claude came up under the pane itself in the meantime: it is there, nothing is typed
+        let h = H::new();
+        h.w.pane("bsr", "0", "bash", None);
+        let idle = h.w.procs.borrow().clone();
+        h.w.prog(h.w.pane_pid("%1"), "claude", None);
+        let running = h.w.procs.borrow().clone();
+        *h.w.procs.borrow_mut() = idle.clone();
+        h.w.later_procs
+            .borrow_mut()
+            .extend([idle.clone(), idle, running]);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (0, "ok", 0),
+            "{said:?}"
+        );
+        // a job that stayed in the shell's own process group, behind a prompt that looks idle:
+        // not an idle shell
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        let idle = h.w.procs.borrow().clone();
+        h.w.job(h.w.pane_pid("%1"), "sleep");
+        let shared = h.w.procs.borrow().clone();
+        *h.w.procs.borrow_mut() = idle.clone();
+        h.w.later_procs
+            .borrow_mut()
+            .extend([idle.clone(), idle, shared]);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (3, "busy", 0),
+            "{said:?}"
+        );
+        assert_eq!(h.w.readings(), [false, false, true], "{said:?}");
+        // the tree as it was read: the keys go, and tmux is given the shell's name as read
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, h.w.sent().len()), (0, 1), "{said:?}");
+        assert_eq!(
+            h.w.guards(),
+            [(
+                "%1".to_owned(),
+                h.w.pane_pid("%1"),
+                h.now.get() - 15 * 60,
+                "zsh".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_claude_of_this_uid_whose_directory_cannot_be_read_makes_the_host_check_indeterminate() {
+        // such a claude may be the row's own, in that directory, under another session: a
+        // second one is not started beside it
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        let unknown = h.w.claude_unreadable();
+        let rows = my_rows(&["bsr"]);
+        h.push(rows.clone());
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (3, INDETERMINATE, 0),
+            "{said:?}"
+        );
+        let line = said.iter().find(|l| l.starts_with("bsr: ")).unwrap();
+        assert!(line.contains(&format!("pid {unknown}")), "{line}");
+        // the report says so, the row misses its Claude, and the exit is 3, not an error
+        assert_eq!(
+            report(&h, &rows, &StateFile::default()),
+            [("bsr".to_owned(), INDETERMINATE.to_owned())]
+        );
+        let row = |state: &'static str| DesiredSession {
+            session: "bsr".to_owned(),
+            window: None,
+            enabled: true,
+            state: state.to_owned(),
+        };
+        assert_eq!(miss_count(&[row(INDETERMINATE), row(OK)]), 1);
+        let outcome = |state: &'static str| RowOutcome {
+            session: "bsr".to_owned(),
+            window: None,
+            state,
+            detail: String::new(),
+            long_missing: false,
+            typed: false,
+            attempted: false,
+        };
+        assert_eq!(exit_code(&[outcome(INDETERMINATE), outcome(OK)]), 3);
+        // the session's own claude, in a directory that cannot be read, is claude here
+        let h = H::new();
+        let pane = h.w.pane("bsr", "0", "zsh", None);
+        h.w.prog(pane, "claude", None);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, state(&said, "bsr")), (0, "ok"), "{said:?}");
     }
 
     #[test]
