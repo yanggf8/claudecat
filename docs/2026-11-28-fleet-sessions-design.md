@@ -108,7 +108,7 @@
    8. 前景是其他程式 → `busy`，回報程式名。
 6. `--dry-run`：只印出每列會怎麼做；**不建 session、不送鍵、不寫快取／狀態檔／log、不 push**。
 7. 結束：寫 log、更新狀態檔、觸發一次 `fleet push`。
-8. 結束碼：`0` 全部 ok／started／held；`3` 需要注意但不算錯誤（busy、attended、running-elsewhere）；`1` 有 failed／flapping／invalid／socket 遺失／讀不到期望清單。
+8. 結束碼：`0` 全部 ok／started／held；`3` 需要注意但不算錯誤（busy、attended、running-elsewhere、untrusted）；`1` 有 failed／flapping／invalid／socket 遺失／讀不到期望清單。
 9. **缺 Claude 但被壓住的列也算缺**（v3，M3）：attended、running-elsewhere 計入 `MISS`；同一列連續 1 小時處於「缺 Claude」（不論原因）→ 升級為錯誤（exit 1），巡檢會通知。
 
 ### 4.2 判斷：shell 還是 Claude
@@ -136,7 +136,8 @@ cd -- '<dir>' && <launcher> <start 旗標> -n '<name>' <args…>
 
 - `<start 旗標>`：continue → `--continue`；new → 無；resume → `--resume '<name>'`。
 - 每個片段都用 `quote()`（POSIX 單引號）包；launcher 與旗標來自本機白名單，值另以 `quote()` 包。
-- **未驗證**：`claude --continue` 在沒有對話紀錄的目錄裡是結束還是開新對話。實作前實測；4.1 步驟 5.7 的確認兩種情況都成立。
+- **實測（2026-11-29，i51149R3050，Claude Code 原生安裝）**：`claude --continue` 在沒有對話紀錄的目錄裡印 `No conversation found to continue`、exit 1，不會開新對話。所以 `start = continue` 的整行是 `cd -- '<dir>' && { <launcher> --continue -n '<name>' <args> || <launcher> -n '<name>' <args>; }`：沒有紀錄時退回開新對話。代價：Claude 以非 0 結束（當機）時同一 pane 會再開一個新對話；正常 `/exit` 是 0，不受影響。仍由同一個正式函式產生，round-trip 測試用一個「帶 `--continue` 就 exit 1」的假 launcher 驗證退回路徑。
+- **實測：信任確認**：未受信任的目錄會停在「Is this a project you … trust?」畫面，claude 程序在跑但 session 卡住，4.1 步驟 5.7 會誤判為 `started`。信任會由上層目錄繼承（`~/.claude.json` 的 `projects.<路徑>.hasTrustDialogAccepted`，任一祖先為 true 即受信任）。ensure 送鍵前唯讀檢查：該列 `dir`（canonicalize 後）及其祖先都沒有 true → `untrusted`（exit 3），不送鍵，回報「請先在該目錄手動開一次 claude 並接受信任」。檔案讀不到或格式不認得 → `trust-unknown`，照常送鍵並在回報標明（這是 Claude Code 的內部格式，不能當成保證）。claudecat 不寫這個檔。
 
 ### 4.5 信任邊界
 
