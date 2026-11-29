@@ -4146,6 +4146,11 @@ struct PatrolRig {
 
 impl PatrolRig {
     fn new() -> PatrolRig {
+        PatrolRig::on(claudecat::fleet_patrol::CREATE_PATROL_SQL)
+    }
+
+    /// The rig on a database whose role table is the one `table` makes.
+    fn on(table: &str) -> PatrolRig {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let home = tempfile::tempdir().unwrap();
         for dir in [
@@ -4217,7 +4222,7 @@ impl PatrolRig {
             claudecat::fleet_sessions::CREATE_SESSIONS_SQL,
             claudecat::fleet_sessions::CREATE_HOSTS_SQL,
             claudecat::fleet_store::CREATE_SQL,
-            claudecat::fleet_patrol::CREATE_PATROL_SQL,
+            table,
         ] {
             exec(&db, sql);
         }
@@ -4417,6 +4422,33 @@ impl PatrolRig {
                 |r| r.get(0),
             )
             .unwrap()
+    }
+
+    /// The binary with `env` on top of its own, its data dir at `data`, started under `umask`
+    /// where one is given: whatever is made is then the program's own doing, not the umask's.
+    fn command_in(
+        &self,
+        data: &std::path::Path,
+        umask: Option<u32>,
+        env: &[(&str, &str)],
+        args: &[&str],
+    ) -> Command {
+        use std::os::unix::process::CommandExt;
+        let mut c = self.command(&self.db.stub.url, args);
+        c.env("CLAUDECAT_DATA_DIR", data);
+        for (k, v) in env {
+            c.env(k, v);
+        }
+        if let Some(umask) = umask {
+            // SAFETY: between fork and exec it calls `umask` alone, which is async-signal-safe.
+            unsafe {
+                c.pre_exec(move || {
+                    libc::umask(umask);
+                    Ok(())
+                });
+            }
+        }
+        c
     }
 
     /// A command of the binary started and not waited for, in a process group of its own, with
@@ -5446,6 +5478,264 @@ fn a_round_of_an_assignment_that_was_replaced_refreshes_nothing_of_the_new_one()
     );
 }
 
+/// The role table as `2517dd8` made it: no `generation`.
+const PATROL_TABLE_OF_2517DD8: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_patrol (role TEXT PRIMARY KEY CHECK (role IN ('primary','backup')), host TEXT NOT NULL, heartbeat_at TEXT NOT NULL, effective_at TEXT NOT NULL, assigned_by TEXT NOT NULL, assigned_at TEXT NOT NULL)";
+
+#[test]
+fn a_role_table_made_by_an_earlier_build_is_migrated_by_show_assign_and_a_round() {
+    let rig = PatrolRig::on(PATROL_TABLE_OF_2517DD8);
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    rig.session("nuc", "bsrnuc", 1);
+    let column = |rig: &PatrolRig| -> i64 {
+        rig.db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('claudecat_fleet_patrol') WHERE name = 'generation'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    let alters = |rig: &PatrolRig| -> usize {
+        rig.db
+            .stub
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|(_, body)| body["requests"].as_array().cloned().unwrap_or_default())
+            .filter(|r| {
+                r["stmt"]["sql"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("ALTER TABLE claudecat_fleet_patrol"))
+            })
+            .count()
+    };
+    let generations = |rig: &PatrolRig| -> Vec<(String, Option<i64>)> {
+        let conn = rig.db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT role, generation FROM claudecat_fleet_patrol ORDER BY role")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    // rows as the earlier build's assign wrote them
+    exec(
+        &rig.db,
+        &format!(
+            "INSERT INTO claudecat_fleet_patrol (role, host, heartbeat_at, effective_at, assigned_by, assigned_at) VALUES ('primary', {}, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', 'i5', '2026-11-29T00:00:00Z'), ('backup', 'gpu', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', 'i5', '2026-11-29T00:00:00Z')",
+            sql_text(&me)
+        ),
+    );
+    assert_eq!(column(&rig), 0, "the table of 2517dd8 has no generation");
+    // show
+    let o = rig.run(&["fleet", "patrol", "show", "--json"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    // read both: their stamps are a day old, which is a warning, not a table that cannot be read
+    assert_eq!(
+        (
+            v[0]["state"].clone(),
+            v[0]["host"].clone(),
+            v[1]["state"].clone(),
+            v[1]["host"].clone()
+        ),
+        (json!("warning"), json!("gpu"), json!("warning"), json!(me)),
+        "{v}"
+    );
+    assert_eq!(
+        (column(&rig), alters(&rig)),
+        (1, 1),
+        "the column was added, once"
+    );
+    assert_eq!(
+        generations(&rig),
+        [
+            ("backup".to_owned(), Some(0)),
+            ("primary".to_owned(), Some(0))
+        ],
+        "the rows that were there count from 0"
+    );
+    // a round: this machine is the primary of the old rows, so nuc's row runs, and the heartbeat
+    // is refreshed under the generation the round read
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert_eq!(rig.ssh_calls().len(), 1, "nuc's row ran over ssh");
+    assert!(
+        rig.age("primary", "heartbeat_at") <= 5 && rig.age("primary", "effective_at") <= 5,
+        "the round's heartbeat was written"
+    );
+    // assign on top: a role that was already there counts from the 0 the column gave it
+    let o = rig.assign("nuc", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(
+        generations(&rig),
+        [
+            ("backup".to_owned(), Some(1)),
+            ("primary".to_owned(), Some(1))
+        ]
+    );
+    assert_eq!(
+        alters(&rig),
+        1,
+        "added by the first command that came, and by none since"
+    );
+}
+
+#[test]
+fn the_first_round_on_a_machine_without_a_data_dir_runs() {
+    use claudecat::fleet_patrol::{HISTORY_FILE, LOCK_FILE, RESULT_FILE};
+    use std::os::unix::fs::PermissionsExt;
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    rig.session("nuc", "bsrnuc", 1);
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    // a machine that never had a data dir, under a umask that lets anything be made
+    // world-writable: its first round runs, and what the round makes is its own alone
+    let data = rig.path_of("fresh/machine/data");
+    assert!(!data.exists());
+    let o = rig
+        .command_in(&data, Some(0), &[], &["fleet", "patrol"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert_eq!(rig.ssh_calls().len(), 1, "the round ran nuc's row");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    for dir in ["fresh", "fresh/machine", "fresh/machine/data"] {
+        assert_eq!(mode(&rig.path_of(dir)), 0o700, "{dir}");
+    }
+    for file in [RESULT_FILE, HISTORY_FILE, LOCK_FILE] {
+        assert_eq!(mode(&data.join(file)), 0o600, "{file}");
+    }
+    let v: Value = serde_json::from_slice(&std::fs::read(data.join(RESULT_FILE)).unwrap()).unwrap();
+    assert_eq!(v["hosts"][0]["result"], json!("ok"), "{v}");
+    // the next round is a round like any other
+    let o = rig
+        .command_in(&data, Some(0), &[], &["fleet", "patrol"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert_eq!(rig.ssh_calls().len(), 2);
+}
+
+#[test]
+fn a_round_stops_starting_hosts_once_its_budget_is_spent_and_the_rest_are_skipped() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    for host in ["a", "b", "c", "d"] {
+        rig.host(host, &format!("u@{host}"));
+        rig.session(host, "s", 1);
+    }
+    // a takes 1 s and b 3 s of a round with 2.5 s to spend: b is started at about 1 s, and c
+    // would be at 4 s at the earliest (b's sleep alone brings the round there)
+    std::fs::write(rig.ssh.join("sleep/u@a"), "1\n").unwrap();
+    std::fs::write(rig.ssh.join("sleep/u@b"), "3\n").unwrap();
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let data = rig.path_of("data");
+    let round = |budget: &str| {
+        rig.command_in(
+            &data,
+            None,
+            &[
+                ("CLAUDECAT_PATROL_ROUND_BUDGET_MS", budget),
+                ("CLAUDECAT_PATROL_HOST_TIMEOUT_MS", "20000"),
+            ],
+            &["fleet", "patrol"],
+        )
+        .output()
+        .unwrap()
+    };
+    let o = round("2500");
+    assert_eq!(code(&o), 1, "{}{}", text(&o.stdout), text(&o.stderr));
+    let v = rig.result();
+    let fine = Some((json!("ok"), "ensure answered exit 0".to_owned()));
+    assert_eq!(
+        (said_of(&v, "a"), said_of(&v, "b")),
+        (fine.clone(), fine),
+        "{v}"
+    );
+    let skipped = Some((json!("skipped"), "round budget".to_owned()));
+    assert_eq!(
+        (said_of(&v, "c"), said_of(&v, "d")),
+        (skipped.clone(), skipped),
+        "{v}"
+    );
+    assert_eq!(rig.ssh_calls().len(), 2, "nothing was started for c or d");
+    assert!(
+        out_lines(&o)
+            .iter()
+            .any(|l| l == "c: skipped — round budget"),
+        "{}",
+        text(&o.stdout)
+    );
+    assert!(
+        rig.age("primary", "heartbeat_at") <= 5,
+        "the round is written up"
+    );
+    // the next round has the time: everything runs, and the count of rounds skipped starts again
+    std::fs::remove_file(rig.ssh.join("sleep/u@a")).unwrap();
+    std::fs::remove_file(rig.ssh.join("sleep/u@b")).unwrap();
+    let o = round("60000");
+    assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert_eq!(rig.ssh_calls().len(), 6);
+    let v = rig.result();
+    assert_eq!(
+        (
+            v["hosts"][2]["result"].clone(),
+            v["hosts"][2]["consecutive"].clone(),
+        ),
+        (json!("ok"), json!(1)),
+        "{v}"
+    );
+}
+
+#[test]
+fn check_refuses_a_remote_key_that_is_empty_whatever_its_quotes_and_reads_the_line_as_a_shell_would(
+) {
+    use claudecat::fleet_patrol::SECRET_KEY;
+    let rig = PatrolRig::new();
+    rig.host("nuc", "u@nuc");
+    let secrets = rig.ssh.join("home/u@nuc/.secrets");
+    for (line, there) in [
+        ("AI_BOARD_KEY=\n", false),
+        ("AI_BOARD_KEY=\"\"\n", false),
+        ("AI_BOARD_KEY=''\n", false),
+        ("export AI_BOARD_KEY=\"\"\n", false),
+        ("  # export AI_BOARD_KEY=x\n", false),
+        ("\texport\tAI_BOARD_KEY=x\n", true),
+        ("   AI_BOARD_KEY=x\n", true),
+        ("export  AI_BOARD_KEY='x'\n", true),
+    ] {
+        rig.remote("u@nuc", true, false);
+        std::fs::write(&secrets, line).unwrap();
+        let o = rig.run(&["fleet", "patrol", "check", "--host", "nuc"]);
+        let said = format!("{}{}", text(&o.stdout), text(&o.stderr));
+        assert_eq!(code(&o), i32::from(!there), "{line:?}: {said}");
+        if there {
+            assert_eq!(out_lines(&o), ["nuc: ok".to_owned()], "{line:?}");
+        } else {
+            assert!(
+                said.contains(SECRET_KEY) && said.contains("~/.secrets"),
+                "{line:?}: {said}"
+            );
+        }
+    }
+}
+
 /// The notify script of the docs, run by `sh` on a result file of the tests: the PATH holds a
 /// `llm4cc` that only says what it was asked (the real one is never reached); HOME and the data
 /// directory are the test's own.
@@ -5463,6 +5753,8 @@ impl NotifyRig {
             &bin.join("llm4cc"),
             r#"#!/bin/sh
 { for a; do printf '%s\n' "$a"; done; printf -- '---\n'; } >> "$NOTIFY_TEST_LOG"
+# while the script that called this waits for it: how private the files NOTIFY_TEST_MODES names are
+for f in ${NOTIFY_TEST_MODES:-}; do stat -c '%a' "$f" >> "$NOTIFY_TEST_MODE_LOG" 2>/dev/null || echo missing >> "$NOTIFY_TEST_MODE_LOG"; done
 "#,
         );
         let mut path = std::ffi::OsString::from(&bin);
@@ -5470,26 +5762,16 @@ impl NotifyRig {
         NotifyRig { home, path }
     }
 
-    /// What the script asked of `llm4cc` for `result`, each call as its argv.
+    /// What the script asked of `llm4cc` for `result`, where the patrol leaves it on a machine
+    /// that overrides nothing but `XDG_DATA_HOME`.
     fn run(&self, script: &std::path::Path, result: &Value) -> Vec<Vec<String>> {
         let data = self.home.path().join("data");
-        std::fs::create_dir_all(data.join("claudecat")).unwrap();
-        std::fs::write(
-            data.join("claudecat")
-                .join(claudecat::fleet_patrol::RESULT_FILE),
-            serde_json::to_vec(result).unwrap(),
-        )
-        .unwrap();
-        let log = self.home.path().join("asked");
-        let _ = std::fs::remove_file(&log);
-        let o = Command::new("sh")
-            .arg(script)
-            .env("HOME", self.home.path())
-            .env("PATH", &self.path)
-            .env("XDG_DATA_HOME", &data)
-            .env("NOTIFY_TEST_LOG", &log)
-            .output()
-            .unwrap();
+        let file = data
+            .join("claudecat")
+            .join(claudecat::fleet_patrol::RESULT_FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_vec(result).unwrap()).unwrap();
+        let o = self.run_in(script, &[("XDG_DATA_HOME", Some(data.as_os_str()))], 0o022);
         assert_eq!(
             o.status.code(),
             Some(0),
@@ -5497,11 +5779,61 @@ impl NotifyRig {
             text(&o.stdout),
             text(&o.stderr)
         );
-        std::fs::read_to_string(&log)
+        self.asked()
+    }
+
+    /// The script, started by `sh` under `umask`, with `env` over its environment (a value `None`
+    /// unsets). Nothing that says where the result is comes from the environment the tests run in.
+    fn run_in(
+        &self,
+        script: &std::path::Path,
+        env: &[(&str, Option<&std::ffi::OsStr>)],
+        umask: u32,
+    ) -> Output {
+        let _ = std::fs::remove_file(self.home.path().join("asked"));
+        let _ = std::fs::remove_file(self.home.path().join("modes"));
+        let mut c = Command::new("sh");
+        c.arg("-c")
+            .arg(format!("umask {umask:03o}; exec sh \"$1\""))
+            .arg("sh")
+            .arg(script)
+            .env("HOME", self.home.path())
+            .env("PATH", &self.path)
+            .env("NOTIFY_TEST_LOG", self.home.path().join("asked"))
+            .env("NOTIFY_TEST_MODE_LOG", self.home.path().join("modes"))
+            .env_remove("CLAUDECAT_DATA_DIR")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("NOTIFY_TEST_MODES");
+        for (k, v) in env {
+            match v {
+                Some(v) => {
+                    c.env(k, v);
+                }
+                None => {
+                    c.env_remove(k);
+                }
+            }
+        }
+        c.output().unwrap()
+    }
+
+    /// Each call the `llm4cc` of the tests got, as its argv.
+    fn asked(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(self.home.path().join("asked"))
             .unwrap_or_default()
             .split("---\n")
             .filter(|call| !call.trim().is_empty())
             .map(|call| call.lines().map(str::to_owned).collect())
+            .collect()
+    }
+
+    /// The modes the `llm4cc` of the tests saw: one line per file of `NOTIFY_TEST_MODES`, per call.
+    fn modes(&self) -> Vec<String> {
+        std::fs::read_to_string(self.home.path().join("modes"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .filter(|l| !l.is_empty())
             .collect()
     }
 
@@ -5636,4 +5968,233 @@ fn the_notify_script_tells_each_thing_once_a_day() {
         2,
         "told of again after 24 h"
     );
+}
+
+#[test]
+fn the_notify_script_tells_a_reason_that_is_only_the_prefix_of_one_it_told_and_the_other_way_round()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let script = notify_script(dir.path());
+    let round = |reason: &str| {
+        json!({"host": "a", "role": "primary", "hosts": [
+            {"host": "nuc", "result": "error", "reason": reason, "consecutive": 1},
+        ]})
+    };
+    let told = |reason: &str| [format!("a patrol nuc: error x1 — {reason}")];
+    // told of `exit 10`; then the same host with a reason that the line it was told begins with
+    let rig = NotifyRig::new();
+    assert_eq!(
+        asked_of(&rig.run(&script, &round("ensure answered exit 10"))),
+        told("ensure answered exit 10")
+    );
+    assert_eq!(
+        asked_of(&rig.run(&script, &round("ensure answered exit 1"))),
+        told("ensure answered exit 1"),
+        "a key is matched as a whole: `… exit 1` is not the `… exit 10` that was told"
+    );
+    // and that one, told now, is not told again
+    assert!(
+        rig.run(&script, &round("ensure answered exit 1"))
+            .is_empty(),
+        "{:?}",
+        std::fs::read_to_string(rig.state())
+    );
+    // the other way round: the shorter reason told first, then the longer one
+    let rig = NotifyRig::new();
+    assert_eq!(
+        asked_of(&rig.run(&script, &round("ensure answered exit 1"))),
+        told("ensure answered exit 1")
+    );
+    assert_eq!(
+        asked_of(&rig.run(&script, &round("ensure answered exit 10"))),
+        told("ensure answered exit 10")
+    );
+    // a host whose name is the beginning of another's is another host
+    let rig = NotifyRig::new();
+    assert_eq!(
+        asked_of(&rig.run(
+            &script,
+            &json!({"host": "a", "role": "primary", "hosts": [
+                {"host": "nu", "result": "error", "reason": "down", "consecutive": 1},
+                {"host": "nuc", "result": "error", "reason": "down", "consecutive": 1},
+            ]})
+        )),
+        [
+            "a patrol nu: error x1 — down".to_owned(),
+            "a patrol nuc: error x1 — down".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn the_notify_script_matches_a_key_that_has_a_backslash_as_it_is() {
+    // a row with a control character in it is reported with that character written `\u{3}`: the
+    // key has a backslash, which must reach the comparison as it is
+    let dir = tempfile::tempdir().unwrap();
+    let rig = NotifyRig::new();
+    let script = notify_script(dir.path());
+    let said = r#"invalid ssh row: ssh must be `user@host[:port]`, got "a\u{3}b""#;
+    let result = json!({"host": "a", "role": "primary", "hosts": [
+        {"host": "nuc", "result": "invalid", "reason": said, "consecutive": 1},
+    ]});
+    assert_eq!(
+        asked_of(&rig.run(&script, &result)),
+        [format!("a patrol nuc: invalid x1 — {said}")]
+    );
+    assert!(
+        rig.run(&script, &result).is_empty(),
+        "told of again: the key was not compared as it is: {:?}",
+        std::fs::read_to_string(rig.state())
+    );
+}
+
+#[test]
+fn the_notify_script_finds_the_result_where_the_patrol_wrote_it() {
+    // Three result files, each saying where it lies. Where the patrol leaves it is the rule of
+    // claudecat's own data dir: CLAUDECAT_DATA_DIR, then XDG_DATA_HOME, then ~/.local/share.
+    let dir = tempfile::tempdir().unwrap();
+    let rig = NotifyRig::new();
+    let script = notify_script(dir.path());
+    let over = rig.home.path().join("over");
+    let xdg = rig.home.path().join("xdg");
+    let files = [
+        ("over", over.join(claudecat::fleet_patrol::RESULT_FILE)),
+        (
+            "xdg",
+            xdg.join("claudecat")
+                .join(claudecat::fleet_patrol::RESULT_FILE),
+        ),
+        (
+            "home",
+            rig.home
+                .path()
+                .join(".local/share/claudecat")
+                .join(claudecat::fleet_patrol::RESULT_FILE),
+        ),
+    ];
+    for (said, file) in &files {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            file,
+            serde_json::to_vec(&json!({
+                "host": said, "role": "backup", "reason": "primary 停擺", "hosts": []}))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    // The reason of the round is keyed `fleet` and told once a day: every case gets a reason of
+    // its own, or the second would be silence.
+    let write = |n: usize| {
+        for (said, file) in &files {
+            std::fs::write(
+                file,
+                serde_json::to_vec(&json!({
+                    "host": said, "role": "backup", "reason": format!("primary 停擺 ({n})"), "hosts": []}))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+    };
+    let told = |env: &[(&str, Option<&std::ffi::OsStr>)]| {
+        let o = rig.run_in(&script, env, 0o022);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}{}",
+            text(&o.stdout),
+            text(&o.stderr)
+        );
+        asked_of(&rig.asked())
+    };
+    let there = |said: &str, n: usize| [format!("fleet patrol on {said}: primary 停擺 ({n})")];
+    // CLAUDECAT_DATA_DIR, though XDG_DATA_HOME is set as well
+    write(1);
+    assert_eq!(
+        told(&[
+            ("CLAUDECAT_DATA_DIR", Some(over.as_os_str())),
+            ("XDG_DATA_HOME", Some(xdg.as_os_str())),
+        ]),
+        there("over", 1)
+    );
+    // set but empty is as unset
+    write(2);
+    assert_eq!(
+        told(&[
+            ("CLAUDECAT_DATA_DIR", Some(std::ffi::OsStr::new(""))),
+            ("XDG_DATA_HOME", Some(xdg.as_os_str())),
+        ]),
+        there("xdg", 2)
+    );
+    // XDG_DATA_HOME
+    write(3);
+    assert_eq!(
+        told(&[("XDG_DATA_HOME", Some(xdg.as_os_str()))]),
+        there("xdg", 3)
+    );
+    // neither: ~/.local/share/claudecat
+    write(4);
+    assert_eq!(told(&[]), there("home", 4));
+}
+
+#[test]
+fn the_notify_script_keeps_its_own_files_private_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let rig = NotifyRig::new();
+    let script = notify_script(dir.path());
+    let state = rig.state();
+    let list = state.with_extension("lines");
+    let file = rig
+        .home
+        .path()
+        .join("data/claudecat")
+        .join(claudecat::fleet_patrol::RESULT_FILE);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    // The script under a umask that lets anything be made. The `llm4cc` of the tests looks at
+    // the list while the script waits for it.
+    let post = |host: &str| {
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&json!({"host": "a", "role": "primary", "hosts": [
+                {"host": host, "result": "error", "reason": "ensure answered exit 1", "consecutive": 1},
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let o = rig.run_in(
+            &script,
+            &[
+                (
+                    "XDG_DATA_HOME",
+                    Some(rig.home.path().join("data").as_os_str()),
+                ),
+                ("NOTIFY_TEST_MODES", Some(list.as_os_str())),
+            ],
+            0o000,
+        );
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}{}",
+            text(&o.stdout),
+            text(&o.stderr)
+        );
+        rig.asked().len()
+    };
+    assert_eq!(post("nuc"), 1, "told of once");
+    assert_eq!(mode(state.parent().unwrap()), 0o700, "the state directory");
+    assert_eq!(mode(&state), 0o600, "the state file");
+    assert_eq!(
+        rig.modes(),
+        ["600".to_owned()],
+        "the list the script reads while it posts"
+    );
+    assert!(!list.exists(), "the list is gone when the script ends");
+    // a state file the earlier script left readable by everyone is closed as it is rewritten
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(post("gpu"), 1);
+    assert_eq!(mode(&state), 0o600);
+    assert_eq!(std::fs::read_to_string(&state).unwrap().lines().count(), 2);
+    assert!(!state.with_extension("new").exists());
 }

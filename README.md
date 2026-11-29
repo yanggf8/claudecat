@@ -261,8 +261,8 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 - 本機是 **primary** → 巡檢。本機是 **backup** → 只有 primary 的 `effective_at` 超過 30 分鐘才接手；那一輪以 exit 1 結束，結果檔的原因寫「primary 停擺」。兩者都不是 → exit 0 不做事。角色表讀不到 → 不巡檢、exit 1。
 - **一輪的內容**：對每台有 enabled 列的 host（最新快照說是 macOS 的跳過）跑 `fleet ensure`。目標是本機 → 以同一個 binary 起子程序，不經 ssh；否則以**參數陣列**（不經本機 shell）執行：
   `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 [-p <port>] -- <user>@<host> 'sh -c "exec \"$HOME/.cargo/bin/claudecat\" fleet ensure"'`。
-  遠端指令是固定常數（不含任何 Turso 的資料）；hosts 表的列每次重新驗證，不能用的列只回報、絕不執行。每台總逾時 10 分鐘，逾時殺掉該子程序與它的 process group。
-- **結束碼分類**：`0` 正常；`3` busy／attended（attention，不算錯誤）；`1` 錯誤；`2` 對方版本過舊、沒有 `ensure`；`127` 對方沒裝 claudecat；`255` unreachable（**連續 3 輪**才算錯誤）；逾時與不能用的列一律是錯誤。
+  遠端指令是固定常數（不含任何 Turso 的資料）；hosts 表的列每次重新驗證，不能用的列只回報、絕不執行。每台總逾時 10 分鐘，逾時殺掉該子程序與它的 process group。整輪有預算 2 小時（`ROUND_BUDGET`；unit 的 `TimeoutStartSec=2h15m`）：用完後不再開始新的主機，還沒輪到的回報 `skipped`（原因 `round budget`）。
+- **結束碼分類**：`0` 正常；`3` busy／attended（attention，不算錯誤）；`1` 錯誤；`2` 對方版本過舊、沒有 `ensure`；`127` 對方沒裝 claudecat；`255` unreachable（**連續 3 輪**才算錯誤）；逾時、不能用的列與 `skipped` 一律是錯誤。
 - **心跳**：只能刷自己那一列（`WHERE role = ? AND host = <本機> AND generation = <本輪開始時讀到的世代>`）。`assign` 每次把 `generation` 加 1：被換下的機器刷不到，被換下又換回來的舊一輪也刷不到新指定的心跳。`effective_at` 只在這一輪至少連上一台**遠端**（ssh 的結束碼不是 255）時才動，在本機跑 ensure 不算，所以「連得到 Turso 但 ssh 全失敗」的 primary 30 分鐘後會被備援接手。`assign` 把兩個心跳都設為現在（新指定的寬限）。正確性不依賴「只有一台在巡檢」：兩台同時巡檢時，本機鎖讓多出的那份 ensure 直接結束。
 - **結果檔** `fleet-patrol-result.json`（資料目錄 `~/.local/share/claudecat/`，0600、整檔原子寫入）：`host`、`role`、`reason`（備援接手，或整輪讀不到角色表時）、`hosts[]`——每台的 `host`、`result`、`reason`、`consecutive`（連續幾輪同一結果）。不做事的輪次不寫。
 - **歷史與鎖**：`consecutive` 的來源是另一個檔 `fleet-patrol-history.json`（同樣 0600、原子寫入）：讀不到角色表而**不能開始**的一輪只寫結果檔（原因、沒有 `hosts`），不動歷史，所以 `unreachable` 的連續次數不會被歸零。同一台機器同一時間只跑一輪：資料目錄的 `fleet-patrol.lock`（flock），撞上的第二輪直接 exit 0 並說明。
@@ -309,6 +309,11 @@ OnFailure=claudecat-fleet-patrol-notify.service
 
 [Service]
 Type=oneshot
+# 一輪是逐台跑的，每台最多 10 分鐘，所以 unit 的逾時要容得下整輪；不設的話是 systemd 的預設
+# 90 秒，一輪跑不完就被殺，結果檔寫不出來。巡檢自己有整輪的預算 2 小時（ROUND_BUDGET）：用完
+# 就不再開始新的主機。預算用完前最後開始的那台還能跑滿 10 分鐘，再加寫結果檔、歷史與心跳的
+# 5 分鐘餘裕，所以是 2h + 10min + 5min = 2h15m（fleet_patrol::UNIT_TIMEOUT，測試會比對這個數）
+TimeoutStartSec=2h15m
 ExecStart=%h/.cargo/bin/claudecat fleet patrol
 ```
 
@@ -322,13 +327,22 @@ Type=oneshot
 ExecStart=%h/.local/bin/claudecat-fleet-patrol-notify.sh
 ```
 
-**通知 script 範例**（設計 §5.3）。claudecat 是公開 repo，不依賴 AI-Board：這支是巡檢機自己的事，叫 `llm4cc board post claude-code`，依（主機、原因）24 小時去重；busy／正常不通知。它需要 `~/.secrets` 裡有 `AI_BOARD_KEY`——`fleet patrol check` 查的就是這個。整份檔案也在 `docs/fleet-patrol-notify.sh`（與下面這段相同，測試會比對並以 `sh` 跑它）。`unreachable` 連續未滿 3 輪不算錯誤，不通知；整輪的原因（備援接手）以固定的鍵 `fleet` 送出——鍵留空會讓 `read` 吃掉開頭的 tab、整行錯位。
+**通知 script 範例**（設計 §5.3）。claudecat 是公開 repo，不依賴 AI-Board：這支是巡檢機自己的事，叫 `llm4cc board post claude-code`，依（主機、原因）24 小時去重；busy／正常不通知。它需要 `~/.secrets` 裡有 `AI_BOARD_KEY`——`fleet patrol check` 查的就是這個。結果檔的路徑與 claudecat 同一個順序（`CLAUDECAT_DATA_DIR`、`XDG_DATA_HOME`、`~/.local/share`），它自己寫的狀態檔一律 0600。整份檔案也在 `docs/fleet-patrol-notify.sh`（與下面這段相同，測試會比對並以 `sh` 跑它）。`unreachable` 連續未滿 3 輪不算錯誤，不通知；整輪的原因（備援接手）以固定的鍵 `fleet` 送出——鍵留空會讓 `read` 吃掉開頭的 tab、整行錯位。
 
 ```sh
 #!/bin/sh
 # ~/.local/bin/claudecat-fleet-patrol-notify.sh
 set -eu
-RESULT="${XDG_DATA_HOME:-$HOME/.local/share}/claudecat/fleet-patrol-result.json"
+# 這支寫的每個檔都只有本人讀得到
+umask 077
+# 結果檔在 claudecat 的資料目錄，順序同 claudecat 的 data_dir()：CLAUDECAT_DATA_DIR（空字串視同
+# 未設），再來 XDG_DATA_HOME/claudecat，再來 ~/.local/share/claudecat
+if [ -n "${CLAUDECAT_DATA_DIR:-}" ]; then
+    DATA="$CLAUDECAT_DATA_DIR"
+else
+    DATA="${XDG_DATA_HOME:-$HOME/.local/share}/claudecat"
+fi
+RESULT="$DATA/fleet-patrol-result.json"
 STATE="$HOME/.local/state/claudecat/patrol-notified"   # 一行一筆：<時間> <主機>|<原因>
 mkdir -p "$(dirname "$STATE")"
 now=$(date +%s)
@@ -352,7 +366,9 @@ for h in r.get("hosts", []):
     print(f"{h['host']}\t{h['result']}: {h['reason']}\t{me} patrol {h['host']}: {h['result']} x{n} — {h['reason']}")
 PY
 while IFS="$(printf '\t')" read -r host why text; do
-    if grep -qF " $host|$why" "$STATE" 2>/dev/null; then continue; fi
+    # 去重看的是整個鍵 <主機>|<原因>，子字串不算。鍵經由環境交給 awk，不用 -v：-v 會把鍵裡的反斜線
+    # 當跳脫序列讀（主機名裡的控制字元在原因裡寫成 \u{3}），同一件事就會每輪重講
+    if [ -f "$STATE" ] && k="$host|$why" awk '{ sub(/^[0-9]+ /, ""); if ($0 == ENVIRON["k"]) f=1 } END { exit !f }' "$STATE"; then continue; fi
     llm4cc board post claude-code "$text"
     echo "$now $host|$why" >> "$STATE"
 done < "$STATE.lines"

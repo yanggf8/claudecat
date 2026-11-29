@@ -10,6 +10,9 @@ pub const NO_CONFIG: &str = "fleet: no Turso config; run `cort memory configure 
 pub const CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet (host TEXT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)";
 pub const UPSERT_SQL: &str = "INSERT INTO claudecat_fleet (host, updated_at, payload) VALUES (?, ?, ?) ON CONFLICT(host) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload";
 pub const SELECT_SQL: &str = "SELECT host, updated_at, payload FROM claudecat_fleet ORDER BY host";
+/// How the error of a statement Turso refused begins (`Store::pipeline`), as told apart from a
+/// database that was not reached at all.
+pub(crate) const STATEMENT_FAILED: &str = "Turso statement failed";
 
 /// Database URL and auth token. `Debug` hides the token.
 #[derive(Clone, PartialEq)]
@@ -181,7 +184,7 @@ impl<H: Http> Store<'_, H> {
                 let msg = result["error"]["message"]
                     .as_str()
                     .unwrap_or("unknown error");
-                return Err(format!("Turso statement failed: {msg}"));
+                return Err(format!("{STATEMENT_FAILED}: {msg}"));
             }
             out.push(result);
         }

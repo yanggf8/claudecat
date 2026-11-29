@@ -1,7 +1,16 @@
 #!/bin/sh
 # ~/.local/bin/claudecat-fleet-patrol-notify.sh
 set -eu
-RESULT="${XDG_DATA_HOME:-$HOME/.local/share}/claudecat/fleet-patrol-result.json"
+# 這支寫的每個檔都只有本人讀得到
+umask 077
+# 結果檔在 claudecat 的資料目錄，順序同 claudecat 的 data_dir()：CLAUDECAT_DATA_DIR（空字串視同
+# 未設），再來 XDG_DATA_HOME/claudecat，再來 ~/.local/share/claudecat
+if [ -n "${CLAUDECAT_DATA_DIR:-}" ]; then
+    DATA="$CLAUDECAT_DATA_DIR"
+else
+    DATA="${XDG_DATA_HOME:-$HOME/.local/share}/claudecat"
+fi
+RESULT="$DATA/fleet-patrol-result.json"
 STATE="$HOME/.local/state/claudecat/patrol-notified"   # 一行一筆：<時間> <主機>|<原因>
 mkdir -p "$(dirname "$STATE")"
 now=$(date +%s)
@@ -25,7 +34,9 @@ for h in r.get("hosts", []):
     print(f"{h['host']}\t{h['result']}: {h['reason']}\t{me} patrol {h['host']}: {h['result']} x{n} — {h['reason']}")
 PY
 while IFS="$(printf '\t')" read -r host why text; do
-    if grep -qF " $host|$why" "$STATE" 2>/dev/null; then continue; fi
+    # 去重看的是整個鍵 <主機>|<原因>，子字串不算。鍵經由環境交給 awk，不用 -v：-v 會把鍵裡的反斜線
+    # 當跳脫序列讀（主機名裡的控制字元在原因裡寫成 \u{3}），同一件事就會每輪重講
+    if [ -f "$STATE" ] && k="$host|$why" awk '{ sub(/^[0-9]+ /, ""); if ($0 == ENVIRON["k"]) f=1 } END { exit !f }' "$STATE"; then continue; fi
     llm4cc board post claude-code "$text"
     echo "$now $host|$why" >> "$STATE"
 done < "$STATE.lines"

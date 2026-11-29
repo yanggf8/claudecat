@@ -41,7 +41,7 @@ claudecat fleet patrol                                # one round; exits 1 on an
 ```
 
 - `fleet patrol` does nothing (exit 0) on a machine that is neither the primary nor the backup, and on the backup while the primary's last effective round is under 30 minutes old. It reads the roles from Turso; when they cannot be read it patrols nothing and exits 1.
-- A round runs `fleet ensure` on every host with an enabled session row: directly on this machine, elsewhere over `ssh -o BatchMode=yes … -- user@host '<fixed command>'`. Exit 3 is attention and never an error; exit 255 is unreachable and is an error only on the third round in a row.
+- A round runs `fleet ensure` on every host with an enabled session row: directly on this machine, elsewhere over `ssh -o BatchMode=yes … -- user@host '<fixed command>'`. Exit 3 is attention and never an error; exit 255 is unreachable and is an error only on the third round in a row. A round has two hours: once they are spent no host is started any more, and the rest are reported `skipped` (an error, told of).
 - `fleet ensure` and `fleet patrol` start what is missing and never stop, restart or type into anything that runs. To find out what a round came to read `~/.local/share/claudecat/fleet-patrol-result.json` or `claudecat fleet patrol show`; `claudecat fleet` prints one line per role above its table.
 - `claudecat fleet` (which machine has room) stays the query for dispatch; nothing here assigns work.
 

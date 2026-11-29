@@ -10,6 +10,7 @@ use crate::fleet_view::align;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -34,6 +35,15 @@ pub const HEARTBEAT_SQL: &str = "UPDATE claudecat_fleet_patrol SET heartbeat_at 
 /// The hosts that have something to patrol: at least one enabled session row.
 pub const SELECT_ENABLED_HOSTS_SQL: &str =
     "SELECT DISTINCT host FROM claudecat_fleet_sessions_v2 WHERE enabled = 1 ORDER BY host";
+/// Whether the role table has its `generation` column: one row when it has. A table that is not
+/// there has none, and says nothing (no row).
+pub const GENERATION_THERE_SQL: &str =
+    "SELECT name FROM pragma_table_info('claudecat_fleet_patrol') WHERE name = 'generation'";
+/// Gives a role table made without it the `generation` column: 0 for the rows that are already
+/// there, which is the generation a round that begins now reads. Once the column is there the
+/// statement fails with `duplicate column`.
+pub const ADD_GENERATION_SQL: &str =
+    "ALTER TABLE claudecat_fleet_patrol ADD COLUMN generation INTEGER NOT NULL DEFAULT 0";
 
 /// Written at the end of every round that ran (5.2 step 4), for the notifier: in the data dir.
 pub const RESULT_FILE: &str = "fleet-patrol-result.json";
@@ -46,20 +56,42 @@ pub const TAKEOVER: &str = "primary 停擺";
 pub const REMOTE_COMMAND: &str = "sh -c \"exec \\\"$HOME/.cargo/bin/claudecat\\\" fleet ensure\"";
 /// The most one host may take; past it the child and its process group are killed.
 pub const HOST_TIMEOUT: Duration = Duration::from_secs(600);
+/// The round's budget. Once this much of `fleet patrol` has run (what it reads from Turso
+/// included) no host is started any more: the rest are `SKIPPED`, which is an error and is told
+/// of. A host started just in time is left to end by itself, within `HOST_TIMEOUT`.
+pub const ROUND_BUDGET: Duration = Duration::from_secs(2 * 60 * 60);
+/// What the round has after its budget to write what it came to.
+const ROUND_MARGIN: Duration = Duration::from_secs(5 * 60);
+/// What the unit's `TimeoutStartSec=` says (README): the budget, then the whole `HOST_TIMEOUT` of
+/// the last host (started just before the budget was spent), then the margin. Without a timeout
+/// of its own the unit has systemd's default, 90 s, and a longer round is killed before it writes
+/// anything. The unit template test holds the README to this figure.
+pub const UNIT_TIMEOUT: Duration =
+    Duration::from_secs(ROUND_BUDGET.as_secs() + HOST_TIMEOUT.as_secs() + ROUND_MARGIN.as_secs());
 /// The unit the patrol timer hands its failures to (5.3); its file is what `check` looks for.
 pub const NOTIFY_UNIT: &str = "claudecat-fleet-patrol-notify.service";
 /// What the notifier needs in `~/.secrets`; only whether it is there is ever told.
 pub const SECRET_KEY: &str = "AI_BOARD_KEY";
+/// How a line of a secrets file says that the key has a value:
+/// `[blank]*(export[blank]+)?KEY=<value>`, with `{}` where the key's name goes. The value begins
+/// with a character that is neither blank nor a quote, or with a quote behind which, after any
+/// blanks, stands a character that is neither blank nor that quote. So `KEY=`, `KEY=""`,
+/// `KEY=''`, `KEY="   "` and `KEY= x` (a shell reads that as an empty key, then a command) are no
+/// value, and a commented line is no line at all. An ERE: the far side's `grep -E` reads it in
+/// `READY_COMMAND`, and this machine reads the same text with the `regex` crate
+/// (`secret_present`), so there is one rule on both sides.
+pub const KEY_LINE: &str = r#"^[[:blank:]]*(export[[:blank:]]+)?{}=([^[:blank:]"']|"[[:blank:]]*[^[:blank:]"]|'[[:blank:]]*[^[:blank:]'])"#;
 /// What `check` runs on every other host: one constant, by the patrol's own road and runner (4.5:
-/// nothing from Turso is in it), wrapped for the login shells that are zsh. Its status is all
-/// that is read, and the far side prints nothing: 0 the machine can notify, 10 the notification
-/// unit's file is not there, 11 the key is not in `~/.secrets` there. The key's value is never
-/// printed, and what the far side prints is dropped (`Runner::ssh`).
-pub const READY_COMMAND: &str = "sh -c 'test -f \"$HOME/.config/systemd/user/claudecat-fleet-patrol-notify.service\" || exit 10; grep -qE \"^(export )?AI_BOARD_KEY=.\" \"$HOME/.secrets\" 2>/dev/null || exit 11; exit 0'";
+/// nothing from Turso is in it), wrapped for the login shells that are zsh: that shell reads the
+/// script in single quotes (a `'` of the script is `'\''`), and the `sh` that runs the script
+/// reads the expression in double quotes (a `"` is `\"`). The expression is `KEY_LINE`, given to
+/// `grep -qE`: a POSIX ERE, and nothing printed, ever. The status is all that is read: 0 the
+/// machine can notify, 10 the notification unit's file is not there, 11 the key is not in
+/// `~/.secrets` there. What the far side prints is dropped (`Runner::ssh`).
+pub const READY_COMMAND: &str = r#"sh -c 'test -f "$HOME/.config/systemd/user/claudecat-fleet-patrol-notify.service" || exit 10; grep -qE "^[[:blank:]]*(export[[:blank:]]+)?AI_BOARD_KEY=([^[:blank:]\"'\'']|\"[[:blank:]]*[^[:blank:]\"]|'\''[[:blank:]]*[^[:blank:]'\''])" "$HOME/.secrets" 2>/dev/null || exit 11; exit 0'"#;
 /// Status of the readiness check (`READY_COMMAND`): the notification unit's file is not there.
 pub const READY_UNIT_MISSING: i32 = 10;
-/// Status of the readiness check: the key is not in `~/.secrets` there. The line may read
-/// `export AI_BOARD_KEY=…` or `AI_BOARD_KEY=…`, as `secret_present` reads this machine's.
+/// Status of the readiness check: the key is not in `~/.secrets` there, by the rule of `KEY_LINE`.
 pub const READY_KEY_MISSING: i32 = 11;
 /// What is kept of one round for the next, per host: its own file, in the data dir. The result
 /// file is each round's own and is written by a round that cannot begin too (with no hosts, so
@@ -126,6 +158,10 @@ pub const UNREACHABLE: &str = "unreachable";
 pub const INVALID: &str = "invalid";
 pub const TIMEOUT: &str = "timeout";
 pub const UNREACHABLE_ROUNDS: u32 = 3;
+/// Not started: the round's budget (`ROUND_BUDGET`) was spent before this host's turn came.
+pub const SKIPPED: &str = "skipped";
+/// Why a host is `SKIPPED`.
+pub const BUDGET_SPENT: &str = "round budget";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -218,6 +254,19 @@ pub trait Runner {
         self.ssh(program, argv, timeout)
     }
 }
+/// How much of the round is spent, by the clock the round was given.
+pub trait Clock {
+    fn elapsed(&self) -> Duration;
+}
+
+/// The clock of a real round: from the moment `fleet patrol` began.
+pub struct SystemClock(pub std::time::Instant);
+
+impl Clock for SystemClock {
+    fn elapsed(&self) -> Duration {
+        self.0.elapsed()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostResult {
@@ -257,6 +306,10 @@ pub struct RoundEnv<'a> {
     pub ssh: PathBuf,
     pub claudecat: Result<PathBuf, String>,
     pub timeout: Duration,
+    /// How much of the round is spent.
+    pub clock: &'a dyn Clock,
+    /// `ROUND_BUDGET`: past it nothing is started.
+    pub budget: Duration,
 }
 
 /// One line of `fleet patrol check`.
@@ -353,10 +406,54 @@ pub fn read_patrol_row(row: &Value) -> PatrolRow {
     }
 }
 
+/// Whether the look (`GENERATION_THERE_SQL`) came back with a row: the column is there. A reply
+/// without rows is not a no: the ALTER is asked then, and cannot hurt.
+fn generation_there(result: &Value) -> bool {
+    result["response"]["result"]["rows"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty())
+}
+
 impl<H: Http> Store<'_, H> {
+    /// The role table as this build reads it, made sure of before anything else is asked of it:
+    /// made if there is none, and given `generation` if an earlier build of this branch made it
+    /// without (`2517dd8` did: on such a table every statement here fails with `no such column`).
+    /// It may be run as often and from as many machines as there are: a column that turns out to
+    /// be there already is done. One pipeline more per patrol command: a statement that needs the
+    /// column cannot be sent before it is known whether there is one.
+    fn ensure_patrol_table(&self) -> Result<(), String> {
+        let looked = self.pipeline(vec![
+            execute(CREATE_PATROL_SQL),
+            execute(GENERATION_THERE_SQL),
+        ]);
+        match looked {
+            Ok(results) if generation_there(&results[1]) => Ok(()),
+            // made by an earlier build, without the column
+            Ok(_) => self.add_generation(),
+            // Answered, but refused (a database that does not know `pragma_table_info`): the ALTER
+            // is asked instead, and says itself whether the column was already there
+            Err(e) if e.starts_with(crate::fleet_store::STATEMENT_FAILED) => self
+                .add_generation()
+                .map_err(|added| format!("{e}; and the column cannot be added: {added}")),
+            // not reached at all: not asked a second time, which would only wait for it again
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Adds the column; a `duplicate column` is the column added by another machine between the
+    /// look and this, which is the same thing done.
+    fn add_generation(&self) -> Result<(), String> {
+        match self.pipeline(vec![execute(ADD_GENERATION_SQL)]) {
+            Ok(_) => Ok(()),
+            Err(e) if e.contains("duplicate column") => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The two roles as Turso has them, with their ages by Turso's clock. A reply without the
     /// rows is not an empty table: nothing can then be told of the roles.
     pub fn list_patrol(&self) -> Result<Vec<PatrolRow>, String> {
+        self.ensure_patrol_table()?;
         let results =
             self.pipeline(vec![execute(CREATE_PATROL_SQL), execute(SELECT_PATROL_SQL)])?;
         let rows = results[1]["response"]["result"]["rows"]
@@ -366,6 +463,7 @@ impl<H: Http> Store<'_, H> {
     }
 
     pub fn assign_patrol(&self, primary: &str, backup: &str, by: &str) -> Result<(), String> {
+        self.ensure_patrol_table()?;
         // 5.1: both roles in one statement, which no engine can half do
         self.pipeline(vec![
             execute(CREATE_PATROL_SQL),
@@ -382,6 +480,7 @@ impl<H: Http> Store<'_, H> {
         generation: i64,
         reached: bool,
     ) -> Result<u64, String> {
+        self.ensure_patrol_table()?;
         let update = json!({"type": "execute", "stmt": {"sql": HEARTBEAT_SQL,
             "args": [int_arg(i64::from(u8::from(reached))), text_arg(role.as_str()), text_arg(host), int_arg(generation)]}});
         let results = self.pipeline(vec![execute(CREATE_PATROL_SQL), update])?;
@@ -537,10 +636,11 @@ pub fn consecutive(previous: &[HostHistory], host: &str, result: &str) -> u32 {
 }
 
 /// Whether a result makes the round's exit 1. `unreachable` does only on its third round in a
-/// row; `attention` (3) never does.
+/// row; `attention` (3) never does. `skipped` does: a host the round did not come to is not one
+/// it found well.
 pub fn is_error(result: &str, consecutive: u32) -> bool {
     match result {
-        ERROR | TOO_OLD | NOT_INSTALLED | INVALID | TIMEOUT => true,
+        ERROR | TOO_OLD | NOT_INSTALLED | INVALID | TIMEOUT | SKIPPED => true,
         UNREACHABLE => consecutive >= UNREACHABLE_ROUNDS,
         _ => false,
     }
@@ -584,7 +684,7 @@ pub fn plan(enabled: &[String], hosts: &[ListedHost], me: &str, macos: &[String]
         .collect()
 }
 
-/// One round (5.2): each host as planned, in order.
+/// One round (5.2): each host as planned, in order, as long as the round's budget lasts.
 pub fn run_round(env: &RoundEnv) -> Round {
     let mut round = Round::default();
     for target in &env.targets {
@@ -596,6 +696,16 @@ pub fn run_round(env: &RoundEnv) -> Round {
                     result: INVALID.to_owned(),
                     reason: why.clone(),
                     consecutive: consecutive(&env.previous, &target.host, INVALID),
+                });
+                continue;
+            }
+            // the round's budget is spent: not started, and said so
+            Ok(_) if env.clock.elapsed() >= env.budget => {
+                round.hosts.push(HostResult {
+                    host: target.host.clone(),
+                    result: SKIPPED.to_owned(),
+                    reason: BUDGET_SPENT.to_owned(),
+                    consecutive: consecutive(&env.previous, &target.host, SKIPPED),
                 });
                 continue;
             }
@@ -755,31 +865,19 @@ pub fn header_lines(rows: &[PatrolRow]) -> Vec<String> {
         .collect()
 }
 
-/// Whether `key` has a value in the file, as a shell would read it (`KEY=…` or `export KEY=…`).
-/// Only that is ever returned: no byte of the file is in any message.
+/// Whether `key` has a value in the file, by the rule of `KEY_LINE`: the rule the far side's
+/// `READY_COMMAND` is held to as well. Only that is ever returned: no byte of the file is in any
+/// message.
 pub fn secret_present(path: &Path, key: &str) -> Result<bool, String> {
     let read = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    Ok(read
-        .lines()
-        .filter_map(|line| {
-            let line = line.trim_start();
-            let line = line.strip_prefix("export ").unwrap_or(line);
-            let (name, value) = line.split_once('=')?;
-            Some((name.trim(), value.trim()))
-        })
-        .any(|(name, raw)| name == key && !unquoted(raw).is_empty()))
-}
-
-fn unquoted(value: &str) -> &str {
-    value
-        .strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-        .unwrap_or(value)
+    // the key's name is a name, not part of the expression
+    let rule = regex::Regex::new(&KEY_LINE.replace("{}", &regex::escape(key)))
+        .map_err(|e| format!("a line that gives {key} a value cannot be looked for: {e}"))?;
+    Ok(read.lines().any(|line| rule.is_match(line)))
 }
 
 /// What the patrol needs on this machine: the notification unit's file, and the key the
@@ -965,6 +1063,8 @@ impl Runner for SystemRunner {
 struct Seams {
     /// The most one host may take, in milliseconds.
     host_timeout: Option<Duration>,
+    /// The round's budget, in milliseconds.
+    round_budget: Option<Duration>,
     /// The `ssh` to run, instead of the one on the PATH.
     ssh: Option<PathBuf>,
     /// Stands in for `~/.config/systemd/user`.
@@ -979,14 +1079,17 @@ fn seams() -> Result<Seams, String> {
     if get("CLAUDECAT_TEST_SEAMS").as_deref() != Some("1") {
         return Ok(seams);
     }
-    let ms = get("CLAUDECAT_PATROL_HOST_TIMEOUT_MS")
-        .map(|v| {
-            v.parse::<u64>().map_err(|_| {
-                format!("CLAUDECAT_PATROL_HOST_TIMEOUT_MS is {v:?}: a number of milliseconds")
+    let ms = |name: &str| {
+        get(name)
+            .map(|v| {
+                v.parse::<u64>()
+                    .map_err(|_| format!("{name} is {v:?}: a number of milliseconds"))
             })
-        })
-        .transpose()?;
-    seams.host_timeout = ms.map(Duration::from_millis);
+            .transpose()
+            .map(|ms| ms.map(Duration::from_millis))
+    };
+    seams.host_timeout = ms("CLAUDECAT_PATROL_HOST_TIMEOUT_MS")?;
+    seams.round_budget = ms("CLAUDECAT_PATROL_ROUND_BUDGET_MS")?;
     seams.ssh = get("CLAUDECAT_SSH_PROGRAM").map(PathBuf::from);
     seams.unit_dir = get("CLAUDECAT_SYSTEMD_UNIT_DIR").map(PathBuf::from);
     seams.secrets = get("CLAUDECAT_SECRETS_PATH").map(PathBuf::from);
@@ -999,6 +1102,15 @@ fn self_host() -> Result<(String, String), String> {
     let me = crate::host::resolve_host()
         .ok_or_else(|| "this machine's host name cannot be determined".to_owned())?;
     Ok((me, home))
+}
+
+/// `dir`, made if it is not there: this user's alone from the moment it is made (0700 as it is
+/// created, and every parent it has to make), whatever the umask, like the gate's directory. A
+/// directory that is there already is left as it is; a file where it should be is said.
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(dir)
 }
 
 fn result_path() -> PathBuf {
@@ -1058,6 +1170,8 @@ fn runner_env(
 
 /// `fleet patrol`: one round, when this machine has a role in it (5.1, 5.2).
 pub fn cmd_run() -> i32 {
+    // the round's clock starts here: what the round reads from Turso is part of its budget
+    let clock = SystemClock(std::time::Instant::now());
     let (me, _home) = match self_host() {
         Ok(x) => x,
         Err(e) => return fail(&format!("fleet patrol: {e}.")),
@@ -1066,6 +1180,15 @@ pub fn cmd_run() -> i32 {
         Ok(s) => s,
         Err(e) => return fail(&format!("fleet patrol: {e}.")),
     };
+    // The lock is a file in the data dir, which a machine that has not run `update` yet has
+    // not got: the directory is made first, this user's alone from the moment it is made.
+    let data = crate::data_dir::data_dir();
+    if let Err(e) = make_private_dir(&data) {
+        return fail(&format!(
+            "fleet patrol: the data dir {} cannot be made: {e}",
+            data.display()
+        ));
+    }
     // one round at a time on this machine: the lock is held to the end of this function. A
     // second round finds it taken and does nothing: it would run the same hosts a second time
     // and both would write the result file
@@ -1135,6 +1258,8 @@ pub fn cmd_run() -> i32 {
         claudecat: std::env::current_exe()
             .map_err(|e| format!("cannot tell where this program is: {e}")),
         timeout: seams.host_timeout.unwrap_or(HOST_TIMEOUT),
+        clock: &clock,
+        budget: seams.round_budget.unwrap_or(ROUND_BUDGET),
     });
     for h in &round.hosts {
         println!("{}: {} — {}", h.host, h.result, h.reason);
@@ -1316,7 +1441,7 @@ mod tests {
     use crate::fleet_store::Config;
     use rusqlite::types::Value as Sql;
     use rusqlite::{params_from_iter, Connection};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -1329,18 +1454,36 @@ mod tests {
     struct Sqlite {
         conn: Mutex<Connection>,
         bodies: RefCell<Vec<Value>>,
+        /// The database does not know `pragma_table_info`: the look at the role table's columns
+        /// is refused.
+        blind: Cell<bool>,
+        /// The role table cannot be altered just now.
+        locked: Cell<bool>,
+        /// Turso is not reached at all: every call fails before any statement is run.
+        down: Cell<bool>,
+        /// How many calls came.
+        posts: Cell<u32>,
     }
 
     impl Sqlite {
+        /// The store on a database whose role table is the one any patrol command leaves.
         fn new() -> Sqlite {
+            Sqlite::on(CREATE_PATROL_SQL)
+        }
+
+        /// The store on a database whose role table is the one `table` makes.
+        fn on(table: &str) -> Sqlite {
             Sqlite {
-                // the table as any patrol command leaves it
                 conn: Mutex::new({
                     let conn = Connection::open_in_memory().unwrap();
-                    conn.execute_batch(CREATE_PATROL_SQL).unwrap();
+                    conn.execute_batch(table).unwrap();
                     conn
                 }),
                 bodies: RefCell::new(Vec::new()),
+                blind: Cell::new(false),
+                locked: Cell::new(false),
+                down: Cell::new(false),
+                posts: Cell::new(0),
             }
         }
 
@@ -1395,6 +1538,10 @@ mod tests {
             body: &str,
             _timeout: Duration,
         ) -> Result<String, String> {
+            self.posts.set(self.posts.get() + 1);
+            if self.down.get() {
+                return Err("cannot reach Turso: connection refused".to_owned());
+            }
             let body: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
             self.bodies.borrow_mut().push(body.clone());
             let mut requests = Vec::new();
@@ -1435,6 +1582,19 @@ mod tests {
                     .iter()
                     .find(|(s, _)| Some(s.as_str()) == r["stmt"]["sql"].as_str())
                     .unwrap();
+                // what this database refuses, as Turso would say it
+                let refused =
+                    if self.locked.get() && sql.starts_with("ALTER TABLE claudecat_fleet_patrol") {
+                        Some("database is locked")
+                    } else if self.blind.get() && sql.contains("pragma_table_info") {
+                        Some("no such function: pragma_table_info")
+                    } else {
+                        None
+                    };
+                if let Some(said) = refused {
+                    results.push(json!({"type": "error", "error": {"message": said}}));
+                    continue;
+                }
                 let mut stmt = match conn.prepare(sql) {
                     Ok(stmt) => stmt,
                     Err(e) => {
@@ -1497,6 +1657,17 @@ mod tests {
                     .unwrap_or_default();
                 Some((sql, args))
             })
+            .collect()
+    }
+
+    /// Every statement sent to Turso, in order, over all the pipelines.
+    fn every_statement(db: &Sqlite) -> Vec<String> {
+        db.bodies
+            .borrow()
+            .iter()
+            .flat_map(|body| body["requests"].as_array().into_iter().flatten())
+            .filter_map(|r| r["stmt"]["sql"].as_str())
+            .map(str::to_owned)
             .collect()
     }
 
@@ -2044,6 +2215,8 @@ mod tests {
                 ssh: PathBuf::from("ssh"),
                 claudecat: Ok(PathBuf::from("/here/claudecat")),
                 timeout: Duration::from_secs(1),
+                clock: &FakeClock::default(),
+                budget: ROUND_BUDGET,
             })
         };
         let said = |done: &Round, host: &str| {
@@ -2187,6 +2360,8 @@ mod tests {
                 ssh: PathBuf::from("ssh"),
                 claudecat: Ok(PathBuf::from("/here/claudecat")),
                 timeout: Duration::from_secs(1),
+                clock: &FakeClock::default(),
+                budget: ROUND_BUDGET,
             });
             assert_eq!(done.hosts.len(), 1);
             assert!(
@@ -2202,6 +2377,8 @@ mod tests {
             ssh: PathBuf::from("ssh"),
             claudecat: Err("no binary".to_owned()),
             timeout: Duration::from_secs(1),
+            clock: &FakeClock::default(),
+            budget: ROUND_BUDGET,
         });
         assert_eq!(nowhere.hosts[0].result.as_str(), ERROR);
         assert_eq!(nowhere.hosts[0].reason, "no binary");
@@ -2553,7 +2730,7 @@ mod tests {
     fn the_readiness_command_is_one_constant_whose_status_alone_is_read() {
         assert_eq!(
             READY_COMMAND,
-            "sh -c 'test -f \"$HOME/.config/systemd/user/claudecat-fleet-patrol-notify.service\" || exit 10; grep -qE \"^(export )?AI_BOARD_KEY=.\" \"$HOME/.secrets\" 2>/dev/null || exit 11; exit 0'"
+            r#"sh -c 'test -f "$HOME/.config/systemd/user/claudecat-fleet-patrol-notify.service" || exit 10; grep -qE "^[[:blank:]]*(export[[:blank:]]+)?AI_BOARD_KEY=([^[:blank:]\"'\'']|\"[[:blank:]]*[^[:blank:]\"]|'\''[[:blank:]]*[^[:blank:]'\''])" "$HOME/.secrets" 2>/dev/null || exit 11; exit 0'"#
         );
         // the command itself, as the far side's `sh` runs it, on homes as the tests make them
         let run = |home: &Path| -> (Option<i32>, String) {
@@ -2766,21 +2943,585 @@ mod tests {
         assert_eq!(bound, ["1", "primary", "a", "2"]);
     }
 
-    /// Every line of a directive of the `ini` blocks of `doc`, with the section it is in.
-    fn ini_blocks(doc: &str) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        for block in doc.split("```ini\n").skip(1) {
-            let mut section = String::new();
-            for line in block.split("```").next().unwrap_or("").lines() {
-                let line = line.trim();
-                if line.starts_with('[') && line.ends_with(']') {
-                    section = line.to_owned();
-                } else if line.contains('=') && !line.starts_with('#') {
-                    out.push((section.clone(), line.to_owned()));
+    /// The role table as `2517dd8` made it: no `generation`.
+    const PATROL_TABLE_OF_2517DD8: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_patrol (role TEXT PRIMARY KEY CHECK (role IN ('primary','backup')), host TEXT NOT NULL, heartbeat_at TEXT NOT NULL, effective_at TEXT NOT NULL, assigned_by TEXT NOT NULL, assigned_at TEXT NOT NULL)";
+
+    /// The names of the columns of the role table, read straight from SQLite.
+    fn columns(db: &Sqlite) -> Vec<String> {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('claudecat_fleet_patrol')")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<Vec<String>, _>>()
+            .unwrap()
+    }
+
+    fn alters(db: &Sqlite) -> usize {
+        every_statement(db)
+            .iter()
+            .filter(|s| s.starts_with("ALTER TABLE claudecat_fleet_patrol"))
+            .count()
+    }
+
+    /// (role, generation, state) of every row, by the SELECT the patrol reads.
+    fn generations(db: &Sqlite) -> Vec<(String, Option<i64>, &'static str)> {
+        db.store()
+            .list_patrol()
+            .unwrap()
+            .iter()
+            .map(|r| (r.role.clone(), r.generation, r.state))
+            .collect()
+    }
+
+    #[test]
+    fn a_role_table_made_by_an_earlier_build_is_given_its_generation_column() {
+        // the table as 2517dd8 made it, with the row its assign wrote: no generation anywhere
+        let db = Sqlite::on(PATROL_TABLE_OF_2517DD8);
+        db.stamp("INSERT INTO claudecat_fleet_patrol (role, host, heartbeat_at, effective_at, assigned_by, assigned_at) VALUES ('primary', 'nuc', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', 'i5', '2026-11-29T00:00:00Z')");
+        assert!(!columns(&db).contains(&"generation".to_owned()));
+        // show: the row that was there is read, under the generation the column gives it
+        let rows = db.store().list_patrol().unwrap();
+        assert_eq!(
+            (
+                rows.len(),
+                rows[0].state,
+                rows[0].generation,
+                rows[0].host.as_str()
+            ),
+            (1, "ok", Some(0), "nuc"),
+            "{rows:?}"
+        );
+        assert_eq!(
+            columns(&db).last().map(String::as_str),
+            Some("generation"),
+            "the column is the table's last"
+        );
+        // made sure of before anything else is asked of the table: the create, the look, the one
+        // ALTER, all by the road every other statement takes
+        assert_eq!(
+            every_statement(&db)[..3],
+            [CREATE_PATROL_SQL, GENERATION_THERE_SQL, ADD_GENERATION_SQL].map(str::to_owned)
+        );
+        // a round: its heartbeat is written under the generation the round read
+        db.stamp("UPDATE claudecat_fleet_patrol SET effective_at = '2000-01-01T00:00:00Z'");
+        assert_eq!(
+            db.store()
+                .patrol_heartbeat(Role::Primary, "nuc", 0, true)
+                .unwrap(),
+            1
+        );
+        assert!(db.role("primary").unwrap().3.unwrap() <= 2);
+        // assign: the role that was already there counts its assignments from the 0 the column
+        // gave it; the other is a new row
+        db.store().assign_patrol("nuc", "gpu", "i5").unwrap();
+        assert_eq!(
+            generations(&db),
+            [
+                ("backup".to_owned(), Some(0), "ok"),
+                ("primary".to_owned(), Some(1), "ok"),
+            ]
+        );
+        assert_eq!(
+            alters(&db),
+            1,
+            "added once, by the first command that came, and by none since"
+        );
+        // the table this build makes is looked at and left alone
+        let fresh = Sqlite::new();
+        fresh.store().list_patrol().unwrap();
+        fresh.store().assign_patrol("a", "b", "i5").unwrap();
+        fresh
+            .store()
+            .patrol_heartbeat(Role::Primary, "a", 0, false)
+            .unwrap();
+        let sent = every_statement(&fresh);
+        assert_eq!(
+            sent[..2],
+            [CREATE_PATROL_SQL, GENERATION_THERE_SQL].map(str::to_owned)
+        );
+        assert!(!sent.iter().any(|s| s.starts_with("ALTER")), "{sent:?}");
+        assert_eq!(
+            generations(&fresh),
+            [
+                ("backup".to_owned(), Some(0), "ok"),
+                ("primary".to_owned(), Some(0), "ok"),
+            ]
+        );
+        // each command on an old table that nobody has looked at yet makes sure of it by itself
+        for first in ["show", "assign", "a round's heartbeat"] {
+            let db = Sqlite::on(PATROL_TABLE_OF_2517DD8);
+            db.stamp("INSERT INTO claudecat_fleet_patrol (role, host, heartbeat_at, effective_at, assigned_by, assigned_at) VALUES ('primary', 'nuc', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', 'i5', '2026-11-29T00:00:00Z')");
+            match first {
+                "show" => {
+                    db.store().list_patrol().unwrap();
                 }
+                "assign" => {
+                    db.store().assign_patrol("nuc", "gpu", "i5").unwrap();
+                }
+                _ => {
+                    db.store()
+                        .patrol_heartbeat(Role::Primary, "nuc", 0, true)
+                        .unwrap();
+                }
+            }
+            assert_eq!(
+                (alters(&db), columns(&db).last().map(String::as_str)),
+                (1, Some("generation")),
+                "{first}, on a table nobody had looked at"
+            );
+        }
+    }
+
+    #[test]
+    fn a_database_that_does_not_answer_the_look_is_asked_by_the_alter_instead() {
+        // the earlier build's table: the ALTER gives it the column
+        let db = Sqlite::on(PATROL_TABLE_OF_2517DD8);
+        db.blind.set(true);
+        db.stamp("INSERT INTO claudecat_fleet_patrol (role, host, heartbeat_at, effective_at, assigned_by, assigned_at) VALUES ('backup', 'gpu', '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z', 'i5', '2026-11-29T00:00:00Z')");
+        assert_eq!(generations(&db), [("backup".to_owned(), Some(0), "ok")]);
+        assert!(columns(&db).contains(&"generation".to_owned()));
+        // this build's table: the column is there already, and the database saying so of the ALTER
+        // is the look done
+        let fresh = Sqlite::new();
+        fresh.blind.set(true);
+        fresh.store().assign_patrol("a", "b", "i5").unwrap();
+        assert_eq!(
+            generations(&fresh),
+            [
+                ("backup".to_owned(), Some(0), "ok"),
+                ("primary".to_owned(), Some(0), "ok"),
+            ]
+        );
+        // the ALTER refused for a reason of its own: that is an error, and it says what the look
+        // said too
+        fresh.locked.set(true);
+        let err = fresh.store().list_patrol().unwrap_err();
+        assert!(
+            err.contains("no such function: pragma_table_info")
+                && err.contains("database is locked"),
+            "{err}"
+        );
+        // Turso not reached at all: said at once, and not asked a second time, which would only
+        // wait for its timeout once more
+        let down = Sqlite::on(PATROL_TABLE_OF_2517DD8);
+        down.down.set(true);
+        let err = down.store().list_patrol().unwrap_err();
+        assert!(err.contains("cannot reach Turso"), "{err}");
+        assert_eq!((down.posts.get(), down.bodies.borrow().len()), (1, 0));
+        // where the look is answered and the column is there, a table that cannot be altered is
+        // no trouble
+        let still = Sqlite::new();
+        still.locked.set(true);
+        assert!(still.store().list_patrol().unwrap().is_empty());
+    }
+
+    /// The round's clock as the test moves it: how much of the round is spent.
+    #[derive(Default)]
+    struct FakeClock(Cell<Duration>);
+
+    impl Clock for FakeClock {
+        fn elapsed(&self) -> Duration {
+            self.0.get()
+        }
+    }
+
+    /// A runner whose every run takes `step` of the round's clock, and notes what it was asked
+    /// to run (the first word it was given).
+    struct Slow<'a> {
+        clock: &'a FakeClock,
+        step: Duration,
+        ran: RefCell<Vec<String>>,
+    }
+
+    impl Runner for Slow<'_> {
+        fn ssh(&self, _program: &Path, argv: &[String], _timeout: Duration) -> Outcome {
+            self.ran.borrow_mut().push(argv[0].clone());
+            self.clock.0.set(self.clock.0.get() + self.step);
+            Outcome::Exited(Some(0))
+        }
+
+        fn local(&self, program: &Path, argv: &[String], timeout: Duration) -> Outcome {
+            self.ssh(program, argv, timeout)
+        }
+    }
+
+    #[test]
+    fn once_the_round_s_budget_is_spent_no_host_is_started_and_the_rest_are_skipped_as_an_error() {
+        let target = |host: &str, call: Result<Call, String>| Target {
+            host: host.into(),
+            call,
+        };
+        let remote = |host: &str| target(host, Ok(Call::Ssh(vec![format!("@{host}")])));
+        let round =
+            |targets: Vec<Target>, budget: Duration, step: Duration, past: Vec<HostHistory>| {
+                let clock = FakeClock::default();
+                let slow = Slow {
+                    clock: &clock,
+                    step,
+                    ran: RefCell::new(Vec::new()),
+                };
+                let done = run_round(&RoundEnv {
+                    targets,
+                    previous: past,
+                    runner: &slow,
+                    ssh: PathBuf::from("ssh"),
+                    claudecat: Ok(PathBuf::from("/here/claudecat")),
+                    timeout: Duration::from_secs(1),
+                    clock: &clock,
+                    budget,
+                });
+                (done, slow.ran.into_inner())
+            };
+        let said = |done: &Round, host: &str| {
+            done.hosts
+                .iter()
+                .find(|h| h.host == host)
+                .cloned()
+                .unwrap_or_else(|| panic!("{host} was not reported: {:?}", done.hosts))
+        };
+        let five = || ["a", "b", "c", "d", "e"].into_iter().map(remote).collect();
+        let abc = || ["@a", "@b", "@c"].map(String::from);
+
+        // every host takes 7 s of a round with 20 s to spend: a, b and c are started, and d
+        // would be at 21 s
+        let (done, ran) = round(
+            five(),
+            Duration::from_secs(20),
+            Duration::from_secs(7),
+            vec![],
+        );
+        assert_eq!(ran, abc(), "what was started");
+        for host in ["d", "e"] {
+            assert_eq!(
+                (
+                    said(&done, host).result.as_str(),
+                    said(&done, host).reason.as_str()
+                ),
+                (SKIPPED, BUDGET_SPENT),
+                "{host}"
+            );
+        }
+        assert_eq!(
+            (
+                said(&done, "c").result.as_str(),
+                said(&done, "d").consecutive,
+                done.reached,
+                exit_code(None, &done.hosts)
+            ),
+            (OK, 1, true, 1),
+            "what ran is well, and the round is an error all the same"
+        );
+        // spent to the last second is spent: nothing starts at exactly the budget
+        let (done, ran) = round(
+            five(),
+            Duration::from_secs(21),
+            Duration::from_secs(7),
+            vec![],
+        );
+        assert_eq!(ran, abc());
+        assert_eq!(said(&done, "d").result, SKIPPED);
+        // a millisecond more, and d is started
+        let (done, ran) = round(
+            five(),
+            Duration::from_millis(21_001),
+            Duration::from_secs(7),
+            vec![],
+        );
+        assert_eq!(ran.len(), 4);
+        assert_eq!(
+            (
+                said(&done, "d").result.as_str(),
+                said(&done, "e").result.as_str()
+            ),
+            (OK, SKIPPED)
+        );
+        // a round that fits its budget starts everything, and is no error
+        let (done, ran) = round(five(), ROUND_BUDGET, Duration::from_secs(7), vec![]);
+        assert_eq!((ran.len(), exit_code(None, &done.hosts)), (5, 0));
+        // rounds skipped in a row are counted like any other result
+        let (done, ran) = round(
+            vec![remote("d")],
+            Duration::ZERO,
+            Duration::from_secs(7),
+            vec![HostHistory {
+                host: "d".into(),
+                result: SKIPPED.into(),
+                consecutive: 4,
+            }],
+        );
+        assert!(ran.is_empty());
+        assert_eq!(
+            (
+                said(&done, "d").result.as_str(),
+                said(&done, "d").consecutive
+            ),
+            (SKIPPED, 5)
+        );
+        // what runs on this machine is under the same budget: it takes the whole round
+        let (done, ran) = round(
+            vec![target("me", Ok(Call::Local)), remote("nuc")],
+            Duration::from_secs(7),
+            Duration::from_secs(7),
+            vec![],
+        );
+        assert_eq!(ran, ["fleet".to_owned()]);
+        assert_eq!(
+            (
+                said(&done, "me").result.as_str(),
+                said(&done, "nuc").result.as_str()
+            ),
+            (OK, SKIPPED)
+        );
+        // a row that cannot be used is said so, with a budget or none: nothing is started for it
+        // either way
+        let (done, ran) = round(
+            vec![
+                target(
+                    "bad",
+                    Err("invalid ssh row: it is not `user@host[:port]`".to_owned()),
+                ),
+                remote("e"),
+            ],
+            Duration::ZERO,
+            Duration::from_secs(7),
+            vec![],
+        );
+        assert!(ran.is_empty());
+        assert_eq!(
+            (
+                said(&done, "bad").result.as_str(),
+                said(&done, "e").result.as_str()
+            ),
+            (INVALID, SKIPPED)
+        );
+    }
+
+    /// What says the key is there, as a shell would read the line: one table for this machine's
+    /// look and for the far side's.
+    const KEY_THERE: [&str; 17] = [
+        "AI_BOARD_KEY=x",
+        "export AI_BOARD_KEY=x",
+        "export  AI_BOARD_KEY=x",
+        "export\tAI_BOARD_KEY=x",
+        "   AI_BOARD_KEY=x",
+        "\tAI_BOARD_KEY=x",
+        " \t export \t AI_BOARD_KEY=x",
+        "AI_BOARD_KEY=\"x\"",
+        "AI_BOARD_KEY='x'",
+        "export AI_BOARD_KEY=\"x\"  ",
+        "AI_BOARD_KEY=\" x \"",
+        "AI_BOARD_KEY='  x'",
+        "AI_BOARD_KEY=\"x\" # set by hand",
+        "AI_BOARD_KEY=x\r",
+        "AI_BOARD_KEY=\"'q'\"",
+        "AI_BOARD_KEY=\"x",
+        "AI_BOARD_KEY=a\"b'c",
+    ];
+    /// What is no key: nothing behind the `=`, a pair of quotes around nothing or around blanks,
+    /// a blank before the value (a shell reads `KEY= x` as an empty key, then a command), a
+    /// commented line, or another name.
+    const KEY_ABSENT: [&str; 18] = [
+        "AI_BOARD_KEY=",
+        "AI_BOARD_KEY=\"\"",
+        "AI_BOARD_KEY=''",
+        "export AI_BOARD_KEY=\"\"",
+        "export AI_BOARD_KEY=''",
+        "AI_BOARD_KEY=   ",
+        "AI_BOARD_KEY=\"   \"",
+        "AI_BOARD_KEY=' '",
+        "AI_BOARD_KEY= x",
+        "AI_BOARD_KEY=\tx",
+        "# AI_BOARD_KEY=x",
+        "  # export AI_BOARD_KEY=x",
+        "exportAI_BOARD_KEY=x",
+        "AI_BOARD_KEY_X=x",
+        "XAI_BOARD_KEY=x",
+        "AI_BOARD_KEY=\"",
+        "AI_BOARD_KEY='",
+        "alias AI_BOARD_KEY=x",
+    ];
+
+    #[test]
+    fn the_key_is_read_by_one_rule_here_and_on_the_far_side_by_sh_and_by_zsh() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".config/systemd/user")).unwrap();
+        std::fs::write(
+            home.path().join(".config/systemd/user").join(NOTIFY_UNIT),
+            "[Service]\n",
+        )
+        .unwrap();
+        let secrets = home.path().join(".secrets");
+        // the login shells of the fleet are zsh: the constant is run by it too, where it is
+        // installed; elsewhere that part is skipped
+        let zsh = std::process::Command::new("zsh")
+            .arg("--version")
+            .env("ZDOTDIR", home.path())
+            .output()
+            .is_ok_and(|o| o.status.success());
+        println!(
+            "zsh -c: {}",
+            if zsh {
+                "the readiness constant is run by it"
+            } else {
+                "SKIP: zsh is not installed"
+            }
+        );
+        let shells: Vec<&str> = ["sh", "zsh"]
+            .into_iter()
+            .filter(|s| *s == "sh" || zsh)
+            .collect();
+        assert!(!shells.is_empty());
+        let far_side = |secrets: &Path, there: bool| {
+            for shell in &shells {
+                let out = std::process::Command::new(shell)
+                    .args(["-c", READY_COMMAND])
+                    .env("HOME", home.path())
+                    .env("ZDOTDIR", home.path())
+                    .output()
+                    .unwrap();
+                let printed = format!("{}{}", text_of(&out.stdout), text_of(&out.stderr));
+                assert_eq!(
+                    out.status.code(),
+                    Some(if there { 0 } else { READY_KEY_MISSING }),
+                    "by {shell}: {:?}",
+                    std::fs::read_to_string(secrets).unwrap()
+                );
+                assert!(
+                    printed.is_empty(),
+                    "by {shell}: the status is all it says: {printed:?}"
+                );
+            }
+        };
+        for (text, there) in KEY_THERE
+            .iter()
+            .map(|l| (*l, true))
+            .chain(KEY_ABSENT.iter().map(|l| (*l, false)))
+        {
+            std::fs::write(&secrets, format!("{text}\n")).unwrap();
+            assert_eq!(
+                secret_present(&secrets, SECRET_KEY),
+                Ok(there),
+                "here: {text:?}"
+            );
+            far_side(&secrets, there);
+        }
+        // the file as it lies: other lines around the one that counts
+        for (file, there) in [
+            ("OTHER=1\n# a comment\n", false),
+            ("OTHER=1\n\texport AI_BOARD_KEY=x\nMORE='y'\n", true),
+            ("export AI_BOARD_KEY=\"\"\nAI_BOARD_KEY_X=1\n", false),
+            ("# AI_BOARD_KEY=x\nAI_BOARD_KEY='x'\n", true),
+        ] {
+            std::fs::write(&secrets, file).unwrap();
+            assert_eq!(
+                secret_present(&secrets, SECRET_KEY),
+                Ok(there),
+                "here: {file:?}"
+            );
+            far_side(&secrets, there);
+        }
+    }
+
+    fn text_of(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    #[test]
+    fn the_far_side_is_asked_by_the_rule_this_machine_reads() {
+        // The login shell there reads `READY_COMMAND` and hands the sh it starts its script; that
+        // reads the script and hands `grep -E` its expression. Both undone, the expression is
+        // `KEY_LINE`, the one this machine reads with the `regex` crate.
+        let script = READY_COMMAND
+            .strip_prefix("sh -c '")
+            .and_then(|c| c.strip_suffix('\''))
+            .expect("not `sh -c '...'`")
+            .replace("'\\''", "'");
+        let asked = script
+            .split("grep -qE \"")
+            .nth(1)
+            .and_then(|r| r.split("\" \"$HOME/.secrets\"").next())
+            .expect("no grep of ~/.secrets")
+            .replace("\\\"", "\"");
+        assert_eq!(asked, KEY_LINE.replace("{}", SECRET_KEY));
+        assert!(!asked.contains('\\'), "{asked}");
+        // an ERE for any POSIX grep: never -P, and never a line printed
+        assert!(
+            script.contains("grep -qE \"") && !script.contains("-P"),
+            "{script}"
+        );
+        assert!(
+            script.contains("\"$HOME/.secrets\" 2>/dev/null"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn a_directory_the_patrol_makes_is_this_user_s_alone_from_the_moment_it_is_made() {
+        let root = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // not there yet, nor its parents: every directory made is 0700 as it is made, whatever
+        // the umask allows
+        let fresh = root.path().join("not/yet/there/data");
+        make_private_dir(&fresh).unwrap();
+        for made in ["not", "not/yet", "not/yet/there", "not/yet/there/data"] {
+            assert_eq!(mode(&root.path().join(made)), 0o700, "{made}");
+        }
+        // again: nothing changes
+        make_private_dir(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
+        // a directory that is there already is left as it is
+        let open = root.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_private_dir(&open).unwrap();
+        assert_eq!(mode(&open), 0o755);
+        // a file where the directory should be: said, and not replaced
+        let file = root.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(make_private_dir(&file).is_err());
+        assert!(file.is_file());
+    }
+
+    /// Every line of a directive of an `ini` block, with the section it is in.
+    fn ini_lines(block: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut section = String::new();
+        for line in block.lines() {
+            let line = line.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line.to_owned();
+            } else if line.contains('=') && !line.starts_with('#') {
+                out.push((section.clone(), line.to_owned()));
             }
         }
         out
+    }
+
+    /// Every line of a directive of the `ini` blocks of `doc`, with the section it is in.
+    fn ini_blocks(doc: &str) -> Vec<(String, String)> {
+        doc.split("```ini\n")
+            .skip(1)
+            .flat_map(|rest| ini_lines(rest.split("```").next().unwrap_or("")))
+            .collect()
+    }
+
+    /// The same of the one `ini` block of `doc` that begins with `first`; none without such a block.
+    fn ini_block(doc: &str, first: &str) -> Vec<(String, String)> {
+        doc.split("```ini\n")
+            .skip(1)
+            .find_map(|rest| {
+                let block = rest.split("```").next()?;
+                (block.lines().next()? == first).then(|| ini_lines(block))
+            })
+            .unwrap_or_default()
+    }
+
+    /// A duration as systemd writes it in a unit: whole hours and minutes.
+    fn as_systemd_writes(d: Duration) -> String {
+        let secs = d.as_secs();
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
     }
 
     #[test]
@@ -2798,13 +3539,14 @@ mod tests {
             ("OnBootSec", "[Timer]"),
             ("OnUnitActiveSec", "[Timer]"),
             ("AccuracySec", "[Timer]"),
+            ("TimeoutStartSec", "[Service]"),
         ];
         let lines = ini_blocks(&readme);
         assert!(
-            lines.len() >= 15,
+            lines.len() >= 16,
             "the templates are not where the test looks"
         );
-        let mut seen = [0; 8];
+        let mut seen = vec![0; home_of.len()];
         for (section, line) in &lines {
             let key = line.split('=').next().unwrap_or("").trim();
             if let Some((i, (_, home))) = home_of.iter().enumerate().find(|(_, (k, _))| *k == key) {
@@ -2815,6 +3557,28 @@ mod tests {
         assert!(
             seen.iter().all(|n| *n > 0),
             "a directive of the templates is gone, so its section is no longer looked at: {seen:?}"
+        );
+        // The patrol service runs a whole round, host after host. Without a timeout of its own the
+        // unit has systemd's default (90 s), and a longer round is killed before it writes what it
+        // came to. Its timeout is the round's budget, then the whole timeout of the last host
+        // (started just before the budget was spent), then a margin to write: `UNIT_TIMEOUT`.
+        let mut service = ini_block(
+            &readme,
+            "# ~/.config/systemd/user/claudecat-fleet-patrol.service",
+        );
+        service.retain(|(_, line)| line.starts_with("TimeoutStartSec="));
+        assert_eq!(
+            service,
+            [(
+                "[Service]".to_owned(),
+                format!("TimeoutStartSec={}", as_systemd_writes(UNIT_TIMEOUT))
+            )],
+            "the patrol service's own timeout, where systemd reads it"
+        );
+        assert!(
+            UNIT_TIMEOUT >= ROUND_BUDGET + HOST_TIMEOUT + Duration::from_secs(60)
+                && UNIT_TIMEOUT <= ROUND_BUDGET + HOST_TIMEOUT + Duration::from_secs(15 * 60),
+            "the budget, the last host's timeout, and a margin of a minute to a quarter of an hour: {UNIT_TIMEOUT:?}"
         );
     }
 }
