@@ -175,6 +175,132 @@ enum FleetAction {
         #[arg(long)]
         json: bool,
     },
+    /// Sessions each host should keep running (the desired state; `set` writes one)
+    Sessions {
+        #[command(subcommand)]
+        action: Option<SessionsAction>,
+        /// Only this host's sessions (`.` is this machine)
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start the desired sessions this machine is missing and leave the rest alone; says what each row came to
+    Ensure {
+        /// Run by the boot unit: waits for the network and for tmux, and marks the boot done
+        #[arg(long)]
+        boot: bool,
+        /// Say what each row would come to; no session is created, nothing is typed or written.
+        /// Not with --hold, --release or --retry: those act, and a dry run acts on nothing
+        #[arg(long, conflicts_with_all = ["hold", "release", "retry"])]
+        dry_run: bool,
+        /// Also the rows disabled with `sessions set --disable`
+        #[arg(long)]
+        include_disabled: bool,
+        /// Stop starting a session automatically until `--release` lifts it
+        #[arg(long)]
+        hold: Option<String>,
+        /// Lift a `--hold`
+        #[arg(long)]
+        release: Option<String>,
+        /// Start a session again although it failed twice this boot
+        #[arg(long)]
+        retry: Option<String>,
+        #[arg(long, hide = true)]
+        confirm_timeout_secs: Option<u64>,
+        #[arg(long, hide = true)]
+        now: Option<u64>,
+    },
+    /// Run one patrol round: ask every host with enabled sessions to ensure them (this machine does its own here, the others over ssh); exit 1 when something is an error
+    Patrol {
+        #[command(subcommand)]
+        action: Option<PatrolAction>,
+    },
+    /// How each host is reached, for commands run on it from another machine
+    Hosts {
+        #[command(subcommand)]
+        action: Option<HostsAction>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionsAction {
+    /// Create or replace one desired session (replacing every field of an existing row)
+    Set {
+        /// Host the session runs on (`.` is this machine)
+        host: String,
+        /// tmux session name (1-64 of A-Z a-z 0-9 _ -)
+        session: String,
+        /// Working directory, as given (`~/` allowed)
+        #[arg(long)]
+        dir: String,
+        /// Conversation name (1-128 characters, not starting with -)
+        #[arg(long)]
+        name: String,
+        /// tmux window to type in (1-64 of A-Z a-z 0-9 _ -); the session's first window when not given
+        #[arg(long)]
+        window: Option<String>,
+        /// continue: the project's latest conversation; new; resume: the conversation called NAME
+        #[arg(long, value_enum, default_value = "continue")]
+        start: claudecat::fleet_sessions::Start,
+        /// Program started in the pane: a bare name, and one of the allowlist of the machine that runs it
+        #[arg(long, default_value = "claude")]
+        launcher: String,
+        /// One flag of the launcher with its one value (`--remote-control finance-engineering`); repeat for each flag
+        #[arg(long = "arg", num_args = 2, action = clap::ArgAction::Append, allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Keep the row but do not start the session
+        #[arg(long)]
+        disable: bool,
+    },
+    /// Stop starting a session automatically (a session running now is not stopped)
+    Rm {
+        /// Host the session runs on (`.` is this machine)
+        host: String,
+        session: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostsAction {
+    /// Create or replace how a host is reached
+    Set {
+        /// Host name (`.` is this machine)
+        host: String,
+        /// `user@addr[:port]` (port 1-65535; `local` is not accepted)
+        ssh: String,
+    },
+    /// Forget how a host is reached
+    Rm { host: String },
+}
+
+#[derive(Subcommand)]
+enum PatrolAction {
+    /// The primary and the backup, and how long ago each last patrolled
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Name the two patrol machines. Each is asked over ssh first; a machine that is this one is looked at instead (its notification unit and AI_BOARD_KEY)
+    Assign {
+        /// The machine that patrols (`.` is this machine)
+        #[arg(long)]
+        primary: String,
+        /// The machine that patrols only while the primary is stalled (`.` is this machine)
+        #[arg(long)]
+        backup: String,
+        /// Assign without the check: for a machine from which the two cannot be reached over ssh
+        #[arg(long)]
+        skip_check: bool,
+    },
+    /// Ask each host (or one) to run `true` over ssh, by the road the patrol takes
+    Check {
+        /// Only this host (`.` is this machine)
+        #[arg(long)]
+        host: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -352,6 +478,74 @@ fn main() {
                 need_load,
                 json,
             }) => claudecat::fleet_cmd::pick_cmd(kind, need_mb, need_load, json),
+            Some(FleetAction::Sessions { action, host, json }) => match action {
+                None => claudecat::fleet_cmd::sessions_cmd(host, json),
+                Some(SessionsAction::Set {
+                    host: target,
+                    session,
+                    dir,
+                    name,
+                    window,
+                    start,
+                    launcher,
+                    args,
+                    disable,
+                }) => claudecat::fleet_cmd::sessions_set(claudecat::fleet_cmd::SessionSet {
+                    filter: host,
+                    host: target,
+                    session,
+                    dir,
+                    name,
+                    window,
+                    start,
+                    launcher,
+                    args,
+                    disable,
+                }),
+                Some(SessionsAction::Rm { host, session }) => {
+                    claudecat::fleet_cmd::sessions_rm(&host, &session)
+                }
+            },
+            Some(FleetAction::Ensure {
+                boot,
+                dry_run,
+                include_disabled,
+                hold,
+                release,
+                retry,
+                confirm_timeout_secs,
+                now,
+            }) => claudecat::fleet_ensure::ensure_cmd(claudecat::fleet_ensure::EnsureArgs {
+                boot,
+                dry_run,
+                include_disabled,
+                hold,
+                release,
+                retry,
+                confirm_timeout: confirm_timeout_secs.map(std::time::Duration::from_secs),
+                now,
+            }),
+            Some(FleetAction::Patrol { action }) => match action {
+                None => claudecat::fleet_patrol::cmd_run(),
+                Some(PatrolAction::Show { json }) => claudecat::fleet_patrol::cmd_show(json),
+                Some(PatrolAction::Assign {
+                    primary,
+                    backup,
+                    skip_check,
+                }) => claudecat::fleet_patrol::cmd_assign(claudecat::fleet_patrol::AssignArgs {
+                    primary,
+                    backup,
+                    skip_check,
+                }),
+                Some(PatrolAction::Check { host }) => claudecat::fleet_patrol::cmd_check(host),
+            },
+            Some(FleetAction::Hosts { action, json }) => match action {
+                None => claudecat::fleet_cmd::hosts_cmd(json),
+                Some(HostsAction::Set { host, ssh }) => {
+                    claudecat::fleet_cmd::hosts_set(&host, &ssh)
+                }
+                Some(HostsAction::Rm { host }) => claudecat::fleet_cmd::hosts_rm(&host),
+            },
         }),
         Commands::Scan {
             root,

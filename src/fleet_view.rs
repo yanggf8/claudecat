@@ -55,6 +55,10 @@ pub struct Summary {
     /// Claude sessions running on the machine.
     pub sessions_total: usize,
     pub sessions_unsupported: bool,
+    /// Desired sessions of the machine that are not running (4.7): None where the machine told
+    /// nothing of them, which is not 0 (and is not written).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desired_missing: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -265,18 +269,46 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
         },
         sessions_total: snap.sessions.len(),
         sessions_unsupported: snap.sessions_unsupported,
+        desired_missing: snap
+            .desired_sessions
+            .as_deref()
+            .map(crate::fleet_ensure::miss_count),
     }
 }
 
+/// Rows of cells, each padded to its column's width (two spaces apart, trailing blanks trimmed).
+/// The first row is the header.
+pub(crate) fn align(cells: &[Vec<String>]) -> String {
+    let n = cells.first().map_or(0, Vec::len);
+    let widths: Vec<usize> = (0..n)
+        .map(|i| cells.iter().map(|c| c[i].len()).max().unwrap_or(0))
+        .collect();
+    cells
+        .iter()
+        .map(|c| {
+            c.iter()
+                .zip(&widths)
+                .map(|(v, w)| format!("{v:<w$}"))
+                .collect::<Vec<_>>()
+                .join("  ")
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
 /// The table of `claudecat fleet`: one line per host. Memory is in GB with one decimal, load and
-/// its headroom in cores. RUN counts the `gate run` jobs and COMP the compiler processes, each on
+/// its headroom in cores. MISS counts the desired sessions that are not running, where the
+/// machine told of them. RUN counts the `gate run` jobs and COMP the compiler processes, each on
 /// its own; a dash says the row cannot tell, which is the case for every idle row. Idle rows show
 /// the last reported load and memory, marked as old values.
 pub fn render_table(rows: &[Summary]) -> String {
-    const COLUMNS: usize = 13;
+    const COLUMNS: usize = 14;
     let mut cells: Vec<[String; COLUMNS]> = vec![[
         "HOST", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED", "WARM",
-        "RUN", "COMP", "SESS",
+        "RUN", "COMP", "SESS", "MISS",
     ]
     .map(str::to_owned)];
     let dash = || "-".to_owned();
@@ -317,6 +349,9 @@ pub fn render_table(rows: &[Summary]) -> String {
             } else {
                 r.sessions_total.to_string()
             },
+            // not told is a dash: 0 would say that none is missing
+            r.desired_missing
+                .map_or_else(dash, |missing| missing.to_string()),
         ]);
     }
     let widths: Vec<usize> = (0..COLUMNS)
@@ -481,6 +516,36 @@ mod tests {
         serde_json::to_value(s).unwrap()
     }
 
+    #[test]
+    fn the_table_has_a_miss_column_and_shows_a_dash_where_it_cannot_tell() {
+        let two = unreported("nuc", 0, 0.0, 4000);
+        assert_eq!(two.desired_missing, None, "a row that told nothing");
+        let mut rows = vec![two, unreported("gpu", 0, 0.0, 4000)];
+        rows[0].desired_missing = Some(2);
+        rows[1].desired_missing = Some(0);
+        let out = render_table(&rows);
+        assert_eq!(
+            out.lines().next().unwrap().split_whitespace().last(),
+            Some("MISS"),
+            "{out}"
+        );
+        let cells: Vec<Vec<&str>> = out
+            .lines()
+            .map(|l| l.split_whitespace().collect())
+            .collect();
+        assert_eq!((cells[1].last(), cells[2].last()), (Some(&"2"), Some(&"0")));
+        let three = unreported("mac", 0, 0.0, 4000);
+        let out = render_table(std::slice::from_ref(&three));
+        let mut lines = out.lines();
+        let last = lines
+            .nth(1)
+            .and_then(|l| l.split_whitespace().last().map(str::to_owned));
+        assert_eq!(last.as_deref(), Some("-"), "{out}");
+        // the JSON of a row that told nothing has no figure, rather than a 0
+        assert!(json_of(&three).get("desired_missing").is_none());
+        assert_eq!(json_of(&rows[0])["desired_missing"], serde_json::json!(2));
+    }
+
     fn hosts(picked: &[Pick]) -> Vec<&str> {
         picked.iter().map(|p| p.host.as_str()).collect()
     }
@@ -628,7 +693,7 @@ mod tests {
             lines[0],
             [
                 "HOST", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED",
-                "WARM", "RUN", "COMP", "SESS",
+                "WARM", "RUN", "COMP", "SESS", "MISS",
             ]
         );
         // A build with capacity: 6 - 0.5 - 2.0 cores left, 5120 - 1536 MB free, three runs
@@ -649,7 +714,8 @@ mod tests {
                 "3",
                 "2",
                 "1",
-                "3"
+                "3",
+                "-",
             ]
         );
         // A build that counted slots, with all of them used: read on its top-level figures; a dash
@@ -669,7 +735,8 @@ mod tests {
                 "-",
                 "-",
                 "1",
-                "3"
+                "3",
+                "-",
             ]
         );
         // The same row once old: the last reported figures, marked as such, and who runs there
@@ -690,6 +757,7 @@ mod tests {
                 "-",
                 "-",
                 "3",
+                "-",
             ]
         );
         // A build with neither capacity nor slots: the same figures, and holders, so who runs.
@@ -708,12 +776,13 @@ mod tests {
                 "-",
                 "0",
                 "0",
-                "3"
+                "3",
+                "-",
             ]
         );
         assert_eq!(
             lines[5],
-            ["mac", "UNKNOWN", "5s", "-", "-", "-", "-", "-", "-", "-", "-", "-", "3",]
+            ["mac", "UNKNOWN", "5s", "-", "-", "-", "-", "-", "-", "-", "-", "-", "3", "-",]
         );
         assert!(lines[6][0].starts_with('*'), "{out}");
         assert!(out.contains("AGE"), "{out}");

@@ -1,0 +1,4711 @@
+//! `claudecat fleet ensure` (design 4.1–4.4): start the desired sessions this host is missing
+//! and leave everything else as it is; and what `fleet push` reports of them (4.7). Everything
+//! that touches the machine is behind a trait (`ProcTree`, `Tmux`, `Systemd`, `Clock`) and the
+//! paths are given, so the whole flow runs on fakes in tests.
+use crate::fleet::{rfc3339_utc, tmux_session_for};
+use crate::fleet_allow::{allow_path, load_allow, Allow};
+use crate::fleet_proc::{ProcFs, ProcSnapshot, ProcTree};
+use crate::fleet_sessions::{
+    dir_key, expand, pane_command, printable, read_cells, Listed, SessionRow, Shell,
+};
+use crate::fleet_store::{resolve_config, Store, UreqHttp};
+use crate::fleet_tmux::{
+    within_deadline, ChildWatch, Client, DirectScope, Guard, Pane, RealTmux, ScopeRunner, Sent,
+    Systemd, SystemdHost, SystemdScope, Tmux,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// The machine's copy of its rows as Turso sent them (4.1 step 3).
+pub const CACHE_FILE: &str = "fleet-sessions.json";
+/// Attempts and results of this boot, per row (4.3).
+pub const STATE_FILE: &str = "fleet-ensure-state.json";
+/// One JSON line per row and ensure (4.3).
+pub const LOG_FILE: &str = "fleet-ensure.log";
+pub const LOCK_FILE: &str = "fleet-ensure.lock";
+/// Written when a `--boot` ensure is done: on the tmpfs, so a new boot has none.
+pub const MARKER_FILE: &str = "boot-done";
+/// The session that keeps a server up while continuum restores, closed last.
+pub const BOOT_SESSION: &str = "claudecat-boot";
+
+/// Where ensure reads and writes. The runtime directory is `$XDG_RUNTIME_DIR`
+/// (`/run/user/<uid>`): the lock, the boot marker and the boot identity live in its `claudecat/`
+/// and nowhere else. `None` where there is none: ensure then refuses.
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub runtime_dir: Option<PathBuf>,
+    /// `/run/user` on a machine: the runtime directory has to be exactly `<root>/<uid>`.
+    pub runtime_base: PathBuf,
+    pub uid: u32,
+    pub data_dir: PathBuf,
+    /// Claude Code's own file, read only (4.4).
+    pub claude_json: PathBuf,
+}
+
+impl Paths {
+    pub fn cache(&self) -> PathBuf {
+        self.data_dir.join(CACHE_FILE)
+    }
+
+    pub fn state(&self) -> PathBuf {
+        self.data_dir.join(STATE_FILE)
+    }
+
+    pub fn log(&self) -> PathBuf {
+        self.data_dir.join(LOG_FILE)
+    }
+}
+
+/// How long things are waited for. Tests run on a clock they turn themselves.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// Between polls of anything.
+    pub poll_every: Duration,
+    pub turso_retry_every: Duration,
+    pub turso_retry_total: Duration,
+    pub tmpfiles_wait: Duration,
+    /// The pane set has to stay the same this long for continuum to be done.
+    pub continuum_stable: Duration,
+    pub continuum_wait: Duration,
+    /// How long claude has to show up after the keys were sent.
+    pub confirm_timeout: Duration,
+    /// How long a pane made by this ensure is given for its shell to finish starting: a login
+    /// shell runs what it runs on start (Ubuntu's update-motd once a day, a compinit) in front of
+    /// the pane for a moment, and that is nobody using it.
+    pub pane_start: Duration,
+    /// Seconds: a client of the session typed since then means someone is using it.
+    pub attended_window: u64,
+    /// Seconds: a Turso that cannot be read is replaced by a copy at most this old.
+    pub cache_max_age: u64,
+    /// Seconds: a row without its Claude since then is an error, whatever keeps it (4.1 step 9).
+    pub missing_error_after: u64,
+    /// This many confirmed starts within `flapping_window` seconds mean flapping (4.3).
+    pub flapping_starts: u32,
+    pub flapping_window: u64,
+    /// Seconds after the runtime directory was made in which an ensure that is not `--boot`
+    /// does nothing until the boot marker is there.
+    pub boot_grace: u64,
+}
+
+impl Default for Timing {
+    fn default() -> Timing {
+        Timing {
+            poll_every: Duration::from_secs(1),
+            turso_retry_every: Duration::from_secs(5),
+            turso_retry_total: Duration::from_secs(60),
+            tmpfiles_wait: Duration::from_secs(60),
+            continuum_stable: Duration::from_secs(5),
+            continuum_wait: Duration::from_secs(60),
+            confirm_timeout: Duration::from_secs(30),
+            pane_start: Duration::from_secs(15),
+            attended_window: 15 * 60,
+            cache_max_age: 7 * 86_400,
+            missing_error_after: 60 * 60,
+            flapping_starts: 3,
+            flapping_window: 60 * 60,
+            boot_grace: 15 * 60,
+        }
+    }
+}
+
+pub trait Clock {
+    fn now(&self) -> u64;
+    fn sleep(&self, d: Duration);
+}
+
+/// The machine's clock, optionally taken to start at a given moment (tests).
+pub struct SystemClock {
+    skew: u64,
+}
+
+impl SystemClock {
+    pub fn starting_at(at: Option<u64>) -> SystemClock {
+        let real = crate::gate::unix_now();
+        SystemClock {
+            skew: at.map_or(0, |t| t.saturating_sub(real)),
+        }
+    }
+}
+
+impl Clock for SystemClock {
+    fn now(&self) -> u64 {
+        crate::gate::unix_now().saturating_add(self.skew)
+    }
+
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+/// Everything one ensure is given.
+pub struct Env<'a> {
+    pub os: &'a str,
+    pub boot: bool,
+    pub dry_run: bool,
+    pub include_disabled: bool,
+    pub hold: Option<String>,
+    pub release: Option<String>,
+    pub retry: Option<String>,
+    pub paths: Paths,
+    pub home: String,
+    pub allow: &'a Allow,
+    /// This machine's name (`resolve_host()`): the rows that are its own.
+    pub self_host: Option<String>,
+    pub procs: &'a dyn ProcTree,
+    pub tmux: &'a dyn Tmux,
+    pub systemd: &'a dyn Systemd,
+    pub clock: &'a dyn Clock,
+    pub timing: Timing,
+    /// This host's rows as Turso sent them, one more attempt at each call.
+    pub rows: &'a dyn Fn() -> Result<Vec<Vec<Value>>, String>,
+    /// `fleet push`, once everything is done.
+    pub push: Option<&'a dyn Fn() -> i32>,
+    /// Says a line to the person.
+    pub say: &'a dyn Fn(&str),
+}
+
+pub const OK: &str = "ok";
+pub const STARTED: &str = "started";
+/// A dry run's `started`: the keys would have been sent.
+pub const WOULD_START: &str = "would-start";
+pub const ATTENDED: &str = "attended";
+pub const HELD: &str = "held";
+pub const BUSY: &str = "busy";
+pub const FAILED: &str = "failed";
+pub const FLAPPING: &str = "flapping";
+pub const INVALID: &str = "invalid";
+pub const ELSEWHERE: &str = "running-elsewhere";
+/// A claude of this uid runs in a directory that cannot be read: whether it is the row's cannot
+/// be told, so a second one is not started (exit 3, as `running-elsewhere`).
+pub const INDETERMINATE: &str = "indeterminate";
+pub const UNTRUSTED: &str = "untrusted";
+pub const DISABLED: &str = "disabled";
+
+/// What one row came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowOutcome {
+    pub session: String,
+    pub window: Option<String>,
+    pub state: &'static str,
+    pub detail: String,
+    /// Without its Claude for over an hour (4.1 step 9): an error whatever else the state says.
+    pub long_missing: bool,
+    /// Keys were sent into a pane for this row.
+    pub typed: bool,
+    /// The attempt was written down before the keys (`typed` is then false only when tmux's own
+    /// guard said no).
+    pub attempted: bool,
+}
+
+/// 4.1 step 8: `0` all ok, started or held; `3` what needs a person but is no error (busy,
+/// attended, running elsewhere, indeterminate, untrusted); `1` failed, flapping, invalid, or
+/// missing for an hour.
+pub fn exit_code(rows: &[RowOutcome]) -> i32 {
+    let any = |states: &[&'static str]| rows.iter().any(|r| states.contains(&r.state));
+    if rows.iter().any(|r| r.long_missing) || any(&[FAILED, FLAPPING, INVALID]) {
+        1
+    } else if any(&[BUSY, ATTENDED, ELSEWHERE, INDETERMINATE, UNTRUSTED]) {
+        3
+    } else {
+        0
+    }
+}
+
+/// One row's attempts in this boot (4.3), under the key (session, window, updated_at); the
+/// file's `boot` is the fourth part of the key.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowState {
+    /// Starts in a row that were typed and not confirmed. Counted before the keys go: an attempt
+    /// is a failure until it is confirmed, so that a run that stops in between (a crash) leaves
+    /// it counted.
+    pub failures: u32,
+    /// When the attempt whose keys are going or have gone was written down; `None` when none is
+    /// in progress or was left in progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempting: Option<u64>,
+    /// When each start was confirmed.
+    pub started: Vec<u64>,
+    pub last_result: Option<String>,
+    pub last_at: Option<u64>,
+    /// When the row was first seen without its Claude; None while it has it.
+    pub missing_since: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateFile {
+    pub boot: String,
+    pub rows: BTreeMap<String, RowState>,
+}
+
+impl StateFile {
+    /// The file as it is, when it is this boot's: anything else, a new boot's clean slate.
+    pub fn load(path: &Path, boot: &str) -> StateFile {
+        let mut state = StateFile::read(path)
+            .filter(|state| state.boot == boot)
+            .unwrap_or_default();
+        // This boot's file from its first save on. The attempt is written down before the keys
+        // go, long before the end of the run sets it (`finish`): filed under no boot, the next
+        // run read the file as another boot's, and a crash after the first attempt of a boot
+        // lost it.
+        state.boot = boot.to_owned();
+        state
+    }
+
+    /// The file as it is, whatever boot wrote it; unreadable or malformed is empty.
+    pub fn read(path: &Path) -> Option<StateFile> {
+        serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_private(path, &private_json(self))
+    }
+
+    pub fn key(session: &str, window: Option<&str>, updated_at: &str) -> String {
+        format!("{session}\u{1f}{}\u{1f}{updated_at}", window.unwrap_or(""))
+    }
+
+    /// `--retry <session>`: its stops are lifted.
+    pub fn forget_session(&mut self, session: &str) {
+        self.rows
+            .retain(|key, _| key.split('\u{1f}').next() != Some(session));
+    }
+}
+
+fn private_json<T: Serialize>(value: &T) -> Vec<u8> {
+    let mut text = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    text.push(b'\n');
+    text
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cache {
+    pub fetched_at: u64,
+    pub rows: Vec<Vec<Value>>,
+}
+
+/// `None` when there is no copy or it cannot be read.
+pub fn read_cache(path: &Path) -> Option<Cache> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
+
+pub fn write_cache(path: &Path, cache: &Cache) -> io::Result<()> {
+    write_private(path, &private_json(cache))
+}
+
+/// The lock, held until dropped. Dropping unlocks the open file description itself: a child
+/// forked while it was held (a tmux client) shares that description until it execs, and closing
+/// only this end would leave the lock with it for that long.
+pub struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// The exclusive lock of 4.1 step 2: `None` when another ensure holds it. A lock that cannot
+/// be taken is an error, never "go ahead".
+pub fn take_lock(path: &Path) -> io::Result<Option<Lock>> {
+    lock_file(path, true)
+}
+
+/// The same, making nothing: for a dry run, where a file that is not there is no lock to take.
+pub fn take_lock_that_is(path: &Path) -> io::Result<Option<Lock>> {
+    lock_file(path, false)
+}
+
+fn lock_file(path: &Path, create: bool) -> io::Result<Option<Lock>> {
+    let mut options = OpenOptions::new();
+    options.write(true).truncate(false);
+    if create {
+        options.create(true).mode(0o600);
+    }
+    let file = options.open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Lock(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// A file for this machine only: created under a name of its own with mode 0600, written and
+/// synced whole, then renamed into place. Nothing ever reads a half-written one, and the umask
+/// can only make it stricter.
+pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let temporary = path.with_extension(format!(
+        "{}.{}.{}.tmp",
+        path.extension().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        nanos
+    ));
+    let written = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// 4.1 step 2: the runtime directory is exactly `<runtime_base>/<uid>` and nothing else, is
+/// there already, is a directory (a link is not one), is this user's own and is 0700. It is never
+/// made: what makes it is systemd's tmpfiles, for the user's session; one ensure made for itself
+/// would be nobody's.
+pub fn runtime_directory(paths: &Paths) -> Result<(), String> {
+    let expected = paths.runtime_base.join(paths.uid.to_string());
+    let Some(dir) = paths.runtime_dir.as_deref().filter(|d| d.is_absolute()) else {
+        return Err(format!(
+            "is not set to an absolute path: it has to be {}",
+            expected.display()
+        ));
+    };
+    if dir != expected {
+        return Err(format!(
+            "is {}: it has to be {}",
+            dir.display(),
+            expected.display()
+        ));
+    }
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("is not there as it has to be ({}): {e}", dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "is not a directory (a link or a file): {}",
+            dir.display()
+        ));
+    }
+    if meta.uid() != paths.uid {
+        return Err(format!("is not this user's own: {}", dir.display()));
+    }
+    if meta.mode() & 0o7777 != 0o700 {
+        return Err(format!(
+            "is {:04o}, not 0700: {}",
+            meta.mode() & 0o7777,
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// A directory for this user only: made 0700 as it is made, never made open and closed after;
+/// one that is there already and is looser is closed. A file or a link under the name is an error.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {
+            if meta.mode() & 0o7777 != 0o700 {
+                fs::set_permissions(dir, Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "something that is not a directory is there",
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new().mode(0o700).create(dir)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// How a tmux server is started on this machine. Where systemd is booted it is
+/// `systemd-run --user --scope`, and nothing else: a server started outside a scope ends with
+/// whatever unit ran ensure. Directly only where systemd is not booted at all.
+pub fn scope_runner(booted: bool, systemd_run: PathBuf) -> Box<dyn ScopeRunner> {
+    if booted {
+        Box::new(SystemdScope {
+            program: systemd_run,
+        })
+    } else {
+        Box::new(DirectScope)
+    }
+}
+
+/// This boot's identity and when it began: the creation time of the runtime directory, a tmpfs
+/// that is made anew whenever the distro starts (4.1: a WSL2 distro can restart on a kernel
+/// that did not, so uptime and boot_id tell nothing). Where the file system has no creation
+/// time the inode's change time stands in. The inode is part of the identity.
+pub fn boot_identity(runtime_dir: &Path) -> io::Result<(String, u64)> {
+    let meta = fs::metadata(runtime_dir)?;
+    let birth = birth_time(runtime_dir);
+    let (secs, nanos) = birth.unwrap_or((
+        u64::try_from(meta.ctime()).unwrap_or(0),
+        u64::try_from(meta.ctime_nsec()).unwrap_or(0),
+    ));
+    Ok((format!("{secs}-{nanos}-{}", meta.ino()), secs))
+}
+
+/// A directory's creation time by `statx`, where the kernel and the file system have one.
+#[cfg(target_os = "linux")]
+fn birth_time(dir: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    let path = CString::new(dir.as_os_str().as_encoded_bytes()).ok()?;
+    // SAFETY: a zeroed `statx` is the buffer the call is written for, and `path` is a C string.
+    let mut st: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: `AT_FDCWD` and the path are as `statx(2)` takes them; `st` stays alive for the call.
+    let rc = unsafe { libc::statx(libc::AT_FDCWD, path.as_ptr(), 0, libc::STATX_BTIME, &mut st) };
+    if rc != 0 || st.stx_mask & libc::STATX_BTIME == 0 {
+        return None;
+    }
+    Some((
+        u64::try_from(st.stx_btime.tv_sec).ok()?,
+        u64::from(st.stx_btime.tv_nsec),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn birth_time(_dir: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+pub const LOG_MAX_BYTES: u64 = 1 << 20;
+
+/// One more line of the log (4.3): a JSON line, in a file of mode 0600. Past
+/// `LOG_MAX_BYTES` the log becomes the one old file kept, replacing the one before it.
+pub fn append_log(path: &Path, line: &str) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent directory"))?;
+    fs::create_dir_all(parent)?;
+    if fs::metadata(path).is_ok_and(|m| m.len() > LOG_MAX_BYTES) {
+        fs::rename(path, path.with_extension("log.1"))?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")
+}
+
+/// Whether Claude Code may start in a directory without stopping at its trust dialog (4.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trust {
+    Trusted,
+    Untrusted,
+    /// The file cannot be read or is not in a shape known here: Claude Code's own format, no
+    /// guarantee. Typed all the same, and said.
+    Unknown(String),
+}
+
+/// Read only: `~/.claude.json`'s `projects.<path>.hasTrustDialogAccepted`, of `dir` or any
+/// directory above it (trust is inherited downwards). No file at all: nothing was ever trusted.
+pub fn trust(claude_json: &Path, dir: &Path) -> Trust {
+    let name = claude_json.display();
+    let text = match fs::read_to_string(claude_json) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Trust::Untrusted,
+        Err(e) => return Trust::Unknown(format!("{name} cannot be read: {e}")),
+    };
+    let unknown = |what: &str| Trust::Unknown(format!("{name}: {what}"));
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return unknown("not JSON");
+    };
+    let Some(projects) = value.get("projects").and_then(Value::as_object) else {
+        return unknown("no `projects` object");
+    };
+    let mut at = Some(dir);
+    while let Some(d) = at {
+        if let Some(project) = projects.get(d.to_string_lossy().as_ref()) {
+            return match project.get("hasTrustDialogAccepted") {
+                Some(Value::Bool(true)) => Trust::Trusted,
+                // refused here: a directory above may still have accepted
+                Some(Value::Bool(false)) => {
+                    at = d.parent();
+                    continue;
+                }
+                _ => unknown(&format!(
+                    "`{}` has no `hasTrustDialogAccepted` to read",
+                    printable(&d.to_string_lossy())
+                )),
+            };
+        }
+        at = d.parent();
+    }
+    Trust::Untrusted
+}
+
+/// One desired session of this host as `fleet push` reports it (4.7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesiredSession {
+    pub session: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    pub enabled: bool,
+    /// ok, missing, failed, attended, held, busy, invalid, running-elsewhere, indeterminate or
+    /// disabled.
+    pub state: String,
+}
+
+/// The `MISS` figure: missing and failed rows, and those kept from their Claude by a person or
+/// by a copy running elsewhere (4.1 step 9). A row the host check cannot make up its mind about
+/// has no Claude of its own and was not started: it misses all the same.
+pub fn miss_count(rows: &[DesiredSession]) -> usize {
+    rows.iter()
+        .filter(|d| {
+            matches!(
+                d.state.as_str(),
+                "missing" | FAILED | ATTENDED | ELSEWHERE | INDETERMINATE
+            )
+        })
+        .count()
+}
+
+/// One reading of tmux and the processes, by which a row is judged.
+struct View<'a> {
+    panes: &'a [Pane],
+    clients: &'a [Client],
+    procs: &'a ProcSnapshot,
+    now: u64,
+    attended_window: u64,
+    home: &'a str,
+}
+
+enum Judged {
+    Invalid(String),
+    ClaudeHere,
+    /// The pid, and the tmux session it is in (`None`: none).
+    Elsewhere(u32, Option<String>),
+    /// The pid of a claude whose directory cannot be read, below no pane of this session: the
+    /// host's answer cannot be told (4.1 step 5.4).
+    Indeterminate(u32),
+    Attended,
+    Held,
+    Busy(String),
+    /// The target is an idle shell (`Some`) or does not exist yet (`None`).
+    Start(Option<Target>),
+}
+
+/// The pane keys would go into.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Target {
+    session_id: String,
+    pane_id: String,
+    pane_pid: u32,
+}
+
+impl View<'_> {
+    /// 4.1 step 5.2: the pane to type into, found by name here. A row's window must start with
+    /// a letter; two windows of one name are none to choose; a row without a window takes the
+    /// active pane of the session's first window. `Ok(None)`: there is nothing to type into yet.
+    fn target<'p>(
+        &self,
+        row: &SessionRow,
+        session: &[&'p Pane],
+    ) -> Result<Option<&'p Pane>, String> {
+        let active_of = |window_id: &str| {
+            let panes: Vec<&Pane> = session
+                .iter()
+                .copied()
+                .filter(|p| p.window_id == window_id)
+                .collect();
+            panes.iter().find(|p| p.active).or(panes.first()).copied()
+        };
+        match &row.window {
+            None => Ok(session
+                .iter()
+                .map(|p| p.window_index)
+                .min()
+                .and_then(|first| {
+                    session
+                        .iter()
+                        .find(|p| p.window_index == first)
+                        .and_then(|p| active_of(&p.window_id))
+                })),
+            Some(window) => {
+                if !window.starts_with(|c: char| c.is_ascii_alphabetic()) {
+                    return Err(format!(
+                        "window `{}` must start with a letter (an all-digit name would be read as an index)",
+                        printable(window)
+                    ));
+                }
+                let named: Vec<&Pane> = session
+                    .iter()
+                    .copied()
+                    .filter(|p| p.window == *window)
+                    .collect();
+                // windows, not panes: a window of two panes is listed twice and is still one
+                let mut windows: Vec<&str> = named.iter().map(|p| p.window_id.as_str()).collect();
+                windows.sort_unstable();
+                windows.dedup();
+                match windows.as_slice() {
+                    [] => Ok(None),
+                    [one] => Ok(active_of(one)),
+                    _ => Err(format!(
+                        "two windows or more of the session are called `{}`: none is typed into",
+                        printable(window)
+                    )),
+                }
+            }
+        }
+    }
+
+    /// 4.1 steps 5.2–5.5 and 4.2, in that order.
+    fn judge(&self, row: &SessionRow) -> Judged {
+        let session: Vec<&Pane> = self
+            .panes
+            .iter()
+            .filter(|p| p.session == row.session)
+            .collect();
+        let target = match self.target(row, &session) {
+            Ok(target) => target,
+            Err(reason) => return Judged::Invalid(reason),
+        };
+        // 5.3 this session first: claude below any pane of it, the whole tree
+        if session
+            .iter()
+            .any(|p| self.procs.has_claude_below(p.pane_pid))
+        {
+            return Judged::ClaudeHere;
+        }
+        // 5.4 then the host: claude in this directory, below no pane of this session
+        let key = dir_key(&row.dir, self.home);
+        for (pid, cwd) in self.procs.claudes() {
+            if cwd == key && !session.iter().any(|p| self.procs.is_below(pid, p.pane_pid)) {
+                let panes: Vec<(u32, String)> = self
+                    .panes
+                    .iter()
+                    .map(|p| (p.pane_pid, p.session.clone()))
+                    .collect();
+                return Judged::Elsewhere(pid, tmux_session_for(pid, &self.procs.ppids, &panes));
+            }
+        }
+        // A claude of this uid in a directory that cannot be read may be in that one, under
+        // another session or none: to type would be to risk a second one beside it. One below
+        // a pane of this session was answered above (5.3).
+        if let Some(&pid) = self.procs.claudes_unreadable().first() {
+            return Judged::Indeterminate(pid);
+        }
+        // 5.5 someone using it: attached and typing in the last quarter of an hour, a hold
+        if self.clients.iter().any(|c| {
+            c.session == row.session && self.now.saturating_sub(c.activity) < self.attended_window
+        }) {
+            return Judged::Attended;
+        }
+        if session.iter().any(|p| p.held) {
+            return Judged::Held;
+        }
+        let Some(pane) = target else {
+            return Judged::Start(None);
+        };
+        if pane.in_mode {
+            return Judged::Busy("the pane is in copy-mode or another mode".to_owned());
+        }
+        if pane.dead {
+            return Judged::Busy("the pane is dead".to_owned());
+        }
+        // 4.2: an idle shell, by the process tree from `#{pane_pid}` down
+        if let Err(judged) = idle_shell(self.procs, pane.pane_pid) {
+            return judged;
+        }
+        Judged::Start(Some(Target {
+            session_id: pane.session_id.clone(),
+            pane_id: pane.pane_id.clone(),
+            pane_pid: pane.pane_pid,
+        }))
+    }
+}
+
+/// 4.2 for the pane's process tree alone, from one reading: the pane's process is a shell the
+/// line is written for, it is the foreground process group of its terminal with no other
+/// process in that group, and nothing below it is Claude Code. `Ok`: the shell's `comm`, the
+/// name tmux is given to check against. `Err`: what is there instead.
+///
+/// tmux cannot see which process group is in the foreground of a pane. A job whose process is a
+/// shell too (a subshell, a script) is not told from the pane's own shell by tmux's guard; this
+/// reading is what sees it, so it is taken as the last thing before the keys.
+fn idle_shell(procs: &ProcSnapshot, pane_pid: u32) -> Result<String, Judged> {
+    if procs.has_claude_below(pane_pid) {
+        return Err(Judged::ClaudeHere);
+    }
+    let Some(comm) = procs.comm(pane_pid) else {
+        return Err(Judged::Busy("the pane's process is gone".to_owned()));
+    };
+    if !Shell::from_comm(comm).is_supported() {
+        return Err(Judged::Busy(format!(
+            "`{comm}` is in the pane; the line is written for bash, zsh and sh only"
+        )));
+    }
+    if !procs.is_foreground(pane_pid) {
+        let program = procs
+            .foreground_program(pane_pid)
+            .unwrap_or_else(|| "a program that is not below the pane".to_owned());
+        return Err(Judged::Busy(format!(
+            "{program} is in the foreground of the pane"
+        )));
+    }
+    let others = procs.others_in_foreground(pane_pid);
+    if !others.is_empty() {
+        return Err(Judged::Busy(format!(
+            "another process of the pane's terminal is in the foreground group with its shell (pid {others:?}): a job started without job control, not a prompt nobody is at"
+        )));
+    }
+    Ok(comm.to_owned())
+}
+
+/// The same, owned, from one reading of the machine. `quiet`: tmux is not asked (a dry run
+/// with no server to ask).
+fn judge_now(env: &Env, row: &SessionRow, quiet: bool) -> Result<Judged, String> {
+    let (panes, clients) = if quiet {
+        (Vec::new(), Vec::new())
+    } else {
+        (env.tmux.panes()?, env.tmux.clients()?)
+    };
+    let procs = env.procs.snapshot();
+    Ok(View {
+        panes: &panes,
+        clients: &clients,
+        procs: &procs,
+        now: env.clock.now(),
+        attended_window: env.timing.attended_window,
+        home: &env.home,
+    }
+    .judge(row))
+}
+
+/// A judgement that is not "type into it", as the row's outcome.
+fn settled(outcome: &mut RowOutcome, judged: &Judged) -> bool {
+    let (state, detail): (&'static str, String) = match judged {
+        Judged::Start(_) => return false,
+        Judged::Invalid(reason) => (INVALID, reason.clone()),
+        Judged::ClaudeHere => (OK, "claude runs in the session".to_owned()),
+        Judged::Elsewhere(pid, session) => (
+            ELSEWHERE,
+            format!(
+                "pid {pid} runs claude in that directory, in tmux session {}",
+                session
+                    .as_deref()
+                    .map(|s| format!("`{}`", printable(s)))
+                    .unwrap_or_else(|| "no tmux session at all".to_owned())
+            ),
+        ),
+        Judged::Indeterminate(pid) => (
+            INDETERMINATE,
+            format!(
+                "pid {pid} runs claude in a directory that cannot be read, so it cannot be told whether it is this one: a second one is not started"
+            ),
+        ),
+        Judged::Attended => (
+            ATTENDED,
+            "a client attached to the session typed within the last 15 minutes".to_owned(),
+        ),
+        Judged::Held => (
+            HELD,
+            format!(
+                "@claudecat-hold is set on the session (`--release {}` lifts it)",
+                outcome.session
+            ),
+        ),
+        Judged::Busy(reason) => (BUSY, reason.clone()),
+    };
+    outcome.state = state;
+    outcome.detail = printable(&detail);
+    true
+}
+
+fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) -> RowOutcome {
+    let timing = &env.timing;
+    let mut outcome = RowOutcome {
+        session: printable(&listed.session),
+        window: listed.window.as_deref().map(printable),
+        state: INVALID,
+        detail: String::new(),
+        long_missing: false,
+        typed: false,
+        attempted: false,
+    };
+    let Some(row) = listed.row() else {
+        outcome.detail = printable(
+            &listed
+                .reason
+                .clone()
+                .unwrap_or_else(|| "cannot be read".to_owned()),
+        );
+        return outcome;
+    };
+    if !row.enabled && !env.include_disabled {
+        outcome.state = DISABLED;
+        outcome.detail = "disabled (`--include-disabled` starts it too)".to_owned();
+        return outcome;
+    }
+    let now = env.clock.now();
+    let key = StateFile::key(&row.session, row.window.as_deref(), &row.updated_at);
+    // a run that stopped between writing an attempt down and its end (a crash): the attempt
+    // counts as the failure it was written down as, whatever else the file says
+    if let Some(saved) = state.rows.get_mut(&key) {
+        if saved.attempting.is_some() {
+            saved.failures = saved.failures.max(1);
+        }
+    }
+    let entry = state.rows.get(&key).cloned().unwrap_or_default();
+    outcome.long_missing = entry
+        .missing_since
+        .is_some_and(|since| now.saturating_sub(since) >= timing.missing_error_after);
+
+    // 5.2-5.5, 5.8
+    let judged = match judge_now(env, &row, env.dry_run && !tmux_up) {
+        Ok(judged) => judged,
+        Err(e) => {
+            outcome.state = FAILED;
+            outcome.detail = printable(&format!("tmux could not be read: {e}"));
+            return outcome;
+        }
+    };
+    if settled(&mut outcome, &judged) {
+        return outcome;
+    }
+    // 4.4: read right before anything is typed; an untrusted directory is not typed into
+    let dir = dir_key(&row.dir, &env.home);
+    let mut noted = String::new();
+    match trust(&env.paths.claude_json, Path::new(&dir)) {
+        Trust::Trusted => {}
+        Trust::Untrusted => {
+            outcome.state = UNTRUSTED;
+            outcome.detail = printable(&format!(
+                "the directory `{dir}` has not accepted claude's trust dialog, nor has any directory above it: open claude there once and accept it"
+            ));
+            return outcome;
+        }
+        Trust::Unknown(why) => noted = format!("; trust-unknown ({})", printable(&why)),
+    }
+    // 4.3: twice failed in this boot, or flapping: not again
+    let lifted = format!(
+        "until the row changes, the machine boots again or `--retry {}` is given{noted}",
+        printable(&row.session)
+    );
+    if entry.failures >= 2 {
+        outcome.state = FAILED;
+        outcome.detail = printable(&format!(
+            "failed twice in this boot: not typed again {lifted}"
+        ));
+        return outcome;
+    }
+    let starts = entry
+        .started
+        .iter()
+        .filter(|t| now.saturating_sub(**t) < timing.flapping_window)
+        .count();
+    if starts >= timing.flapping_starts as usize {
+        outcome.state = FLAPPING;
+        outcome.detail = printable(&format!(
+            "started {starts} times within an hour: not started again {lifted}"
+        ));
+        return outcome;
+    }
+    let command = pane_command(Shell::Bash, &row, &env.home).unwrap_or_default();
+    if env.dry_run {
+        // 4.1 step 6: say, and nothing else
+        outcome.state = WOULD_START;
+        let session_there = match &judged {
+            Judged::Start(Some(target)) => format!("pane {}", target.pane_id),
+            Judged::Start(None) => "a session or window that would be created".to_owned(),
+            _ => unreachable!("a judgement that is not a start was settled above"),
+        };
+        outcome.detail = printable(&format!(
+            "would type into {session_there}: {command}{noted}"
+        ));
+        return outcome;
+    }
+    // 5.2: the session, then the window, when they are not there
+    let mut made: Option<u64> = None;
+    if matches!(judged, Judged::Start(None)) {
+        if let Err(e) = create_target(env, &row) {
+            outcome.state = FAILED;
+            outcome.detail = printable(&format!("cannot create the session or window: {e}{noted}"));
+            return outcome;
+        }
+        made = Some(env.clock.now());
+    }
+    // 5.6 to the keys, once more for as long as a pane this ensure made may still be starting:
+    // what its shell runs on start can show in any reading before the keys, not only in the
+    // first (`judge_new_pane`). What it ends with is the pane the keys went into.
+    let target = loop {
+        // 5.6: judged once more, right before the keys
+        let again = match judge_new_pane(env, &row, made) {
+            Ok(judged) => judged,
+            Err(e) => {
+                outcome.state = FAILED;
+                outcome.detail = printable(&format!("tmux could not be read: {e}{noted}"));
+                return outcome;
+            }
+        };
+        if settled(&mut outcome, &again) {
+            return outcome;
+        }
+        let Some(target) = (match &again {
+            Judged::Start(target) => target.clone(),
+            _ => None,
+        }) else {
+            outcome.state = BUSY;
+            outcome.detail = printable(&format!("the pane to type into is gone{noted}"));
+            return outcome;
+        };
+        // the attempt is written down first, and counts as a failure until it is confirmed: a run
+        // that stops in between (a crash, a kill) does not lose it, and twice is still twice. A file
+        // that cannot be written means no keys: without it nothing keeps count of the failures.
+        // Written once: after a wait this loop comes round again, and the attempt is on disk
+        // already, counted as one.
+        if !outcome.attempted {
+            let entry = state.rows.entry(key.clone()).or_default();
+            entry.failures = entry.failures.saturating_add(1);
+            entry.attempting = Some(now);
+            if let Err(e) = state.save(&env.paths.state()) {
+                let entry = state.rows.get_mut(&key).unwrap();
+                entry.failures = entry.failures.saturating_sub(1);
+                entry.attempting = None;
+                outcome.state = FAILED;
+                outcome.detail = printable(&format!(
+                    "the state file {} could not be written before the keys, so they were not sent: {e}{noted}",
+                    env.paths.state().display()
+                ));
+                return outcome;
+            }
+            outcome.attempted = true;
+        }
+        // 5.6, the last reading before the keys (4.2): the pane's process tree once more, read
+        // after the attempt is written down, which syncs a file and is slow. tmux cannot see which
+        // process group is in the foreground of a pane, so this reading is the only one that sees a
+        // job whose process is a shell too. From here to the keys nothing is read or written: no
+        // file is synced, nothing is asked of Turso. The window that is left is written at `Guard`.
+        let comm = match idle_shell(&env.procs.snapshot(), target.pane_pid) {
+            Ok(comm) => comm,
+            // its start-up, a moment before the keys: waited for, and all of it read again
+            Err(judged) if matches!(judged, Judged::Busy(_)) && still_starting(env, made) => {
+                env.clock.sleep(timing.poll_every);
+                continue;
+            }
+            Err(judged) => {
+                // nothing was typed: the attempt written down is taken back when the run ends, as
+                // after a refusal by tmux's own guard
+                let _ = settled(&mut outcome, &judged);
+                return outcome;
+            }
+        };
+        // tmux's own guard at the instant of the keys (the race that is left is written at `Guard`)
+        let guard = Guard {
+            pane_pid: target.pane_pid,
+            idle_since: now.saturating_sub(timing.attended_window),
+            comm,
+        };
+        match env.tmux.send(&target.pane_id, &command, &guard) {
+            Ok(Sent::Typed) => break target,
+            // its start-up at the instant of the keys, and nowhere before it: the same
+            Ok(Sent::Refused) if still_starting(env, made) => {
+                env.clock.sleep(timing.poll_every);
+                continue;
+            }
+            Ok(Sent::Refused) => {
+                // what changed is asked once more; where everything still says "type", it is the
+                // session's own activity that tmux saw: somebody's. Busy or attended, never failed.
+                let again = judge_now(env, &row, false).unwrap_or(Judged::Start(None));
+                let judged = if matches!(again, Judged::Start(_)) {
+                    Judged::Attended
+                } else {
+                    again
+                };
+                let _ = settled(&mut outcome, &judged);
+                return outcome;
+            }
+            Err(e) => {
+                outcome.typed = true;
+                outcome.state = FAILED;
+                outcome.detail = printable(&format!(
+                    "the keys could not be sent to {}: {e}{noted}",
+                    target.pane_id
+                ));
+                return outcome;
+            }
+        }
+    };
+    outcome.typed = true;
+    // 5.7: claude has to show in the tree
+    let deadline = env.clock.now() + timing.confirm_timeout.as_secs();
+    loop {
+        let procs = env.procs.snapshot();
+        if let Some(pid) = procs
+            .below(target.pane_pid)
+            .into_iter()
+            .find(|p| procs.comm(*p).is_some_and(crate::fleet::is_claude_comm))
+        {
+            outcome.state = STARTED;
+            outcome.detail = printable(&format!(
+                "typed into {}; claude is pid {pid}{noted}",
+                target.pane_id
+            ));
+            return outcome;
+        }
+        if env.clock.now() >= deadline {
+            outcome.state = FAILED;
+            outcome.detail = printable(&format!(
+                "typed into {}, but claude did not appear within {} s (failure {}){noted}",
+                target.pane_id,
+                timing.confirm_timeout.as_secs(),
+                entry.failures + 1
+            ));
+            return outcome;
+        }
+        env.clock.sleep(timing.poll_every);
+    }
+}
+
+/// A reading before anything is typed into the pane: the first after this ensure made it (at
+/// `made`), and 5.6's right before the keys. A pane made a moment ago may have its shell still
+/// running what it runs on start, in front of the pane (4.2 would call that `busy`) -- one thing
+/// after another, and idle-looking between two -- so of such a pane any reading that says so is
+/// waited for, up to `pane_start` after the pane was made; a pane that is still not the shell's
+/// after that is judged as any pane is. Of a pane that was there already (`None`): one reading.
+fn judge_new_pane(env: &Env, row: &SessionRow, made: Option<u64>) -> Result<Judged, String> {
+    loop {
+        let judged = judge_now(env, row, false)?;
+        match judged {
+            Judged::Busy(_) if still_starting(env, made) => env.clock.sleep(env.timing.poll_every),
+            judged => return Ok(judged),
+        }
+    }
+}
+
+/// A pane this ensure made at `made`: whether its shell may still be starting, `pane_start` not
+/// having passed since. A pane that was there already (`None`) never is.
+fn still_starting(env: &Env, made: Option<u64>) -> bool {
+    made.is_some_and(|made| env.clock.now().saturating_sub(made) < env.timing.pane_start.as_secs())
+}
+
+/// `new-session -d -s <session> -c <dir>` when the session is not there, then
+/// `new-window -d -t <$id> -n <window> -c <dir>` for a row that names a window the session
+/// has not. Both may start a server, so both go through the scope.
+fn create_target(env: &Env, row: &SessionRow) -> Result<(), String> {
+    let dir = expand(&row.dir, &env.home);
+    let panes = env.tmux.panes()?;
+    let session_id = match panes.iter().find(|p| p.session == row.session) {
+        Some(pane) => pane.session_id.clone(),
+        None => {
+            env.tmux.start_session(&row.session, &dir)?;
+            let Some(pane) = env
+                .tmux
+                .panes()?
+                .into_iter()
+                .find(|p| p.session == row.session)
+            else {
+                return Err(format!(
+                    "session `{}` was not created",
+                    printable(&row.session)
+                ));
+            };
+            pane.session_id.clone()
+        }
+    };
+    if let Some(window) = &row.window {
+        env.tmux.new_window(&session_id, window, &dir)?;
+    }
+    Ok(())
+}
+
+/// 4.1 step 3: this host's rows as Turso sent them, and whether they are the local copy.
+fn desired_cells(env: &Env) -> Result<(Vec<Vec<Value>>, bool), i32> {
+    let deadline = env.clock.now()
+        + if env.boot {
+            env.timing.turso_retry_total.as_secs()
+        } else {
+            0
+        };
+    let mut last;
+    loop {
+        match (env.rows)() {
+            Ok(cells) => {
+                if !env.dry_run {
+                    let cache = Cache {
+                        fetched_at: env.clock.now(),
+                        rows: cells.clone(),
+                    };
+                    if let Err(e) = write_cache(&env.paths.cache(), &cache) {
+                        (env.say)(&format!(
+                            "fleet ensure: the copy of the desired sessions could not be written ({}): {e}",
+                            env.paths.cache().display()
+                        ));
+                    }
+                }
+                return Ok((cells, false));
+            }
+            Err(e) => {
+                last = e;
+                if env.clock.now() >= deadline {
+                    break;
+                }
+                env.clock.sleep(env.timing.turso_retry_every);
+            }
+        }
+    }
+    let copy = read_cache(&env.paths.cache());
+    let now = env.clock.now();
+    if let Some(cache) = copy
+        .as_ref()
+        .filter(|c| now.saturating_sub(c.fetched_at) <= env.timing.cache_max_age)
+    {
+        (env.say)(&format!(
+            "fleet ensure: Turso could not be read ({last}): using the local copy of {} s ago",
+            now.saturating_sub(cache.fetched_at)
+        ));
+        return Ok((cache.rows.clone(), true));
+    }
+    let why = match copy {
+        Some(_) => "the local copy is older than 7 days".to_owned(),
+        None => "there is no local copy (one 7 days old at most would do)".to_owned(),
+    };
+    (env.say)(&format!(
+        "fleet ensure: cannot read the desired sessions: {last}; {why}. Nothing is done."
+    ));
+    Err(1)
+}
+
+/// 4.1 step 4: the boot rule, systemd's tmpfiles, the server check, the boot session,
+/// continuum. `Ok(None)`: not `--boot`, booted less than a quarter of an hour ago, marker not
+/// there: nothing is done. Otherwise: whether the temporary session was started here, and
+/// whether a server answers.
+fn prepare(env: &Env, marker: &Path, booted_at: u64) -> Result<Option<(bool, bool)>, i32> {
+    let timing = &env.timing;
+    if !env.boot {
+        if !marker.exists() && env.clock.now().saturating_sub(booted_at) < timing.boot_grace {
+            let left = timing
+                .boot_grace
+                .saturating_sub(env.clock.now().saturating_sub(booted_at));
+            (env.say)(&format!(
+                "fleet ensure: booted {} s ago and `fleet ensure --boot` has not finished: nothing is done ({} s to go)",
+                env.clock.now().saturating_sub(booted_at),
+                left
+            ));
+            return Ok(None);
+        }
+    } else if env.systemd.present() {
+        // 4.1: `/run/user/<uid>` is tmpfiles' to make
+        let deadline = env.clock.now() + timing.tmpfiles_wait.as_secs();
+        let mut gave_up = String::new();
+        loop {
+            match env.systemd.tmpfiles_active() {
+                Ok(true) => break,
+                Ok(false) if env.clock.now() < deadline => env.clock.sleep(timing.poll_every),
+                Ok(false) => {
+                    gave_up = format!(
+                        "not active after {} s: going on",
+                        timing.tmpfiles_wait.as_secs()
+                    );
+                    break;
+                }
+                Err(e) => {
+                    gave_up = format!("cannot be asked ({e}): going on");
+                    break;
+                }
+            }
+        }
+        if !gave_up.is_empty() {
+            (env.say)(&format!(
+                "fleet ensure: systemd-tmpfiles-setup.service is {gave_up}"
+            ));
+        }
+    }
+    // 4.2, every ensure: a server of the default socket that the socket cannot reach
+    let server = match env.tmux.server_pid() {
+        Ok(server) => server,
+        Err(e) => {
+            (env.say)(&format!(
+                "fleet ensure: tmux cannot be asked ({e}): nothing is done."
+            ));
+            return Err(1);
+        }
+    };
+    if server.is_none()
+        && env.tmux.is_default_socket()
+        && env.procs.snapshot().has_default_socket_tmux()
+    {
+        (env.say)(
+            "fleet ensure: a tmux server of the default socket is running but the socket does not answer (the socket is lost): nothing is done on this machine.",
+        );
+        return Err(1);
+    }
+    let mut temporary = false;
+    if env.boot && !env.dry_run {
+        if server.is_none() {
+            if let Err(e) = env.tmux.start_session(BOOT_SESSION, &env.home) {
+                (env.say)(&format!(
+                    "fleet ensure: the tmux server could not be started in a scope ({e}): nothing is done, and it is not started directly."
+                ));
+                return Err(1);
+            }
+            temporary = true;
+        }
+        // 4.4: continuum restores into the server; wait for its panes to stop changing
+        let deadline = env.clock.now() + timing.continuum_wait.as_secs();
+        let mut stable_since = env.clock.now();
+        let mut last = pane_ids(env)?;
+        while env.clock.now().saturating_sub(stable_since) < timing.continuum_stable.as_secs()
+            && env.clock.now() < deadline
+        {
+            env.clock.sleep(timing.poll_every);
+            match pane_ids(env) {
+                Ok(ids) if ids == last => {}
+                Ok(ids) => {
+                    last = ids;
+                    stable_since = env.clock.now();
+                }
+                Err(code) => return Err(code),
+            }
+        }
+    }
+    Ok(Some((temporary, server.is_some())))
+}
+
+fn pane_ids(env: &Env) -> Result<Vec<String>, i32> {
+    match env.tmux.panes() {
+        Ok(panes) => Ok(panes.into_iter().map(|p| p.pane_id).collect()),
+        Err(e) => {
+            (env.say)(&format!(
+                "fleet ensure: tmux could not be read ({e}): nothing is done."
+            ));
+            Err(1)
+        }
+    }
+}
+
+/// One ensure (4.1), in the order of the steps.
+pub fn run(env: &Env) -> i32 {
+    let say = |line: String| (env.say)(&line);
+    // 1. a Mac is restored by the system
+    if env.os == "macos" {
+        say("fleet ensure: a Mac is restored by the system itself; nothing is done.".to_owned());
+        return 0;
+    }
+    // systemd is booted here: a tmux server goes through `systemd-run --user`, which needs the
+    // user's manager. Without it nothing is started, in a scope or out of one.
+    if env.systemd.present() && !env.systemd.user_manager().unwrap_or(false) {
+        say("fleet ensure: systemd is running here but its user manager does not answer `systemctl --user`, so nothing can be started through `systemd-run --user` -- and nothing is started without a scope: nothing is done.".to_owned());
+        return 1;
+    }
+    let Some(runtime) = env
+        .paths
+        .runtime_dir
+        .as_deref()
+        .filter(|dir| dir.is_absolute())
+    else {
+        say("fleet ensure: no XDG_RUNTIME_DIR (an absolute /run/user/<uid>): the lock, the boot marker and the boot identity live there and nowhere else, so nothing is done.".to_owned());
+        return 1;
+    };
+    if let Err(why) = runtime_directory(&env.paths) {
+        say(format!(
+            "fleet ensure: XDG_RUNTIME_DIR {why}. Nothing is done."
+        ));
+        return 1;
+    }
+    // 2. the lock, before anything else. A dry run makes nothing: no directory and no file, so
+    // it takes the lock only where the directory and the file are there already.
+    let dir = runtime.join("claudecat");
+    let lock = dir.join(LOCK_FILE);
+    let there = fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) && lock.exists();
+    let skipped = env.dry_run && !there;
+    let taken = if skipped {
+        say(format!(
+            "fleet ensure: a dry run makes nothing, so it takes no lock: {} is not there to take, and an ensure running now is not waited for.",
+            lock.display()
+        ));
+        Ok(None)
+    } else {
+        if !env.dry_run && private_dir(&dir).is_err() {
+            say(format!(
+                "fleet ensure: {} cannot be made (or is not a directory): nothing is done.",
+                dir.display()
+            ));
+            return 1;
+        }
+        if env.dry_run {
+            take_lock_that_is(&lock)
+        } else {
+            take_lock(&lock)
+        }
+    };
+    let _lock = match taken {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) if !skipped => {
+            say("fleet ensure: another ensure holds the lock; nothing was done.".to_owned());
+            return 0;
+        }
+        Ok(None) => None,
+        Err(e) => {
+            say(format!(
+                "fleet ensure: the lock {} cannot be taken: {e}. Nothing is done.",
+                lock.display()
+            ));
+            return 1;
+        }
+    };
+    let (identity, booted_at) = match boot_identity(runtime) {
+        Ok(boot) => boot,
+        Err(e) => {
+            say(format!(
+                "fleet ensure: the creation time of {} cannot be read ({e}): nothing is done.",
+                runtime.display()
+            ));
+            return 1;
+        }
+    };
+    let marker = dir.join(MARKER_FILE);
+    let mut state = StateFile::load(&env.paths.state(), &identity);
+    if let Some(session) = &env.retry {
+        state.forget_session(session);
+    }
+    if let Some(session) = env.hold.as_deref().or(env.release.as_deref()) {
+        return set_hold(env, session, env.hold.is_some());
+    }
+    if env.self_host.is_none() {
+        say("fleet ensure: this machine's host name cannot be determined, so its rows cannot be told: nothing is done.".to_owned());
+        return 1;
+    }
+    // 3. the rows
+    let (cells, _from_copy) = match desired_cells(env) {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    let cells: Vec<Value> = cells.iter().map(|c| Value::Array(c.clone())).collect();
+    let listed = read_cells(&cells, env.allow, &env.home, env.self_host.as_deref());
+    // 4. tmux
+    let prepared = match prepare(env, &marker, booted_at) {
+        Ok(prepared) => prepared,
+        Err(code) => return code,
+    };
+    let Some((temporary, tmux_up)) = prepared else {
+        return 0;
+    };
+    // 5. each row
+    let mut outcomes = Vec::with_capacity(listed.len());
+    for l in &listed {
+        let mut outcome = ensure_row(env, &mut state, l, tmux_up);
+        if outcome.long_missing {
+            if matches!(
+                outcome.state,
+                FAILED | FLAPPING | ATTENDED | ELSEWHERE | INDETERMINATE | BUSY | UNTRUSTED
+            ) {
+                outcome
+                    .detail
+                    .push_str("; missing its Claude for more than an hour: an error");
+            } else {
+                outcome.long_missing = false;
+            }
+        }
+        let window = outcome
+            .window
+            .as_deref()
+            .map(|w| format!("/{w}"))
+            .unwrap_or_default();
+        say(format!(
+            "{}{window}: {} — {}",
+            outcome.session, outcome.state, outcome.detail
+        ));
+        outcomes.push(outcome);
+    }
+    if !env.dry_run {
+        finish(
+            env, &mut state, &listed, &outcomes, temporary, &marker, &identity,
+        );
+    }
+    exit_code(&outcomes)
+}
+
+/// `--hold` / `--release`: `@claudecat-hold` on a session that exists; nothing else.
+fn set_hold(env: &Env, session: &str, on: bool) -> i32 {
+    let found = env.tmux.panes().ok().and_then(|panes| {
+        panes
+            .iter()
+            .find(|p| p.session == session)
+            .map(|p| p.session_id.clone())
+    });
+    let Some(id) = found else {
+        (env.say)(&format!(
+            "fleet ensure: no tmux session `{}` to {}.",
+            printable(session),
+            if on { "hold" } else { "release" }
+        ));
+        return 1;
+    };
+    match env.tmux.set_hold(&id, on) {
+        Ok(()) => {
+            (env.say)(&format!(
+                "fleet ensure: session `{}` is {}.",
+                printable(session),
+                if on { "held" } else { "released" }
+            ));
+            0
+        }
+        Err(e) => {
+            (env.say)(&format!(
+                "fleet ensure: the hold on `{}` could not be set ({e}).",
+                printable(session)
+            ));
+            1
+        }
+    }
+}
+
+/// 4.1 steps 4.5–4.6 and 7: the temporary session closed last, the marker, the log, the
+/// state file, one push.
+fn finish(
+    env: &Env,
+    state: &mut StateFile,
+    listed: &[Listed],
+    outcomes: &[RowOutcome],
+    temporary: bool,
+    marker: &Path,
+    identity: &str,
+) {
+    let say = |line: String| (env.say)(&line);
+    let now = env.clock.now();
+    if temporary {
+        if let Err(e) = env.tmux.kill_session(BOOT_SESSION) {
+            say(format!(
+                "fleet ensure: the temporary session `{BOOT_SESSION}` could not be closed ({e})."
+            ));
+        }
+    }
+    state.boot = identity.to_owned();
+    for (l, o) in listed.iter().zip(outcomes) {
+        let (Some(row), true) = (l.row(), o.state != DISABLED) else {
+            continue;
+        };
+        let key = StateFile::key(&row.session, row.window.as_deref(), &row.updated_at);
+        let entry = state.rows.entry(key).or_default();
+        entry.attempting = None;
+        // tmux's own guard said no: nothing was typed, and the attempt written down is taken back
+        if o.attempted && !o.typed {
+            entry.failures = entry.failures.saturating_sub(1);
+        }
+        entry.last_result = Some(o.state.to_owned());
+        entry.last_at = Some(now);
+        if matches!(
+            o.state,
+            FAILED | FLAPPING | ATTENDED | ELSEWHERE | INDETERMINATE | BUSY | UNTRUSTED
+        ) && entry.missing_since.is_none()
+        {
+            entry.missing_since = Some(now);
+        }
+        match o.state {
+            STARTED => {
+                entry.failures = 0;
+                entry.started.push(now);
+                entry
+                    .started
+                    .retain(|t| now.saturating_sub(*t) < env.timing.flapping_window);
+                entry.missing_since = None;
+            }
+            // a typed start not confirmed was counted before the keys went
+            FAILED => {}
+            OK | HELD | INVALID => entry.missing_since = None,
+            _ => {}
+        }
+    }
+    if env.boot {
+        if let Err(e) = write_private(marker, format!("{}\n", rfc3339_utc(now)).as_bytes()) {
+            say(format!(
+                "fleet ensure: the boot marker {} could not be written: {e}.",
+                marker.display()
+            ));
+        }
+    }
+    for o in outcomes {
+        let line = json!({
+            "ts": rfc3339_utc(now),
+            "boot": env.boot,
+            "session": o.session,
+            "window": o.window,
+            "state": o.state,
+            "detail": o.detail,
+            "typed": o.typed,
+        });
+        if let Err(e) = append_log(&env.paths.log(), &line.to_string()) {
+            say(format!(
+                "fleet ensure: a line could not be appended to {} ({e}).",
+                env.paths.log().display()
+            ));
+            break;
+        }
+    }
+    if let Err(e) = state.save(&env.paths.state()) {
+        say(format!(
+            "fleet ensure: the state file {} could not be written ({e}).",
+            env.paths.state().display()
+        ));
+    }
+    if let Some(push) = env.push {
+        if push() != 0 {
+            say("fleet ensure: the push after ensure did not succeed.".to_owned());
+        }
+    }
+}
+
+/// 4.7: each desired session of this host and how it is, from the local copy, one reading of
+/// tmux and the state file. No Turso, no keys. `Err` when it cannot be told: never a zero.
+#[allow(clippy::too_many_arguments)]
+pub fn desired_sessions(
+    cache: &Path,
+    state: &Path,
+    allow: &Allow,
+    home: &str,
+    self_host: Option<&str>,
+    procs: &dyn ProcTree,
+    view: Result<(Vec<Pane>, Vec<Client>), String>,
+    now: u64,
+) -> Result<Vec<DesiredSession>, String> {
+    let cache = read_cache(cache).ok_or_else(|| {
+        format!(
+            "no local copy of the desired sessions at {} (`claudecat fleet ensure` writes one)",
+            cache.display()
+        )
+    })?;
+    let (panes, clients) = view?;
+    let procs = procs.snapshot();
+    let timing = Timing::default();
+    let view = View {
+        panes: &panes,
+        clients: &clients,
+        procs: &procs,
+        now,
+        attended_window: timing.attended_window,
+        home,
+    };
+    let state = StateFile::read(state).unwrap_or_default();
+    let cells: Vec<Value> = cache.rows.iter().map(|c| Value::Array(c.clone())).collect();
+    Ok(read_cells(&cells, allow, home, self_host)
+        .iter()
+        .filter(|l| Some(l.host.as_str()) == self_host)
+        .map(|l| {
+            let name = state_name(&view, &state, l);
+            DesiredSession {
+                session: l.session.clone(),
+                window: l.window.clone(),
+                enabled: l.enabled.unwrap_or(true),
+                state: name.to_owned(),
+            }
+        })
+        .collect())
+}
+
+fn state_name(view: &View, state: &StateFile, l: &Listed) -> &'static str {
+    let Some(row) = l.row() else {
+        return INVALID;
+    };
+    if !row.enabled {
+        return DISABLED;
+    }
+    let judged = view.judge(&row);
+    match judged {
+        Judged::Start(_) => {
+            let key = StateFile::key(&row.session, row.window.as_deref(), &row.updated_at);
+            let failed = state.rows.get(&key).is_some_and(|e| {
+                matches!(e.last_result.as_deref(), Some(FAILED | FLAPPING))
+                    || e.attempting.is_some()
+            });
+            if failed {
+                FAILED
+            } else {
+                "missing"
+            }
+        }
+        Judged::ClaudeHere => OK,
+        Judged::Elsewhere(..) => ELSEWHERE,
+        Judged::Indeterminate(_) => INDETERMINATE,
+        Judged::Attended => ATTENDED,
+        Judged::Held => HELD,
+        Judged::Busy(_) => BUSY,
+        Judged::Invalid(_) => INVALID,
+    }
+}
+
+/// 4.7 for `fleet push`: the report from this machine's copy, with one tmux run within
+/// `budget`. `socket` is tmux's socket arguments (`-L x` in tests).
+pub fn collect_desired(
+    socket: Vec<String>,
+    budget: Duration,
+) -> Result<Vec<DesiredSession>, String> {
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|h| h.starts_with('/'))
+        .ok_or("HOME is not set to an absolute path")?;
+    let paths = Paths {
+        runtime_dir: None,
+        runtime_base: PathBuf::new(),
+        // SAFETY: `geteuid` has no preconditions.
+        uid: unsafe { libc::geteuid() },
+        data_dir: crate::data_dir::data_dir(),
+        claude_json: PathBuf::from(&home).join(".claude.json"),
+    };
+    if !paths.cache().exists() {
+        return Err("this machine has no local copy of its desired sessions (`claudecat fleet ensure` writes one)".to_owned());
+    }
+    let tmux = RealTmux {
+        program: PathBuf::from("tmux"),
+        socket,
+        scope: &DirectScope,
+        child: ChildWatch::new(),
+    };
+    let child = tmux.child.clone();
+    // all of it on a thread of its own, under the one deadline: the reading of tmux, of the
+    // processes and of the files. Past it tmux is stopped and nothing is told, rather than late.
+    let work = std::thread::spawn(move || -> Result<Vec<DesiredSession>, String> {
+        // SAFETY: `geteuid` has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let allow = load_allow(&allow_path(&home), uid)?;
+        let procs = ProcFs {
+            root: PathBuf::from("/proc"),
+            uid,
+        };
+        desired_sessions(
+            &paths.cache(),
+            &paths.state(),
+            &allow,
+            &home,
+            crate::host::resolve_host().as_deref(),
+            &procs,
+            tmux.report_view(budget),
+            crate::gate::unix_now(),
+        )
+    });
+    within_deadline(work, &child, budget)?
+}
+
+#[derive(Default)]
+pub struct EnsureArgs {
+    pub boot: bool,
+    pub dry_run: bool,
+    pub include_disabled: bool,
+    pub hold: Option<String>,
+    pub release: Option<String>,
+    pub retry: Option<String>,
+    /// Tests: a short wait for claude after the keys.
+    pub confirm_timeout: Option<Duration>,
+    /// Tests: the moment the run is taken to start at.
+    pub now: Option<u64>,
+}
+
+/// What the tests may make the binary do that no real run may: none of it without the gate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seams {
+    /// `tmux -L <name>`: a private server of the tests, never the default one.
+    pub socket: Option<String>,
+    /// Stands in for `/run/user`, so that a temporary directory can be the runtime directory.
+    pub runtime_root: Option<PathBuf>,
+    pub now: Option<u64>,
+    pub confirm_timeout: Option<Duration>,
+}
+
+impl Seams {
+    /// The seams in use, as a person would name them.
+    pub fn active(&self) -> Vec<&'static str> {
+        let mut all = Vec::new();
+        for (on, name) in [
+            (self.socket.is_some(), "CLAUDECAT_TMUX_SOCKET_NAME"),
+            (self.runtime_root.is_some(), "CLAUDECAT_RUNTIME_ROOT"),
+            (self.now.is_some(), "--now"),
+            (self.confirm_timeout.is_some(), "--confirm-timeout-secs"),
+        ] {
+            if on {
+                all.push(name);
+            }
+        }
+        all
+    }
+
+    /// `tmux -L <name>`, when a socket is named.
+    pub fn socket_args(&self) -> Vec<String> {
+        self.socket
+            .as_ref()
+            .map(|name| vec!["-L".to_owned(), name.clone()])
+            .unwrap_or_default()
+    }
+}
+
+/// The seams of the environment `get` reads and of `args`. They count only behind the gate
+/// `CLAUDECAT_TEST_SEAMS=1`, and a socket is a tests' own only by its name: anything else is
+/// refused, since it could be the machine's own server.
+pub fn seams(get: &dyn Fn(&str) -> Option<String>, args: &EnsureArgs) -> Result<Seams, String> {
+    if get("CLAUDECAT_TEST_SEAMS").as_deref() != Some("1") {
+        return Ok(Seams::default());
+    }
+    let mut seams = Seams::default();
+    if let Some(name) = get("CLAUDECAT_TMUX_SOCKET_NAME").filter(|name| !name.is_empty()) {
+        if !name.starts_with("claudecat-test-") {
+            return Err(format!(
+                "CLAUDECAT_TMUX_SOCKET_NAME is {name:?}: a test's socket is called `claudecat-test-…` and nothing else, since any other name may be the machine's own server"
+            ));
+        }
+        seams.socket = Some(name);
+    }
+    seams.runtime_root = get("CLAUDECAT_RUNTIME_ROOT").map(PathBuf::from);
+    seams.now = args.now;
+    seams.confirm_timeout = args.confirm_timeout;
+    Ok(seams)
+}
+
+/// The seam `fleet push`'s report goes by: a private socket when the tests name one, else none.
+pub fn test_socket() -> Vec<String> {
+    seams(&|k| std::env::var(k).ok(), &EnsureArgs::default())
+        .map(|s| s.socket_args())
+        .unwrap_or_default()
+}
+
+pub fn ensure_cmd(args: EnsureArgs) -> i32 {
+    let fail = |line: String| {
+        eprintln!("{line}");
+        1
+    };
+    let Some(home) = std::env::var("HOME").ok().filter(|h| h.starts_with('/')) else {
+        return fail("fleet ensure: HOME is not set to an absolute path.".to_owned());
+    };
+    // SAFETY: `geteuid` has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let allow = match load_allow(&allow_path(&home), uid) {
+        Ok(allow) => allow,
+        Err(e) => return fail(format!("fleet ensure: {e}")),
+    };
+    let Some(host) = crate::host::resolve_host() else {
+        return fail("fleet ensure: this machine's host name cannot be determined.".to_owned());
+    };
+    // the seams of the tests, none without their gate; a socket of any other name is refused
+    let seams = match seams(&|k| std::env::var(k).ok(), &args) {
+        Ok(seams) => seams,
+        Err(e) => return fail(format!("fleet ensure: {e}.")),
+    };
+    if !seams.active().is_empty() {
+        eprintln!(
+            "fleet ensure: the seams of the tests are in use ({}): CLAUDECAT_TEST_SEAMS is set, as no real run has it",
+            seams.active().join(", ")
+        );
+    }
+    let mut timing = Timing::default();
+    if let Some(t) = seams.confirm_timeout {
+        timing.confirm_timeout = t.max(Duration::from_secs(1));
+    }
+    let systemd = SystemdHost::new("systemctl".into(), PathBuf::from("/run"));
+    let scope = scope_runner(systemd.present(), PathBuf::from("systemd-run"));
+    let paths = Paths {
+        runtime_base: seams
+            .runtime_root
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/run/user")),
+        uid,
+        runtime_dir: std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute()),
+        data_dir: crate::data_dir::data_dir(),
+        claude_json: PathBuf::from(&home).join(".claude.json"),
+    };
+    let rows = || -> Result<Vec<Vec<Value>>, String> {
+        let config = resolve_config(&|k| std::env::var(k).ok())?;
+        let store = Store {
+            config,
+            http: &UreqHttp,
+            timeout: Duration::from_secs(crate::fleet_cmd::DEFAULT_TIMEOUT_SECS),
+        };
+        store.session_cells(&host)
+    };
+    let (procs, clock) = (
+        ProcFs {
+            root: PathBuf::from("/proc"),
+            uid,
+        },
+        SystemClock::starting_at(seams.now),
+    );
+    let tmux = RealTmux {
+        program: PathBuf::from("tmux"),
+        socket: seams.socket_args(),
+        scope: scope.as_ref(),
+        child: ChildWatch::new(),
+    };
+    let env = Env {
+        os: std::env::consts::OS,
+        boot: args.boot,
+        dry_run: args.dry_run,
+        include_disabled: args.include_disabled,
+        hold: args.hold,
+        release: args.release,
+        retry: args.retry,
+        paths,
+        home,
+        allow: &allow,
+        self_host: Some(host.clone()),
+        procs: &procs,
+        tmux: &tmux,
+        systemd: &systemd,
+        clock: &clock,
+        timing,
+        rows: &rows,
+        push: Some(&|| crate::fleet_cmd::push(crate::fleet_cmd::DEFAULT_TIMEOUT_SECS)),
+        say: &|line| println!("{line}"),
+    };
+    run(&env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet_proc::Proc;
+    use crate::fleet_sessions::{pane_command, read_cells, SessionRow, Shell};
+    use serde_json::json;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::rc::Rc;
+
+    fn text(s: &str) -> Value {
+        json!({"type": "text", "value": s})
+    }
+
+    /// `me`'s row `session` in `dir`, as Turso sends it: continue, `claude`, no flag, enabled.
+    fn cells(session: &str, dir: &str) -> Vec<Value> {
+        vec![
+            text("me"),
+            text(session),
+            json!({"type": "null"}),
+            text(dir),
+            text("A name"),
+            text("continue"),
+            text("claude"),
+            text("[]"),
+            json!({"type": "integer", "value": "1"}),
+            text("2026-11-29T00:00:00Z"),
+        ]
+    }
+
+    fn with(mut row: Vec<Value>, i: usize, v: Value) -> Vec<Value> {
+        row[i] = v;
+        row
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// `session[/window]: state` for each row ensure reported, in its order.
+    fn states(said: &[String]) -> Vec<(String, String)> {
+        said.iter()
+            .filter(|l| !l.starts_with("fleet ensure"))
+            .filter_map(|l| {
+                let (who, rest) = l.split_once(": ")?;
+                Some((who.to_owned(), rest.split(' ').next()?.to_owned()))
+            })
+            .collect()
+    }
+
+    fn state<'a>(said: &'a [String], who: &str) -> &'a str {
+        said.iter()
+            .filter(|l| !l.starts_with("fleet ensure"))
+            .find_map(|l| {
+                let (s, rest) = l.split_once(": ")?;
+                (s == who).then(|| rest.split(' ').next().unwrap())
+            })
+            .unwrap_or_else(|| panic!("{who} was not reported: {said:?}"))
+    }
+
+    /// tmux and the processes as one world: what one does, the other shows.
+    struct W {
+        panes: RefCell<Vec<Pane>>,
+        clients: RefCell<Vec<Client>>,
+        procs: RefCell<ProcSnapshot>,
+        /// What each `send` makes start under the pane it typed into: `claude`, in that directory,
+        /// unless `never_spawns` is set.
+        spawns: RefCell<Vec<Option<String>>>,
+        never_spawns: Cell<bool>,
+        sent: RefCell<Vec<(String, String)>>,
+        calls: RefCell<Vec<String>>,
+        next: Cell<u32>,
+        server: Cell<bool>,
+        start_fails: Cell<bool>,
+        default_socket: Cell<bool>,
+        /// What later `clients()` calls, and later snapshots, answer; the last one stays.
+        later_clients: RefCell<Vec<Vec<Client>>>,
+        later_procs: RefCell<Vec<ProcSnapshot>>,
+        /// What the shell of a session the fake starts has in front of it, and for how many
+        /// readings of the tree: a login shell still running what it runs on start.
+        starting: RefCell<Option<(String, usize)>>,
+        front: RefCell<Option<(u32, u32, usize)>>,
+        /// Readings of the tree, from the pane's making, that show its shell idle before what
+        /// `starting` says it runs is in front of it: between two of the things it runs on start.
+        idle_first: Cell<usize>,
+        /// The next `send` is refused with the world as it is: tmux's own guard saw something
+        /// for that instant only.
+        refuse_once: Cell<bool>,
+        /// What the next `send` answers: `attended`, `busy` (the world changes at that instant
+        /// and tmux's own guard says no), or nothing.
+        refuse: Cell<&'static str>,
+        guards: RefCell<Vec<(String, u32, u64, String)>>,
+        /// What the state file says of a row as the keys go: (failures, attempting).
+        at_send: RefCell<Vec<(u32, Option<u64>)>>,
+        state_path: RefCell<Option<PathBuf>>,
+        /// The run stops where the keys go: a crash after the attempt was written down.
+        crash: Cell<bool>,
+        /// For each reading of the tree, whether an attempt was on disk as it was read.
+        readings: RefCell<Vec<bool>>,
+    }
+
+    impl W {
+        fn new() -> W {
+            W {
+                panes: RefCell::new(Vec::new()),
+                clients: RefCell::new(Vec::new()),
+                procs: RefCell::new(ProcSnapshot::default()),
+                spawns: RefCell::new(Vec::new()),
+                never_spawns: Cell::new(false),
+                sent: RefCell::new(Vec::new()),
+                calls: RefCell::new(Vec::new()),
+                next: Cell::new(0),
+                server: Cell::new(false),
+                start_fails: Cell::new(false),
+                default_socket: Cell::new(false),
+                later_clients: RefCell::new(Vec::new()),
+                later_procs: RefCell::new(Vec::new()),
+                starting: RefCell::new(None),
+                front: RefCell::new(None),
+                idle_first: Cell::new(0),
+                refuse_once: Cell::new(false),
+                refuse: Cell::new(""),
+                guards: RefCell::new(Vec::new()),
+                at_send: RefCell::new(Vec::new()),
+                state_path: RefCell::new(None),
+                crash: Cell::new(false),
+                readings: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn id(&self) -> u32 {
+            self.next.set(self.next.get() + 1);
+            self.next.get()
+        }
+
+        fn proc(
+            &self,
+            pid: u32,
+            ppid: u32,
+            comm: &str,
+            pgid: u32,
+            tpgid: u32,
+            cwd: Option<String>,
+        ) {
+            let mut s = self.procs.borrow_mut();
+            s.ppids.insert(pid, ppid);
+            s.procs.insert(
+                pid,
+                Proc {
+                    comm: comm.to_owned(),
+                    pgid,
+                    tpgid: Some(tpgid),
+                    cwd,
+                    default_socket_tmux: false,
+                },
+            );
+        }
+
+        /// A pane whose process is `shell` (in `dir`), in `session`'s window `window`: the
+        /// session is made when it is not there yet.
+        fn pane(&self, session: &str, window: &str, shell: &str, dir: Option<&str>) -> u32 {
+            let n = self.id();
+            let pid = 1000 + n;
+            let session_id = self
+                .panes
+                .borrow()
+                .iter()
+                .find(|p| p.session == session)
+                .map(|p| p.session_id.clone())
+                .unwrap_or_else(|| format!("${n}"));
+            self.proc(pid, 1, shell, pid, pid, dir.map(str::to_owned));
+            self.panes.borrow_mut().push(Pane {
+                session: session.to_owned(),
+                session_id,
+                window_id: format!("@{n}"),
+                pane_id: format!("%{n}"),
+                pane_pid: pid,
+                in_mode: false,
+                dead: false,
+                attached: 0,
+                held: false,
+                window_index: n,
+                active: true,
+                window: window.to_owned(),
+            });
+            pid
+        }
+
+        fn flag(&self, session: &str, set: impl Fn(&mut Pane)) {
+            for p in self
+                .panes
+                .borrow_mut()
+                .iter_mut()
+                .filter(|p| p.session == session)
+            {
+                set(p);
+            }
+        }
+
+        /// A program in the foreground of `parent`'s terminal, below it.
+        fn prog(&self, parent: u32, comm: &str, cwd: Option<&str>) -> u32 {
+            let pid = 1000 + self.id();
+            self.proc(pid, parent, comm, pid, pid, cwd.map(str::to_owned));
+            self.procs
+                .borrow_mut()
+                .procs
+                .get_mut(&parent)
+                .unwrap()
+                .tpgid = Some(pid);
+            pid
+        }
+
+        /// `claude` under no pane at all.
+        fn claude_elsewhere(&self, cwd: &str) -> u32 {
+            let pid = 1000 + self.id();
+            self.proc(pid, 1, "claude", pid, pid, Some(cwd.to_owned()));
+            pid
+        }
+
+        fn client(&self, session: &str, activity: u64) {
+            self.clients.borrow_mut().push(Client {
+                session: session.to_owned(),
+                activity,
+            });
+        }
+
+        /// The process is gone; its parent's shell is in front again.
+        fn kill(&self, pid: u32) {
+            let mut s = self.procs.borrow_mut();
+            if let Some(parent) = s.ppids.get(&pid).copied() {
+                if let Some(shell) = s.procs.get_mut(&parent) {
+                    shell.tpgid = Some(shell.pgid);
+                }
+            }
+            s.procs.remove(&pid);
+            s.ppids.remove(&pid);
+        }
+
+        fn claude_pids(&self) -> Vec<u32> {
+            self.procs
+                .borrow()
+                .claudes()
+                .into_iter()
+                .map(|(pid, _)| pid)
+                .collect()
+        }
+
+        fn sent(&self) -> Vec<(String, String)> {
+            self.sent.borrow().clone()
+        }
+
+        fn pane_pid(&self, pane_id: &str) -> u32 {
+            self.panes
+                .borrow()
+                .iter()
+                .find(|p| p.pane_id == pane_id)
+                .map(|p| p.pane_pid)
+                .unwrap()
+        }
+
+        /// One more pane in the window of `template`: the active one from now on.
+        fn pane_in(&self, template: &Pane, pane_id: &str) -> u32 {
+            let pid = 1000 + self.id();
+            self.proc(pid, 1, "zsh", pid, pid, None);
+            self.panes
+                .borrow_mut()
+                .iter_mut()
+                .filter(|p| p.window_id == template.window_id)
+                .for_each(|p| p.active = false);
+            self.panes.borrow_mut().push(Pane {
+                pane_id: pane_id.to_owned(),
+                pane_pid: pid,
+                active: true,
+                ..template.clone()
+            });
+            pid
+        }
+
+        fn guards(&self) -> Vec<(String, u32, u64, String)> {
+            self.guards.borrow().clone()
+        }
+
+        fn at_send(&self) -> Vec<(u32, Option<u64>)> {
+            self.at_send.borrow().clone()
+        }
+
+        fn readings(&self) -> Vec<bool> {
+            self.readings.borrow().clone()
+        }
+
+        /// A job the pane's shell started without job control: in the shell's own process
+        /// group, behind a prompt that looks idle.
+        fn job(&self, shell: u32, comm: &str) -> u32 {
+            let pid = 1000 + self.id();
+            let pgid = self.procs.borrow().procs[&shell].pgid;
+            self.proc(pid, shell, comm, pgid, pgid, None);
+            pid
+        }
+
+        /// A claude of this uid under no pane, in a directory that cannot be read.
+        fn claude_unreadable(&self) -> u32 {
+            let pid = 1000 + self.id();
+            self.proc(pid, 1, "claude", pid, pid, None);
+            pid
+        }
+
+        /// Whether an attempt is written down in the state file.
+        fn attempt_written(&self) -> bool {
+            self.state_path
+                .borrow()
+                .as_ref()
+                .and_then(|path| StateFile::read(path))
+                .is_some_and(|s| s.rows.values().any(|e| e.attempting.is_some()))
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+    }
+
+    struct FakeTmux(Rc<W>);
+
+    impl Tmux for FakeTmux {
+        fn is_default_socket(&self) -> bool {
+            self.0.default_socket.get()
+        }
+
+        fn server_pid(&self) -> Result<Option<u32>, String> {
+            self.0.calls.borrow_mut().push("server".to_owned());
+            Ok(self.0.server.get().then_some(4242))
+        }
+
+        fn panes(&self) -> Result<Vec<Pane>, String> {
+            self.0.calls.borrow_mut().push("panes".to_owned());
+            Ok(self.0.panes.borrow().clone())
+        }
+
+        fn clients(&self) -> Result<Vec<Client>, String> {
+            self.0.calls.borrow_mut().push("clients".to_owned());
+            let mut later = self.0.later_clients.borrow_mut();
+            if later.len() > 1 {
+                Ok(later.remove(0))
+            } else {
+                Ok(later
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.0.clients.borrow().clone()))
+            }
+        }
+
+        fn start_session(&self, session: &str, dir: &str) -> Result<(), String> {
+            self.0
+                .calls
+                .borrow_mut()
+                .push(format!("start-session {session}"));
+            if self.0.start_fails.get() {
+                return Err("systemd-run: Failed to start scope: …".to_owned());
+            }
+            self.0.server.set(true);
+            let pid = self.0.pane(session, "0", "bash", Some(dir));
+            if let Some((comm, readings)) = self.0.starting.borrow_mut().take() {
+                let program = self.0.prog(pid, &comm, None);
+                let idle_first = self.0.idle_first.get();
+                *self.0.front.borrow_mut() =
+                    Some((pid, program, readings.saturating_add(idle_first)));
+            }
+            Ok(())
+        }
+
+        fn new_window(&self, session_id: &str, window: &str, dir: &str) -> Result<(), String> {
+            self.0
+                .calls
+                .borrow_mut()
+                .push(format!("new-window {session_id} {window}"));
+            let session = self
+                .0
+                .panes
+                .borrow()
+                .iter()
+                .find(|p| p.session_id == session_id)
+                .map(|p| p.session.clone())
+                .unwrap_or_default();
+            self.0.pane(&session, window, "bash", Some(dir));
+            Ok(())
+        }
+
+        fn send(&self, pane_id: &str, line: &str, guard: &Guard) -> Result<Sent, String> {
+            self.0.calls.borrow_mut().push(format!("send {pane_id}"));
+            self.0.guards.borrow_mut().push((
+                pane_id.to_owned(),
+                guard.pane_pid,
+                guard.idle_since,
+                guard.comm.clone(),
+            ));
+            let at_send = self
+                .0
+                .state_path
+                .borrow()
+                .as_ref()
+                .and_then(|path| StateFile::read(path))
+                .and_then(|s| s.rows.values().next().map(|e| (e.failures, e.attempting)));
+            self.0
+                .at_send
+                .borrow_mut()
+                .push(at_send.unwrap_or((0, None)));
+            if self.0.crash.get() {
+                panic!("a run that stopped between the attempt and its end");
+            }
+            if self.0.refuse_once.replace(false) {
+                return Ok(Sent::Refused);
+            }
+            match self.0.refuse.get() {
+                // a client attaches, or the pane goes into copy-mode, at the very instant of the keys
+                "attended" => {
+                    let session = self
+                        .0
+                        .panes
+                        .borrow()
+                        .iter()
+                        .find(|p| p.pane_id == pane_id)
+                        .map(|p| p.session.clone())
+                        .unwrap_or_default();
+                    self.0.client(&session, crate::gate::unix_now());
+                    return Ok(Sent::Refused);
+                }
+                "busy" => {
+                    self.0
+                        .panes
+                        .borrow_mut()
+                        .iter_mut()
+                        .filter(|p| p.pane_id == pane_id)
+                        .for_each(|p| p.in_mode = true);
+                    return Ok(Sent::Refused);
+                }
+                _ => {}
+            }
+            self.0
+                .sent
+                .borrow_mut()
+                .push((pane_id.to_owned(), line.to_owned()));
+            let pid = self
+                .0
+                .panes
+                .borrow()
+                .iter()
+                .find(|p| p.pane_id == pane_id)
+                .map(|p| p.pane_pid)
+                .unwrap_or(1);
+            if !self.0.never_spawns.get() {
+                // where the pane's shell is, as the line says; a pane made without a directory
+                // gets one of its own. Its cwd can always be read: a claude whose cannot be is
+                // `W::claude_unreadable`, and stops every other row of the host
+                let cwd = self.0.spawns.borrow_mut().pop().flatten().or_else(|| {
+                    self.0
+                        .procs
+                        .borrow()
+                        .procs
+                        .get(&pid)
+                        .and_then(|p| p.cwd.clone())
+                        .or_else(|| Some(format!("/nowhere/{pane_id}")))
+                });
+                self.0.prog(pid, "claude", cwd.as_deref());
+            }
+            Ok(Sent::Typed)
+        }
+
+        fn set_hold(&self, session_id: &str, on: bool) -> Result<(), String> {
+            self.0.calls.borrow_mut().push(format!(
+                "hold {} {session_id}",
+                if on { "on" } else { "off" }
+            ));
+            for p in self
+                .0
+                .panes
+                .borrow_mut()
+                .iter_mut()
+                .filter(|p| p.session_id == session_id)
+            {
+                p.held = on;
+            }
+            Ok(())
+        }
+
+        fn kill_session(&self, session: &str) -> Result<(), String> {
+            self.0
+                .calls
+                .borrow_mut()
+                .push(format!("kill-session {session}"));
+            self.0.panes.borrow_mut().retain(|p| p.session != session);
+            Ok(())
+        }
+    }
+
+    struct FakeProc(Rc<W>);
+
+    impl ProcTree for FakeProc {
+        fn snapshot(&self) -> ProcSnapshot {
+            self.0.readings.borrow_mut().push(self.0.attempt_written());
+            // what a starting shell runs is in front for as many readings as was said, then gone;
+            // for as many readings before that as was said it is not in front yet, and the shell
+            // looks idle
+            let looks_idle = {
+                let mut front = self.0.front.borrow_mut();
+                let idle_first = self.0.idle_first.get();
+                if let Some((_, _, left)) = front.as_mut() {
+                    if idle_first > 0 {
+                        self.0.idle_first.set(idle_first - 1);
+                        *left -= 1;
+                    } else if *left > 1 {
+                        *left -= 1;
+                    } else {
+                        let (shell, program, _) = front.take().unwrap();
+                        let mut procs = self.0.procs.borrow_mut();
+                        procs.procs.remove(&program);
+                        procs.ppids.remove(&program);
+                        if let Some(p) = procs.procs.get_mut(&shell) {
+                            p.tpgid = Some(p.pgid);
+                        }
+                    }
+                }
+                (idle_first > 0)
+                    .then(|| front.as_ref().map(|(shell, _, _)| *shell))
+                    .flatten()
+            };
+            let mut later = self.0.later_procs.borrow_mut();
+            let mut shown = if later.len() > 1 {
+                later.remove(0)
+            } else {
+                later
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.0.procs.borrow().clone())
+            };
+            if let Some(shell) = looks_idle {
+                if let Some(p) = shown.procs.get_mut(&shell) {
+                    p.tpgid = Some(p.pgid);
+                }
+            }
+            shown
+        }
+    }
+
+    struct FakeSystemd {
+        present: bool,
+        reachable: Cell<bool>,
+        active_after: Cell<usize>,
+        polls: Cell<usize>,
+    }
+
+    impl Systemd for FakeSystemd {
+        fn present(&self) -> bool {
+            self.present
+        }
+
+        fn user_manager(&self) -> Result<bool, String> {
+            Ok(self.reachable.get())
+        }
+
+        fn tmpfiles_active(&self) -> Result<bool, String> {
+            let polls = self.polls.get() + 1;
+            self.polls.set(polls);
+            Ok(polls >= self.active_after.get())
+        }
+    }
+
+    struct FakeClock(Cell<u64>);
+
+    impl Clock for FakeClock {
+        fn now(&self) -> u64 {
+            self.0.get()
+        }
+
+        fn sleep(&self, d: Duration) {
+            self.0.set(self.0.get() + d.as_secs().max(1));
+        }
+    }
+
+    #[derive(Default)]
+    struct Opts {
+        boot: bool,
+        dry_run: bool,
+        include_disabled: bool,
+        hold: Option<String>,
+        release: Option<String>,
+        retry: Option<String>,
+        no_marker: bool,
+        no_runtime: bool,
+        /// Another boot: a runtime directory made now.
+        new_boot: bool,
+        /// The `claudecat/` directory is not there before the run.
+        no_claudecat_dir: bool,
+        /// The runtime directory is left as made, 0755.
+        loose_runtime: bool,
+        /// The run stops where the keys go, after the attempt was written down: a crash.
+        crash: bool,
+    }
+
+    /// What a run that stopped where the keys go gives as its code.
+    const CRASHED: i32 = -1;
+
+    struct H {
+        tmp: tempfile::TempDir,
+        w: Rc<W>,
+        now: Cell<u64>,
+        rows: RefCell<VecDeque<Result<Vec<Vec<Value>>, String>>>,
+        reads: Cell<usize>,
+        pushes: Cell<usize>,
+        systemd: FakeSystemd,
+        clock: FakeClock,
+        runtime: RefCell<String>,
+    }
+
+    impl H {
+        fn new() -> H {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            let uid = fs::metadata(tmp.path()).unwrap().uid();
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(tmp.path().join("run"))
+                .unwrap();
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(tmp.path().join("run").join(uid.to_string()))
+                .unwrap();
+            // the clock starts a little after the runtime directory is made, which is "now"
+            H {
+                tmp,
+                w: Rc::new(W::new()),
+                now: Cell::new(crate::gate::unix_now() + 120),
+                rows: RefCell::new(VecDeque::new()),
+                reads: Cell::new(0),
+                pushes: Cell::new(0),
+                systemd: FakeSystemd {
+                    present: false,
+                    reachable: Cell::new(true),
+                    active_after: Cell::new(1),
+                    polls: Cell::new(0),
+                },
+                clock: FakeClock(Cell::new(0)),
+                runtime: RefCell::new("run".to_owned()),
+            }
+        }
+
+        fn home(&self) -> String {
+            self.tmp.path().join("home").to_string_lossy().into_owned()
+        }
+
+        fn paths(&self, o: &Opts) -> Paths {
+            if o.new_boot {
+                self.runtime.replace(format!("run-{}", self.now.get()));
+                self.now.set(self.now.get() + 1);
+            }
+            let base = self.tmp.path().join(self.runtime.borrow().as_str());
+            Paths {
+                runtime_dir: (!o.no_runtime).then(|| base.join(uid_str())),
+                runtime_base: base,
+                uid: fs::metadata(self.tmp.path()).unwrap().uid(),
+                data_dir: self.tmp.path().join("data"),
+                claude_json: self.tmp.path().join("home/.claude.json"),
+            }
+        }
+
+        fn runtime(&self) -> PathBuf {
+            self.paths(&Opts::default()).runtime_dir.unwrap()
+        }
+
+        fn marker(&self) -> PathBuf {
+            self.runtime().join("claudecat/boot-done")
+        }
+
+        fn push(&self, rows: Vec<Vec<Value>>) {
+            self.rows.borrow_mut().push_back(Ok(rows));
+        }
+
+        fn push_err(&self) {
+            self.rows
+                .borrow_mut()
+                .push_back(Err("cannot reach Turso".to_owned()));
+        }
+
+        /// A minute later.
+        fn later(&self) {
+            self.now.set(self.now.get() + 60);
+        }
+
+        fn run(&self, o: &Opts) -> (i32, Vec<String>) {
+            self.run_as(std::env::consts::OS, o)
+        }
+
+        fn run_as(&self, os: &str, o: &Opts) -> (i32, Vec<String>) {
+            let paths = self.paths(o);
+            if let Some(runtime) = &paths.runtime_dir {
+                let _ = fs::create_dir_all(runtime);
+                if !o.loose_runtime {
+                    let _ = fs::set_permissions(runtime, fs::Permissions::from_mode(0o700));
+                }
+                if !o.no_claudecat_dir {
+                    let _ = fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(runtime.join("claudecat"));
+                    if !o.no_marker {
+                        fs::write(runtime.join("claudecat").join("boot-done"), "done\n").unwrap();
+                    }
+                }
+            }
+            self.run_paths(os, o, paths)
+        }
+
+        /// The run, on paths as they are: nothing is made first.
+        fn run_paths(&self, os: &str, o: &Opts, paths: Paths) -> (i32, Vec<String>) {
+            *self.w.state_path.borrow_mut() = Some(paths.state());
+            // every directory of the home is trusted unless a test says otherwise
+            if !paths.claude_json.exists() {
+                let me = serde_json::to_string(&self.home()).unwrap();
+                fs::write(
+                    &paths.claude_json,
+                    format!("{{\"projects\": {{{me}: {{\"hasTrustDialogAccepted\": true}}}}}}"),
+                )
+                .unwrap();
+            }
+            self.reads.set(0);
+            self.pushes.set(0);
+            self.clock.0.set(self.now.get());
+            self.w.crash.set(o.crash);
+            self.w.readings.borrow_mut().clear();
+            let (tmux, procs) = (FakeTmux(Rc::clone(&self.w)), FakeProc(Rc::clone(&self.w)));
+            let allow = Allow::default();
+            let said = RefCell::new(Vec::new());
+            let home = self.home();
+            let env = Env {
+                os,
+                boot: o.boot,
+                dry_run: o.dry_run,
+                include_disabled: o.include_disabled,
+                hold: o.hold.clone(),
+                release: o.release.clone(),
+                retry: o.retry.clone(),
+                paths,
+                home: home.clone(),
+                allow: &allow,
+                self_host: Some("me".to_owned()),
+                procs: &procs,
+                tmux: &tmux,
+                systemd: &self.systemd,
+                clock: &self.clock,
+                timing: Timing::default(),
+                rows: &|| {
+                    self.reads.set(self.reads.get() + 1);
+                    self.rows
+                        .borrow_mut()
+                        .pop_front()
+                        .unwrap_or_else(|| Err("cannot reach Turso".to_owned()))
+                },
+                push: Some(&|| {
+                    self.pushes.set(self.pushes.get() + 1);
+                    0
+                }),
+                say: &|l| said.borrow_mut().push(l.to_owned()),
+            };
+            // a crash is a panic where the keys go, caught as a crash leaves nothing to clean up
+            let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&env))) {
+                Ok(code) => code,
+                Err(_) if o.crash => CRASHED,
+                Err(e) => std::panic::resume_unwind(e),
+            };
+            (code, said.into_inner())
+        }
+    }
+
+    /// The line ensure types into a pane whose shell is `shell`, for `row`.
+    fn expected(h: &H, row: &[Value], shell: &str) -> String {
+        let cells = [Value::Array(row.to_vec())];
+        let r: SessionRow = read_cells(&cells, &Allow::default(), &h.home(), Some("me"))[0]
+            .row()
+            .unwrap();
+        pane_command(Shell::from_comm(shell), &r, &h.home()).unwrap()
+    }
+
+    fn my_rows(sessions: &[&str]) -> Vec<Vec<Value>> {
+        sessions
+            .iter()
+            .map(|s| cells(s, &format!("~/{s}")))
+            .collect()
+    }
+
+    #[test]
+    fn macos_is_left_to_the_system() {
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run_as("macos", &Opts::default());
+        assert_eq!(
+            (code, h.reads.get(), h.w.calls().len()),
+            (0, 0, 0),
+            "{said:?}"
+        );
+        assert!(said[0].contains("Mac"), "{said:?}");
+    }
+
+    #[test]
+    fn without_a_runtime_directory_nothing_is_done() {
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let o = Opts {
+            no_runtime: true,
+            ..Opts::default()
+        };
+        let (code, said) = h.run(&o);
+        assert_eq!(
+            (code, h.reads.get(), h.w.calls().len()),
+            (1, 0, 0),
+            "{said:?}"
+        );
+        assert!(said[0].contains("XDG_RUNTIME_DIR"), "{said:?}");
+        assert!(h.w.sent().is_empty());
+    }
+
+    #[test]
+    fn a_taken_lock_means_nothing_is_done() {
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let paths = h.paths(&Opts::default());
+        fs::create_dir_all(paths.runtime_dir.as_ref().unwrap()).unwrap();
+        fs::create_dir_all(h.runtime().join("claudecat")).unwrap();
+        let _taken = take_lock(
+            &paths
+                .runtime_dir
+                .as_ref()
+                .unwrap()
+                .join("claudecat/fleet-ensure.lock"),
+        )
+        .unwrap()
+        .unwrap();
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, h.reads.get(), h.pushes.get()), (0, 0, 0), "{said:?}");
+        assert!(h.w.calls().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        assert!(!paths.cache().exists() && !paths.log().exists());
+        // once it is let go, the next ensure is the one that acts
+        drop(_taken);
+        h.push(my_rows(&["bsr"]));
+        assert_eq!(h.run(&Opts::default()).0, 0);
+        assert_eq!(state(&h.run(&Opts::default()).1, "bsr"), "ok");
+    }
+
+    #[test]
+    fn a_missing_session_is_created_typed_confirmed_and_recorded() {
+        let h = H::new();
+        let row = cells("bsr", "~/work");
+        h.push(vec![row.clone()]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(states(&said), [("bsr".to_owned(), "started".to_owned())]);
+        assert_eq!(h.w.sent(), [("%1".to_owned(), expected(&h, &row, "bash"))]);
+        let calls = h.w.calls();
+        let started = calls.iter().position(|c| c == "start-session bsr").unwrap();
+        assert!(
+            calls[started + 1..].iter().any(|c| c == "send %1"),
+            "{calls:?}"
+        );
+        assert_eq!(
+            h.w.claude_pids().len(),
+            1,
+            "claude was confirmed in the pane"
+        );
+        // the cache, the state and the log are written for this machine only, and private
+        let paths = h.paths(&Opts::default());
+        for (path, m) in [
+            (&paths.cache(), 0o600),
+            (&paths.state(), 0o600),
+            (&paths.log(), 0o600),
+        ] {
+            assert_eq!(mode(path), m, "{}", path.display());
+        }
+        let cache = read_cache(&paths.cache()).unwrap();
+        assert_eq!((cache.fetched_at, cache.rows.len()), (h.now.get(), 1));
+        assert_eq!(cache.rows, vec![row.clone()]);
+        let log = fs::read_to_string(paths.log()).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        let line: Value = serde_json::from_str(log.trim()).unwrap();
+        assert_eq!(
+            (line["session"].as_str(), line["state"].as_str()),
+            (Some("bsr"), Some("started"))
+        );
+        assert_eq!((h.pushes.get(), h.reads.get()), (1, 1));
+        // the next ensure finds it running and leaves it alone
+        h.push(vec![row]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, states(&said)[0].1.as_str(), h.w.sent().len()),
+            (0, "ok", 1),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_pane_just_created_whose_shell_is_still_starting_is_waited_for() {
+        // Ubuntu's login shell runs update-motd in front of the pane for a moment (found by the
+        // tests on a real server: the first ensure of the day said `busy` to the pane it had made)
+        let h = H::new();
+        *h.w.starting.borrow_mut() = Some(("update-motd".to_owned(), 3));
+        let row = cells("bsr", "~/work");
+        h.push(vec![row.clone()]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(states(&said), [("bsr".to_owned(), "started".to_owned())]);
+        assert_eq!(h.w.sent(), [("%1".to_owned(), expected(&h, &row, "bash"))]);
+        // two readings still showed it; then the shell was in front and the keys went
+        assert_eq!(h.clock.0.get() - h.now.get(), 2, "{said:?}");
+        // ...but not forever: a shell that never comes to the front is a busy pane, as any other
+        let h = H::new();
+        *h.w.starting.borrow_mut() = Some(("update-motd".to_owned(), usize::MAX));
+        h.push(vec![cells("bsr", "~/work")]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, states(&said)),
+            (3, vec![("bsr".to_owned(), "busy".to_owned())]),
+            "{said:?}"
+        );
+        assert!(said[0].contains("update-motd"), "{said:?}");
+        assert!(
+            h.w.sent().is_empty(),
+            "typed into a pane with a program in front"
+        );
+        // a quarter of a minute at most (`Timing::pane_start`)
+        assert_eq!(h.clock.0.get() - h.now.get(), 15, "{said:?}");
+    }
+
+    #[test]
+    fn a_pane_just_created_is_waited_for_by_every_reading_before_the_keys_not_only_the_first() {
+        // Found by the end-to-end tests on a real server: a login zsh runs compinit
+        // (/etc/zsh/zshrc), nine short commands one after another in front of the pane, and its
+        // start took a moment longer than usual. The first reading of the pane fell between two of
+        // them and said the shell was idle; a reading right before the keys caught the next (or
+        // the instant after it left, the terminal still naming its group), and the pane this
+        // ensure had made itself was reported `busy`.
+        // (`readings`, polls): for how many readings the shell has something in front of it once
+        // it has looked idle once, and how many polls that costs: one reading before the keys, or
+        // that one and the next judgement too
+        for (readings, polls) in [(2, 1), (3, 2)] {
+            let h = H::new();
+            let row = cells("bsr", "~/work");
+            *h.w.starting.borrow_mut() = Some(("update-motd".to_owned(), readings));
+            h.w.idle_first.set(1);
+            h.push(vec![row.clone()]);
+            let (code, said) = h.run(&Opts::default());
+            assert_eq!(code, 0, "{readings} readings in front: {said:?}");
+            assert_eq!(
+                states(&said),
+                [("bsr".to_owned(), "started".to_owned())],
+                "{readings} readings in front"
+            );
+            assert_eq!(h.w.sent(), [("%1".to_owned(), expected(&h, &row, "bash"))]);
+            // the attempt written down once, before the keys, and counted once
+            assert_eq!(h.w.at_send(), [(1, Some(h.now.get()))]);
+            assert_eq!(h.clock.0.get() - h.now.get(), polls, "{said:?}");
+        }
+        // tmux's own guard at the instant of the keys: the same start-up, seen by nobody before
+        let h = H::new();
+        let row = cells("bsr", "~/work");
+        h.w.refuse_once.set(true);
+        h.push(vec![row.clone()]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(states(&said), [("bsr".to_owned(), "started".to_owned())]);
+        assert_eq!(h.w.sent(), [("%1".to_owned(), expected(&h, &row, "bash"))]);
+        assert_eq!(h.w.guards().len(), 2, "asked twice: {said:?}");
+        assert_eq!(h.clock.0.get() - h.now.get(), 1, "{said:?}");
+        assert_eq!(h.w.at_send(), [(1, Some(h.now.get())); 2]);
+        // ...but not forever: `pane_start` from the pane's making, as for the first reading
+        let h = H::new();
+        *h.w.starting.borrow_mut() = Some(("update-motd".to_owned(), usize::MAX));
+        h.w.idle_first.set(1);
+        h.push(vec![cells("bsr", "~/work")]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, states(&said)),
+            (3, vec![("bsr".to_owned(), "busy".to_owned())]),
+            "{said:?}"
+        );
+        assert!(said[0].contains("update-motd"), "{said:?}");
+        assert!(
+            h.w.sent().is_empty(),
+            "typed into a pane still starting: {said:?}"
+        );
+        assert_eq!(h.clock.0.get() - h.now.get(), 15, "{said:?}");
+        // a pane that was there already gets no such time: one reading before the keys is the pane
+        let h = H::new();
+        h.w.pane("bsr", "0", "bash", None);
+        h.w.refuse_once.set(true);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (
+                code,
+                state(&said, "bsr"),
+                h.w.sent().len(),
+                h.clock.0.get() - h.now.get()
+            ),
+            (3, "attended", 0, 0),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_window_is_created_and_typed_into_not_the_sessions_first_window() {
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        h.w.pane("plain", "0", "zsh", None);
+        let rows = vec![
+            with(cells("bsr", "~/w"), 2, text("claude")),
+            cells("plain", "~/p"),
+        ];
+        h.push(rows.clone());
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            states(&said),
+            [
+                ("bsr/claude".to_owned(), "started".to_owned()),
+                ("plain".to_owned(), "started".to_owned())
+            ]
+        );
+        assert!(
+            h.w.calls().contains(&"new-window $1 claude".to_owned()),
+            "{:?}",
+            h.w.calls()
+        );
+        assert_eq!(
+            h.w.sent(),
+            [
+                ("%3".to_owned(), expected(&h, &rows[0], "bash")),
+                ("%2".to_owned(), expected(&h, &rows[1], "zsh"))
+            ]
+        );
+        // the pane typed into is the new window's, in the row's directory; a login shell's
+        // argv[0] (`-zsh`) plays no part: it is `zsh` in comm
+        let created =
+            h.w.panes
+                .borrow()
+                .iter()
+                .find(|p| p.pane_id == "%3")
+                .cloned()
+                .unwrap();
+        assert_eq!(
+            (created.window.as_str(), created.session_id.as_str()),
+            ("claude", "$1")
+        );
+        assert_eq!(h.w.procs.borrow().procs[&1003].comm, "bash");
+    }
+
+    #[test]
+    fn a_session_that_runs_claude_is_left_alone_however_deep_and_where() {
+        let h = H::new();
+        let w = &h.w;
+        // each claude runs in its own row's directory, as the sessions this is for do
+        let home = |s: &str| {
+            fs::create_dir_all(h.tmp.path().join(format!("home/{s}"))).unwrap();
+            h.tmp
+                .path()
+                .join(format!("home/{s}"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        // in the target pane, exec'd from the shell
+        let p = w.pane("a", "0", "zsh", None);
+        w.prog(p, "claude", Some(&home("a")));
+        // a grandchild, through a wrapper
+        let p = w.pane("b", "0", "zsh", None);
+        let wrapper = w.prog(p, "zcode", Some(&home("b")));
+        w.prog(wrapper, "claude", Some(&home("b")));
+        // in another pane of the session, the target pane idle
+        w.pane("c", "0", "zsh", None);
+        let q = w.pane("c", "1", "zsh", None);
+        w.prog(q, "claude", Some(&home("c")));
+        // suspended: the shell is in front again, claude still below the pane
+        let p = w.pane("d", "0", "bash", None);
+        w.prog(p, "claude", Some(&home("d")));
+        w.procs.borrow_mut().procs.get_mut(&p).unwrap().tpgid = Some(p);
+        h.push(my_rows(&["a", "b", "c", "d"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            states(&said),
+            ["a", "b", "c", "d"]
+                .map(|s| (s.to_owned(), "ok".to_owned()))
+                .to_vec()
+        );
+        assert!(h.w.sent().is_empty(), "typed into a running session");
+        assert!(h
+            .w
+            .calls()
+            .iter()
+            .all(|c| !c.starts_with("start-session") && !c.starts_with("new-window")));
+    }
+
+    #[test]
+    fn a_healthy_row_is_ok_not_running_elsewhere() {
+        let h = H::new();
+        // the row's directory is exactly where this session's claude runs: the host-level
+        // check alone would call it a copy running elsewhere
+        fs::create_dir_all(h.tmp.path().join("home/bsr")).unwrap();
+        let p = h.w.pane("bsr", "0", "zsh", None);
+        h.w.prog(
+            p,
+            "claude",
+            Some(&h.tmp.path().join("home/bsr").to_string_lossy()),
+        );
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, states(&said)[0].1.as_str(), h.w.sent().len()),
+            (0, "ok", 0),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn claude_in_the_same_directory_elsewhere_on_the_host_is_running_elsewhere() {
+        let h = H::new();
+        let (real, real2) = (h.tmp.path().join("real"), h.tmp.path().join("real2"));
+        let link = h.tmp.path().join("link");
+        fs::create_dir(&real).unwrap();
+        fs::create_dir(&real2).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let p = h.w.pane("other", "0", "zsh", None);
+        let pid = h.w.prog(p, "claude", Some(real.to_str().unwrap()));
+        let pid2 = h.w.prog(p, "claude", Some(real2.to_str().unwrap()));
+        h.push(vec![
+            cells("link", link.to_str().unwrap()), // through a link
+            with(
+                cells("slash", &format!("{}/", real2.display())),
+                4,
+                text("Bsr's"),
+            ), // a trailing slash
+        ]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 3, "{said:?}");
+        assert_eq!(
+            states(&said),
+            [
+                ("link".to_owned(), "running-elsewhere".to_owned()),
+                ("slash".to_owned(), "running-elsewhere".to_owned())
+            ]
+        );
+        assert!(
+            said[0].contains(&pid.to_string()) && said[0].contains("other"),
+            "{said:?}"
+        );
+        assert!(said[1].contains(&pid2.to_string()), "{said:?}");
+        assert!(h.w.sent().is_empty(), "a second copy of the conversation");
+        assert!(!h.w.calls().iter().any(|c| c.starts_with("start-session")));
+        // outside tmux altogether; and found by `~` expanded to this machine's home
+        let h = H::new();
+        fs::create_dir_all(h.tmp.path().join("home/w")).unwrap();
+        let loose =
+            h.w.claude_elsewhere(&h.tmp.path().join("home/w").to_string_lossy());
+        h.push(my_rows(&["w"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "w"), h.w.sent().len()),
+            (3, "running-elsewhere", 0),
+            "{said:?}"
+        );
+        assert!(
+            said[0].contains(&loose.to_string()) && said[0].contains("no tmux session"),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn someone_using_the_session_a_pane_in_mode_or_dead_and_a_hold_all_mean_leave_it() {
+        let h = H::new();
+        let w = &h.w;
+        let now = h.now.get();
+        w.pane("att", "0", "zsh", None);
+        w.client("att", now - 60);
+        w.flag("att", |p| p.attached = 1);
+        w.pane("copy", "0", "zsh", None);
+        w.flag("copy", |p| p.in_mode = true);
+        w.pane("dead", "0", "zsh", None);
+        w.flag("dead", |p| p.dead = true);
+        w.pane("held", "0", "zsh", None);
+        w.flag("held", |p| p.held = true);
+        w.pane("plain", "0", "zsh", None);
+        w.client("elsewhere", now); // someone in another session is nobody using these
+        let rows = my_rows(&["att", "copy", "dead", "held", "plain"]);
+        h.push(rows.clone());
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 3, "{said:?}");
+        let st = states(&said);
+        let got: Vec<(&str, &str)> = st.iter().map(|(s, t)| (s.as_str(), t.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("att", "attended"),
+                ("copy", "busy"),
+                ("dead", "busy"),
+                ("held", "held"),
+                ("plain", "started")
+            ]
+        );
+        assert!(
+            said[1].contains("copy-mode") && said[2].contains("dead"),
+            "{said:?}"
+        );
+        assert_eq!(
+            h.w.sent(),
+            [("%5".to_owned(), expected(&h, &rows[4], "zsh"))]
+        );
+        // the log says the same, one line per row
+        assert_eq!(
+            fs::read_to_string(h.paths(&Opts::default()).log())
+                .unwrap()
+                .lines()
+                .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn attached_but_idle_for_more_than_15_minutes_is_still_filled() {
+        let h = H::new();
+        let now = h.now.get();
+        h.w.pane("bsr", "0", "zsh", None);
+        h.w.flag("bsr", |p| p.attached = 1);
+        h.w.client("bsr", now - 16 * 60);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (0, "started", 1),
+            "{said:?}"
+        );
+        // a quarter of an hour less and it is attended
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        h.w.flag("bsr", |p| p.attached = 1);
+        h.w.client("bsr", h.now.get() - 14 * 60);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (3, "attended", 0),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn another_program_in_the_foreground_or_fish_is_busy_and_named() {
+        let h = H::new();
+        let p = h.w.pane("vim", "0", "bash", None);
+        h.w.prog(p, "vim", None);
+        h.w.pane("fish", "0", "fish", None);
+        let p = h.w.pane("node", "0", "zsh", None);
+        h.w.prog(p, "node", None);
+        // a background job leaves the shell idle
+        let p = h.w.pane("bg", "0", "zsh", None);
+        let job = 1000 + h.w.id();
+        h.w.proc(job, p, "sleep", job, p, None);
+        h.push(my_rows(&["vim", "fish", "node", "bg"]));
+        let (code, said) = h.run(&Opts::default());
+        // busy needs a person, which is no error
+        assert_eq!(code, 3, "{said:?}");
+        let st = states(&said);
+        let got: Vec<(&str, &str)> = st.iter().map(|(s, t)| (s.as_str(), t.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("vim", "busy"),
+                ("fish", "busy"),
+                ("node", "busy"),
+                ("bg", "started")
+            ]
+        );
+        assert!(
+            said[0].contains("vim") && said[1].contains("fish") && said[2].contains("node"),
+            "{said:?}"
+        );
+        assert_eq!(h.w.sent().len(), 1);
+    }
+
+    #[test]
+    fn a_lost_default_socket_stops_the_whole_machine_and_a_named_one_is_no_loss() {
+        let h = H::new();
+        h.w.proc(9, 1, "tmux", 9, 9, None);
+        h.w.procs
+            .borrow_mut()
+            .procs
+            .get_mut(&9)
+            .unwrap()
+            .default_socket_tmux = true;
+        h.w.default_socket.set(true);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, h.w.sent().len()), (1, 0), "{said:?}");
+        assert!(said[0].contains("socket"), "{said:?}");
+        assert_eq!(h.w.calls(), ["server"]);
+        assert!(
+            !h.paths(&Opts::default()).log().exists(),
+            "nothing ran, so nothing is logged"
+        );
+        // a server started with -L (the integration tests) is not the default socket's
+        h.w.default_socket.set(false);
+        h.push(my_rows(&["bsr"]));
+        assert_eq!((h.run(&Opts::default()).0, h.w.sent().len()), (0, 1));
+        // no such process and no server: there is simply none yet
+        let h = H::new();
+        h.w.default_socket.set(true);
+        h.push(my_rows(&["bsr"]));
+        assert_eq!((h.run(&Opts::default()).0, h.w.sent().len()), (0, 1));
+    }
+
+    #[test]
+    fn dry_run_types_nothing_and_writes_nothing() {
+        let h = H::new();
+        h.push(vec![
+            cells("bsr", "~/work"),
+            with(cells("bad", "~/w"), 4, text("-x")),
+        ]);
+        let o = Opts {
+            boot: true,
+            dry_run: true,
+            no_marker: true,
+            ..Opts::default()
+        };
+        let (code, said) = h.run(&o);
+        let st = states(&said);
+        let got: Vec<(&str, &str)> = st.iter().map(|(s, t)| (s.as_str(), t.as_str())).collect();
+        assert_eq!(
+            (code, got.as_slice()),
+            (1, [("bsr", "would-start"), ("bad", "invalid")].as_slice()),
+            "{said:?}"
+        );
+        let typed = said.iter().find(|l| l.starts_with("bsr: ")).unwrap();
+        assert!(
+            typed.contains("would type")
+                && typed.contains(&expected(&h, &cells("bsr", "~/work"), "bash")),
+            "{said:?}"
+        );
+        // a dry run made no lock: it said so, and the file is not there
+        assert!(said.iter().any(|l| l.contains("takes no lock")), "{said:?}");
+        assert!(
+            !h.runtime().join("claudecat").join(LOCK_FILE).exists(),
+            "the lock file was made"
+        );
+        assert!(h.w.sent().is_empty(), "typed");
+        assert_eq!(h.w.calls(), ["server"], "{:?}", h.w.calls());
+        let paths = h.paths(&o);
+        assert!(!paths.cache().exists() && !paths.state().exists() && !paths.log().exists());
+        assert!(!h.marker().exists(), "boot was not done");
+        assert_eq!((h.pushes.get(), h.reads.get()), (0, 1));
+    }
+
+    #[test]
+    fn the_target_is_judged_again_right_before_typing() {
+        // a client starts typing in the session between the judgement and the keys
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        h.w.later_clients.borrow_mut().push(vec![]);
+        h.w.later_clients.borrow_mut().push(vec![Client {
+            session: "bsr".to_owned(),
+            activity: h.now.get(),
+        }]);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (3, "attended", 0),
+            "{said:?}"
+        );
+        // claude comes up in the same directory elsewhere
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        let before = h.w.procs.borrow().clone();
+        h.w.claude_elsewhere(&h.tmp.path().join("home/bsr").to_string_lossy());
+        fs::create_dir_all(h.tmp.path().join("home/bsr")).unwrap();
+        h.w.later_procs.borrow_mut().push(before);
+        // the second reading, right before the keys, shows it
+        h.w.later_procs
+            .borrow_mut()
+            .push(h.w.procs.borrow().clone());
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (3, "running-elsewhere", 0),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn keys_are_never_sent_a_third_time_after_two_failures_until_the_row_the_boot_or_retry_changes()
+    {
+        let h = H::new();
+        let row = cells("bsr", "~/work");
+        // nothing the keys could bring up
+        h.w.never_spawns.set(true);
+        let mut sent = 0;
+        for failure in [1u32, 2] {
+            h.push(vec![row.clone()]);
+            let (code, said) = h.run(&Opts::default());
+            sent += 1;
+            assert_eq!(
+                (code, state(&said, "bsr"), h.w.sent().len() as u32),
+                (1, "failed", sent),
+                "{said:?}"
+            );
+            assert!(said[0].contains(&format!("failure {failure}")), "{said:?}");
+            assert_eq!(
+                h.clock.0.get() - h.now.get(),
+                30,
+                "waited the whole 30 s for claude"
+            );
+            h.later();
+        }
+        h.push(vec![row.clone()]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len() as u32),
+            (1, "failed", 2),
+            "{said:?}"
+        );
+        assert!(
+            said[0].contains("twice") && said[0].contains("--retry bsr"),
+            "{said:?}"
+        );
+        // the row changed: its `updated_at` is another key
+        let changed = with(row.clone(), 9, text("2026-11-29T01:00:00Z"));
+        h.push(vec![changed.clone()]);
+        assert_eq!((h.run(&Opts::default()).0, h.w.sent().len()), (1, 3));
+        h.push(vec![changed.clone()]);
+        h.run(&Opts::default());
+        h.push(vec![changed.clone()]);
+        assert_eq!(
+            (h.run(&Opts::default()).0, h.w.sent().len()),
+            (1, 4),
+            "the second failure of the new key"
+        );
+        h.push(vec![changed.clone()]);
+        assert_eq!(
+            (h.run(&Opts::default()).0, h.w.sent().len()),
+            (1, 4),
+            "stopped again"
+        );
+        // --retry lifts it for that session
+        h.push(vec![changed.clone()]);
+        let o = Opts {
+            retry: Some("bsr".into()),
+            ..Opts::default()
+        };
+        assert_eq!((h.run(&o).0, h.w.sent().len()), (1, 5));
+        // another boot is a clean slate: the stop was for one boot
+        h.push(vec![changed]);
+        let o = Opts {
+            new_boot: true,
+            ..Opts::default()
+        };
+        assert_eq!((h.run(&o).0, h.w.sent().len()), (1, 6));
+        assert_ne!(
+            *h.runtime.borrow(),
+            "run",
+            "another runtime directory, another boot"
+        );
+    }
+
+    #[test]
+    fn flapping_stops_the_restarts_until_an_hour_has_passed() {
+        let h = H::new();
+        let rows = my_rows(&["bsr"]);
+        for _ in 0..3 {
+            h.w.spawns.borrow_mut().push(None);
+            h.push(rows.clone());
+            let (code, said) = h.run(&Opts::default());
+            assert_eq!(
+                (code, state(&said, "bsr"), h.w.sent().len() as u32),
+                (0, "started", h.w.sent().len() as u32),
+                "{said:?}"
+            );
+            for pid in h.w.claude_pids() {
+                h.w.kill(pid);
+            }
+            h.later();
+        }
+        assert_eq!(h.w.sent().len(), 3);
+        h.push(rows.clone());
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (1, "flapping", 3),
+            "{said:?}"
+        );
+        h.push(rows.clone());
+        assert_eq!(h.run(&Opts::default()).0, 1, "still flapping");
+        assert_eq!(h.w.sent().len(), 3);
+        // an hour later the starts are no longer within the hour
+        h.now.set(h.now.get() + 3601);
+        h.w.spawns.borrow_mut().push(None);
+        h.push(rows);
+        assert_eq!((h.run(&Opts::default()).0, h.w.sent().len()), (0, 4));
+    }
+
+    #[test]
+    fn a_row_missing_its_claude_for_an_hour_becomes_an_error_whatever_keeps_it() {
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        let rows = my_rows(&["bsr"]);
+        for (minutes, code) in [(0, 3), (30, 3), (31, 1), (10, 1)] {
+            h.now.set(h.now.get() + minutes * 60);
+            h.w.clients.borrow_mut().clear();
+            h.w.client("bsr", h.now.get() - 60);
+            h.push(rows.clone());
+            let (got, said) = h.run(&Opts::default());
+            assert_eq!(
+                (got, state(&said, "bsr")),
+                (code, "attended"),
+                "{minutes} min: {said:?}"
+            );
+            if code == 1 {
+                assert!(said[0].contains("an hour"), "{said:?}");
+            }
+        }
+        assert!(h.w.sent().is_empty());
+        // running again clears it
+        let p = h.w.panes.borrow()[0].pane_pid;
+        h.w.prog(p, "claude", None);
+        h.push(rows);
+        assert_eq!(h.run(&Opts::default()).0, 0);
+    }
+
+    #[test]
+    fn an_untrusted_directory_is_not_typed() {
+        let h = H::new();
+        let paths = h.paths(&Opts::default());
+        fs::write(&paths.claude_json, r#"{"projects":{}}"#).unwrap();
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (3, "untrusted", 0),
+            "{said:?}"
+        );
+        assert!(said[0].contains("trust"), "{said:?}");
+        assert!(
+            h.w.calls().iter().all(|c| !c.starts_with("start-session")),
+            "not even an empty session"
+        );
+    }
+
+    #[test]
+    fn trust_is_inherited_from_an_ancestor_and_a_file_that_cannot_be_read_is_reported_not_guessed()
+    {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join(".claude.json");
+        fs::write(&file, r#"{"projects":{"/a/b":{"hasTrustDialogAccepted":true},"/x/y":{"hasTrustDialogAccepted":false}}}"#).unwrap();
+        assert_eq!(trust(&file, Path::new("/a/b")), Trust::Trusted);
+        assert_eq!(
+            trust(&file, Path::new("/a/b/c/d")),
+            Trust::Trusted,
+            "inherited"
+        );
+        assert_eq!(
+            trust(&file, Path::new("/a")),
+            Trust::Untrusted,
+            "not downwards"
+        );
+        assert_eq!(trust(&file, Path::new("/x/y/z")), Trust::Untrusted);
+        assert_eq!(trust(&file, Path::new("/nowhere")), Trust::Untrusted);
+        assert_eq!(
+            trust(&t.path().join("absent"), Path::new("/a")),
+            Trust::Untrusted,
+            "never trusted anywhere"
+        );
+        for unknown in [
+            "not json",
+            "[]",
+            r#"{"projects":[]}"#,
+            r#"{"projects":{"/a":"yes"}}"#,
+            r#"{"projects":{"/a":{"hasTrustDialogAccepted":"true"}}}"#,
+        ] {
+            fs::write(&file, unknown).unwrap();
+            assert!(
+                matches!(trust(&file, Path::new("/a")), Trust::Unknown(_)),
+                "{unknown}"
+            );
+        }
+        // unreadable: typed all the same, and said so
+        let h = H::new();
+        let paths = h.paths(&Opts::default());
+        fs::create_dir_all(&paths.claude_json).unwrap();
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (0, "started", 1),
+            "{said:?}"
+        );
+        assert!(said[0].contains("trust-unknown"), "{said:?}");
+        assert_eq!(
+            fs::read_dir(&paths.claude_json).unwrap().count(),
+            0,
+            "claudecat does not write the file"
+        );
+    }
+
+    #[test]
+    fn a_row_that_breaks_a_rule_or_leaves_the_allowlist_is_invalid_and_nothing_is_typed_for_it() {
+        let h = H::new();
+        h.push(vec![
+            with(cells("dash", "~/a"), 4, text("-x")),     // 3.1
+            with(cells("wrap", "~/b"), 6, text("zcode")),  // 4.6: not in this machine's allowlist
+            with(cells("ctl", "~/c"), 4, text("a\u{3}b")), // a control character
+            cells("fine", "~/d"),
+        ]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 1, "{said:?}");
+        let st = states(&said);
+        let got: Vec<(&str, &str)> = st.iter().map(|(s, t)| (s.as_str(), t.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("dash", "invalid"),
+                ("wrap", "invalid"),
+                ("ctl", "invalid"),
+                ("fine", "started")
+            ]
+        );
+        assert!(
+            said[0].contains("name must not start with -")
+                && said[1].contains("allowlist")
+                && said[2].contains("control"),
+            "{said:?}"
+        );
+        assert_eq!(h.w.sent().len(), 1);
+        // invalid rows are kept in the copy as they came, and stay invalid when read back
+        let cache = read_cache(&h.paths(&Opts::default()).cache()).unwrap();
+        assert_eq!(cache.rows.len(), 4);
+        let again = read_cells(
+            &cache
+                .rows
+                .iter()
+                .map(|c| Value::Array(c.clone()))
+                .collect::<Vec<_>>(),
+            &Allow::default(),
+            &h.home(),
+            Some("me"),
+        );
+        assert_eq!(again.iter().filter(|l| l.state == "invalid").count(), 3);
+        assert!(again
+            .iter()
+            .all(|l| l.state != "invalid" || l.row().is_none()));
+        // read back from the copy alone (Turso is down): still invalid, still not typed
+        h.push_err();
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, h.w.sent().len()), (1, 1), "{said:?}");
+        assert_eq!(state(&said, "wrap"), "invalid");
+    }
+
+    #[test]
+    fn a_window_that_does_not_start_with_a_letter_or_that_is_duplicated_is_invalid() {
+        let h = H::new();
+        let w = &h.w;
+        w.pane("num", "0", "zsh", None);
+        w.flag("num", |p| p.window = "1win".to_owned());
+        w.pane("dup", "0", "zsh", None);
+        w.pane("dup", "claude", "zsh", None);
+        w.pane("dup", "claude", "zsh", None);
+        w.pane("one", "0", "zsh", None);
+        w.pane("one", "claude", "zsh", None);
+        w.pane("one", "claude2", "zsh", None);
+        h.push(vec![
+            with(cells("num", "~/n"), 2, text("1win")),
+            with(cells("dup", "~/d"), 2, text("claude")),
+            with(cells("one", "~/o"), 2, text("claude")),
+        ]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 1, "{said:?}");
+        let st = states(&said);
+        let got: Vec<(&str, &str)> = st.iter().map(|(s, t)| (s.as_str(), t.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("num/1win", "invalid"),
+                ("dup/claude", "invalid"),
+                ("one/claude", "started")
+            ]
+        );
+        assert!(
+            said[0].contains("letter") && said[1].contains("two windows"),
+            "{said:?}"
+        );
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(
+            h.w.sent()[0].0,
+            "%6",
+            "typed into the one pane of that window"
+        );
+    }
+
+    #[test]
+    fn when_turso_cannot_be_read_the_copy_is_used_while_it_is_a_week_old_at_most() {
+        let h = H::new();
+        let paths = h.paths(&Opts::default());
+        let rows = my_rows(&["bsr"]);
+        write_cache(
+            &paths.cache(),
+            &Cache {
+                fetched_at: h.now.get() - 7 * 86400,
+                rows: rows.clone(),
+            },
+        )
+        .unwrap();
+        h.push_err();
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.reads.get()),
+            (0, "started", 1),
+            "one attempt without --boot: {said:?}"
+        );
+        assert_eq!(
+            read_cache(&paths.cache()).unwrap().fetched_at,
+            h.now.get() - 7 * 86400,
+            "the copy is not rewritten from a failed read"
+        );
+        // a day older: nothing
+        let h = H::new();
+        let paths = h.paths(&Opts::default());
+        write_cache(
+            &paths.cache(),
+            &Cache {
+                fetched_at: h.now.get() - 8 * 86400,
+                rows: rows.clone(),
+            },
+        )
+        .unwrap();
+        h.push_err();
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, h.w.sent().len(), h.w.calls().len()),
+            (1, 0, 0),
+            "{said:?}"
+        );
+        assert!(
+            said[0].contains("7 days") || said[0].contains("week"),
+            "{said:?}"
+        );
+        // no copy at all: nothing
+        let h = H::new();
+        h.push_err();
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, h.w.sent().len(), h.w.calls().len()),
+            (1, 0, 0),
+            "{said:?}"
+        );
+        assert!(said[0].contains("cannot reach Turso"), "{said:?}");
+    }
+
+    #[test]
+    fn boot_asks_turso_again_for_a_minute_and_keeps_even_an_empty_answer() {
+        let h = H::new();
+        let row = cells("bsr", "~/work");
+        h.push_err();
+        h.push_err();
+        h.push(vec![row.clone()]);
+        let (code, said) = h.run(&Opts {
+            boot: true,
+            ..Opts::default()
+        });
+        assert_eq!((code, h.reads.get()), (0, 3), "{said:?}");
+        assert_eq!(
+            h.clock.0.get() - h.now.get(),
+            5 + 5 + 5,
+            "asked again every 5 s, then the wait for the pane set"
+        );
+        assert_eq!(
+            read_cache(&h.paths(&Opts::default()).cache()).unwrap().rows,
+            vec![row]
+        );
+        // nobody answered for a minute and there is no copy: nothing
+        let h = H::new();
+        let (code, said) = h.run(&Opts {
+            boot: true,
+            no_marker: true,
+            ..Opts::default()
+        });
+        assert_eq!(
+            (code, h.reads.get(), h.w.calls().len()),
+            (1, 13, 0),
+            "{said:?}"
+        );
+        assert_eq!(h.clock.0.get() - h.now.get(), 60);
+        assert!(!h.paths(&Opts::default()).cache().exists() && !h.marker().exists());
+        // no rows is an answer, kept as one; and the boot is done
+        let h = H::new();
+        h.push(vec![]);
+        assert_eq!(
+            h.run(&Opts {
+                boot: true,
+                no_marker: true,
+                ..Opts::default()
+            })
+            .0,
+            0
+        );
+        let cache = read_cache(&h.paths(&Opts::default()).cache()).unwrap();
+        assert_eq!((cache.fetched_at, cache.rows.len()), (h.now.get(), 0));
+        assert!(h.marker().exists());
+    }
+
+    #[test]
+    fn an_ensure_without_boot_does_nothing_until_boot_is_done_or_a_quarter_of_an_hour_passed() {
+        let h = H::new();
+        let o = Opts {
+            no_marker: true,
+            ..Opts::default()
+        };
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&o);
+        assert_eq!(
+            (code, h.w.sent().len(), h.w.calls().len()),
+            (0, 0, 0),
+            "{said:?}"
+        );
+        assert!(said[0].contains("boot"), "{said:?}");
+        assert!(!h.paths(&o).log().exists() && h.pushes.get() == 0);
+        // after a quarter of an hour it goes ahead, marker or not
+        h.now.set(h.now.get() + 16 * 60);
+        h.push(my_rows(&["bsr"]));
+        assert_eq!((h.run(&o).0, h.w.sent().len()), (0, 1));
+        // with the marker it goes ahead at once
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        assert_eq!(h.run(&Opts::default()).0, 0);
+        assert_eq!(h.w.sent().len(), 1);
+    }
+
+    #[test]
+    fn the_boot_identity_is_the_creation_time_of_the_runtime_dir() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ida, ta) = boot_identity(a.path()).unwrap();
+        let (idb, tb) = boot_identity(b.path()).unwrap();
+        assert_ne!(ida, idb);
+        assert_eq!(boot_identity(a.path()).unwrap(), (ida.clone(), ta));
+        assert!(
+            ta.abs_diff(crate::gate::unix_now()) < 60 && tb.abs_diff(crate::gate::unix_now()) < 60,
+            "made now"
+        );
+        let _ = idb;
+        assert!(boot_identity(&a.path().join("nowhere")).is_err());
+    }
+
+    #[test]
+    fn boot_starts_the_temporary_session_closes_it_last_and_marks_boot_done() {
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let booted = Opts {
+            boot: true,
+            no_marker: true,
+            ..Opts::default()
+        };
+        assert!(!h.marker().exists());
+        let (code, said) = h.run(&booted);
+        assert_eq!(code, 0, "{said:?}");
+        let calls = h.w.calls();
+        assert_eq!(
+            &calls[..2],
+            ["server", "start-session claudecat-boot"],
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls.last().map(String::as_str),
+            Some("kill-session claudecat-boot"),
+            "closed last: {calls:?}"
+        );
+        assert!(h.marker().exists());
+        assert_eq!(
+            h.clock.0.get() - h.now.get(),
+            5,
+            "waited for the pane set to be stable"
+        );
+        assert_eq!(h.w.sent().len(), 1);
+        // a second --boot finds the server up: no temporary session, no closing
+        let until = calls.len();
+        h.push(my_rows(&["bsr"]));
+        assert_eq!(h.run(&booted).0, 0);
+        let calls = h.w.calls();
+        assert_eq!(&calls[until..until + 2], ["server", "panes"], "{calls:?}");
+        assert!(
+            !calls[until..].iter().any(|c| c.contains("claudecat-boot")),
+            "{calls:?}"
+        );
+        // the marker is not written in a dry run
+    }
+
+    #[test]
+    fn when_the_scope_cannot_start_the_server_nothing_is_started_and_the_exit_is_1() {
+        let h = H::new();
+        h.w.start_fails.set(true);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts {
+            boot: true,
+            no_marker: true,
+            ..Opts::default()
+        });
+        assert_eq!((code, h.w.sent().len()), (1, 0), "{said:?}");
+        assert!(
+            said[0].contains("systemd-run") && said[0].contains("scope"),
+            "{said:?}"
+        );
+        assert_eq!(
+            h.w.calls(),
+            ["server", "start-session claudecat-boot"],
+            "no direct start, no row touched"
+        );
+        assert!(!h.marker().exists());
+    }
+
+    #[test]
+    fn boot_waits_for_tmpfiles_and_goes_on_after_a_minute() {
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let o = Opts {
+            boot: true,
+            ..Opts::default()
+        };
+        assert_eq!(h.run(&o).0, 0);
+        assert_eq!(h.systemd.polls.get(), 0, "no systemd: nothing to wait for");
+        let mut h = H::new();
+        h.systemd.present = true;
+        h.systemd.active_after.set(3);
+        h.push(my_rows(&["bsr"]));
+        assert_eq!(h.run(&o).0, 0);
+        assert_eq!(
+            (h.systemd.polls.get(), h.clock.0.get() - h.now.get()),
+            (3, 2 + 5)
+        );
+        let mut h = H::new();
+        h.systemd.present = true;
+        h.systemd.active_after.set(usize::MAX);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&o);
+        assert_eq!(
+            (code, state(&said, "bsr"), h.clock.0.get() - h.now.get()),
+            (0, "started", 60 + 5),
+            "goes on: {said:?}"
+        );
+        assert!(
+            said.iter().any(|l| l.contains("systemd-tmpfiles-setup")),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn disabled_rows_are_left_alone_unless_included() {
+        let h = H::new();
+        let rows = vec![
+            with(
+                cells("off", "~/a"),
+                8,
+                json!({"type": "integer", "value": "0"}),
+            ),
+            cells("on", "~/b"),
+        ];
+        h.push(rows.clone());
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, h.w.sent().len()), (0, 1), "{said:?}");
+        assert_eq!(state(&said, "off"), "disabled");
+        assert_eq!(h.w.sent()[0].0, "%1", "only the enabled row");
+        h.push(rows);
+        let (code, said) = h.run(&Opts {
+            include_disabled: true,
+            ..Opts::default()
+        });
+        assert_eq!((code, state(&said, "off")), (0, "started"), "{said:?}");
+        assert_eq!(h.w.sent().len(), 2);
+    }
+
+    #[test]
+    fn hold_and_release_set_the_sessions_option_and_retry_lifts_a_stop() {
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        let hold = |s: &str| Opts {
+            hold: Some(s.to_owned()),
+            ..Opts::default()
+        };
+        let release = |s: &str| Opts {
+            release: Some(s.to_owned()),
+            ..Opts::default()
+        };
+        assert_eq!(h.run(&hold("bsr")).0, 0);
+        assert_eq!(h.w.calls(), ["panes", "hold on $1"]);
+        assert!(h.w.panes.borrow()[0].held);
+        assert_eq!(
+            (h.reads.get(), h.pushes.get()),
+            (0, 0),
+            "no Turso and no push for a hold"
+        );
+        assert_eq!(h.run(&release("bsr")).0, 0);
+        assert_eq!(h.w.calls()[2..], ["panes", "hold off $1"]);
+        assert!(!h.w.panes.borrow()[0].held);
+        assert_eq!(h.run(&hold("nobody")).0, 1, "no such session");
+        assert_eq!(h.run(&release("nobody")).0, 1);
+        // a held session is not filled; released, it is
+        h.run(&hold("bsr"));
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (0, "held", 0),
+            "{said:?}"
+        );
+        assert!(said[0].contains("--release bsr"), "{said:?}");
+        h.run(&release("bsr"));
+        h.push(my_rows(&["bsr"]));
+        assert_eq!(h.run(&Opts::default()).0, 0);
+        assert_eq!(h.w.sent().len(), 1);
+    }
+
+    #[test]
+    fn the_log_rotates_at_one_megabyte_keeping_one_old_file() {
+        let h = H::new();
+        let log = h.paths(&Opts::default()).log();
+        let old = "{\"old\":1}\n".repeat(110_000);
+        assert!(old.len() as u64 > LOG_MAX_BYTES);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, &old).unwrap();
+        append_log(&log, "{\"a\":1}").unwrap();
+        assert_eq!(
+            fs::read_to_string(log.with_extension("log.1")).unwrap(),
+            old
+        );
+        assert_eq!(fs::read_to_string(&log).unwrap(), "{\"a\":1}\n");
+        append_log(&log, "{\"b\":2}").unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), "{\"a\":1}\n{\"b\":2}\n");
+        assert_eq!(
+            fs::read_to_string(log.with_extension("log.1")).unwrap(),
+            old,
+            "not rotated again"
+        );
+        assert_eq!(mode(&log), 0o600);
+        // a second rotation replaces the old file: one is kept
+        fs::write(&log, &old).unwrap();
+        append_log(&log, "{\"c\":3}").unwrap();
+        assert_eq!(
+            fs::read_to_string(log.with_extension("log.1")).unwrap(),
+            old
+        );
+    }
+
+    #[test]
+    fn the_exit_is_0_3_or_1_by_what_the_rows_came_to() {
+        let row = |s: &'static str, long: bool| RowOutcome {
+            session: "s".to_owned(),
+            window: None,
+            state: s,
+            detail: String::new(),
+            long_missing: long,
+            typed: false,
+            attempted: false,
+        };
+        assert_eq!(exit_code(&[]), 0);
+        assert_eq!(
+            exit_code(&[row(OK, false), row(STARTED, false), row(HELD, false)]),
+            0
+        );
+        assert_eq!(
+            exit_code(&[
+                row(OK, false),
+                row(BUSY, false),
+                row(ATTENDED, false),
+                row(ELSEWHERE, false),
+                row(UNTRUSTED, false)
+            ]),
+            3
+        );
+        for error in [FAILED, FLAPPING, INVALID] {
+            assert_eq!(
+                exit_code(&[row(OK, false), row(ATTENDED, false), row(error, false)]),
+                1,
+                "{error}"
+            );
+        }
+        assert_eq!(
+            exit_code(&[row(OK, false), row(ATTENDED, true)]),
+            1,
+            "missing for an hour is an error"
+        );
+        assert_eq!(exit_code(&[row(HELD, true)]), 1);
+    }
+
+    #[test]
+    fn the_report_tells_each_desired_session_from_the_copy_the_panes_and_the_state() {
+        let h = H::new();
+        let w = &h.w;
+        let p = w.pane("ok", "0", "zsh", None);
+        w.prog(p, "claude", Some("/w/ok"));
+        w.pane("att", "0", "zsh", None);
+        w.client("att", h.now.get() - 60);
+        w.pane("idle", "0", "zsh", None);
+        w.pane("held", "0", "zsh", None);
+        w.flag("held", |p| p.held = true);
+        w.pane("fish", "0", "fish", None);
+        let p = w.pane("other", "0", "zsh", None);
+        w.prog(
+            p,
+            "claude",
+            Some(&h.tmp.path().join("home/else").to_string_lossy()),
+        );
+        w.pane("gone", "0", "zsh", None); // failed twice: the state says so
+        let rows: Vec<Vec<Value>> = [
+            cells("ok", "~/ok"),
+            cells("att", "~/att"),
+            cells("idle", "~/idle"),
+            cells("held", "~/held"),
+            cells("fish", "~/fish"),
+            cells("else", "~/else"),
+            with(
+                cells("off", "~/off"),
+                8,
+                json!({"type":"integer","value":"0"}),
+            ),
+            with(cells("bad", "~/bad"), 4, text("-x")),
+            with(cells("alien", "~/x"), 0, text("another-host")),
+            cells("gone", "~/gone"),
+        ]
+        .to_vec();
+        let paths = h.paths(&Opts::default());
+        write_cache(
+            &paths.cache(),
+            &Cache {
+                fetched_at: h.now.get(),
+                rows: rows.clone(),
+            },
+        )
+        .unwrap();
+        let mut state = StateFile {
+            boot: boot_identity(paths.runtime_dir.as_ref().unwrap())
+                .unwrap()
+                .0,
+            rows: BTreeMap::new(),
+        };
+        state.rows.insert(
+            StateFile::key("gone", None, "2026-11-29T00:00:00Z"),
+            RowState {
+                failures: 2,
+                last_result: Some("failed".to_owned()),
+                ..RowState::default()
+            },
+        );
+        state.save(&paths.state()).unwrap();
+        assert_eq!(mode(&paths.state()), 0o600);
+        assert_eq!(
+            StateFile::load(&paths.state(), &state.boot),
+            state,
+            "read back as written"
+        );
+        assert!(
+            StateFile::load(&paths.state(), "another-boot")
+                .rows
+                .is_empty(),
+            "another boot starts clean"
+        );
+        let view = || Ok((w.panes.borrow().clone(), w.clients.borrow().clone()));
+        let report = desired_sessions(
+            &paths.cache(),
+            &paths.state(),
+            &Allow::default(),
+            &h.home(),
+            Some("me"),
+            &FakeProc(Rc::clone(w)),
+            view(),
+            h.now.get(),
+        )
+        .unwrap();
+        assert_eq!(
+            report
+                .iter()
+                .map(|d| (d.session.as_str(), d.state.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("ok", "ok"),
+                ("att", "attended"),
+                ("idle", "missing"),
+                ("held", "held"),
+                ("fish", "busy"),
+                ("else", "running-elsewhere"),
+                ("off", "disabled"),
+                ("bad", "invalid"),
+                ("gone", "failed")
+            ],
+            "this host's rows only"
+        );
+        assert_eq!(
+            (
+                report[0].enabled,
+                report[6].enabled,
+                report[0].window.clone()
+            ),
+            (true, false, None)
+        );
+        assert_eq!(
+            miss_count(&report),
+            4,
+            "missing, failed, attended and running elsewhere"
+        );
+        // what cannot be told is an error, never a zero
+        assert!(desired_sessions(
+            &paths.cache(),
+            &paths.state(),
+            &Allow::default(),
+            &h.home(),
+            Some("me"),
+            &FakeProc(Rc::clone(w)),
+            Err("timed out".to_owned()),
+            h.now.get()
+        )
+        .is_err());
+        assert!(desired_sessions(
+            &paths.cache().join("absent"),
+            &paths.state(),
+            &Allow::default(),
+            &h.home(),
+            Some("me"),
+            &FakeProc(Rc::clone(w)),
+            view(),
+            h.now.get()
+        )
+        .is_err());
+        assert_eq!(miss_count(&[]), 0);
+    }
+
+    // ---- what the review of batch 2 found ----
+
+    fn uid_str() -> String {
+        // SAFETY: `geteuid` has no preconditions.
+        unsafe { libc::geteuid() }.to_string()
+    }
+
+    fn refusal(h: &H, code: i32, said: &[String], why: &str) {
+        assert_eq!(code, 1, "{why}: {said:?}");
+        assert!(
+            said.iter().any(|l| l.contains("XDG_RUNTIME_DIR")),
+            "{why}: {said:?}"
+        );
+        assert_eq!(
+            (h.reads.get(), h.w.calls().len(), h.w.sent().len()),
+            (0, 0, 0),
+            "{why}: {said:?}"
+        );
+    }
+
+    #[test]
+    fn the_keys_go_only_while_tmuxs_own_guard_holds_and_a_refusal_is_busy_or_attended_never_failed()
+    {
+        // a client attaches to the session between the reading of the processes and the keys:
+        // tmux is the only one there to see it
+        let h = H::new();
+        h.w.refuse.set("attended");
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, state(&said, "bsr")), (3, "attended"), "{said:?}");
+        assert!(
+            h.w.sent().is_empty() && h.w.claude_pids().is_empty(),
+            "typed into a session somebody started using"
+        );
+        // tmux was given the pane as it was read, and what counts as unattended
+        assert_eq!(
+            h.w.guards(),
+            [(
+                "%1".to_owned(),
+                h.w.pane_pid("%1"),
+                h.now.get() - 15 * 60,
+                "bash".to_owned(),
+            )]
+        );
+        // the pane went into copy-mode under it: busy
+        let h = H::new();
+        h.w.refuse.set("busy");
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, state(&said, "bsr")), (3, "busy"), "{said:?}");
+        assert!(h.w.sent().is_empty());
+        // neither is an attempt that counts: nothing was typed
+        let after = H::new();
+        after.w.refuse.set("attended");
+        after.push(my_rows(&["bsr"]));
+        assert_eq!(after.run(&Opts::default()).0, 3);
+        let entry = StateFile::read(&after.paths(&Opts::default()).state()).unwrap();
+        assert_eq!(
+            entry
+                .rows
+                .values()
+                .next()
+                .map(|e| (e.failures, e.attempting)),
+            Some((0, None))
+        );
+    }
+
+    #[test]
+    fn the_runtime_directory_is_the_users_own_under_the_root_and_already_there() {
+        let straight = H::new();
+        straight.push(my_rows(&["bsr"]));
+        assert_eq!(straight.run(&Opts::default()).0, 0);
+        // the root itself, not `<root>/<uid>`
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let paths = h.paths(&Opts::default());
+        let root = Paths {
+            runtime_dir: Some(paths.runtime_base.clone()),
+            ..paths.clone()
+        };
+        let (code, said) = h.run_paths("linux", &Opts::default(), root);
+        refusal(&h, code, &said, "the root is not the runtime directory");
+        // another directory altogether
+        let elsewhere = Paths {
+            runtime_dir: Some(h.tmp.path().join("elsewhere")),
+            ..paths.clone()
+        };
+        let (code, said) = h.run_paths("linux", &Opts::default(), elsewhere);
+        refusal(&h, code, &said, "another directory");
+        // not there: refused, and not made
+        let never = Paths {
+            runtime_dir: Some(h.tmp.path().join("never").join(uid_str())),
+            runtime_base: h.tmp.path().join("never"),
+            ..paths.clone()
+        };
+        let (code, said) = h.run_paths("linux", &Opts::default(), never);
+        refusal(&h, code, &said, "not there");
+        assert!(!h.tmp.path().join("never").exists(), "made");
+        // 0755
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let o = Opts {
+            loose_runtime: true,
+            ..Opts::default()
+        };
+        fs::set_permissions(h.runtime(), fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, said) = h.run(&o);
+        refusal(&h, code, &said, "0755");
+        assert_eq!(mode(&h.runtime()), 0o755, "made 0700 by ensure");
+        // a link where the directory should be
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let moved = h.tmp.path().join("moved");
+        fs::rename(h.runtime(), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, h.runtime()).unwrap();
+        let (code, said) = h.run(&Opts::default());
+        refusal(&h, code, &said, "a link");
+        // a file
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let paths = h.paths(&Opts::default());
+        fs::remove_dir(h.runtime()).unwrap();
+        fs::write(h.runtime(), "not a directory").unwrap();
+        let (code, said) = h.run_paths("linux", &Opts::default(), paths);
+        refusal(&h, code, &said, "a file");
+    }
+
+    #[test]
+    fn the_claudecat_directory_is_made_0700_as_it_is_made_and_tightened_when_it_is_loose() {
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let claudecat = h.runtime().join("claudecat");
+        assert!(!claudecat.exists());
+        let o = Opts {
+            no_claudecat_dir: true,
+            ..Opts::default()
+        };
+        assert_eq!(h.run(&o).0, 0);
+        assert_eq!(mode(&claudecat), 0o700);
+        // one an earlier build left at 0755 is the machine's own: closed, not refused
+        fs::set_permissions(&claudecat, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(h.run(&o).0, 0);
+        assert_eq!(mode(&claudecat), 0o700);
+    }
+
+    #[test]
+    fn seams_count_only_behind_the_gate_and_the_socket_has_to_be_a_tests_own() {
+        let get = |gate: Option<&'static str>, socket: &'static str| {
+            move |k: &str| -> Option<String> {
+                Some(match k {
+                    "CLAUDECAT_TEST_SEAMS" => gate?.to_owned(),
+                    "CLAUDECAT_TMUX_SOCKET_NAME" => socket.to_owned(),
+                    "CLAUDECAT_RUNTIME_ROOT" => "/tmp/run".to_owned(),
+                    _ => return None,
+                })
+            }
+        };
+        let args = EnsureArgs {
+            now: Some(5),
+            confirm_timeout: Some(Duration::from_secs(1)),
+            ..EnsureArgs::default()
+        };
+        // no gate: nothing of it counts
+        for gate in [None, Some("0"), Some("true"), Some("yes")] {
+            let s = seams(&get(gate, "claudecat-test-1"), &args).unwrap();
+            assert_eq!(s, Seams::default(), "a seam counted behind {gate:?}");
+        }
+        // the gate
+        let s = seams(&get(Some("1"), "claudecat-test-1"), &args).unwrap();
+        assert_eq!(
+            (
+                s.socket.as_deref(),
+                s.runtime_root.as_deref(),
+                s.now,
+                s.confirm_timeout
+            ),
+            (
+                Some("claudecat-test-1"),
+                Some(Path::new("/tmp/run")),
+                Some(5),
+                Some(Duration::from_secs(1))
+            )
+        );
+        assert_eq!(
+            s.active(),
+            [
+                "CLAUDECAT_TMUX_SOCKET_NAME",
+                "CLAUDECAT_RUNTIME_ROOT",
+                "--now",
+                "--confirm-timeout-secs"
+            ]
+        );
+        assert_eq!(s.socket_args(), ["-L", "claudecat-test-1"]);
+        // a socket by any other name could be the machine's own server: refused
+        for name in [
+            "default",
+            "main",
+            "claudecat-test",
+            "claudecat-testing",
+            "xclaudecat-test-1",
+        ] {
+            let err = seams(&get(Some("1"), name), &EnsureArgs::default()).unwrap_err();
+            assert!(err.contains("claudecat-test-"), "{name}: {err}");
+        }
+        // an empty name is no seam
+        assert_eq!(
+            seams(&get(Some("1"), ""), &EnsureArgs::default()).unwrap(),
+            Seams {
+                runtime_root: Some(PathBuf::from("/tmp/run")),
+                ..Seams::default()
+            }
+        );
+    }
+
+    #[test]
+    fn the_attempt_is_in_the_state_file_before_the_keys_and_without_that_file_nothing_is_typed() {
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        assert_eq!(h.run(&Opts::default()).0, 0);
+        // as the keys went, the attempt was written down: a failure until it is confirmed
+        assert_eq!(h.w.at_send(), [(1, Some(h.now.get()))]);
+        let after = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        let entry = after.rows.values().next().unwrap();
+        assert_eq!(
+            (
+                entry.failures,
+                entry.attempting,
+                entry.last_result.as_deref()
+            ),
+            (0, None, Some("started"))
+        );
+        // a state file that cannot be written: no keys, and exit 1
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let paths = h.paths(&Opts::default());
+        fs::create_dir_all(paths.state()).unwrap();
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 1, "{said:?}");
+        assert_eq!(state(&said, "bsr"), "failed", "{said:?}");
+        assert!(said.iter().any(|l| l.contains("state file")), "{said:?}");
+        assert!(
+            h.w.sent().is_empty() && h.w.claude_pids().is_empty(),
+            "typed with no record of the attempt"
+        );
+    }
+
+    /// The report for `rows` on the world as it is, with `state` as the state file.
+    fn report(h: &H, rows: &[Vec<Value>], state: &StateFile) -> Vec<(String, String)> {
+        let paths = h.paths(&Opts::default());
+        write_cache(
+            &paths.cache(),
+            &Cache {
+                fetched_at: h.now.get(),
+                rows: rows.to_vec(),
+            },
+        )
+        .unwrap();
+        state.save(&paths.state()).unwrap();
+        let (panes, clients, procs) = (
+            h.w.panes.borrow().clone(),
+            h.w.clients.borrow().clone(),
+            crate::fleet_proc::Fixed(h.w.procs.borrow().clone()),
+        );
+        desired_sessions(
+            &paths.cache(),
+            &paths.state(),
+            &Allow::default(),
+            &h.home(),
+            Some("me"),
+            &procs,
+            Ok((panes, clients)),
+            h.now.get(),
+        )
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.session, d.state))
+        .collect()
+    }
+
+    #[test]
+    fn an_attempt_written_down_on_the_first_run_of_a_boot_is_found_by_the_next_run_after_a_crash() {
+        // the state file's boot was written only at the end of a run, so an attempt that the
+        // first run of a boot wrote down was filed under no boot, and the next run threw it away
+        let h = H::new();
+        h.w.never_spawns.set(true);
+        h.push(my_rows(&["bsr"]));
+        let paths = h.paths(&Opts::default());
+        assert!(!paths.state().exists(), "there is a state file already");
+        let (code, _) = h.run(&Opts {
+            crash: true,
+            ..Opts::default()
+        });
+        assert_eq!(code, CRASHED);
+        let saved = StateFile::read(&paths.state()).expect("the attempt was written down");
+        let entry = saved.rows.values().next().unwrap();
+        assert_eq!(
+            (entry.failures, entry.attempting),
+            (1, Some(h.now.get())),
+            "{saved:?}"
+        );
+        // the next run finds it: the keys it types are the second attempt, and after that no
+        // more go in this boot
+        let first = h.now.get();
+        h.later();
+        let (code, said) = h.run(&Opts::default());
+        // as the keys went in the run that stopped, and as they go now: the second attempt
+        assert_eq!(
+            h.w.at_send(),
+            [(1, Some(first)), (2, Some(h.now.get()))],
+            "the first attempt was not counted: {said:?}"
+        );
+        assert_eq!(code, 1, "{said:?}");
+        assert!(said.iter().any(|l| l.contains("(failure 2)")), "{said:?}");
+        let (_, said) = h.run(&Opts::default());
+        assert!(said.iter().any(|l| l.contains("twice")), "{said:?}");
+        assert_eq!(h.w.sent().len(), 1, "{said:?}");
+    }
+
+    #[test]
+    fn the_tree_is_read_once_more_right_before_the_keys_after_the_attempt_is_written_down() {
+        // tmux cannot see which process group is in the foreground of a pane, so a job whose
+        // process is a shell as well would pass its guard. The tree is read once more, after
+        // the attempt is written down (a synced file: slow), and the keys follow at once.
+        let h = H::new();
+        h.w.pane("bsr", "0", "bash", None);
+        let shell = h.w.pane_pid("%1");
+        let idle = h.w.procs.borrow().clone();
+        h.w.prog(shell, "bash", None); // a subshell, in the foreground of the pane a moment later
+        let busy = h.w.procs.borrow().clone();
+        *h.w.procs.borrow_mut() = idle.clone();
+        h.w.later_procs
+            .borrow_mut()
+            .extend([idle.clone(), idle, busy]);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, state(&said, "bsr")), (3, "busy"), "{said:?}");
+        assert!(
+            h.w.sent().is_empty() && h.w.claude_pids().is_empty(),
+            "typed into a pane whose foreground is another job: {said:?}"
+        );
+        // the reading that refused came after the attempt was on disk
+        assert_eq!(h.w.readings(), [false, false, true], "{said:?}");
+        // and the attempt written down for keys that never went is taken back
+        let after = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        assert_eq!(
+            after.rows.values().next().map(|e| (
+                e.failures,
+                e.attempting,
+                e.last_result.as_deref()
+            )),
+            Some((0, None, Some("busy"))),
+            "{after:?}"
+        );
+        // claude came up under the pane itself in the meantime: it is there, nothing is typed
+        let h = H::new();
+        h.w.pane("bsr", "0", "bash", None);
+        let idle = h.w.procs.borrow().clone();
+        h.w.prog(h.w.pane_pid("%1"), "claude", None);
+        let running = h.w.procs.borrow().clone();
+        *h.w.procs.borrow_mut() = idle.clone();
+        h.w.later_procs
+            .borrow_mut()
+            .extend([idle.clone(), idle, running]);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (0, "ok", 0),
+            "{said:?}"
+        );
+        // a job that stayed in the shell's own process group, behind a prompt that looks idle:
+        // not an idle shell
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        let idle = h.w.procs.borrow().clone();
+        h.w.job(h.w.pane_pid("%1"), "sleep");
+        let shared = h.w.procs.borrow().clone();
+        *h.w.procs.borrow_mut() = idle.clone();
+        h.w.later_procs
+            .borrow_mut()
+            .extend([idle.clone(), idle, shared]);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (3, "busy", 0),
+            "{said:?}"
+        );
+        assert_eq!(h.w.readings(), [false, false, true], "{said:?}");
+        // the tree as it was read: the keys go, and tmux is given the shell's name as read
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, h.w.sent().len()), (0, 1), "{said:?}");
+        assert_eq!(
+            h.w.guards(),
+            [(
+                "%1".to_owned(),
+                h.w.pane_pid("%1"),
+                h.now.get() - 15 * 60,
+                "zsh".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_claude_of_this_uid_whose_directory_cannot_be_read_makes_the_host_check_indeterminate() {
+        // such a claude may be the row's own, in that directory, under another session: a
+        // second one is not started beside it
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        let unknown = h.w.claude_unreadable();
+        let rows = my_rows(&["bsr"]);
+        h.push(rows.clone());
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr"), h.w.sent().len()),
+            (3, INDETERMINATE, 0),
+            "{said:?}"
+        );
+        let line = said.iter().find(|l| l.starts_with("bsr: ")).unwrap();
+        assert!(line.contains(&format!("pid {unknown}")), "{line}");
+        // the report says so, the row misses its Claude, and the exit is 3, not an error
+        assert_eq!(
+            report(&h, &rows, &StateFile::default()),
+            [("bsr".to_owned(), INDETERMINATE.to_owned())]
+        );
+        let row = |state: &'static str| DesiredSession {
+            session: "bsr".to_owned(),
+            window: None,
+            enabled: true,
+            state: state.to_owned(),
+        };
+        assert_eq!(miss_count(&[row(INDETERMINATE), row(OK)]), 1);
+        let outcome = |state: &'static str| RowOutcome {
+            session: "bsr".to_owned(),
+            window: None,
+            state,
+            detail: String::new(),
+            long_missing: false,
+            typed: false,
+            attempted: false,
+        };
+        assert_eq!(exit_code(&[outcome(INDETERMINATE), outcome(OK)]), 3);
+        // the session's own claude, in a directory that cannot be read, is claude here
+        let h = H::new();
+        let pane = h.w.pane("bsr", "0", "zsh", None);
+        h.w.prog(pane, "claude", None);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, state(&said, "bsr")), (0, "ok"), "{said:?}");
+    }
+
+    #[test]
+    fn an_attempt_found_in_progress_at_the_start_counts_as_a_failure() {
+        let h = H::new();
+        h.w.never_spawns.set(true);
+        let rows = my_rows(&["bsr"]);
+        h.push(rows.clone());
+        // a run that stopped between writing the attempt and its end, as a crash does, and lost
+        // the count with it
+        let paths = h.paths(&Opts::default());
+        let identity = boot_identity(paths.runtime_dir.as_ref().unwrap())
+            .unwrap()
+            .0;
+        let key = StateFile::key("bsr", None, "2026-11-29T00:00:00Z");
+        let state = StateFile {
+            boot: identity,
+            rows: [(
+                key,
+                RowState {
+                    failures: 0,
+                    started: vec![],
+                    last_result: Some("ok".to_owned()),
+                    last_at: Some(h.now.get() - 60),
+                    missing_since: None,
+                    attempting: Some(h.now.get() - 30),
+                },
+            )]
+            .into(),
+        };
+        // the report does not call it ok
+        assert_eq!(
+            report(&h, &rows, &state),
+            [("bsr".to_owned(), "failed".to_owned())]
+        );
+        // the next typed start is the second failure; after it, no keys go again in this boot
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, h.w.sent().len()), (1, 1), "{said:?}");
+        assert!(said.iter().any(|l| l.contains("(failure 2)")), "{said:?}");
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, h.w.sent().len()), (1, 1), "{said:?}");
+        assert!(said.iter().any(|l| l.contains("twice")), "{said:?}");
+    }
+
+    #[test]
+    fn a_dry_run_makes_no_directory_and_takes_no_lock_that_is_not_there() {
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let claudecat = h.runtime().join("claudecat");
+        let o = Opts {
+            boot: true,
+            dry_run: true,
+            no_claudecat_dir: true,
+            ..Opts::default()
+        };
+        let (code, said) = h.run(&o);
+        assert_eq!((code, state(&said, "bsr")), (0, "would-start"), "{said:?}");
+        assert!(!claudecat.exists(), "a dry run made the directory");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("lock") && l.contains("dry run")),
+            "not said: {said:?}"
+        );
+        // where the directory and the lock file are, the lock is taken as by any ensure
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        fs::create_dir_all(h.runtime().join("claudecat")).unwrap();
+        let _held = take_lock(&h.runtime().join("claudecat").join(LOCK_FILE))
+            .unwrap()
+            .unwrap();
+        let o = Opts {
+            dry_run: true,
+            ..Opts::default()
+        };
+        let (code, said) = h.run(&o);
+        assert_eq!(code, 0);
+        assert!(
+            said.iter()
+                .any(|l| l.contains("another ensure holds the lock")),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_named_window_with_two_panes_is_one_window_and_its_active_pane_is_typed_into() {
+        let h = H::new();
+        // the window `claude`, two panes: vim in front of the first, the second the active one
+        let vim = h.w.pane("bsr", "claude", "zsh", None);
+        h.w.prog(vim, "vim", None);
+        let first = h.w.panes.borrow().last().unwrap().clone();
+        h.w.pane_in(&first, "%9");
+        h.push(vec![with(cells("bsr", "~/w"), 2, text("claude"))]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr/claude")),
+            (0, "started"),
+            "{said:?}"
+        );
+        assert_eq!(
+            h.w.sent()
+                .iter()
+                .map(|(pane, _)| pane.as_str())
+                .collect::<Vec<_>>(),
+            ["%9"]
+        );
+    }
+
+    #[test]
+    fn where_systemd_is_booted_but_its_user_manager_does_not_answer_nothing_is_started() {
+        let mut h = H::new();
+        h.push(my_rows(&["bsr"]));
+        h.systemd.present = true;
+        h.systemd.reachable.set(false);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, h.reads.get(), h.w.calls().len()),
+            (1, 0, 0),
+            "{said:?}"
+        );
+        assert!(
+            said.iter()
+                .any(|l| l.contains("systemd-run --user") && l.contains("nothing is done")),
+            "{said:?}"
+        );
+        assert!(!h.paths(&Opts::default()).cache().exists());
+    }
+
+    #[test]
+    fn a_tmux_server_goes_through_systemd_run_where_systemd_is_booted_and_directly_nowhere_else() {
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("runner.args");
+        // a program standing in for systemd-run, and one for tmux: neither is the real thing
+        let program = crate::fleet_tmux::write_program_to(&record);
+        let booted = scope_runner(true, program.clone());
+        booted
+            .run_tmux("tmux", &["-L".to_owned(), "x".to_owned()], &["new-session"])
+            .unwrap();
+        let direct = scope_runner(false, program.clone());
+        direct
+            .run_tmux(
+                "sh",
+                &[program.to_string_lossy().into_owned()],
+                &["new-session"],
+            )
+            .unwrap();
+        let calls: Vec<Vec<String>> = std::fs::read_to_string(&record)
+            .unwrap()
+            .split("---\n")
+            .filter(|call| !call.trim().is_empty())
+            .map(|call| call.lines().map(str::to_owned).collect())
+            .collect();
+        let words = |call: &[&str]| call.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            calls,
+            [
+                words(&["--user", "--scope", "tmux", "-L", "x", "new-session"]),
+                words(&["new-session"]),
+            ]
+        );
+    }
+}

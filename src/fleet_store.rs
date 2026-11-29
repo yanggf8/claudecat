@@ -10,6 +10,9 @@ pub const NO_CONFIG: &str = "fleet: no Turso config; run `cort memory configure 
 pub const CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet (host TEXT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)";
 pub const UPSERT_SQL: &str = "INSERT INTO claudecat_fleet (host, updated_at, payload) VALUES (?, ?, ?) ON CONFLICT(host) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload";
 pub const SELECT_SQL: &str = "SELECT host, updated_at, payload FROM claudecat_fleet ORDER BY host";
+/// How the error of a statement Turso refused begins (`Store::pipeline`), as told apart from a
+/// database that was not reached at all.
+pub(crate) const STATEMENT_FAILED: &str = "Turso statement failed";
 
 /// Database URL and auth token. `Debug` hides the token.
 #[derive(Clone, PartialEq)]
@@ -123,8 +126,13 @@ pub fn resolve_config(env: &dyn Fn(&str) -> Option<String>) -> Result<Config, St
     }
 }
 
-fn text_arg(v: &str) -> Value {
+pub(crate) fn text_arg(v: &str) -> Value {
     json!({"type": "text", "value": v})
+}
+
+/// The pipeline API carries an integer as a decimal string.
+pub(crate) fn int_arg(v: i64) -> Value {
+    json!({"type": "integer", "value": v.to_string()})
 }
 
 pub fn upsert_request(host: &str, updated_at: &str, payload: &str) -> Value {
@@ -134,7 +142,7 @@ pub fn upsert_request(host: &str, updated_at: &str, payload: &str) -> Value {
     }})
 }
 
-fn execute(sql: &str) -> Value {
+pub(crate) fn execute(sql: &str) -> Value {
     json!({"type": "execute", "stmt": {"sql": sql}})
 }
 
@@ -156,7 +164,7 @@ pub struct Store<'a, H: Http> {
 
 impl<H: Http> Store<'_, H> {
     /// Send `statements` (plus a close) in one pipeline call; returns one result per statement.
-    fn pipeline(&self, statements: Vec<Value>) -> Result<Vec<Value>, String> {
+    pub(crate) fn pipeline(&self, statements: Vec<Value>) -> Result<Vec<Value>, String> {
         let n = statements.len();
         let mut requests = statements;
         requests.push(json!({"type": "close"}));
@@ -176,7 +184,7 @@ impl<H: Http> Store<'_, H> {
                 let msg = result["error"]["message"]
                     .as_str()
                     .unwrap_or("unknown error");
-                return Err(format!("Turso statement failed: {msg}"));
+                return Err(format!("{STATEMENT_FAILED}: {msg}"));
             }
             out.push(result);
         }

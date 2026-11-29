@@ -1,0 +1,2358 @@
+//! Desired fleet state in Turso, over the same HTTP pipeline as the snapshots: which tmux
+//! sessions each host should keep running (`claudecat_fleet_sessions_v2`) and how a host is
+//! reached (`claudecat_fleet_hosts`). This module stores that state, checks a row against the
+//! rules (3.1) and the reading machine's allowlist (4.6), and builds the line typed into a pane
+//! for it (4.4); nothing here starts or stops a session.
+use crate::fleet_allow::Allow;
+use crate::fleet_store::{execute, int_arg, text_arg, Http, Store};
+use crate::fleet_view::align;
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+/// The table of v3. `CREATE TABLE IF NOT EXISTS` cannot add v3's columns to the table of the
+/// first attempt, so v3 has a table of its own.
+pub const SESSIONS_TABLE: &str = "claudecat_fleet_sessions_v2";
+/// The table of the first attempt: never read or written, only looked for, so `fleet sessions`
+/// can say it is there (3.1). A person decides whether to drop it.
+pub const OLD_SESSIONS_TABLE: &str = "claudecat_fleet_sessions";
+
+/// One row per (host, session). "(host, dir) unique" is not a constraint here: it is on the
+/// expanded, canonicalized directory, which SQL cannot see; `dir_in_use` and `revalidate` hold it.
+pub const CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, PRIMARY KEY(host, session))";
+pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at";
+pub const SELECT_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
+pub const SELECT_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
+pub const DELETE_SESSION_SQL: &str =
+    "DELETE FROM claudecat_fleet_sessions_v2 WHERE host = ? AND session = ?";
+/// Whether the retired table is still there. Its rows are not touched.
+pub const OLD_SESSIONS_TABLE_EXISTS_SQL: &str =
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'claudecat_fleet_sessions'";
+pub const CREATE_HOSTS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_hosts (host TEXT PRIMARY KEY, ssh TEXT NOT NULL, updated_at TEXT NOT NULL)";
+pub const UPSERT_HOST_SQL: &str = "INSERT INTO claudecat_fleet_hosts (host, ssh, updated_at) VALUES (?, ?, ?) ON CONFLICT(host) DO UPDATE SET ssh = excluded.ssh, updated_at = excluded.updated_at";
+pub const SELECT_HOSTS_SQL: &str =
+    "SELECT host, ssh, updated_at FROM claudecat_fleet_hosts ORDER BY host";
+pub const DELETE_HOST_SQL: &str = "DELETE FROM claudecat_fleet_hosts WHERE host = ?";
+
+/// How to start a session that is not running. The default is `continue`: `resume` with an
+/// unknown name opens an interactive picker, which hangs a start nobody attends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Start {
+    /// Continue the project's most recent conversation
+    Continue,
+    /// Start a new conversation
+    New,
+    /// Resume the conversation called `name`
+    Resume,
+}
+
+impl Start {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Start::Continue => "continue",
+            Start::New => "new",
+            Start::Resume => "resume",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Start> {
+        match s {
+            "continue" => Some(Start::Continue),
+            "new" => Some(Start::New),
+            "resume" => Some(Start::Resume),
+            _ => None,
+        }
+    }
+}
+
+/// The shell of a pane, as its `comm` names it. The pane line is written for bash, zsh and sh
+/// only: fish reads `\'` inside single quotes as an escape, which is `quote()` escaped out of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Sh,
+    Fish,
+    Other,
+}
+
+impl Shell {
+    /// Never by argv[0]: a login shell is `-zsh` there and `zsh` in `comm`.
+    pub fn from_comm(comm: &str) -> Shell {
+        match comm {
+            "bash" => Shell::Bash,
+            "zsh" => Shell::Zsh,
+            "sh" => Shell::Sh,
+            "fish" => Shell::Fish,
+            _ => Shell::Other,
+        }
+    }
+
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Shell::Fish | Shell::Other)
+    }
+}
+
+/// One row of `claudecat_fleet_sessions_v2` as it is meant to be written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SessionRow {
+    pub host: String,
+    /// The tmux session name.
+    pub session: String,
+    /// The tmux window to type in; `None` is the session's first window.
+    pub window: Option<String>,
+    /// As given: absolute, or under `~`.
+    pub dir: String,
+    pub name: String,
+    pub start: Start,
+    /// The program started in the pane: one of the reading machine's allowlisted launchers.
+    pub launcher: String,
+    /// Flags for the launcher, each followed by its one value.
+    pub args: Vec<String>,
+    pub enabled: bool,
+    pub updated_at: String,
+}
+
+/// One row of `claudecat_fleet_sessions_v2` as it was read back. The fields are as Turso sent
+/// them, for the reports (the table, the JSON): a field this build could not read is `None`.
+/// `state` says whether the row may be used (`ok`), and `reason` why it may not. Nothing that
+/// acts on a row takes these fields: it takes `row()`, which is `None` unless the state is `ok`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Listed {
+    pub host: String,
+    pub session: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<Start>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// `ok`, or `invalid`: never used, and reported.
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Listed {
+    #[cfg(test)]
+    pub(crate) fn from_row(row: &SessionRow) -> Listed {
+        Listed {
+            host: row.host.clone(),
+            session: row.session.clone(),
+            window: row.window.clone(),
+            dir: Some(row.dir.clone()),
+            name: Some(row.name.clone()),
+            start: Some(row.start),
+            launcher: Some(row.launcher.clone()),
+            args: Some(row.args.clone()),
+            enabled: Some(row.enabled),
+            updated_at: Some(row.updated_at.clone()),
+            state: "invalid",
+            reason: None,
+        }
+    }
+
+    /// The row to act on: only while the listing says `ok`, and whole. An `invalid` listing
+    /// keeps its fields, to be shown; this is `None` for it, whatever they hold.
+    pub fn row(&self) -> Option<SessionRow> {
+        (self.state == "ok" && self.reason.is_none())
+            .then(|| self.unchecked_row())
+            .flatten()
+    }
+
+    /// The fields as a row, whatever the state and whatever else is wrong: for the checks that
+    /// must see every row (the rules, who holds a directory), never for anything that acts on
+    /// one. `row()` is what the rest of the program may have.
+    pub(crate) fn unchecked_row(&self) -> Option<SessionRow> {
+        Some(SessionRow {
+            host: self.host.clone(),
+            session: self.session.clone(),
+            window: self.window.clone(),
+            dir: self.dir.clone()?,
+            name: self.name.clone()?,
+            start: self.start?,
+            launcher: self.launcher.clone()?,
+            args: self.args.clone()?,
+            enabled: self.enabled?,
+            updated_at: self.updated_at.clone()?,
+        })
+    }
+}
+
+/// One row of `claudecat_fleet_hosts` as it is meant to be written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HostRow {
+    pub host: String,
+    pub ssh: String,
+    pub updated_at: String,
+}
+
+/// One row of `claudecat_fleet_hosts` as it was read back, as sessions are (`Listed`): the
+/// fields as Turso sent them, `state` `ok` or `invalid`, and `reason`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ListedHost {
+    pub host: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// `ok`, or `invalid`: never used to reach the host, and reported.
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ListedHost {
+    /// The row to reach the host by: only while the listing says `ok`, and whole.
+    pub fn row(&self) -> Option<HostRow> {
+        if self.state != "ok" || self.reason.is_some() {
+            return None;
+        }
+        Some(HostRow {
+            host: self.host.clone(),
+            ssh: self.ssh.clone()?,
+            updated_at: self.updated_at.clone()?,
+        })
+    }
+}
+
+pub fn upsert_session_request(row: &SessionRow) -> Value {
+    json!({"type": "execute", "stmt": {
+        "sql": UPSERT_SESSION_SQL,
+        "args": [
+            text_arg(&row.host),
+            text_arg(&row.session),
+            row.window
+                .as_deref()
+                .map(text_arg)
+                .unwrap_or_else(|| json!({"type": "null"})),
+            text_arg(&row.dir),
+            text_arg(&row.name),
+            text_arg(row.start.as_str()),
+            text_arg(&row.launcher),
+            text_arg(&serde_json::to_string(&row.args).unwrap_or_else(|_| "[]".into())),
+            int_arg(i64::from(u8::from(row.enabled))),
+            text_arg(&row.updated_at),
+        ],
+    }})
+}
+
+pub fn upsert_host_request(row: &HostRow) -> Value {
+    json!({"type": "execute", "stmt": {
+        "sql": UPSERT_HOST_SQL,
+        "args": [text_arg(&row.host), text_arg(&row.ssh), text_arg(&row.updated_at)],
+    }})
+}
+
+/// One cell as Turso sent it. Only a text cell reads as text: an integer sent as its decimal
+/// digits is not the text of those digits, and only SQL NULL is no value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Cell {
+    /// The row has no cell here.
+    Missing,
+    /// SQL NULL.
+    Null,
+    Text(String),
+    /// Turso sends an integer as its decimal digits.
+    Integer(i64),
+    /// A value of another type, by the name Turso gave it.
+    Other(&'static str),
+}
+
+impl Cell {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Cell::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The kind standing here, when it is not text.
+    fn kind(&self) -> Option<&'static str> {
+        match self {
+            Cell::Integer(_) => Some("integer"),
+            Cell::Other(kind) => Some(kind),
+            _ => None,
+        }
+    }
+}
+
+fn cell(row: &Value, i: usize) -> Cell {
+    let c = &row[i];
+    let Some(kind) = c["type"].as_str() else {
+        return Cell::Missing;
+    };
+    match kind {
+        "null" => Cell::Null,
+        "text" => c["value"]
+            .as_str()
+            .map_or(Cell::Other("text"), |text| Cell::Text(text.to_owned())),
+        "integer" => c["value"]
+            .as_str()
+            .and_then(|digits| digits.parse().ok())
+            .or_else(|| c["value"].as_i64())
+            .map_or(Cell::Other("integer"), Cell::Integer),
+        "float" => Cell::Other("float"),
+        "blob" => Cell::Other("blob"),
+        "boolean" => Cell::Other("boolean"),
+        _ => Cell::Other("another type"),
+    }
+}
+
+/// `A is missing` or `A, B are missing`: `None` when `columns` is empty.
+fn not_read(columns: &[&str], what: &str) -> Option<String> {
+    match columns {
+        [] => None,
+        [one] => Some(format!("{one} is {what}")),
+        many => Some(format!("{} are {what}", many.join(", "))),
+    }
+}
+
+/// What keeps the columns from being read: the clauses of a `cannot be read: …` for every
+/// column that is not a text cell, or `None` when every one is. A column may allow SQL NULL
+/// (`nullable`); a cell that is not there is not a NULL.
+fn unreadable(cells: &[Cell], columns: &[(usize, &str, bool)]) -> Option<String> {
+    let mut missing: Vec<&str> = Vec::new();
+    let mut null: Vec<&str> = Vec::new();
+    let mut not_text: Vec<String> = Vec::new();
+    for &(i, name, nullable) in columns {
+        match &cells[i] {
+            Cell::Text(_) => {}
+            Cell::Null if nullable => {}
+            Cell::Missing => missing.push(name),
+            Cell::Null => null.push(name),
+            other => not_text.push(format!("{name} is not text ({})", other.kind().unwrap())),
+        }
+    }
+    let mut clauses: Vec<String> = Vec::new();
+    clauses.extend(not_read(&missing, "missing"));
+    clauses.extend(not_read(&null, "NULL"));
+    clauses.extend(not_text);
+    (!clauses.is_empty()).then(|| clauses.join("; "))
+}
+
+/// The rows in one statement's result; a reply without rows reads as none.
+fn rows_of(result: &Value) -> &[Value] {
+    match result["response"]["result"]["rows"].as_array() {
+        Some(rows) => rows,
+        None => &[],
+    }
+}
+
+/// One row as Turso sent it. Whatever is wrong with it, it comes back: with `state` `invalid`
+/// and `reason` saying what could not be read. Every text column must be a text cell, except
+/// that `window` may be SQL NULL (no window); `enabled` must be an integer 0 or 1.
+fn read_session_row(row: &Value) -> Listed {
+    const TEXT: [(usize, &str, bool); 9] = [
+        (0, "host", false),
+        (1, "session", false),
+        (2, "window", true),
+        (3, "dir", false),
+        (4, "name", false),
+        (5, "start", false),
+        (6, "launcher", false),
+        (7, "args", false),
+        (9, "updated_at", false),
+    ];
+    let cells: Vec<Cell> = (0..10).map(|i| cell(row, i)).collect();
+    let text = |i: usize| cells[i].text().map(str::to_owned);
+    let start = text(5).and_then(|s| Start::parse(&s));
+    let args = text(7).and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok());
+    let enabled = match cells[8] {
+        Cell::Integer(0) => Some(false),
+        Cell::Integer(1) => Some(true),
+        _ => None,
+    };
+    let mut clauses: Vec<String> = Vec::new();
+    clauses.extend(unreadable(&cells, &TEXT));
+    match cells[8] {
+        Cell::Integer(0 | 1) => {}
+        Cell::Missing => clauses.push("enabled is missing".to_owned()),
+        Cell::Null => clauses.push("enabled is NULL".to_owned()),
+        Cell::Text(_) => clauses.push("enabled is not an integer (text)".to_owned()),
+        Cell::Integer(_) => clauses.push("enabled is not 0 or 1".to_owned()),
+        Cell::Other(kind) => clauses.push(format!("enabled is not an integer ({kind})")),
+    }
+    if text(5).is_some() && start.is_none() {
+        clauses.push(format!(
+            "start `{}` is unknown",
+            printable(text(5).unwrap_or_default().as_str())
+        ));
+    }
+    if text(7).is_some() && args.is_none() {
+        clauses.push("args is not a JSON array of strings".to_owned());
+    }
+    Listed {
+        host: text(0).unwrap_or_default(),
+        session: text(1).unwrap_or_default(),
+        window: text(2),
+        dir: text(3),
+        name: text(4),
+        start,
+        launcher: text(6),
+        args,
+        enabled,
+        updated_at: text(9),
+        state: "invalid",
+        reason: (!clauses.is_empty()).then(|| format!("cannot be read: {}", clauses.join("; "))),
+    }
+}
+
+/// `s` with every control character written as `\u{3}`, so that reporting a row cannot act on
+/// the terminal that shows it.
+pub(crate) fn printable(s: &str) -> String {
+    if !s.chars().any(is_control) {
+        return s.to_owned();
+    }
+    s.chars()
+        .map(|c| {
+            if is_control(c) {
+                format!("\\u{{{:x}}}", u32::from(c))
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// One host row as Turso sent it, held to 3.2 again. Whatever is wrong with it, it comes back
+/// `invalid` with the reason: a row that cannot be read, or whose `ssh` is not
+/// `user@host[:port]`, is exactly what a person has to see before a patrol uses it.
+fn read_host_row(row: &Value) -> ListedHost {
+    const COLUMNS: [(usize, &str, bool); 3] = [
+        (0, "host", false),
+        (1, "ssh", false),
+        (2, "updated_at", false),
+    ];
+    let cells: Vec<Cell> = (0..3).map(|i| cell(row, i)).collect();
+    let host = cells[0].text().unwrap_or_default().to_owned();
+    let ssh = cells[1].text().map(str::to_owned);
+    let updated_at = cells[2].text().map(str::to_owned);
+    let reason = unreadable(&cells, &COLUMNS)
+        .map(|clauses| format!("cannot be read: {clauses}"))
+        .or_else(|| check_key("host", &host).err())
+        .or_else(|| check_ssh(ssh.as_deref()?).err());
+    ListedHost {
+        state: if reason.is_some() { "invalid" } else { "ok" },
+        reason,
+        host,
+        ssh,
+        updated_at,
+    }
+}
+
+/// Rows a statement changed. A reply without the count cannot say whether a row existed.
+fn affected_rows(result: &Value) -> Result<u64, String> {
+    let v = &result["response"]["result"]["affected_row_count"];
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .ok_or_else(|| "Turso reply is missing affected_row_count".to_owned())
+}
+
+impl<H: Http> Store<'_, H> {
+    /// Every desired session, or only host `host`'s, ordered by host then session, each checked
+    /// again against the rules (3.1), the allowlist of the machine that reads (4.6), and by who
+    /// holds a directory (`revalidate`); and whether the retired table
+    /// `claudecat_fleet_sessions` still exists. `self_host` is the name `resolve_host()` gives
+    /// for the machine that reads, when it gives one.
+    pub fn list_sessions(
+        &self,
+        host: Option<&str>,
+        allow: &Allow,
+        home: &str,
+        self_host: Option<&str>,
+    ) -> Result<(Vec<Listed>, bool), String> {
+        let select = match host {
+            Some(h) => json!({"type": "execute", "stmt": {
+                "sql": SELECT_SESSIONS_OF_HOST_SQL, "args": [text_arg(h)],
+            }}),
+            None => execute(SELECT_SESSIONS_SQL),
+        };
+        let results = self.pipeline(vec![
+            execute(CREATE_SESSIONS_SQL),
+            select,
+            execute(OLD_SESSIONS_TABLE_EXISTS_SQL),
+        ])?;
+        Ok((
+            read_cells(rows_of(&results[1]), allow, home, self_host),
+            !rows_of(&results[2]).is_empty(),
+        ))
+    }
+
+    /// Host `host`'s rows as Turso sent them, cells and all: what `fleet ensure` keeps as its
+    /// local copy (4.1 step 3). Reading them is `read_cells`, on that copy as on a reply.
+    pub fn session_cells(&self, host: &str) -> Result<Vec<Vec<Value>>, String> {
+        let select = json!({"type": "execute", "stmt": {
+            "sql": SELECT_SESSIONS_OF_HOST_SQL, "args": [text_arg(host)],
+        }});
+        let results = self.pipeline(vec![execute(CREATE_SESSIONS_SQL), select])?;
+        Ok(rows_of(&results[1])
+            .iter()
+            .filter_map(Value::as_array)
+            .cloned()
+            .collect())
+    }
+
+    /// The session of another row on `row.host` whose directory is `row.dir`'s: the same path
+    /// after `~` is expanded and the result is canonicalized (3.1, one row per host and dir).
+    /// Host, session and dir are taken from the cells as they are: a row wrong in any other way
+    /// (`args` not JSON, `updated_at` a mess) still holds its directory.
+    ///
+    /// This is the best effort of the machine that runs `set`, nothing more: `~` is expanded
+    /// and links followed as they are *here*, which is what the host itself sees only when
+    /// `set` runs on it. The check that counts is the one on read, on the host (`revalidate`).
+    pub fn dir_in_use(&self, row: &SessionRow, home: &str) -> Result<Option<String>, String> {
+        let select = json!({"type": "execute", "stmt": {
+            "sql": SELECT_SESSIONS_OF_HOST_SQL, "args": [text_arg(&row.host)],
+        }});
+        let results = self.pipeline(vec![execute(CREATE_SESSIONS_SQL), select])?;
+        let key = dir_key(&row.dir, home);
+        Ok(rows_of(&results[1])
+            .iter()
+            .filter_map(claim)
+            .find(|(host, session, dir)| {
+                *host == row.host && *session != row.session && dir_key(dir, home) == key
+            })
+            .map(|(_, session, _)| session))
+    }
+
+    /// Create or replace one desired session; the row's `updated_at` is stored as given.
+    pub fn upsert_session(&self, row: &SessionRow) -> Result<(), String> {
+        self.pipeline(vec![
+            execute(CREATE_SESSIONS_SQL),
+            upsert_session_request(row),
+        ])
+        .map(|_| ())
+    }
+
+    /// Delete one desired session; `Ok(false)` when there was no such row.
+    pub fn remove_session(&self, host: &str, session: &str) -> Result<bool, String> {
+        let delete = json!({"type": "execute", "stmt": {
+            "sql": DELETE_SESSION_SQL, "args": [text_arg(host), text_arg(session)],
+        }});
+        let results = self.pipeline(vec![execute(CREATE_SESSIONS_SQL), delete])?;
+        Ok(affected_rows(&results[1])? > 0)
+    }
+
+    /// Every known host and how to reach it, ordered by host, each held to 3.2 again: one that
+    /// cannot be used is `invalid` with the reason, and none is dropped.
+    pub fn list_hosts(&self) -> Result<Vec<ListedHost>, String> {
+        let results = self.pipeline(vec![execute(CREATE_HOSTS_SQL), execute(SELECT_HOSTS_SQL)])?;
+        Ok(rows_of(&results[1]).iter().map(read_host_row).collect())
+    }
+
+    /// Create or replace how `row.host` is reached; the row's `updated_at` is stored as given.
+    pub fn upsert_host(&self, row: &HostRow) -> Result<(), String> {
+        self.pipeline(vec![execute(CREATE_HOSTS_SQL), upsert_host_request(row)])
+            .map(|_| ())
+    }
+
+    /// Delete one host; `Ok(false)` when there was no such row.
+    pub fn remove_host(&self, host: &str) -> Result<bool, String> {
+        let delete = json!({"type": "execute", "stmt": {
+            "sql": DELETE_HOST_SQL, "args": [text_arg(host)],
+        }});
+        let results = self.pipeline(vec![execute(CREATE_HOSTS_SQL), delete])?;
+        Ok(affected_rows(&results[1])? > 0)
+    }
+}
+
+/// A key (`host`, `session` for `rm`): non-empty, no whitespace, no control character.
+pub fn check_key(what: &str, value: &str) -> Result<(), String> {
+    if value.split_whitespace().count() == 1 && !value.chars().any(is_control) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what} must be non-empty and contain no whitespace or control characters"
+        ))
+    }
+}
+
+/// How the patrol reaches a host: `user@host[:port]` (3.2). `local` is not accepted: the primary
+/// and the backup patrol read the same table, and `local` would have the backup run on itself
+/// and record the result as another host's. A machine is reached over ssh when `row.host` is
+/// not the reader's own name.
+pub fn check_ssh(ssh: &str) -> Result<(), String> {
+    if split_ssh(ssh).is_none() {
+        return Err(format!(
+            "ssh must be `user@host[:port]`: a user of A-Z a-z _ 0-9 . - (32 at most), a host of A-Z a-z 0-9 . - (253 at most) and a port 1-65535; `local` is not accepted, got {}",
+            printable(ssh)
+        ));
+    }
+    Ok(())
+}
+
+/// `user@host[:port]` in pieces; `None` for anything else.
+pub(crate) fn split_ssh(ssh: &str) -> Option<(&str, &str, Option<u32>)> {
+    let (user, rest) = ssh.split_once('@')?;
+    let alnum_dot_dash = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+    let user_ok = |u: &str| {
+        u.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && u.chars().count() <= 32
+            && u.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+    };
+    // the host has no `:` in it, so the last one starts the port
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
+    if rest.contains('@')
+        || !user_ok(user)
+        || host.is_empty()
+        || host.chars().count() > 253
+        || !host
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        || !host.chars().all(alnum_dot_dash)
+    {
+        return None;
+    }
+    let port = match port {
+        None => None,
+        Some(p) => {
+            let n: u32 = p.parse().ok()?;
+            if !p.bytes().all(|b| b.is_ascii_digit()) || !(1..=65535).contains(&n) {
+                return None;
+            }
+            Some(n)
+        }
+    };
+    Some((user, host, port))
+}
+
+/// A control character: C0, DEL or C1. It is never a value: typed into a pty, it acts before
+/// any quote is parsed (4.5).
+pub fn is_control(c: char) -> bool {
+    matches!(c, '\u{0000}'..='\u{001f}' | '\u{007f}' | '\u{0080}'..='\u{009f}')
+}
+
+/// A bare name, `[A-Za-z0-9_-]+`: a launcher, or a flag's name after its `--`.
+pub(crate) fn is_bare_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// 3.1 for one row as written: the rules that need nothing but the row. `Err` names the field
+/// and the rule it breaks.
+pub fn check_row(row: &SessionRow) -> Result<(), String> {
+    const NAME_SET: &str = "must be 1-64 of A-Z a-z 0-9 _ -";
+    let rule = |what: &str, ok: bool, text: &str| {
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("{what} {text}"))
+        }
+    };
+    no_control("host", &row.host)?;
+    rule("host", !row.host.is_empty(), "must not be empty")?;
+    rule("session", is_name(&row.session), NAME_SET)?;
+    if let Some(window) = &row.window {
+        rule("window", is_name(window), NAME_SET)?;
+    }
+    dir_rule(&row.dir)?;
+    no_control("name", &row.name)?;
+    let length = row.name.chars().count();
+    rule(
+        "name",
+        (1..=128).contains(&length),
+        "must be 1-128 characters",
+    )?;
+    rule(
+        "name",
+        !row.name.starts_with('-'),
+        "must not start with - (it would be read as a flag)",
+    )?;
+    rule(
+        "launcher",
+        is_bare_name(&row.launcher),
+        "must be a bare name of A-Z a-z 0-9 _ -",
+    )?;
+    rule(
+        "args",
+        row.args.len().is_multiple_of(2),
+        "must be flag and value pairs (a positional argument is not allowed)",
+    )?;
+    for pair in row.args.chunks(2) {
+        rule(
+            "args:",
+            pair[0].strip_prefix("--").is_some_and(is_bare_name),
+            "every flag must start with -- and be one word of A-Z a-z 0-9 _ -",
+        )?;
+        no_control("args value", &pair[1])?;
+        // a value that starts with `-` could be read as a flag of the launcher, which the
+        // allowlist has not seen (4.5)
+        rule(
+            "args value",
+            !pair[1].starts_with('-'),
+            "must not start with - (the launcher would read it as a flag)",
+        )?;
+    }
+    rule(
+        "updated_at",
+        is_rfc3339_utc(&row.updated_at),
+        "must be RFC 3339 UTC (2026-11-28T00:00:00Z)",
+    )
+}
+
+fn no_control(what: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(is_control) {
+        Err(format!("{what} must not contain control characters"))
+    } else {
+        Ok(())
+    }
+}
+
+/// 1 to 64 characters of A-Z a-z 0-9 `_` `-`: a session or window name, which cannot name a
+/// pane (`%3`) or a special target (`{last}`).
+fn is_name(s: &str) -> bool {
+    s.chars().count() <= 64 && is_bare_name(s)
+}
+
+/// `dir`: absolute or under `~`, and no control character. A path that starts with `-` is
+/// neither, so it is never an option of `cd`.
+pub(crate) fn dir_rule(dir: &str) -> Result<(), String> {
+    no_control("dir", dir)?;
+    if dir.starts_with('/') || dir.starts_with("~/") {
+        Ok(())
+    } else {
+        Err("dir must be an absolute path or start with ~/".to_owned())
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS[.fraction]Z`, and a real moment of the calendar: month 1-12, a day the
+/// month has that year (leap years included), hour 0-23, minute and second 0-59.
+fn is_rfc3339_utc(s: &str) -> bool {
+    /// Year, month, day, hour, minute, second, when `s` has the shape; `None` for anything else.
+    fn numbers(s: &str) -> Option<[u32; 6]> {
+        let (date, time) = s.strip_suffix('Z')?.split_once('T')?;
+        let (time, fraction) = match time.split_once('.') {
+            Some((time, fraction)) => (time, Some(fraction)),
+            None => (time, None),
+        };
+        if fraction.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+        // a number of exactly `width` ASCII digits
+        let number = |digits: &str, width: usize| {
+            (digits.len() == width && digits.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| digits.parse().ok())
+                .flatten()
+        };
+        let mut date = date.split('-');
+        let year = number(date.next()?, 4)?;
+        let month = number(date.next()?, 2)?;
+        let day = number(date.next()?, 2)?;
+        let mut clock = time.split(':');
+        let hour = number(clock.next()?, 2)?;
+        let minute = number(clock.next()?, 2)?;
+        let second = number(clock.next()?, 2)?;
+        (date.next().is_none() && clock.next().is_none())
+            .then_some([year, month, day, hour, minute, second])
+    }
+    match numbers(s) {
+        Some([year, month, day, hour, minute, second]) => {
+            (1..=12).contains(&month)
+                && (1..=days_in_month(year, month)).contains(&day)
+                && hour <= 23
+                && minute <= 59
+                && second <= 59
+        }
+        None => false,
+    }
+}
+
+/// How many days `month` has in `year`.
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        // a leap year: every fourth, but not a century unless it is also a fourth of one
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => {
+            29
+        }
+        _ => 28,
+    }
+}
+
+/// 3.1, then 4.6 against the allowlist of the machine that reads the row.
+pub fn validate(row: &SessionRow, allow: &Allow, home: &str) -> Result<(), String> {
+    check_row(row).and_then(|()| allow.check(row, home))
+}
+
+/// `dir` with `~` expanded, as the key "(host, dir) is unique" and the `dirs` allowlist compare
+/// on. Where the path exists on the machine that checks, it is where the path really is (links
+/// and `..` resolved); where it does not, the path as `normalized_key` writes it.
+pub fn dir_key(dir: &str, home: &str) -> String {
+    std::fs::canonicalize(expand(dir, home))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| normalized_key(dir, home))
+}
+
+/// `dir` with `~` expanded (`home`) and the path tidied in text: nothing is read from the file
+/// system. That is all that can be told of a path on another machine, whose links and whose
+/// home are not this machine's.
+pub fn normalized_key(dir: &str, home: &str) -> String {
+    tidy(&expand(dir, home))
+}
+
+/// The path with `.`, repeated `/` and as many `..` as there are components to remove resolved.
+fn tidy(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// Every row as read (`list_sessions` without the allowlist), each checked again: a row that
+/// breaks a rule, or that a machine's allowlist does not allow, comes back `invalid` with the
+/// reason; none is dropped.
+///
+/// Then one row per host and directory (3.1), seen from the cells as they are whatever else is
+/// wrong with a row, and every row of a directory that two rows name is `invalid`, each naming
+/// the other. `self_host` is this machine's own name (`resolve_host()`). A row of that host is
+/// compared by where its directory really is (`dir_key`: `~` is this machine's home, links
+/// followed): this is the machine that would start the session, so this is the check that
+/// counts. A row of another host is compared by its path as written only (`normalized_key`):
+/// its links cannot be followed from here, and the reason of such a row says so.
+pub fn revalidate(
+    listed: Vec<Listed>,
+    allow: &Allow,
+    home: &str,
+    self_host: Option<&str>,
+) -> Vec<Listed> {
+    let duplicated = duplicated_dirs(&listed, home, self_host);
+    listed
+        .into_iter()
+        .zip(duplicated)
+        .map(|(mut l, other)| {
+            if l.reason.is_none() {
+                if let Some(row) = l.unchecked_row() {
+                    l.reason = validate(&row, allow, home).err();
+                }
+            }
+            if let Some((dir, said)) = other {
+                let said = format!("dir `{dir}` {said}");
+                l.reason = Some(match l.reason {
+                    Some(earlier) => format!("{earlier}; {said}"),
+                    None => said,
+                });
+            }
+            l.state = if l.reason.is_some() { "invalid" } else { "ok" };
+            l
+        })
+        .collect()
+}
+
+/// For each row of `listed` (in its order) that names a directory another row of its host
+/// names too: its own `dir` as written, and the rest of the sentence. `None` for the others.
+fn duplicated_dirs(
+    listed: &[Listed],
+    home: &str,
+    self_host: Option<&str>,
+) -> Vec<Option<(String, String)>> {
+    // (host, session as written, key) of every row that has a directory, in the order read
+    let claims: Vec<Option<(String, String, String)>> = listed
+        .iter()
+        .map(|l| {
+            let key = match self_host {
+                Some(me) if me == l.host => dir_key(l.dir.as_deref()?, home),
+                _ => normalized_key(l.dir.as_deref()?, home),
+            };
+            Some((l.host.clone(), l.session.clone(), key))
+        })
+        .collect();
+    (0..listed.len())
+        .map(|i| {
+            let Some((host, _, key)) = &claims[i] else {
+                return None;
+            };
+            let others: Vec<String> = claims
+                .iter()
+                .enumerate()
+                .filter(|(j, claim)| {
+                    *j != i
+                        && claim.as_ref().is_some_and(|(h, _, k)| h == host && k == key)
+                })
+                .map(|(_, claim)| {
+                    let session = &claim.as_ref().unwrap().1;
+                    if session.is_empty() {
+                        "a row whose session cannot be read".to_owned()
+                    } else {
+                        format!("`{}`", printable(session))
+                    }
+                })
+                .collect();
+            if others.is_empty() {
+                return None;
+            }
+            let dir = listed[i].dir.as_deref().map(printable)?;
+            let how = if Some(host.as_str()) == self_host {
+                "(one row per host and directory)".to_owned()
+            } else {
+                format!("(one row per host and directory; compared by path as written, not canonicalized on {host})")
+            };
+            let who = match others.as_slice() {
+                [one] => format!("is already session {one}'s directory"),
+                many => format!("is already the directory of sessions {}", many.join(", ")),
+            };
+            Some((dir, format!("{who} on this host {how}")))
+        })
+        .collect()
+}
+
+/// Rows as Turso sent them, or as the local copy of `session_cells` kept them, each read and
+/// held to the rules again, as `list_sessions` holds a reply (3.1: the read side validates, the
+/// local copy included). A row that breaks a rule, or that this machine's allowlist does not
+/// allow, is `invalid` with the reason; none is dropped.
+pub fn read_cells(
+    cells: &[Value],
+    allow: &Allow,
+    home: &str,
+    self_host: Option<&str>,
+) -> Vec<Listed> {
+    revalidate(
+        cells.iter().map(read_session_row).collect(),
+        allow,
+        home,
+        self_host,
+    )
+}
+
+/// (host, session, dir) of a row as Turso sent it, when all three are text.
+fn claim(row: &Value) -> Option<(String, String, String)> {
+    Some((
+        cell(row, 0).text()?.to_owned(),
+        cell(row, 1).text()?.to_owned(),
+        cell(row, 3).text()?.to_owned(),
+    ))
+}
+
+/// `s` as one POSIX shell word: single-quoted, a `'` inside as `'\''`.
+pub fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// `dir` with a leading `~` replaced by `home`: a tilde inside quotes is not expanded.
+pub(crate) fn expand(dir: &str, home: &str) -> String {
+    match dir.strip_prefix("~/") {
+        Some(rest) => format!("{home}/{rest}"),
+        None if dir == "~" => home.to_owned(),
+        None => dir.to_owned(),
+    }
+}
+
+/// The whole line typed into an idle pane for `row` (4.4), for a row that `validate` accepted
+/// and a pane whose shell is `shell`:
+///
+/// ```text
+/// cd -- '<dir>' && '<launcher>' <start flag> '-n' '<name>' <flag> '<value>'…
+/// ```
+///
+/// `--` keeps a path that starts with `-` from being read as an option of `cd`. Every word is
+/// one `quote()`d string. `Err` for a shell the line is not written for (fish, anything else).
+pub fn pane_command(shell: Shell, row: &SessionRow, home: &str) -> Result<String, String> {
+    if !shell.is_supported() {
+        return Err(
+            "the pane line is written for bash, zsh and sh only: fish reads `\\'` inside single quotes as an escape, which `quote()` is escaped out of, and of any other shell nothing is known"
+                .to_owned(),
+        );
+    }
+    let dir = quote(&expand(&row.dir, home));
+    let launcher = quote(&row.launcher);
+    // the launcher, `-n`, the name, then each flag and its value: every word one `quote()`d string
+    let call = |lead: Vec<String>| -> String {
+        lead.into_iter()
+            .chain([quote("-n"), quote(&row.name)])
+            .chain(row.args.iter().map(|arg| quote(arg)))
+            .collect::<Vec<String>>()
+            .join(" ")
+    };
+    let line = match row.start {
+        // Nothing to continue: `claude --continue` exits 1 and opens nothing, so the same
+        // pane then starts a new conversation (4.4).
+        Start::Continue => format!(
+            "cd -- {dir} && {{ {launcher} {} {} || {launcher} {}; }}",
+            quote("--continue"),
+            call(Vec::new()),
+            call(Vec::new())
+        ),
+        Start::New => format!("cd -- {dir} && {launcher} {}", call(Vec::new())),
+        Start::Resume => format!(
+            "cd -- {dir} && {launcher} {}",
+            call(vec![quote("--resume"), quote(&row.name)])
+        ),
+    };
+    Ok(line)
+}
+
+/// The sessions table: HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS EN STATE REASON. Every
+/// cell goes through `printable`, `args` as JSON included: JSON escapes C0 itself, and would
+/// let DEL and C1 through as they are.
+pub fn render_sessions_table(rows: &[Listed]) -> String {
+    const HEADER: [&str; 11] = [
+        "HOST", "SESSION", "WINDOW", "START", "NAME", "DIR", "LAUNCHER", "ARGS", "EN", "STATE",
+        "REASON",
+    ];
+    let cell = |v: &Option<String>| printable(v.as_deref().unwrap_or("-"));
+    let mut cells: Vec<Vec<String>> = vec![HEADER.map(str::to_owned).to_vec()];
+    for r in rows {
+        cells.push(vec![
+            printable(&r.host),
+            printable(&r.session),
+            cell(&r.window),
+            r.start
+                .map(|s| s.as_str().to_owned())
+                .unwrap_or_else(|| "-".to_owned()),
+            cell(&r.name),
+            cell(&r.dir),
+            cell(&r.launcher),
+            r.args
+                .as_ref()
+                .map(|a| printable(&serde_json::to_string(a).unwrap_or_default()))
+                .unwrap_or_else(|| "-".to_owned()),
+            r.enabled
+                .map(|e| u8::from(e).to_string())
+                .unwrap_or_else(|| "-".to_owned()),
+            r.state.to_owned(),
+            r.reason.as_deref().map(printable).unwrap_or_default(),
+        ]);
+    }
+    align(&cells)
+}
+
+/// The hosts table: HOST SSH STATE REASON.
+pub fn render_hosts_table(rows: &[ListedHost]) -> String {
+    const HEADER: [&str; 4] = ["HOST", "SSH", "STATE", "REASON"];
+    let mut cells: Vec<Vec<String>> = vec![HEADER.map(str::to_owned).to_vec()];
+    for r in rows {
+        cells.push(vec![
+            printable(&r.host),
+            printable(r.ssh.as_deref().unwrap_or("-")),
+            r.state.to_owned(),
+            r.reason.as_deref().map(printable).unwrap_or_default(),
+        ]);
+    }
+    align(&cells)
+}
+
+/// The rows as JSON, to be read by a person or a terminal: what `serde_json` writes for them,
+/// with every control character inside a string shown as `\u{…}`, as the table shows it. JSON's
+/// own escapes cover C0 only: DEL and C1 would otherwise reach the terminal as they are.
+pub fn render_sessions_json(rows: &[Listed]) -> String {
+    shown_json(rows)
+}
+
+/// The hosts as JSON, as `render_sessions_json` writes the sessions.
+pub fn render_hosts_json(rows: &[ListedHost]) -> String {
+    shown_json(rows)
+}
+
+pub(crate) fn shown_json<T: Serialize>(rows: &[T]) -> String {
+    fn show(value: &mut Value) {
+        match value {
+            Value::String(text) => *text = printable(text),
+            Value::Array(items) => items.iter_mut().for_each(show),
+            Value::Object(map) => map.values_mut().for_each(show),
+            _ => {}
+        }
+    }
+    let mut value = serde_json::to_value(rows).unwrap_or(Value::Null);
+    show(&mut value);
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "[]".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet_allow::{parse_allow, DEFAULT_LAUNCHER};
+    use std::fs;
+    use std::process::Command;
+
+    /// A row that breaks no rule.
+    fn base() -> SessionRow {
+        SessionRow {
+            host: "nuc".into(),
+            session: "bsrnuc".into(),
+            window: None,
+            dir: "~/c/agent-portal-tpm".into(),
+            name: "Bsr nuc".into(),
+            start: Start::Continue,
+            launcher: "claude".into(),
+            args: vec!["--remote-control".into(), "finance-engineering".into()],
+            enabled: true,
+            updated_at: "2026-11-20T00:00:00Z".into(),
+        }
+    }
+
+    fn text(v: &str) -> Value {
+        json!({"type":"text","value":v})
+    }
+
+    /// `base()`'s row as Turso sends it, under session `session`, with `edit` applied.
+    fn read(session: &str, edit: impl FnOnce(&mut Vec<Value>)) -> Listed {
+        let r = base();
+        let mut c = vec![
+            text(&r.host),
+            text(session),
+            json!({"type":"null"}),
+            text(&r.dir),
+            text(&r.name),
+            text(r.start.as_str()),
+            text(&r.launcher),
+            text(&serde_json::to_string(&r.args).unwrap()),
+            json!({"type":"integer","value":"1"}),
+            text(&r.updated_at),
+        ];
+        edit(&mut c);
+        read_session_row(&Value::Array(c))
+    }
+
+    #[test]
+    fn session_window_dir_name_launcher_args_and_updated_at_are_checked() {
+        assert_eq!(check_row(&base()), Ok(()));
+        type Change = fn(&mut SessionRow);
+        let cases: Vec<(&str, Change)> = vec![
+            ("host", |r| r.host = "a\u{3}b".into()),
+            ("host", |r| r.host.clear()),
+            ("session", |r| r.session = "bsrgpu:claude".into()),
+            ("session", |r| r.session.clear()),
+            ("session", |r| r.session = "s".repeat(65)),
+            ("session", |r| r.session = "a b".into()),
+            ("window", |r| r.window = Some("a:b".into())),
+            ("window", |r| r.window = Some("%3".into())),
+            ("window", |r| r.window = Some(String::new())),
+            ("dir", |r| r.dir = "relative/x".into()),
+            ("dir", |r| r.dir = "~other/x".into()),
+            ("dir", |r| r.dir = "~".into()),
+            ("dir", |r| r.dir = "-rf".into()),
+            ("dir", |r| r.dir = "/x\u{7f}".into()),
+            ("name", |r| r.name.clear()),
+            ("name", |r| r.name = "n".repeat(129)),
+            ("name", |r| r.name = "-x".into()),
+            ("name", |r| r.name = "a\u{0}b".into()),
+            ("name", |r| r.name = "a\u{1f}b".into()),
+            ("name", |r| r.name = "a\u{7f}b".into()),
+            ("name", |r| r.name = "a\u{80}b".into()),
+            ("name", |r| r.name = "a\u{9f}b".into()),
+            ("launcher", |r| r.launcher = "./claude".into()),
+            ("launcher", |r| r.launcher = "/bin/sh".into()),
+            ("launcher", |r| r.launcher = "claude --x".into()),
+            ("launcher", |r| r.launcher.clear()),
+            ("args", |r| r.args = vec!["--remote-control".into()]),
+            ("args", |r| r.args = vec!["finance-engineering".into()]),
+            ("args", |r| r.args = vec!["-n".into(), "x".into()]),
+            ("args", |r| {
+                r.args = vec!["--remote-control".into(), "a\u{3}b".into()]
+            }),
+            ("args value", |r| {
+                r.args = vec!["--remote-control".into(), "-x".into()]
+            }),
+            ("args value", |r| {
+                r.args = vec!["--remote-control".into(), "--x".into()]
+            }),
+            ("updated_at", |r| r.updated_at = "yesterday".into()),
+            ("updated_at", |r| {
+                r.updated_at = "2026-11-20T00:00:00+08:00".into()
+            }),
+        ];
+        for (field, change) in cases {
+            let mut row = base();
+            change(&mut row);
+            let err = check_row(&row).unwrap_err();
+            assert!(err.starts_with(field), "{field}: {err}");
+        }
+        // the limits are inclusive, a name is counted in characters, and the start flags vary
+        let mut row = SessionRow {
+            name: "é".repeat(128),
+            session: "s".repeat(64),
+            window: Some("w_1-x".into()),
+            dir: "~/".into(),
+            args: vec![],
+            start: Start::Resume,
+            ..base()
+        };
+        assert_eq!(check_row(&row), Ok(()));
+        row.dir = "/srv/x".into();
+        row.start = Start::New;
+        assert_eq!(check_row(&row), Ok(()));
+    }
+
+    #[test]
+    fn ssh_is_strictly_user_at_host_with_an_optional_port_and_never_local() {
+        for good in [
+            "u@h",
+            "yanggf@100.69.52.22:2222",
+            "_a.b-c@h-1.io:1",
+            "a@b:65535",
+            "yanggf@100.93.98.4",
+        ] {
+            assert_eq!(check_ssh(good), Ok(()), "{good}");
+        }
+        assert_eq!(check_ssh(&format!("{}@h", "u".repeat(32))), Ok(()));
+        assert_eq!(check_ssh(&format!("a@{}", "h".repeat(253))), Ok(()));
+        for bad in [
+            "local",
+            "Local",
+            "LOCAL",
+            "",
+            "@",
+            "a@",
+            "@h",
+            "a@b@c",
+            "a@b:xyz",
+            "a@b:0",
+            "a@b:65536",
+            "a@b:-1",
+            "a@b:+1",
+            "a@b:",
+            "a@b:65536x",
+            "100.93.98.4",
+            "a @b",
+            "a@ b",
+            "a@b\n",
+            "a@b:٢٢",
+            "-u@h",
+            ".a@h",
+            "a@-h",
+            "a@.h",
+            "a@h:2222 extra",
+        ] {
+            let err = match check_ssh(bad) {
+                Err(err) => err,
+                Ok(()) => panic!("{bad:?} was accepted"),
+            };
+            assert!(
+                err.starts_with("ssh must be `user@host[:port]`"),
+                "{bad:?}: {err}"
+            );
+        }
+        // the ssh option that would run a command on the machine that patrols (4.5)
+        for bad in [
+            "-oProxyCommand=touch /tmp/pwned@x",
+            "-oProxyCommand=`id`@target",
+            "-oProxyCommand=foo@target:22",
+        ] {
+            assert!(check_ssh(bad).is_err(), "{bad}");
+        }
+        // one past each length limit
+        assert!(check_ssh(&format!("{}@h", "u".repeat(33))).is_err());
+        assert!(check_ssh(&format!("a@{}", "h".repeat(254))).is_err());
+        // the refused value is shown escaped, so a control character in it cannot act
+        assert!(check_ssh("a@b\u{7f}").unwrap_err().contains("\\u{7f}"));
+    }
+
+    #[test]
+    fn a_key_has_no_whitespace_and_no_control_character() {
+        assert_eq!(check_key("host", "nuc-1"), Ok(()));
+        for bad in [
+            "", " ", "a b", "a\nb", "a\tb", "a\u{3}b", "a\u{7f}", "a\u{9f}",
+        ] {
+            assert_eq!(
+                check_key("host", bad),
+                Err(
+                    "host must be non-empty and contain no whitespace or control characters"
+                        .to_owned()
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pane_line_is_cd_dash_dash_then_every_word_quoted() {
+        let home = "/home/u";
+        let mut r = SessionRow {
+            args: vec![],
+            ..base()
+        };
+        let line = |r: &SessionRow| pane_command(Shell::Bash, r, home).unwrap();
+        // nothing to continue: `claude --continue` exits 1, and the pane falls back to a new
+        // conversation (4.4), from the same line
+        assert_eq!(
+            line(&r),
+            "cd -- '/home/u/c/agent-portal-tpm' && { 'claude' '--continue' '-n' 'Bsr nuc' || 'claude' '-n' 'Bsr nuc'; }"
+        );
+        r.start = Start::New;
+        assert_eq!(
+            line(&r),
+            "cd -- '/home/u/c/agent-portal-tpm' && 'claude' '-n' 'Bsr nuc'"
+        );
+        r.start = Start::Resume;
+        assert_eq!(
+            line(&r),
+            "cd -- '/home/u/c/agent-portal-tpm' && 'claude' '--resume' 'Bsr nuc' '-n' 'Bsr nuc'"
+        );
+        // a flag and its value are each one word; the launcher is the row's
+        r.args = vec!["--remote-control".into(), "finance-engineering".into()];
+        r.launcher = "zcode".into();
+        assert_eq!(
+            line(&r),
+            "cd -- '/home/u/c/agent-portal-tpm' && 'zcode' '--resume' 'Bsr nuc' '-n' 'Bsr nuc' '--remote-control' 'finance-engineering'"
+        );
+        r.start = Start::Continue;
+        assert_eq!(
+            line(&r),
+            "cd -- '/home/u/c/agent-portal-tpm' && { 'zcode' '--continue' '-n' 'Bsr nuc' '--remote-control' 'finance-engineering' || 'zcode' '-n' 'Bsr nuc' '--remote-control' 'finance-engineering'; }"
+        );
+        // a quote in a directory or a name ends its word and reopens it
+        r.dir = "/o'brien".into();
+        r.name = "it's".into();
+        r.args.clear();
+        r.start = Start::Resume;
+        assert_eq!(
+            line(&r),
+            "cd -- '/o'\\''brien' && 'zcode' '--resume' 'it'\\''s' '-n' 'it'\\''s'"
+        );
+        // `--` is what keeps a path taken for an option from being one: the line keeps it
+        // even for a directory no rule allows (validation refuses the row before this)
+        r.dir = "-rf".into();
+        assert!(line(&r).starts_with("cd -- '-rf' && "), "{}", line(&r));
+        // bash, zsh and sh all take it; fish and any other shell are refused, by name
+        for start in [Start::Continue, Start::New, Start::Resume] {
+            r.start = start;
+            for shell in [Shell::Bash, Shell::Zsh, Shell::Sh] {
+                assert_eq!(pane_command(shell, &r, home), Ok(line(&r)));
+            }
+            for shell in [Shell::Fish, Shell::Other] {
+                let err = pane_command(shell, &r, home).unwrap_err();
+                assert!(
+                    err.contains("fish") && err.contains("bash, zsh and sh"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_shell_is_named_by_its_comm_however_argv0_spells_it() {
+        assert_eq!(Shell::from_comm("zsh"), Shell::Zsh);
+        assert_eq!(Shell::from_comm("bash"), Shell::Bash);
+        assert_eq!(Shell::from_comm("sh"), Shell::Sh);
+        assert_eq!(Shell::from_comm("fish"), Shell::Fish);
+        assert_eq!(Shell::from_comm("-zsh"), Shell::Other);
+        assert_eq!(Shell::from_comm("vim"), Shell::Other);
+        assert_eq!(Shell::from_comm("claude"), Shell::Other);
+        assert!(!Shell::Fish.is_supported() && !Shell::Other.is_supported());
+        assert!(
+            Shell::Zsh.is_supported() && Shell::Bash.is_supported() && Shell::Sh.is_supported()
+        );
+    }
+
+    #[test]
+    fn rows_kept_as_they_came_are_read_back_through_the_rules() {
+        struct Reply(String);
+        impl Http for Reply {
+            fn post(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: std::time::Duration,
+            ) -> Result<String, String> {
+                Ok(self.0.clone())
+            }
+        }
+        let good = vec![
+            text("me"),
+            text("bsr"),
+            json!({"type":"null"}),
+            text("~/w"),
+            text("Bsr"),
+            text("continue"),
+            text("claude"),
+            text("[]"),
+            json!({"type":"integer","value":"1"}),
+            text("2026-11-20T00:00:00Z"),
+        ];
+        let bad = vec![
+            text("me"),
+            text("evil"),
+            json!({"type":"null"}),
+            text("~/x"),
+            text("-x"),
+            text("continue"),
+            text("zcode"),
+            text("[]"),
+            json!({"type":"integer","value":"0"}),
+            text("2026-11-20T00:00:00Z"),
+        ];
+        let reply = Reply(
+            json!({"results": [
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[good, bad]}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string(),
+        );
+        use crate::fleet_store::Config;
+        let store = Store {
+            config: Config {
+                url: "turso://db.example.io".into(),
+                token: "T".into(),
+            },
+            http: &reply,
+            timeout: std::time::Duration::from_secs(2),
+        };
+        // as Turso sent them: the integer still a decimal string, NULL still a null cell
+        let kept = store.session_cells("me").unwrap();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0][8], json!({"type":"integer","value":"1"}));
+        assert_eq!(kept[1][2], json!({"type":"null"}));
+        assert_eq!(kept[1][6]["value"], "zcode");
+        // read back from the copy, the rules and the allowlist apply again: nothing is dropped
+        let cells: Vec<Value> = kept.iter().map(|c| Value::Array(c.clone())).collect();
+        let read = read_cells(&cells, &Allow::default(), "/home/u", Some("me"));
+        assert_eq!(read.len(), 2);
+        assert_eq!((read[0].state, read[0].reason.as_deref()), ("ok", None));
+        assert_eq!(
+            read[0].row().as_ref().map(|r| r.session.as_str()),
+            Some("bsr")
+        );
+        assert_eq!(read[1].state, "invalid");
+        assert!(
+            read[1]
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("name must not start with -"),
+            "{:?}",
+            read[1].reason
+        );
+        assert!(
+            read[1].row().is_none(),
+            "an invalid row never yields a row to act on"
+        );
+        // the same reply through the listing gives the same verdicts
+        let (listed, _) = store
+            .list_sessions(None, &Allow::default(), "/home/u", Some("me"))
+            .unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!((listed[0].state, listed[1].state), ("ok", "invalid"));
+    }
+
+    /// A launcher on PATH that prints its cwd and then its argv, one per line, and exits 1
+    /// when asked to `--continue`: as Claude Code does in a directory that has no conversation.
+    fn launcher(bin: &std::path::Path) -> std::path::PathBuf {
+        let launcher = bin.join("fake_claude");
+        // written by a child: see `fleet_tmux::write_program`
+        crate::fleet_tmux::write_program(
+            &launcher,
+            "#!/bin/sh\nprintf 'cwd=%s\\n' \"$PWD\"\nfor a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done\nif [ \"$1\" = --continue ]; then printf 'exit=1\\n'; exit 1; fi\nprintf 'exit=0\\n'\n",
+        );
+        launcher
+    }
+
+    /// The directory is under `home`, as `~` in a row is.
+    fn round_trip(shell: &str) {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        launcher(&bin);
+        let work = "my 'repo' $(x) `y`";
+        fs::create_dir(t.path().join(work)).unwrap();
+        let home = t.path().to_str().unwrap();
+        let allow = parse_allow(&format!(
+            "launchers = [\"{DEFAULT_LAUNCHER}\", \"fake_claude\"]\n[flags]\n\"--remote-control\" = \".*\"\n"
+        ))
+        .unwrap();
+        let mut row = SessionRow {
+            dir: format!("~/{work}"),
+            name: "it's $(rm -rf ~) `x` a b".into(),
+            launcher: "fake_claude".into(),
+            args: vec!["--remote-control".into(), "fin 'x' $HOME `z`".into()],
+            ..base()
+        };
+        let shell_kind = Shell::from_comm(shell);
+        for start in [Start::Continue, Start::New, Start::Resume] {
+            row.start = start;
+            validate(&row, &allow, home).unwrap();
+            let line = pane_command(shell_kind, &row, home).unwrap();
+            let out = Command::new(shell)
+                .args(["-c", &line])
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .env("HOME", home)
+                .output()
+                .unwrap();
+            let shown = format!(
+                "{}: {}{}",
+                line,
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // the pane ends with exit 0 whether or not there was a conversation to continue
+            assert!(out.status.success(), "{shown}");
+            let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            let tail: Vec<&str> = vec!["-n", &row.name, "--remote-control", &row.args[1]];
+            // each invocation: its argv, then how it ended
+            let invocations: Vec<(Vec<&str>, &str)> = match start {
+                // the fallback: a second launcher, without `--continue`, in the same directory
+                Start::Continue => vec![
+                    (
+                        std::iter::once("--continue")
+                            .chain(tail.iter().copied())
+                            .collect(),
+                        "exit=1",
+                    ),
+                    (tail.clone(), "exit=0"),
+                ],
+                Start::New => vec![(tail.clone(), "exit=0")],
+                Start::Resume => vec![(
+                    vec!["--resume", row.name.as_str()]
+                        .into_iter()
+                        .chain(tail.iter().copied())
+                        .collect(),
+                    "exit=0",
+                )],
+            };
+            let mut expected: Vec<String> = Vec::new();
+            for (invocation, ended) in &invocations {
+                expected.push(format!("cwd={home}/{work}"));
+                expected.extend(invocation.iter().map(|a| format!("arg={a}")));
+                expected.push((*ended).to_owned());
+            }
+            assert_eq!(lines, expected, "{shown}");
+        }
+    }
+
+    #[test]
+    fn the_pane_line_round_trips_through_sh() {
+        round_trip("sh");
+    }
+
+    #[test]
+    fn the_pane_line_round_trips_through_bash_and_zsh() {
+        for shell in ["bash", "zsh"] {
+            if Command::new(shell).args(["-c", "true"]).status().is_err() {
+                eprintln!("SKIP: {shell} is not installed");
+            } else {
+                round_trip(shell);
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_is_held_to_the_allowlist_of_the_machine_that_reads_it() {
+        let home = "/home/u";
+        assert_eq!(validate(&base(), &Allow::default(), home), Ok(()));
+        let mut r = base();
+        r.launcher = "zcode".into();
+        assert_eq!(
+            validate(&r, &Allow::default(), home).unwrap_err(),
+            "launcher `zcode` is not in this machine's allowlist"
+        );
+        let with_zcode = parse_allow("launchers = [\"claude\", \"zcode\"]").unwrap();
+        assert_eq!(validate(&r, &with_zcode, home), Ok(()));
+        let mut r = base();
+        r.args = vec!["--model".into(), "opus".into()];
+        assert_eq!(
+            validate(&r, &with_zcode, home).unwrap_err(),
+            "flag `--model` is not in this machine's allowlist"
+        );
+        let mut r = base();
+        r.args[1] = "two words".into();
+        assert_eq!(
+            validate(&r, &with_zcode, home).unwrap_err(),
+            "the value of `--remote-control` does not match this machine's allowlist"
+        );
+        // 3.1 comes first: a row that breaks a field rule says so whatever the allowlist
+        let mut r = base();
+        r.name = "-x".into();
+        r.launcher = "zcode".into();
+        assert_eq!(
+            validate(&r, &Allow::default(), home).unwrap_err(),
+            "name must not start with - (it would be read as a flag)"
+        );
+    }
+
+    #[test]
+    fn every_row_read_is_checked_again_and_reported_not_dropped() {
+        let home = "/home/u";
+        let plain = |session: &str| read(session, |_| {});
+        // each in a directory of its own: only `ok1`, `short` and `two` on nuc, and
+        // `other-host` and `expanded` on gpu, name one directory
+        let own = |session: &str, i: usize, what: &'static str| {
+            let dir = format!("~/own/{session}");
+            read(session, move |c| {
+                c[3] = text(&dir);
+                c[i] = text(what);
+            })
+        };
+        let rows = vec![
+            plain("ok1"),
+            own("a:b", 1, "a:b"),
+            own("dash", 4, "-x"),
+            own("path", 6, "./sh"),
+            own("evil", 7, "[\"--evil\",\"x\"]"),
+            own("attach", 5, "attach"),
+            own("notjson", 7, "not json"),
+            own("notstrings", 7, "[\"--remote-control\",5]"),
+            read_session_row(&json!("nonsense")),
+            read("short", |c| c.truncate(4)),
+            plain("two"),
+            read("other-host", |c| c[0] = text("gpu")),
+            read("expanded", |c| {
+                c[0] = text("gpu");
+                c[3] = text("/home/u/c/agent-portal-tpm");
+            }),
+            read("fine", |c| c[3] = text("~/fine")),
+        ];
+        let out = revalidate(rows, &Allow::default(), home, None);
+        assert_eq!(out.len(), 14, "no row is dropped");
+        let says = |l: &Listed| {
+            format!(
+                "{} {} {}",
+                l.session,
+                l.state,
+                l.reason.as_deref().unwrap_or("-")
+            )
+        };
+        // read on another machine (nuc is not this one), so by path as written
+        let as_written = |host: &str| {
+            format!(
+                " (one row per host and directory; compared by path as written, not canonicalized on {host})"
+            )
+        };
+        let of = |dir: &str, others: &[&str], host: &str| {
+            format!(
+                "dir `{dir}` is already the directory of sessions {} on this host{}",
+                others
+                    .iter()
+                    .map(|o| format!("`{o}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                as_written(host)
+            )
+        };
+        let one = |dir: &str, other: &str, host: &str| {
+            format!(
+                "dir `{dir}` is already session `{other}`'s directory on this host{}",
+                as_written(host)
+            )
+        };
+        assert_eq!(
+            out.iter().map(says).collect::<Vec<_>>(),
+            [
+                format!(
+                    "ok1 invalid {}",
+                    of("~/c/agent-portal-tpm", &["short", "two"], "nuc")
+                ),
+                "a:b invalid session must be 1-64 of A-Z a-z 0-9 _ -".to_owned(),
+                "dash invalid name must not start with - (it would be read as a flag)".to_owned(),
+                "path invalid launcher must be a bare name of A-Z a-z 0-9 _ -".to_owned(),
+                "evil invalid flag `--evil` is not in this machine's allowlist".to_owned(),
+                "attach invalid cannot be read: start `attach` is unknown".to_owned(),
+                "notjson invalid cannot be read: args is not a JSON array of strings".to_owned(),
+                "notstrings invalid cannot be read: args is not a JSON array of strings".to_owned(),
+                " invalid cannot be read: host, session, window, dir, name, start, launcher, args, updated_at are missing; enabled is missing".to_owned(),
+                // a row too short to be read keeps the cells it has, its directory among them
+                format!(
+                    "short invalid cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing; {}",
+                    of("~/c/agent-portal-tpm", &["ok1", "two"], "nuc")
+                ),
+                format!(
+                    "two invalid {}",
+                    of("~/c/agent-portal-tpm", &["ok1", "short"], "nuc")
+                ),
+                format!(
+                    "other-host invalid {}",
+                    one("~/c/agent-portal-tpm", "expanded", "gpu")
+                ),
+                format!(
+                    "expanded invalid {}",
+                    one("/home/u/c/agent-portal-tpm", "other-host", "gpu")
+                ),
+                "fine ok -".to_owned(),
+            ]
+        );
+        // a window is read, `null` or not
+        let with_window = read("w", |c| c[2] = text("claude"));
+        assert_eq!(with_window.window.as_deref(), Some("claude"));
+        assert_eq!(plain("w").window, None);
+    }
+
+    #[test]
+    fn on_its_own_host_two_rows_in_one_directory_are_both_invalid_and_elsewhere_only_the_path_as_written_counts(
+    ) {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().to_str().unwrap().to_owned();
+        fs::create_dir(format!("{home}/real")).unwrap();
+        std::os::unix::fs::symlink("real", format!("{home}/link")).unwrap();
+        let at = |session: &str, dir: &str| read(session, move |c| c[3] = text(dir));
+        let says = |out: &[Listed]| -> Vec<String> {
+            out.iter()
+                .map(|l| {
+                    format!(
+                        "{} {} {}",
+                        l.session,
+                        l.state,
+                        l.reason.as_deref().unwrap_or("-")
+                    )
+                })
+                .collect()
+        };
+        let here = "(one row per host and directory)";
+        let as_written = |host: &str| {
+            format!(
+                "(one row per host and directory; compared by path as written, not canonicalized on {host})"
+            )
+        };
+        let of = |dir: &str, others: &[&str], how: &str| {
+            format!(
+                "dir `{dir}` is already the directory of sessions {} on this host {how}",
+                others
+                    .iter()
+                    .map(|o| format!("`{o}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let one = |dir: &str, other: &str, how: &str| {
+            format!("dir `{dir}` is already session `{other}`'s directory on this host {how}")
+        };
+        let slash = format!("{home}/real/");
+        let parent = format!("{home}/./real/../real");
+        let rows = vec![
+            at("first", "~/real"),
+            at("link", "~/link"),
+            at("slash", &slash),
+            at("parent", &parent),
+            at("own", "~/own"),
+        ];
+        // read on the host itself: its directories can be followed here, and four are one
+        let out = revalidate(rows.clone(), &Allow::default(), &home, Some("nuc"));
+        assert_eq!(
+            says(&out),
+            [
+                format!(
+                    "first invalid {}",
+                    of("~/real", &["link", "slash", "parent"], here)
+                ),
+                format!(
+                    "link invalid {}",
+                    of("~/link", &["first", "slash", "parent"], here)
+                ),
+                format!(
+                    "slash invalid {}",
+                    of(&slash, &["first", "link", "parent"], here)
+                ),
+                format!(
+                    "parent invalid {}",
+                    of(&parent, &["first", "link", "slash"], here)
+                ),
+                "own ok -".to_owned(),
+            ]
+        );
+        // read on any other machine: a link of that host cannot be followed from here, so only
+        // the path as written counts. `link` is left alone; the trailing slash and the `..`,
+        // which are `first`'s path in text, are not
+        for reader in [None, Some("gpu")] {
+            let how = &as_written("nuc");
+            assert_eq!(
+                says(&revalidate(rows.clone(), &Allow::default(), &home, reader)),
+                [
+                    format!("first invalid {}", of("~/real", &["slash", "parent"], how)),
+                    "link ok -".to_owned(),
+                    format!("slash invalid {}", of(&slash, &["first", "parent"], how)),
+                    format!("parent invalid {}", of(&parent, &["first", "slash"], how)),
+                    "own ok -".to_owned(),
+                ],
+                "{reader:?}"
+            );
+        }
+        // the same path as written is a duplicate wherever it is read, and the reason says how
+        // it was compared; a directory that does not exist is tidied in text only
+        let again = format!("{home}/x");
+        let third = format!("{home}/./nope/../x/");
+        let written = vec![at("first", "~/x"), at("again", &again), at("third", &third)];
+        let out = revalidate(written.clone(), &Allow::default(), &home, None);
+        let how = &as_written("nuc");
+        assert_eq!(
+            says(&out),
+            [
+                format!("first invalid {}", of("~/x", &["again", "third"], how)),
+                format!("again invalid {}", of(&again, &["first", "third"], how)),
+                format!("third invalid {}", of(&third, &["first", "again"], how)),
+            ]
+        );
+        // on the host itself the same rows, with nothing to follow
+        let out = revalidate(written, &Allow::default(), &home, Some("nuc"));
+        assert_eq!(
+            says(&out),
+            [
+                format!("first invalid {}", of("~/x", &["again", "third"], here)),
+                format!("again invalid {}", of(&again, &["first", "third"], here)),
+                format!("third invalid {}", of(&third, &["first", "again"], here)),
+            ]
+        );
+        // a row that is wrong in another way still holds its directory: the whole row beside it
+        // is refused too, and it says both
+        let rows = vec![
+            at("first", "~/real"),
+            read("broken", |c| {
+                c[3] = text("~/link");
+                c[7] = text("not json");
+            }),
+        ];
+        let out = revalidate(rows, &Allow::default(), &home, Some("nuc"));
+        assert_eq!(
+            says(&out),
+            [
+                format!("first invalid {}", one("~/real", "broken", here)),
+                format!(
+                    "broken invalid cannot be read: args is not a JSON array of strings; {}",
+                    one("~/link", "first", here)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_directory_key_is_the_canonical_path_where_the_path_exists() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().to_str().unwrap();
+        fs::create_dir(format!("{home}/real")).unwrap();
+        std::os::unix::fs::symlink("real", format!("{home}/link")).unwrap();
+        std::os::unix::fs::symlink(".", format!("{home}/home_link")).unwrap();
+        let canon = fs::canonicalize(format!("{home}/real"))
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        // a directory that exists here is compared by where it really is
+        assert_eq!(dir_key("~/real", home), canon);
+        assert_eq!(dir_key("~/link", home), canon);
+        assert_eq!(dir_key("~/real/../real/", home), canon);
+        assert_eq!(dir_key("~/link/../link", home), canon);
+        let linked_home = format!("{home}/home_link");
+        assert_eq!(dir_key("~/real", &linked_home), canon);
+        assert_eq!(dir_key(&canon, home), canon);
+        // one that does not (another host's directory, read from here) is expanded and tidied
+        assert_eq!(dir_key("~/nope/../x//y/", home), format!("{home}/x/y"));
+        assert_eq!(dir_key("/srv/./x", home), "/srv/x");
+        assert_eq!(dir_key("~/x", home), format!("{home}/x"));
+        assert_eq!(dir_key("/srv/x/../y/z/..", home), "/srv/y");
+    }
+
+    #[test]
+    fn a_report_shows_control_characters_as_text() {
+        assert_eq!(printable("plain"), "plain");
+        assert_eq!(
+            printable("a\u{3}\u{d}\u{7f}\u{9f}b"),
+            "a\\u{3}\\u{d}\\u{7f}\\u{9f}b"
+        );
+        assert_eq!(printable("tab\tnew\n"), "tab\\u{9}new\\u{a}");
+    }
+
+    #[test]
+    fn tables_render_a_header_then_one_line_per_row() {
+        let ok = Listed {
+            state: "ok",
+            ..Listed::from_row(&SessionRow {
+                args: vec![],
+                ..base()
+            })
+        };
+        let invalid = Listed {
+            host: "gpu".into(),
+            session: "bsrgpu".into(),
+            window: Some("claude".into()),
+            dir: Some("~/b".into()),
+            name: Some("-x".into()),
+            start: Some(Start::New),
+            launcher: Some("./sh".into()),
+            args: Some(vec![]),
+            enabled: Some(false),
+            updated_at: Some("2026-11-28T00:00:00Z".into()),
+            state: "invalid",
+            reason: Some("launcher must be a bare name of A-Z a-z 0-9 _ -".into()),
+        };
+        let unreadable = Listed {
+            host: "nuc".into(),
+            session: "odd".into(),
+            window: None,
+            dir: None,
+            name: None,
+            start: None,
+            launcher: None,
+            args: None,
+            enabled: None,
+            updated_at: None,
+            state: "invalid",
+            reason: Some(
+                "cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing"
+                    .into(),
+            ),
+        };
+        // written out by hand: two spaces between columns, none after the last
+        let lines = [
+            "HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  EN  STATE    REASON",
+            "nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    1   ok",
+            "gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -",
+            "nuc   odd      -       -         -        -                     -         -     -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing",
+        ];
+        let table = render_sessions_table(&[ok, invalid, unreadable]);
+        assert_eq!(table, lines.join("\n") + "\n");
+        assert_eq!(
+            render_sessions_table(&[]),
+            "HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  EN  STATE  REASON\n"
+        );
+        assert_eq!(render_hosts_table(&[]), "HOST  SSH  STATE  REASON\n");
+    }
+
+    #[test]
+    fn start_is_lowercase_in_json_and_on_the_command_line() {
+        assert_eq!(
+            serde_json::to_value(Start::Continue).unwrap(),
+            json!("continue")
+        );
+        assert_eq!(
+            serde_json::to_value(Start::Resume).unwrap(),
+            json!("resume")
+        );
+        assert_eq!(
+            serde_json::from_str::<Start>("\"new\"").unwrap(),
+            Start::New
+        );
+        assert_eq!(
+            <Start as ValueEnum>::from_str("resume", false).unwrap(),
+            Start::Resume
+        );
+        assert_eq!(
+            <Start as ValueEnum>::from_str("continue", false).unwrap(),
+            Start::Continue
+        );
+        assert!(<Start as ValueEnum>::from_str("attach", false).is_err());
+        assert_eq!(
+            serde_json::to_value(Listed::from_row(&base())).unwrap(),
+            json!({
+                "host": "nuc", "session": "bsrnuc",
+                "dir": "~/c/agent-portal-tpm", "name": "Bsr nuc", "start": "continue",
+                "launcher": "claude", "args": ["--remote-control", "finance-engineering"],
+                "enabled": true, "updated_at": "2026-11-20T00:00:00Z", "state": "invalid",
+            })
+        );
+    }
+    // ---- the fixes of the review ------------------------------------------------------
+
+    #[test]
+    fn row_is_none_unless_the_listing_says_ok() {
+        let home = "/home/u";
+        let out = revalidate(
+            vec![
+                read("sh", |c| {
+                    c[6] = text("sh");
+                    c[3] = text("~/sh");
+                }),
+                read("ok", |_| {}),
+            ],
+            &Allow::default(),
+            home,
+            None,
+        );
+        // the launcher is still shown, with why it cannot run here
+        assert_eq!(out[0].launcher.as_deref(), Some("sh"));
+        assert_eq!(out[0].state, "invalid");
+        assert_eq!(
+            out[0].reason.as_deref(),
+            Some("launcher `sh` is not in this machine's allowlist")
+        );
+        assert!(out[0].row().is_none());
+        // whole, and allowed: the row
+        assert_eq!(out[1].state, "ok");
+        assert_eq!(
+            out[1].row(),
+            Some(SessionRow {
+                session: "ok".into(),
+                ..base()
+            })
+        );
+        // neither the state nor the fields alone make a row
+        let mut l = out[1].clone();
+        l.state = "invalid";
+        l.reason = Some("something else is wrong".into());
+        assert!(l.row().is_none());
+        let mut l = out[1].clone();
+        l.dir = None;
+        assert!(l.row().is_none());
+        let mut l = out[1].clone();
+        l.args = None;
+        assert!(l.row().is_none());
+        // whatever is wrong with a field, a row that says ok is still refused when it is missing
+        let mut l = out[1].clone();
+        l.enabled = None;
+        assert!(l.row().is_none());
+    }
+
+    /// A host row as Turso sends it (HOST, SSH, UPDATED_AT), with `edit` applied.
+    fn read_host(edit: impl FnOnce(&mut Vec<Value>)) -> ListedHost {
+        let mut c = vec![
+            text("gpu"),
+            text("yanggf@100.69.52.22:2222"),
+            text("2026-11-28T00:00:00Z"),
+        ];
+        edit(&mut c);
+        read_host_row(&Value::Array(c))
+    }
+
+    #[test]
+    fn a_host_row_is_checked_again_on_read_and_reported_never_dropped() {
+        let squeeze = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let plain = read_host(|_| {});
+        assert_eq!(plain.state, "ok");
+        assert_eq!(plain.reason, None);
+        assert_eq!(
+            plain.row(),
+            Some(HostRow {
+                host: "gpu".into(),
+                ssh: "yanggf@100.69.52.22:2222".into(),
+                updated_at: "2026-11-28T00:00:00Z".into(),
+            })
+        );
+        // the ssh option that would run a command on the machine that patrols (4.5)
+        let evil = read_host(|c| c[1] = text("-oProxyCommand=evil@x"));
+        assert_eq!(evil.state, "invalid");
+        let err = evil.reason.as_deref().unwrap();
+        assert!(
+            err.starts_with("ssh must be `user@host[:port]`")
+                && err.contains("-oProxyCommand=evil@x"),
+            "{err}"
+        );
+        // still shown, never used
+        assert_eq!(evil.ssh.as_deref(), Some("-oProxyCommand=evil@x"));
+        assert!(evil.row().is_none());
+        for (edit, why) in [
+            ("null", "cannot be read: ssh is NULL"),
+            ("integer", "cannot be read: ssh is not text (integer)"),
+            ("blob", "cannot be read: ssh is not text (blob)"),
+        ] {
+            let cell = json!({"type": edit, "value": "7"});
+            let l = read_host(move |c| c[1] = cell);
+            assert_eq!(l.state, "invalid", "{edit}");
+            assert_eq!(l.reason.as_deref(), Some(why), "{edit}");
+            assert!(l.row().is_none());
+        }
+        // a row that is not a row at all comes back too
+        for (row, why) in [
+            (
+                json!([]),
+                "cannot be read: host, ssh, updated_at are missing",
+            ),
+            (
+                json!("nonsense"),
+                "cannot be read: host, ssh, updated_at are missing",
+            ),
+            (
+                json!([{"type":"text","value":"gpu"}, {"type":"null"}, {"type":"null"}]),
+                "cannot be read: ssh, updated_at are NULL",
+            ),
+        ] {
+            let l = read_host_row(&row);
+            assert_eq!(l.state, "invalid", "{row}");
+            assert_eq!(l.reason.as_deref(), Some(why), "{row}");
+            assert!(l.row().is_none());
+        }
+        // a host that is no key cannot be matched to anything
+        let l = read_host(|c| c[0] = text("a b"));
+        assert_eq!(l.state, "invalid");
+        assert_eq!(
+            l.reason.as_deref(),
+            Some("host must be non-empty and contain no whitespace or control characters")
+        );
+        // the table says so, in a column of its own. Written out by hand: two spaces between
+        // columns, SSH 24 wide (the longest value) and STATE 7 (the longest state), nothing
+        // after the last cell of a line
+        let none = read_host(|c| c[1] = json!({"type":"null"}));
+        let reason = "ssh must be `user@host[:port]`: a user of A-Z a-z _ 0-9 . - (32 at most), a host of A-Z a-z 0-9 . - (253 at most) and a port 1-65535; `local` is not accepted, got -oProxyCommand=evil@x";
+        assert_eq!(
+            render_hosts_table(&[plain.clone(), evil, none]),
+            [
+                format!("HOST  {:<24}  {:<7}  REASON", "SSH", "STATE"),
+                format!("gpu   {:<24}  ok", "yanggf@100.69.52.22:2222"),
+                format!(
+                    "gpu   {:<24}  {:<7}  {reason}",
+                    "-oProxyCommand=evil@x", "invalid"
+                ),
+                format!(
+                    "gpu   {:<24}  {:<7}  cannot be read: ssh is NULL",
+                    "-", "invalid"
+                ),
+            ]
+            .join("\n")
+                + "\n"
+        );
+        assert_eq!(
+            squeeze(&render_hosts_table(&[read_host(|c| c[0] = text("a\u{9b}b"))])),
+            "HOST SSH STATE REASON a\\u{9b}b yanggf@100.69.52.22:2222 invalid host must be non-empty and contain no whitespace or control characters"
+        );
+        let json_out = render_hosts_json(&[read_host(|c| {
+            c[0] = text("a\u{9b}b");
+            c[1] = text("-oProxyCommand=`id`\u{7f}@x")
+        })]);
+        assert!(
+            !json_out.chars().any(|c| is_control(c) && c != '\n'),
+            "{json_out}"
+        );
+    }
+
+    #[test]
+    fn only_a_null_window_is_no_window_and_a_text_column_must_be_text() {
+        let home = "/home/u";
+        let window = |cell: Value| {
+            let out = revalidate(
+                vec![read("w", move |c| c[2] = cell)],
+                &Allow::default(),
+                home,
+                None,
+            );
+            (out[0].window.clone(), out[0].state, out[0].reason.clone())
+        };
+        assert_eq!(window(json!({"type":"null"})), (None, "ok", None));
+        assert_eq!(window(text("claude")), (Some("claude".into()), "ok", None));
+        for kind in ["integer", "float", "blob", "boolean"] {
+            assert_eq!(
+                window(json!({"type": kind, "value": "7"})),
+                (
+                    None,
+                    "invalid",
+                    Some(format!("cannot be read: window is not text ({kind})"))
+                ),
+                "{kind}"
+            );
+        }
+        // a cell that is not there is not a NULL either
+        let out = revalidate(
+            vec![read("w", |c| c.truncate(2))],
+            &Allow::default(),
+            home,
+            None,
+        );
+        assert_eq!(
+            out[0].reason.as_deref(),
+            Some(
+                "cannot be read: window, dir, name, start, launcher, args, updated_at are missing; enabled is missing"
+            )
+        );
+        // every text column: a cell of another type, or a NULL, does not read as text
+        for (i, column) in [
+            (0, "host"),
+            (1, "session"),
+            (3, "dir"),
+            (4, "name"),
+            (5, "start"),
+            (6, "launcher"),
+            (7, "args"),
+            (9, "updated_at"),
+        ] {
+            let out = revalidate(
+                vec![read("t", |c| c[i] = json!({"type":"integer","value":"5"}))],
+                &Allow::default(),
+                home,
+                None,
+            );
+            assert_eq!(out[0].state, "invalid", "{column}");
+            assert_eq!(
+                out[0].reason.as_deref(),
+                Some(format!("cannot be read: {column} is not text (integer)").as_str()),
+                "{column}"
+            );
+            let out = revalidate(
+                vec![read("t", |c| c[i] = json!({"type":"null"}))],
+                &Allow::default(),
+                home,
+                None,
+            );
+            assert_eq!(out[0].state, "invalid", "{column}");
+            assert_eq!(
+                out[0].reason.as_deref(),
+                Some(format!("cannot be read: {column} is NULL").as_str()),
+                "{column}"
+            );
+            // the cell that was not text is not shown as if it were
+            let shown = match i {
+                0 => out[0].host.clone(),
+                1 => out[0].session.clone(),
+                3..=7 => [
+                    out[0].dir.as_ref(),
+                    out[0].name.as_ref(),
+                    None,
+                    out[0].launcher.as_ref(),
+                    None,
+                ][i - 3]
+                    .cloned()
+                    .unwrap_or_default(),
+                _ => out[0].updated_at.clone().unwrap_or_default(),
+            };
+            assert_eq!(shown, "", "{column}");
+        }
+        // `enabled` is an integer cell or nothing
+        let enabled = |cell: Value| {
+            let out = revalidate(
+                vec![read("e", move |c| c[8] = cell)],
+                &Allow::default(),
+                home,
+                None,
+            );
+            (out[0].state, out[0].reason.clone())
+        };
+        assert_eq!(enabled(json!({"type":"integer","value":"0"})), ("ok", None));
+        assert_eq!(enabled(json!({"type":"integer","value":"1"})), ("ok", None));
+        assert_eq!(
+            enabled(text("1")),
+            (
+                "invalid",
+                Some("cannot be read: enabled is not an integer (text)".to_owned())
+            )
+        );
+        assert_eq!(
+            enabled(json!({"type":"null"})),
+            (
+                "invalid",
+                Some("cannot be read: enabled is NULL".to_owned())
+            )
+        );
+        assert_eq!(
+            enabled(json!({"type":"integer","value":"2"})),
+            (
+                "invalid",
+                Some("cannot be read: enabled is not 0 or 1".to_owned())
+            )
+        );
+    }
+
+    #[test]
+    fn no_control_character_of_a_row_reaches_the_table_or_the_json() {
+        let home = "/home/u";
+        let rows = vec![
+            read("ctl", |c| {
+                c[3] = text("~/ctl");
+                c[7] = text(r#"["--remote-control","a\u0003b\u007fc\u009bd"]"#)
+            }),
+            read("c1", |c| {
+                c[3] = text("~/c1");
+                c[4] = text("a\u{9b}b")
+            }),
+            read("del", |c| {
+                c[3] = text("~/del");
+                c[6] = text("a\u{7f}b")
+            }),
+            read("start", |c| {
+                c[3] = text("~/start");
+                c[5] = text("a\u{85}b")
+            }),
+            read("fine", |_| {}),
+        ];
+        let out = revalidate(rows, &Allow::default(), home, None);
+        assert_eq!(out[0].state, "invalid");
+        assert_eq!(
+            out[0].reason.as_deref(),
+            Some("args value must not contain control characters")
+        );
+        let table = render_sessions_table(&out);
+        // JSON escapes C0 itself; DEL and C1 are written as the table writes them elsewhere
+        assert!(
+            table.contains(r#"["--remote-control","a\u0003b\u{7f}c\u{9b}d"]"#),
+            "{table}"
+        );
+        assert!(table.contains("a\\u{9b}b"), "{table}");
+        assert!(
+            table.contains("cannot be read: start `a\\u{85}b` is unknown"),
+            "{table}"
+        );
+        // the JSON shows every string through `printable` (a JSON reader gets the text
+        // `a\u{3}b\u{7f}c\u{9b}d`), so its own text has each backslash escaped
+        let json_out = render_sessions_json(&out);
+        assert!(json_out.contains(r"a\\u{3}b\\u{7f}c\\u{9b}d"), "{json_out}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&json_out).unwrap()[4]["state"],
+            json!("ok")
+        );
+        for (what, text) in [("table", table), ("json", json_out)] {
+            let raw = text
+                .chars()
+                .filter(|c| is_control(*c) && *c != '\n')
+                .collect::<String>();
+            assert!(raw.is_empty(), "{what}: {raw:?}");
+        }
+        // a row that is whole is shown as it is
+        let squeeze = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(render_sessions_table(&out)
+            .lines()
+            .map(squeeze)
+            .any(|l| l == "nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] 1 ok"));
+    }
+
+    #[test]
+    fn updated_at_is_a_real_utc_stamp() {
+        let home = "/home/u";
+        let at = |s: &'static str| {
+            let out = revalidate(
+                vec![read("date", move |c| c[9] = text(s))],
+                &Allow::default(),
+                home,
+                None,
+            );
+            (out[0].state, out[0].reason.clone())
+        };
+        let why = "updated_at must be RFC 3339 UTC (2026-11-28T00:00:00Z)";
+        for bad in [
+            "2026-99-99T99:99:99Z",
+            "2026-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2026-04-31T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-00-10T00:00:00Z",
+            "2026-01-00T00:00:00Z",
+            "2026-01-32T00:00:00Z",
+            "2026-11-28T24:00:00Z",
+            "2026-11-28T23:60:00Z",
+            "2026-11-28T23:59:60Z",
+            "2026-11-28T00:00:00",
+            "2026-11-28T00:00:00+08:00",
+            "2026-11-28 00:00:00Z",
+            "2026-11-28t00:00:00Z",
+            "2026-11-28T00:00:00.Z",
+            "2026-11-28T00:00:00.5",
+            "20261128T000000Z",
+            " 2026-11-28T00:00:00Z",
+            "2026-11-28T00:00:00Z\n",
+            "٢٠٢٦-11-28T00:00:00Z",
+        ] {
+            assert_eq!(at(bad), ("invalid", Some(why.to_owned())), "{bad:?}");
+        }
+        for good in [
+            "2026-11-28T00:00:00Z",
+            "2028-02-29T23:59:59Z",
+            "2000-02-29T12:34:56Z",
+            "2026-11-28T00:00:00.5Z",
+            "2026-11-28T00:00:00.123456789Z",
+            "2024-02-29T00:00:00.000Z",
+        ] {
+            assert_eq!(at(good), ("ok", None), "{good:?}");
+        }
+    }
+}

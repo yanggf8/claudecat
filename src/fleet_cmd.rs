@@ -1,4 +1,9 @@
 //! The `claudecat fleet` subcommands.
+use crate::fleet_allow::{allow_path, load_allow, Allow};
+use crate::fleet_sessions::{
+    check_key, check_row, check_ssh, render_hosts_json, render_hosts_table, render_sessions_json,
+    render_sessions_table, HostRow, SessionRow, Start, OLD_SESSIONS_TABLE,
+};
 use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
 use crate::fleet_view::{pick, render_table, summarize, Need, Pool, Summary};
 use std::io::Write;
@@ -17,7 +22,7 @@ fn config() -> Result<Config, String> {
     resolve_config(&|k| std::env::var(k).ok())
 }
 
-fn fail(msg: &str) -> i32 {
+pub(crate) fn fail(msg: &str) -> i32 {
     let _ = writeln!(std::io::stderr(), "{msg}");
     1
 }
@@ -68,6 +73,22 @@ pub fn show(json: bool) -> i32 {
             "fleet: no machine has pushed yet; run `claudecat fleet push` on each machine",
         );
     } else {
+        // 5.1: who patrols, and how long ago each last did; nothing while no role is assigned,
+        // and a table that cannot be read is no reason to hide this one
+        match with_store("patrol", |s| s.list_patrol()) {
+            Ok(roles) if !roles.is_empty() => {
+                for line in crate::fleet_patrol::header_lines(&roles) {
+                    println!("{line}");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "fleet: the patrol roles cannot be read: {e}"
+                );
+            }
+        }
         print!("{}", render_table(&rows));
     }
     0
@@ -136,6 +157,260 @@ pub fn pick_cmd(
         }
     }
     0
+}
+
+/// A store for an explicit `fleet` command, with the default timeout.
+pub(crate) fn open_store() -> Result<Store<'static, UreqHttp>, String> {
+    Ok(Store {
+        config: config()?,
+        http: &UreqHttp,
+        timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+    })
+}
+
+/// Run `f` against Turso. A config problem prints as it is (the NO_CONFIG message); a failing
+/// statement prints as `fleet <what>: ...`.
+pub(crate) fn with_store<T>(
+    what: &str,
+    f: impl FnOnce(&Store<'static, UreqHttp>) -> Result<T, String>,
+) -> Result<T, String> {
+    let store = open_store()?;
+    f(&store).map_err(|e| format!("fleet {what}: {e}"))
+}
+
+/// The host a command names: `.` is this machine, anything else is stored as given.
+pub(crate) fn host_arg(host: &str) -> Result<String, String> {
+    if host == "." {
+        crate::host::resolve_host()
+            .ok_or_else(|| "cannot determine this machine's host name for `.`".to_owned())
+    } else {
+        check_key("host", host).map(|()| host.to_owned())
+    }
+}
+
+/// `updated_at`, the same clock `fleet push` stamps `collected_at` with.
+fn now() -> String {
+    crate::fleet::rfc3339_utc(crate::gate::unix_now())
+}
+
+/// This machine's home directory: where `~` in a row leads, and where its allowlist is.
+pub(crate) fn home() -> Result<String, String> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| h.starts_with('/'))
+        .ok_or_else(|| "fleet: HOME is not set to an absolute path".to_owned())
+}
+
+/// This machine's allowlist (4.6). A file that is malformed, or that someone else could have
+/// written, is an error: nothing is then checked against the defaults.
+fn allow(home: &str) -> Result<Allow, String> {
+    // SAFETY: `geteuid` has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    load_allow(&allow_path(home), uid)
+}
+
+/// Every desired session, or only one host's: a table, or JSON. Every row is checked again
+/// against this machine's allowlist; one that fails is listed as `invalid` with the reason.
+pub fn sessions_cmd(host: Option<String>, json: bool) -> i32 {
+    let what = "sessions";
+    let host = match host.map(|h| host_arg(&h)).transpose() {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    let context = home().and_then(|h| allow(&h).map(|a| (a, h)));
+    let (allow, home) = match context {
+        Ok(x) => x,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    let me = crate::host::resolve_host();
+    let (rows, old_table) = match with_store(what, |s| {
+        s.list_sessions(host.as_deref(), &allow, &home, me.as_deref())
+    }) {
+        Ok(r) => r,
+        Err(e) => return fail(&e),
+    };
+    if old_table {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet sessions: the old table `{OLD_SESSIONS_TABLE}` is still there; it is neither read nor written -- drop it once you have checked its rows"
+        );
+    }
+    if json {
+        println!("{}", render_sessions_json(&rows));
+    } else if rows.is_empty() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet sessions: none recorded; add one with `claudecat fleet sessions set <host> <session> --dir D --name N`"
+        );
+    } else {
+        print!("{}", render_sessions_table(&rows));
+    }
+    0
+}
+
+/// What `fleet sessions set` was given. `filter` is the `--host` of the listing, which has no
+/// meaning with `set`.
+pub struct SessionSet {
+    pub filter: Option<String>,
+    pub host: String,
+    pub session: String,
+    pub dir: String,
+    pub name: String,
+    pub window: Option<String>,
+    pub start: Start,
+    pub launcher: String,
+    pub args: Vec<String>,
+    pub disable: bool,
+}
+
+/// Create or replace one desired session. The row is replaced whole, so a session disabled with
+/// `--disable` is enabled again by a later `set` without it. The row is held to the rules of
+/// 3.1, not to this machine's allowlist: the machine that runs it holds it to its own when it
+/// reads the row.
+pub fn sessions_set(given: SessionSet) -> i32 {
+    let what = "sessions set";
+    if given.filter.is_some() {
+        return fail(
+            "fleet sessions set: --host only narrows the list; it cannot be given with `set` (the host is `set`'s first argument)",
+        );
+    }
+    let valid = host_arg(&given.host).and_then(|h| {
+        let row = SessionRow {
+            host: h,
+            session: given.session,
+            window: given.window,
+            dir: given.dir,
+            name: given.name,
+            start: given.start,
+            launcher: given.launcher,
+            args: given.args,
+            enabled: !given.disable,
+            updated_at: now(),
+        };
+        check_row(&row).map(|()| row)
+    });
+    let row = match valid {
+        Ok(r) => r,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    let home = match home() {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    match with_store(what, |s| s.dir_in_use(&row, &home)) {
+        Ok(None) => {}
+        Ok(Some(other)) => {
+            return fail(&format!(
+                "fleet {what}: dir `{}` on host {} is already session `{other}`'s directory (one row per host and directory)",
+                row.dir, row.host
+            ))
+        }
+        Err(e) => return fail(&e),
+    }
+    if let Err(e) = with_store(what, |s| s.upsert_session(&row)) {
+        return fail(&e);
+    }
+    // 3.1: a host no machine has pushed under is probably a misspelt name. The row is saved:
+    // the machine may simply not be up yet.
+    if let Ok(pushes) = with_store(what, |s| s.list()) {
+        if !pushes.iter().any(|p| p.host == row.host) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "fleet {what}: warning: no machine has pushed under host `{}`; it must be that machine's own name",
+                row.host
+            );
+        }
+    }
+    let window = row
+        .window
+        .as_deref()
+        .map(|w| format!(" window={w}"))
+        .unwrap_or_default();
+    println!(
+        "saved: {} {}{window} start={} dir='{}' name='{}' launcher={} args={} enabled={}",
+        row.host,
+        row.session,
+        row.start.as_str(),
+        row.dir,
+        row.name,
+        row.launcher,
+        serde_json::to_string(&row.args).unwrap_or_else(|_| "[]".into()),
+        u8::from(row.enabled)
+    );
+    0
+}
+
+/// Delete one desired session. That stops future automatic starts only: a tmux session that is
+/// running now keeps running. The key is taken as given, so a row that breaks a rule can go.
+pub fn sessions_rm(host: &str, session: &str) -> i32 {
+    let what = "sessions rm";
+    let host = match check_key("SESSION", session).and_then(|()| host_arg(host)) {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    match with_store(what, |s| s.remove_session(&host, session)) {
+        Ok(true) => {
+            println!("removed: {host} {session} (no future automatic start; a running session is not stopped)");
+            0
+        }
+        Ok(false) => fail(&format!(
+            "fleet {what}: no session {session} on host {host}"
+        )),
+        Err(e) => fail(&e),
+    }
+}
+
+/// Every known host and how it is reached: a table, or JSON.
+pub fn hosts_cmd(json: bool) -> i32 {
+    let rows = match with_store("hosts", |s| s.list_hosts()) {
+        Ok(r) => r,
+        Err(e) => return fail(&e),
+    };
+    if json {
+        println!("{}", render_hosts_json(&rows));
+    } else if rows.is_empty() {
+        return fail(
+            "fleet hosts: none recorded; add one with `claudecat fleet hosts set <host> user@addr[:port]`",
+        );
+    } else {
+        print!("{}", render_hosts_table(&rows));
+    }
+    0
+}
+
+/// Record how a host is reached: `user@host[:port]`.
+pub fn hosts_set(host: &str, ssh: &str) -> i32 {
+    let what = "hosts set";
+    let row = HostRow {
+        host: match check_ssh(ssh).and_then(|()| host_arg(host)) {
+            Ok(h) => h,
+            Err(e) => return fail(&format!("fleet {what}: {e}")),
+        },
+        ssh: ssh.to_owned(),
+        updated_at: now(),
+    };
+    if let Err(e) = with_store(what, |s| s.upsert_host(&row)) {
+        return fail(&e);
+    }
+    println!("saved: {} ssh={}", row.host, row.ssh);
+    0
+}
+
+/// Forget how a host is reached.
+pub fn hosts_rm(host: &str) -> i32 {
+    let what = "hosts rm";
+    let host = match host_arg(host) {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    match with_store(what, |s| s.remove_host(&host)) {
+        Ok(true) => {
+            println!("removed: {host}");
+            0
+        }
+        Ok(false) => fail(&format!("fleet {what}: no such host: {host}")),
+        Err(e) => fail(&e),
+    }
 }
 
 /// Whether the last push (unix seconds, from the stamp file) is old enough to push again. A stamp

@@ -313,9 +313,12 @@ fn gate_log_aggregation_and_retention() {
     fs::create_dir_all(log_path(&f).parent().unwrap()).unwrap();
     let old =
         serde_json::json!({"ts":now-8*86400,"session":"a","id":"b","sub":"test","reason":"load"});
+    // Both a couple of seconds back, ten apart: a row stamped later than the clock of the run
+    // that reads it is dropped as from the future, and a machine's wall clock is stepped back now
+    // and then (on the WSL2 this was found on, by more than a second every half minute).
     let deny =
-        serde_json::json!({"ts":now-10,"session":"a","id":"b","sub":"test","reason":"load,slots"});
-    let allow = serde_json::json!({"ts":now,"session":"a","id":"b","sub":"test","allowed":true});
+        serde_json::json!({"ts":now-12,"session":"a","id":"b","sub":"test","reason":"load,slots"});
+    let allow = serde_json::json!({"ts":now-2,"session":"a","id":"b","sub":"test","allowed":true});
     fs::write(log_path(&f), format!("{old}\n{deny}\n{deny}\n{allow}\n")).unwrap();
     let out = f.run(&["gate", "log", "--json"]);
     assert_eq!(code(&out), 0);
@@ -2441,8 +2444,11 @@ fn a_hook_sees_the_reserved_load_of_an_earlier_hooks_admission() {
     // 0.5 + 2.0 reserved + 2.0 needed = 4.5.
     let line = deny_line(&hook_at(&f, Some("sess-b"), "cargo test", "4.4"));
     assert!(line.starts_with("gate denied (load) "), "{line}");
+    // Reserved load decays per whole second: 2.00, or 1.97 (2.00 x 59/60) once the wall clock has
+    // passed into its next second between the two hooks (it does under load, when both are slow).
     assert!(
-        line.contains("load=0.50/4.40 reserved_load=2.00 need_load=2.00"),
+        line.contains("load=0.50/4.40 reserved_load=2.00 need_load=2.00")
+            || line.contains("load=0.50/4.40 reserved_load=1.97 need_load=2.00"),
         "{line}"
     );
     assert_eq!(code(&hook_at(&f, Some("sess-b"), "cargo test", "4.5")), 0);

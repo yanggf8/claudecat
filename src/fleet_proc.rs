@@ -1,0 +1,801 @@
+//! The process tree of a pane, and the `claude` processes of this uid (design 4.2), behind a
+//! trait. A pane is read from `#{pane_pid}` itself downward, never from
+//! `#{pane_current_command}`; a process is Claude Code when its `comm` is `claude`
+//! (`fleet::is_claude_comm`, the rule the fleet session scan uses too).
+use crate::fleet::{is_claude_comm, ppid_map, stat_fields};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+
+/// One process, as far as ensure is told of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proc {
+    /// `/proc/<pid>/comm`: the executable's name, 15 bytes at most. Not argv[0]: a login shell
+    /// is `-zsh` in argv and `zsh` here.
+    pub comm: String,
+    pub pgid: u32,
+    /// The foreground process group of the terminal the process is on; `None` when it has no
+    /// terminal (`-1` in `/proc`): a daemon, or anything started from nowhere in particular.
+    pub tpgid: Option<u32>,
+    /// Only read for `claude`: where its conversation runs.
+    pub cwd: Option<String>,
+    /// `comm` is `tmux` and its command line has no `-L`/`-S`: a server of the default socket,
+    /// or a client of one.
+    pub default_socket_tmux: bool,
+}
+
+/// Every process of this uid (`procs`, by pid) and every process's parent (`ppids`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProcSnapshot {
+    pub procs: BTreeMap<u32, Proc>,
+    pub ppids: BTreeMap<u32, u32>,
+}
+
+/// How far down a tree is walked: deeper than any real one, and the end of a cycle in a
+/// corrupt parent table.
+const WALK_CAP: usize = 4096;
+
+impl ProcSnapshot {
+    pub fn new(procs: BTreeMap<u32, Proc>, ppids: BTreeMap<u32, u32>) -> ProcSnapshot {
+        ProcSnapshot { procs, ppids }
+    }
+
+    pub fn comm(&self, pid: u32) -> Option<&str> {
+        self.procs.get(&pid).map(|p| p.comm.as_str())
+    }
+
+    /// `pid` itself and everything below it. A cycle in a corrupt parent table cannot make the
+    /// walk loop.
+    pub fn below(&self, pid: u32) -> Vec<u32> {
+        let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for (&child, &parent) in &self.ppids {
+            children.entry(parent).or_default().push(child);
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![pid];
+        while let Some(p) = stack.pop() {
+            if out.contains(&p) || out.len() >= WALK_CAP {
+                continue;
+            }
+            out.push(p);
+            if let Some(kids) = children.get(&p) {
+                stack.extend(kids.iter().rev());
+            }
+        }
+        out
+    }
+
+    /// Whether `pid` or anything below it is Claude Code: the whole tree, so a claude that is
+    /// suspended behind its shell, or running under a wrapper, is seen too.
+    pub fn has_claude_below(&self, pid: u32) -> bool {
+        self.below(pid)
+            .into_iter()
+            .any(|p| self.comm(p).is_some_and(is_claude_comm))
+    }
+
+    pub fn is_below(&self, pid: u32, ancestor: u32) -> bool {
+        pid == ancestor || self.below(ancestor).contains(&pid)
+    }
+
+    /// This uid's `claude` processes, each with its working directory (`?` where it cannot be
+    /// read).
+    pub fn claudes(&self) -> Vec<(u32, String)> {
+        self.procs
+            .iter()
+            .filter(|(_, p)| is_claude_comm(&p.comm))
+            .map(|(&pid, p)| (pid, p.cwd.clone().unwrap_or_else(|| "?".to_owned())))
+            .collect()
+    }
+
+    /// This uid's `claude` processes whose working directory cannot be read: where they run
+    /// cannot be told, so neither can that they are not in a given directory.
+    pub fn claudes_unreadable(&self) -> Vec<u32> {
+        self.procs
+            .iter()
+            .filter(|(_, p)| is_claude_comm(&p.comm) && p.cwd.is_none())
+            .map(|(&pid, _)| pid)
+            .collect()
+    }
+
+    /// The processes, other than `pid` itself, in the foreground group of `pid`'s terminal: a
+    /// job started without job control stays in its shell's group, behind a prompt that looks
+    /// idle. None when `pid` is gone or has no terminal.
+    pub fn others_in_foreground(&self, pid: u32) -> Vec<u32> {
+        let Some(tpgid) = self.procs.get(&pid).and_then(|p| p.tpgid) else {
+            return Vec::new();
+        };
+        self.procs
+            .iter()
+            .filter(|(&other, p)| other != pid && p.pgid == tpgid)
+            .map(|(&other, _)| other)
+            .collect()
+    }
+
+    /// Whether `pid`'s process group is the foreground group of its terminal: the shell has
+    /// nothing in front of it. A process without a terminal is in front of nobody, so it is not
+    /// one. It does not say that the prompt is empty (4.2).
+    pub fn is_foreground(&self, pid: u32) -> bool {
+        self.procs
+            .get(&pid)
+            .is_some_and(|p| p.tpgid == Some(p.pgid))
+    }
+
+    /// The program in the foreground of `pid`'s terminal when that is not `pid` itself.
+    pub fn foreground_program(&self, pid: u32) -> Option<String> {
+        let tpgid = self.procs.get(&pid)?.tpgid?;
+        self.below(pid)
+            .into_iter()
+            .skip(1)
+            .find(|&p| self.procs.get(&p).is_some_and(|q| q.pgid == tpgid))
+            .and_then(|p| self.comm(p).map(str::to_owned))
+    }
+
+    pub fn has_default_socket_tmux(&self) -> bool {
+        self.procs.values().any(|p| p.default_socket_tmux)
+    }
+}
+
+/// The process tree, read each time it is asked for: a pane is judged again right before
+/// anything is typed into it, and that judgement must not be an older one.
+pub trait ProcTree {
+    fn snapshot(&self) -> ProcSnapshot;
+}
+
+/// `/proc` (or a directory laid out like it) of one uid. Reads `comm`, `stat`, the directory's
+/// owner, `cwd` of `claude` processes only, and the command line of `tmux` processes only. A
+/// process that has exited (`stat` state `Z`, unreaped, or `X`) is left out: it runs nothing.
+pub struct ProcFs {
+    pub root: PathBuf,
+    pub uid: u32,
+}
+
+impl ProcTree for ProcFs {
+    fn snapshot(&self) -> ProcSnapshot {
+        let ppids = ppid_map(&self.root);
+        let mut procs = BTreeMap::new();
+        let number = |i: usize, f: &[String]| f.get(i).and_then(|s| s.parse::<u32>().ok());
+        let signed = |i: usize, f: &[String]| f.get(i).and_then(|s| s.parse::<i64>().ok());
+        for &pid in ppids.keys() {
+            let dir = self.root.join(pid.to_string());
+            if fs::metadata(&dir).map(|m| m.uid()).ok() != Some(self.uid) {
+                continue;
+            }
+            let Some(comm) = fs::read_to_string(dir.join("comm"))
+                .ok()
+                .map(|c| c.trim().to_owned())
+            else {
+                continue;
+            };
+            let Some(fields) = stat_fields(&dir) else {
+                continue;
+            };
+            // after `(comm)`: state ppid pgrp session tty_nr tpgid
+            let (Some(pgid), Some(tpgid)) = (number(2, &fields), signed(5, &fields)) else {
+                continue;
+            };
+            // `Z`: exited, waiting to be reaped; `X`: gone. It runs nothing, so a `claude` that
+            // left is no claude of this machine; and its cwd cannot be read, which must not pass
+            // for a claude whose directory is unknown (that makes every row indeterminate).
+            if fields
+                .first()
+                .is_some_and(|state| state == "Z" || state == "X")
+            {
+                continue;
+            }
+            // `-1`: no terminal. Not a reason not to see the process -- the tmux server is a
+            // daemon, and a claude may be started from nowhere in particular.
+            let tpgid = u32::try_from(tpgid).ok();
+            let cwd = is_claude_comm(&comm)
+                .then(|| fs::read_link(dir.join("cwd")).ok())
+                .flatten()
+                .map(|p| p.to_string_lossy().into_owned());
+            let default_socket_tmux = comm == "tmux"
+                && fs::read(dir.join("cmdline")).is_ok_and(|c| !names_own_socket(&c));
+            procs.insert(
+                pid,
+                Proc {
+                    comm,
+                    pgid,
+                    tpgid,
+                    cwd,
+                    default_socket_tmux,
+                },
+            );
+        }
+        ProcSnapshot { procs, ppids }
+    }
+}
+
+/// A snapshot that never changes, for tests.
+pub struct Fixed(pub ProcSnapshot);
+
+impl ProcTree for Fixed {
+    fn snapshot(&self) -> ProcSnapshot {
+        self.0.clone()
+    }
+}
+
+/// Whether a tmux command line names its own socket (`-L x`, `-S p`, `-Lx`,
+/// `--socket-name=x`, `--socket-path=p`): it is then no server of the default socket.
+fn names_own_socket(cmdline: &[u8]) -> bool {
+    cmdline
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .any(|a| {
+            a.starts_with(b"-L")
+                || a.starts_with(b"-S")
+                || a.starts_with(b"--socket-name")
+                || a.starts_with(b"--socket-path")
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    struct S {
+        procs: BTreeMap<u32, Proc>,
+        ppids: BTreeMap<u32, u32>,
+    }
+
+    impl S {
+        fn new() -> S {
+            S {
+                procs: BTreeMap::new(),
+                ppids: BTreeMap::new(),
+            }
+        }
+        fn add(&mut self, pid: u32, ppid: u32, comm: &str, pgid: u32, tpgid: u32) -> &mut S {
+            self.ppids.insert(pid, ppid);
+            self.procs.insert(
+                pid,
+                Proc {
+                    comm: comm.to_owned(),
+                    pgid,
+                    tpgid: Some(tpgid),
+                    cwd: None,
+                    default_socket_tmux: false,
+                },
+            );
+            self
+        }
+        /// A process alone in its group, the foreground group of its terminal.
+        fn own(&mut self, pid: u32, ppid: u32, comm: &str) -> &mut S {
+            self.add(pid, ppid, comm, pid, pid)
+        }
+        fn done(&mut self) -> ProcSnapshot {
+            ProcSnapshot::new(self.procs.clone(), self.ppids.clone())
+        }
+    }
+
+    #[test]
+    fn claude_below_a_pane_is_found_from_the_pane_process_down_and_only_below() {
+        let mut s = S::new();
+        s.own(10, 1, "zsh"); // pane A
+        s.own(11, 1, "bash"); // pane B
+        s.own(20, 10, "zcode"); // a wrapper that exec'd claude... as a child here
+        s.own(21, 20, "claude"); // the grandchild
+        let s = s.done();
+        assert!(s.has_claude_below(10), "a grandchild through the wrapper");
+        assert!(!s.has_claude_below(11), "pane B has none");
+        assert!(s.is_below(21, 10));
+        assert!(!s.is_below(21, 11));
+        assert_eq!(s.below(10), vec![10, 20, 21]);
+        assert_eq!(s.comm(10), Some("zsh"));
+        assert_eq!(s.comm(99), None);
+        // the pane process itself, when the shell exec'd claude
+        let mut t = S::new();
+        t.own(30, 1, "claude");
+        let t = t.done();
+        assert!(t.has_claude_below(30));
+        // a name that merely starts with `claude` is another program
+        let mut u = S::new();
+        u.own(40, 1, "bash");
+        u.own(41, 40, "claude-code");
+        let u = u.done();
+        assert!(!u.has_claude_below(40));
+    }
+
+    #[test]
+    fn a_shell_is_idle_when_it_owns_the_foreground_group_of_its_terminal() {
+        let mut s = S::new();
+        s.own(10, 1, "bash"); // idle: tpgid == pgid
+        s.add(11, 1, "zsh", 11, 20); // vim (20) is in front of it
+        s.add(20, 11, "vim", 20, 20);
+        s.add(21, 11, "sleep", 21, 20); // a background job of the same pane
+        let s = s.done();
+        assert!(s.is_foreground(10));
+        assert_eq!(s.foreground_program(10), None);
+        assert!(!s.is_foreground(11));
+        assert_eq!(s.foreground_program(11).as_deref(), Some("vim"));
+        assert!(
+            !s.is_foreground(99),
+            "a process that is gone is no idle shell"
+        );
+        // in the foreground but by a process that is not below the pane: unnamed
+        let mut t = S::new();
+        t.add(10, 1, "zsh", 10, 77);
+        let t = t.done();
+        assert!(!t.is_foreground(10));
+        assert_eq!(t.foreground_program(10), None);
+    }
+
+    #[test]
+    fn every_claude_of_this_uid_is_listed_with_its_directory_and_default_socket_tmux_is_told() {
+        let mut s = S::new();
+        s.own(10, 1, "zsh");
+        s.own(11, 1, "claude");
+        s.own(12, 1, "claude");
+        s.own(13, 1, "tmux");
+        s.procs.get_mut(&11).unwrap().cwd = Some("/a".to_owned());
+        s.procs.get_mut(&12).unwrap().cwd = Some("/b".to_owned());
+        s.procs.get_mut(&13).unwrap().default_socket_tmux = true;
+        let s = s.done();
+        assert_eq!(
+            s.claudes(),
+            vec![(11, "/a".to_owned()), (12, "/b".to_owned())]
+        );
+        assert!(s.has_default_socket_tmux());
+        let mut t = S::new();
+        t.own(14, 1, "tmux");
+        let t = t.done();
+        assert!(
+            !t.has_default_socket_tmux(),
+            "a server on a named socket is not one"
+        );
+    }
+
+    #[test]
+    fn a_claude_whose_directory_cannot_be_read_is_told_apart_and_a_shared_foreground_group_is_seen()
+    {
+        let mut s = S::new();
+        s.own(10, 1, "zsh");
+        s.own(11, 1, "claude");
+        s.own(12, 1, "claude");
+        s.procs.get_mut(&12).unwrap().cwd = Some("/b".to_owned());
+        let s = s.done();
+        assert_eq!(s.claudes_unreadable(), vec![11], "only the unreadable one");
+        assert_eq!(
+            s.claudes(),
+            vec![(11, "?".to_owned()), (12, "/b".to_owned())]
+        );
+        // a shell alone in the foreground group of its terminal
+        let mut t = S::new();
+        t.own(20, 1, "bash");
+        // a job of a group of its own, as a shell with job control starts them: not in the shell's
+        t.add(21, 20, "bash", 21, 20);
+        let alone = t.done();
+        assert!(alone.is_foreground(20));
+        assert!(alone.others_in_foreground(20).is_empty(), "{alone:?}");
+        // a job started without job control stays in the shell's group, behind an idle prompt
+        t.add(22, 20, "sleep", 20, 20);
+        let shared = t.done();
+        assert!(shared.is_foreground(20), "the shell is still in front");
+        assert_eq!(shared.others_in_foreground(20), vec![22]);
+        // seen from the job of its own group: the shell's group is in front of its terminal
+        assert_eq!(shared.others_in_foreground(21), vec![20, 22]);
+        // gone, or with no terminal: no group to share
+        assert!(shared.others_in_foreground(99).is_empty());
+        let mut u = S::new();
+        u.own(30, 1, "zsh");
+        u.procs.get_mut(&30).unwrap().tpgid = None;
+        assert!(u.done().others_in_foreground(30).is_empty());
+    }
+
+    #[test]
+    fn a_cycle_in_the_parent_table_cannot_make_the_walk_loop() {
+        let s = ProcSnapshot::new(BTreeMap::new(), [(2, 3), (3, 2)].into());
+        let below = s.below(2);
+        assert!(below.contains(&2) && below.contains(&3), "{below:?}");
+        assert!(below.len() <= 2);
+    }
+
+    /// A `/proc/<pid>` of the fixture: comm, stat and (for `cwd`) a link.
+    #[allow(clippy::too_many_arguments)]
+    fn entry(
+        root: &Path,
+        pid: u32,
+        comm: &str,
+        ppid: u32,
+        pgid: u32,
+        tpgid: i64,
+        cwd: Option<&Path>,
+        cmdline: &str,
+    ) {
+        let dir = root.join(pid.to_string());
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+        // after `(comm)`: state ppid pgrp session tty_nr tpgid, then zeroes; tpgid -1 as of a
+        // process without a terminal
+        let tail = format!("S {ppid} {pgid} 0 0 {tpgid}");
+        let zeroes = " 0".repeat(14);
+        fs::write(dir.join("stat"), format!("{pid} ({comm}) {tail}{zeroes}\n")).unwrap();
+        fs::write(dir.join("cmdline"), format!("{cmdline}\0")).unwrap();
+        if let Some(cwd) = cwd {
+            std::os::unix::fs::symlink(cwd, dir.join("cwd")).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_process_without_a_terminal_is_seen_as_well_as_any_other() {
+        // `-1` is what /proc says of the foreground group of a process without a terminal: the
+        // tmux server (a daemon), and anything started from nowhere in particular. Found by a
+        // test on the real /proc, which could not see a claude it had started itself.
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("proc");
+        let work = t.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        entry(&root, 10, "tmux", 1, 10, -1, None, "tmux");
+        entry(&root, 11, "sh", 1, 11, -1, None, "sh");
+        entry(&root, 12, "claude", 11, 11, -1, Some(&work), "claude");
+        let uid = fs::metadata(&root).unwrap().uid();
+        let s = ProcFs { root, uid }.snapshot();
+        assert!(
+            s.has_default_socket_tmux(),
+            "the tmux server is a daemon: no terminal"
+        );
+        assert!(
+            s.has_claude_below(11),
+            "a claude started from nowhere in particular"
+        );
+        assert_eq!(s.claudes(), vec![(12, work.to_string_lossy().into_owned())]);
+        // with no terminal there is nothing in front of it, and it is in front of nothing
+        assert!(!s.is_foreground(11));
+        assert_eq!(s.foreground_program(11), None);
+    }
+
+    /// `/proc/<pid>/stat` as the kernel writes it: every field, and the comm in parentheses
+    /// whatever it holds (a space, a bracket, a quote).
+    fn real_stat(
+        pid: u32,
+        comm: &str,
+        ppid: u32,
+        pgrp: u32,
+        session: u32,
+        tty: i64,
+        tpgid: i64,
+    ) -> String {
+        format!(
+            "{pid} ({comm}) S {ppid} {pgrp} {session} {tty} {tpgid} 4194304 150 0 0 0 0 0 0 0 20 0 1 0 11157403 2883584 436 18446744073709551615 107126466568192 107126466652189 140729476524480 0 0 0 0 0 65538 1 0 0 17 10 0 0 0 0 0 107126466678224 107126466683424 107126836609024 140729476477888 17 0 0 0\n"
+        )
+    }
+
+    #[test]
+    fn stat_lines_as_the_kernel_writes_them_are_read_with_no_terminal_and_an_odd_comm() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("proc");
+        let work = t.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        // the daemon (no terminal: tpgid -1), its client (a comm with spaces, on a terminal),
+        // a process whose comm holds `) (` and spaces, and a claude started from nowhere
+        type Row<'a> = (
+            u32,
+            &'a str,
+            u32,
+            u32,
+            u32,
+            i64,
+            i64,
+            &'a str,
+            Option<&'a Path>,
+        );
+        let rows: [Row; 4] = [
+            (4100, "tmux", 1, 4100, 4100, 0, -1, "tmux", None),
+            (
+                4101,
+                "tmux: client",
+                4100,
+                4101,
+                4100,
+                34815,
+                4101,
+                "tmux: client",
+                None,
+            ),
+            (4102, "a) (b c", 4101, 4102, 4102, 0, -1, "a) (b c", None),
+            (
+                4103,
+                "claude",
+                4102,
+                4103,
+                4102,
+                0,
+                -1,
+                "claude",
+                Some(&work),
+            ),
+        ];
+        for (pid, comm, ppid, pgrp, session, tty, tpgid, cmdline, cwd) in rows {
+            let dir = root.join(pid.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            fs::write(
+                dir.join("stat"),
+                real_stat(pid, comm, ppid, pgrp, session, tty, tpgid),
+            )
+            .unwrap();
+            fs::write(dir.join("cmdline"), format!("{cmdline}\0")).unwrap();
+            if let Some(cwd) = cwd {
+                std::os::unix::fs::symlink(cwd, dir.join("cwd")).unwrap();
+            }
+        }
+        let uid = fs::metadata(&root).unwrap().uid();
+        let s = ProcFs { root, uid }.snapshot();
+        assert_eq!(s.procs.len(), 4, "every one of them is seen");
+        // the odd comm is read whole, and the fields after it are where they are
+        assert_eq!(s.comm(4102), Some("a) (b c"));
+        assert_eq!(
+            (s.ppids.get(&4102), s.procs[&4102].pgid),
+            (Some(&4101), 4102)
+        );
+        assert_eq!(s.comm(4101), Some("tmux: client"));
+        assert_eq!(
+            (
+                s.procs[&4100].tpgid,
+                s.procs[&4101].tpgid,
+                s.procs[&4103].tpgid
+            ),
+            (None, Some(4101), None)
+        );
+        // so the server of the default socket is seen, and a claude nobody typed into anything
+        assert!(s.has_default_socket_tmux());
+        assert!(s.has_claude_below(4101));
+        assert_eq!(
+            s.claudes(),
+            vec![(4103, work.to_string_lossy().into_owned())]
+        );
+        // on its terminal the client is the foreground group; without one, nothing is
+        assert!(s.is_foreground(4101));
+        assert!(!s.is_foreground(4102) && !s.is_foreground(4103));
+        assert_eq!(s.foreground_program(4102), None);
+    }
+
+    #[test]
+    fn proc_fs_reads_comm_groups_claude_directories_and_tmux_command_lines_of_one_uid() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("proc");
+        let work = t.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        entry(&root, 10, "zsh", 1, 10, 20, None, "tmux");
+        entry(&root, 20, "zcode", 10, 20, 20, None, "zcode\0-n\0x");
+        entry(&root, 21, "claude", 20, 20, 20, Some(&work), "claude");
+        entry(
+            &root,
+            30,
+            "tmux",
+            1,
+            30,
+            30,
+            None,
+            "tmux\0new-session\0-d\0-s\0boot\0",
+        );
+        entry(
+            &root,
+            31,
+            "tmux",
+            1,
+            31,
+            31,
+            None,
+            "tmux\0-L\0private\0new\0",
+        );
+        entry(
+            &root,
+            32,
+            "tmux",
+            1,
+            32,
+            32,
+            None,
+            "tmux\0-S\0/tmp/s\0new\0",
+        );
+        entry(
+            &root,
+            33,
+            "tmux",
+            1,
+            33,
+            33,
+            None,
+            "tmux\0--socket-name=private\0new\0",
+        );
+        fs::create_dir(root.join("999")).unwrap(); // a process that left: nothing to read
+        let uid = fs::metadata(&root).unwrap().uid();
+        let s = ProcFs {
+            root: root.clone(),
+            uid,
+        }
+        .snapshot();
+        assert_eq!(s.comm(10), Some("zsh"));
+        assert!(
+            s.has_claude_below(10),
+            "claude below the pane, through a wrapper"
+        );
+        assert!(!s.is_foreground(10));
+        assert_eq!(s.foreground_program(10).as_deref(), Some("zcode"));
+        assert_eq!(s.claudes(), vec![(21, work.to_string_lossy().into_owned())]);
+        assert_eq!(s.ppids.get(&21), Some(&20));
+        assert!(s.claudes_unreadable().is_empty());
+        // a claude whose directory cannot be read is not dropped from the scan: it is told apart
+        entry(&root, 40, "claude", 10, 40, 20, None, "claude");
+        entry(&root, 41, "sleep", 10, 41, 20, None, "sleep");
+        let s = ProcFs {
+            root: root.clone(),
+            uid,
+        }
+        .snapshot();
+        assert_eq!(
+            s.claudes_unreadable(),
+            vec![40],
+            "a process of another name is no claude"
+        );
+        assert_eq!(s.claudes().len(), 2);
+        // `-L x`, `-S p` and `--socket-name=` are a server of another socket
+        assert!(s.procs[&30].default_socket_tmux);
+        for pid in [31, 32, 33] {
+            assert!(!s.procs[&pid].default_socket_tmux, "{pid}");
+        }
+        assert!(s.has_default_socket_tmux());
+        assert!(!s.procs.contains_key(&999));
+        // another uid's processes are not read
+        assert!(ProcFs { root, uid: uid + 1 }.snapshot().procs.is_empty());
+    }
+
+    #[test]
+    fn the_same_rule_names_claude_for_the_fleet_scan_and_for_ensure() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("proc");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("uptime"), "1000.00 500.00\n").unwrap();
+        for (pid, comm) in [100, 101, 102, 103, 104].iter().zip([
+            "claude",
+            "claude-code",
+            "node",
+            "myclaude",
+            "claude",
+        ]) {
+            entry(&root, *pid, comm, 1, *pid, i64::from(*pid), None, comm);
+        }
+        let uid = fs::metadata(&root).unwrap().uid();
+        let scanned: Vec<u32> = crate::fleet::scan_sessions(&root, uid, 0)
+            .into_iter()
+            .map(|s| s.pid)
+            .collect();
+        let comms: Vec<String> = [100, 101, 102, 103, 104]
+            .iter()
+            .map(|&pid| fs::read_to_string(root.join(pid.to_string()).join("comm")).unwrap())
+            .collect();
+        let by_rule: Vec<u32> = [100, 101, 102, 103, 104]
+            .into_iter()
+            .zip(&comms)
+            .filter(|(_, comm)| is_claude_comm(comm.trim()))
+            .map(|(pid, _)| pid)
+            .collect();
+        assert_eq!(scanned, by_rule);
+        assert_eq!(scanned, vec![100, 104]);
+    }
+
+    /// A child the test started: killed by its pid and reaped when the guard is dropped, panic
+    /// or not, so that nothing of the test is left behind.
+    struct Reap(Option<std::process::Child>);
+
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if let Some(child) = self.0.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn a_claude_that_exited_and_waits_to_be_reaped_is_no_running_claude() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("proc");
+        let work = t.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let entry_of = |pid: u32, comm: &str, state: &str, ppid: u32, cwd: Option<&Path>| {
+            let dir = root.join(pid.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            // the stat line as the kernel writes it, in the state given
+            fs::write(
+                dir.join("stat"),
+                real_stat(pid, comm, ppid, 21, 20, 34815, 20).replacen(
+                    ") S ",
+                    &format!(") {state} "),
+                    1,
+                ),
+            )
+            .unwrap();
+            fs::write(dir.join("cmdline"), format!("{comm}\0")).unwrap();
+            if let Some(cwd) = cwd {
+                std::os::unix::fs::symlink(cwd, dir.join("cwd")).unwrap();
+            }
+        };
+        entry_of(20, "zsh", "S", 1, None); // the pane's shell
+                                           // below it two `claude` that left: exited and not yet reaped (`Z`), and gone (`X`); a
+                                           // process that exited has no cwd left to read
+        entry_of(21, "claude", "Z", 20, None);
+        entry_of(22, "claude", "X", 20, None);
+        let uid = fs::metadata(&root).unwrap().uid();
+        let s = ProcFs {
+            root: root.clone(),
+            uid,
+        }
+        .snapshot();
+        assert!(
+            !s.has_claude_below(20),
+            "a claude that left is below no pane: {:?}",
+            s.procs
+        );
+        assert!(
+            s.claudes().is_empty() && s.claudes_unreadable().is_empty(),
+            "a claude that exited must not be one whose directory cannot be read: {:?}",
+            s.procs
+        );
+        // a live one is seen as before, in the same tree
+        entry_of(23, "claude", "S", 20, Some(&work));
+        let s = ProcFs { root, uid }.snapshot();
+        assert!(s.has_claude_below(20));
+        assert_eq!(s.claudes(), vec![(23, work.to_string_lossy().into_owned())]);
+        assert!(s.claudes_unreadable().is_empty());
+    }
+
+    #[test]
+    fn a_claude_of_this_uid_that_exited_unreaped_is_not_listed_on_the_real_proc() {
+        let t = tempfile::tempdir().unwrap();
+        // `comm` is the name a program is called by: this one is `claude`, and it exits at once
+        let named = t.path().join("claude");
+        std::os::unix::fs::symlink("/bin/true", &named).unwrap();
+        // not waited for yet, so that it stays in the process table once it has exited
+        let mut child = Reap(Some(std::process::Command::new(&named).spawn().unwrap()));
+        let pid = child.0.as_ref().unwrap().id();
+        let stat = || fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+        let exited = || {
+            stat().is_some_and(|s| {
+                s.rsplit_once(") ")
+                    .is_some_and(|(_, rest)| rest.starts_with("Z"))
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !exited() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(exited(), "the child did not exit: {:?}", stat());
+        assert_eq!(
+            fs::read_to_string(format!("/proc/{pid}/comm"))
+                .unwrap()
+                .trim(),
+            "claude",
+            "the premise: the child is a `claude` as /proc names them"
+        );
+        assert!(
+            fs::read_link(format!("/proc/{pid}/cwd")).is_err(),
+            "the premise: a process that exited has no directory to read"
+        );
+        let s = ProcFs {
+            root: PathBuf::from("/proc"),
+            uid: fs::metadata("/proc/self").unwrap().uid(),
+        }
+        .snapshot();
+        assert!(
+            s.ppids.contains_key(&pid),
+            "the premise: it is still in the process table, waiting to be reaped"
+        );
+        assert!(
+            !s.claudes().iter().any(|(p, _)| *p == pid) && !s.claudes_unreadable().contains(&pid),
+            "a claude that exited is listed (as one whose directory cannot be read?): {:?}",
+            s.claudes_unreadable()
+        );
+        // reaped
+        assert!(child.0.take().unwrap().wait().unwrap().success());
+    }
+}

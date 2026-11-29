@@ -34,6 +34,13 @@ pub struct FleetSnapshot {
     /// True where session scanning is not implemented (anything but Linux).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sessions_unsupported: bool,
+    /// Each desired session of this host and how it is (4.7): None where that could not be told,
+    /// which the table shows as `-`, never as 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_sessions: Option<Vec<DesiredSession>>,
+    /// Why `desired_sessions` is None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_sessions_error: Option<String>,
 }
 
 /// Kernel clock ticks per second; 100 on every Linux target we run (USER_HZ is fixed by the ABI).
@@ -76,7 +83,7 @@ pub fn tmux_session_for(
 }
 
 /// Fields of /proc/<pid>/stat after the `(comm)` part: state, ppid, ... utime, stime, ... starttime.
-fn stat_fields(dir: &Path) -> Option<Vec<String>> {
+pub(crate) fn stat_fields(dir: &Path) -> Option<Vec<String>> {
     let stat = fs::read_to_string(dir.join("stat")).ok()?;
     let (_, tail) = stat.rsplit_once(") ")?;
     Some(tail.split_whitespace().map(str::to_owned).collect())
@@ -86,6 +93,13 @@ fn cpu_ticks(fields: &[String]) -> Option<u64> {
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
     utime.checked_add(stime)
+}
+
+/// Whether a process is Claude Code: its `comm` is exactly `claude`. The one rule for the fleet
+/// session scan and for `fleet ensure` (4.2). Not the executable's name, which a native install
+/// numbers, and not argv[0].
+pub fn is_claude_comm(comm: &str) -> bool {
+    comm == "claude"
 }
 
 /// pid -> parent pid for every process under `root`.
@@ -131,7 +145,7 @@ pub fn scan_sessions(root: &Path, uid: u32, sample_ms: u64) -> Vec<Session> {
             continue;
         }
         if fs::read_to_string(dir.join("comm"))
-            .map(|c| c.trim() != "claude")
+            .map(|c| !is_claude_comm(c.trim()))
             .unwrap_or(true)
         {
             continue;
@@ -187,6 +201,8 @@ pub fn scan_sessions(root: &Path, uid: u32, sample_ms: u64) -> Vec<Session> {
         .collect()
 }
 
+use crate::fleet_ensure::DesiredSession;
+
 /// Put a snapshot together from its parts; `sessions` None means scanning is unsupported here.
 pub fn assemble(
     host: &str,
@@ -208,6 +224,8 @@ pub fn assemble(
         status_error,
         sessions_unsupported: sessions.is_none(),
         sessions: sessions.unwrap_or_default(),
+        desired_sessions: None,
+        desired_sessions_error: None,
     }
 }
 
@@ -250,13 +268,38 @@ pub fn collect() -> FleetSnapshot {
     } else {
         None
     };
-    assemble(
-        &host,
-        std::env::consts::OS,
-        crate::gate::unix_now(),
-        status,
-        sessions,
-    )
+    let (desired_sessions, desired_sessions_error) = desired();
+    FleetSnapshot {
+        desired_sessions,
+        desired_sessions_error,
+        ..assemble(
+            &host,
+            std::env::consts::OS,
+            crate::gate::unix_now(),
+            status,
+            sessions,
+        )
+    }
+}
+
+/// The desired sessions of this host (4.7): from ensure's local copy and one tmux run, within
+/// two seconds. Nothing is told where there is nothing to tell it from: a fixture's `/proc`
+/// describes no machine, and a machine that never ran ensure has no copy -- and asks tmux
+/// nothing.
+fn desired() -> (Option<Vec<DesiredSession>>, Option<String>) {
+    if std::env::var_os("CLAUDECAT_PROC_ROOT").is_some() {
+        return (None, None);
+    }
+    if !cfg!(target_os = "linux") {
+        return (None, Some("no process tree to read on this OS".to_owned()));
+    }
+    match crate::fleet_ensure::collect_desired(
+        crate::fleet_ensure::test_socket(),
+        Duration::from_secs(2),
+    ) {
+        Ok(rows) => (Some(rows), None),
+        Err(e) => (None, Some(e)),
+    }
 }
 
 #[cfg(test)]
@@ -291,6 +334,38 @@ mod tests {
             Some("bsrnuc")
         );
         assert_eq!(tmux_session_for(1, &ppids, &panes), None);
+    }
+
+    #[test]
+    fn a_row_of_a_build_that_told_nothing_of_desired_sessions_still_reads_as_not_told() {
+        let payload = r#"{"host":"h","os":"linux","collected_at":"2026-11-20T10:11:12Z","claudecat_version":"2.1.0","sessions":[]}"#;
+        let snap: FleetSnapshot = serde_json::from_str(payload).unwrap();
+        assert!(snap.desired_sessions.is_none() && snap.desired_sessions_error.is_none());
+        // not told is not written, and 0 told is not the same as not told
+        let told = FleetSnapshot {
+            desired_sessions: Some(Vec::new()),
+            ..snap
+        };
+        let v = serde_json::to_value(&told).unwrap();
+        assert!(v.get("desired_sessions_error").is_none());
+        assert_eq!(v["desired_sessions"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn claude_is_told_by_its_comm_and_by_nothing_else() {
+        assert!(is_claude_comm("claude"));
+        for other in [
+            "claude-code",
+            "claude2",
+            "myclaude",
+            "Claude",
+            "claude\n",
+            "",
+            "node",
+            "zcode",
+        ] {
+            assert!(!is_claude_comm(other), "{other:?}");
+        }
     }
 
     #[test]
