@@ -16,18 +16,21 @@ use std::time::Duration;
 
 pub const PATROL_TABLE: &str = "claudecat_fleet_patrol";
 /// `role` is the primary key; `host` is the machine holding the role. Every time in this table is
-/// Turso's own clock: written by SQL, never passed in.
-pub const CREATE_PATROL_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_patrol (role TEXT PRIMARY KEY CHECK (role IN ('primary','backup')), host TEXT NOT NULL, heartbeat_at TEXT NOT NULL, effective_at TEXT NOT NULL, assigned_by TEXT NOT NULL, assigned_at TEXT NOT NULL)";
+/// Turso's own clock: written by SQL, never passed in. `generation` counts the assignments: each
+/// adds one, and a round may refresh only the assignment it began under.
+pub const CREATE_PATROL_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_patrol (role TEXT PRIMARY KEY CHECK (role IN ('primary','backup')), host TEXT NOT NULL, heartbeat_at TEXT NOT NULL, effective_at TEXT NOT NULL, assigned_by TEXT NOT NULL, assigned_at TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 0)";
 /// Both roles in order, each with its ages in seconds as Turso computes them.
-pub const SELECT_PATROL_SQL: &str = "SELECT role, host, heartbeat_at, CAST(strftime('%s','now') - strftime('%s',heartbeat_at) AS INTEGER) AS heartbeat_age, effective_at, CAST(strftime('%s','now') - strftime('%s',effective_at) AS INTEGER) AS effective_age, assigned_by, assigned_at FROM claudecat_fleet_patrol ORDER BY role";
+pub const SELECT_PATROL_SQL: &str = "SELECT role, host, heartbeat_at, CAST(strftime('%s','now') - strftime('%s',heartbeat_at) AS INTEGER) AS heartbeat_age, effective_at, CAST(strftime('%s','now') - strftime('%s',effective_at) AS INTEGER) AS effective_age, assigned_by, assigned_at, generation FROM claudecat_fleet_patrol ORDER BY role";
 /// Both roles in one statement, which is one transaction: both heartbeats start at the moment of
-/// assigning (the grace of a new assignment). Args: primary host, who assigns, backup host, who
-/// assigns. No time is bound.
-pub const ASSIGN_SQL: &str = "INSERT INTO claudecat_fleet_patrol (role, host, heartbeat_at, effective_at, assigned_by, assigned_at) VALUES ('primary', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?, strftime('%Y-%m-%dT%H:%M:%SZ','now')), ('backup', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?, strftime('%Y-%m-%dT%H:%M:%SZ','now')) ON CONFLICT(role) DO UPDATE SET host = excluded.host, heartbeat_at = excluded.heartbeat_at, effective_at = excluded.effective_at, assigned_by = excluded.assigned_by, assigned_at = excluded.assigned_at";
-/// The end of a round of the machine that holds `role`. Args: 1 when this round reached a host
-/// (then `effective_at` moves too), the role, the host. A machine that was replaced in its role
-/// meanwhile matches no row and refreshes nothing. No time is bound.
-pub const HEARTBEAT_SQL: &str = "UPDATE claudecat_fleet_patrol SET heartbeat_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), effective_at = CASE WHEN ? = 1 THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') ELSE effective_at END WHERE role = ? AND host = ?";
+/// assigning (the grace of a new assignment), and each row's generation is the one it had plus
+/// one, in the same statement. Args: primary host, who assigns, backup host, who assigns. No
+/// time is bound.
+pub const ASSIGN_SQL: &str = "INSERT INTO claudecat_fleet_patrol (role, host, heartbeat_at, effective_at, assigned_by, assigned_at, generation) VALUES ('primary', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), 0), ('backup', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), 0) ON CONFLICT(role) DO UPDATE SET host = excluded.host, heartbeat_at = excluded.heartbeat_at, effective_at = excluded.effective_at, assigned_by = excluded.assigned_by, assigned_at = excluded.assigned_at, generation = claudecat_fleet_patrol.generation + 1";
+/// The end of a round of the machine that holds `role`. Args: 1 when this round reached a remote
+/// host (then `effective_at` moves too), the role, the host, the generation the round began
+/// under. A machine that was replaced in its role meanwhile, or replaced and given the role back
+/// as a new assignment, matches no row and refreshes nothing. No time is bound.
+pub const HEARTBEAT_SQL: &str = "UPDATE claudecat_fleet_patrol SET heartbeat_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), effective_at = CASE WHEN ? = 1 THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') ELSE effective_at END WHERE role = ? AND host = ? AND generation = ?";
 /// The hosts that have something to patrol: at least one enabled session row.
 pub const SELECT_ENABLED_HOSTS_SQL: &str =
     "SELECT DISTINCT host FROM claudecat_fleet_sessions_v2 WHERE enabled = 1 ORDER BY host";
@@ -47,6 +50,67 @@ pub const HOST_TIMEOUT: Duration = Duration::from_secs(600);
 pub const NOTIFY_UNIT: &str = "claudecat-fleet-patrol-notify.service";
 /// What the notifier needs in `~/.secrets`; only whether it is there is ever told.
 pub const SECRET_KEY: &str = "AI_BOARD_KEY";
+/// What `check` runs on every other host: one constant, by the patrol's own road and runner (4.5:
+/// nothing from Turso is in it), wrapped for the login shells that are zsh. Its status is all
+/// that is read, and the far side prints nothing: 0 the machine can notify, 10 the notification
+/// unit's file is not there, 11 the key is not in `~/.secrets` there. The key's value is never
+/// printed, and what the far side prints is dropped (`Runner::ssh`).
+pub const READY_COMMAND: &str = "sh -c 'test -f \"$HOME/.config/systemd/user/claudecat-fleet-patrol-notify.service\" || exit 10; grep -qE \"^(export )?AI_BOARD_KEY=.\" \"$HOME/.secrets\" 2>/dev/null || exit 11; exit 0'";
+/// Status of the readiness check (`READY_COMMAND`): the notification unit's file is not there.
+pub const READY_UNIT_MISSING: i32 = 10;
+/// Status of the readiness check: the key is not in `~/.secrets` there. The line may read
+/// `export AI_BOARD_KEY=…` or `AI_BOARD_KEY=…`, as `secret_present` reads this machine's.
+pub const READY_KEY_MISSING: i32 = 11;
+/// What is kept of one round for the next, per host: its own file, in the data dir. The result
+/// file is each round's own and is written by a round that cannot begin too (with no hosts, so
+/// that the notifier tells of it); the history is not touched by one of those.
+pub const HISTORY_FILE: &str = "fleet-patrol-history.json";
+/// The lock of the rounds on this machine, in the data dir: one round at a time.
+pub const LOCK_FILE: &str = "fleet-patrol.lock";
+
+/// One host as the last round that ran left it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostHistory {
+    pub host: String,
+    pub result: String,
+    pub consecutive: u32,
+}
+
+/// The history file: each host of the last round that ran.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatrolHistory {
+    #[serde(default)]
+    pub hosts: Vec<HostHistory>,
+}
+
+impl PatrolHistory {
+    /// The history once a round came to `hosts`: nothing of a host that was not in it is kept.
+    pub fn after(hosts: &[HostResult]) -> PatrolHistory {
+        PatrolHistory {
+            hosts: hosts
+                .iter()
+                .map(|h| HostHistory {
+                    host: h.host.clone(),
+                    result: h.result.clone(),
+                    consecutive: h.consecutive,
+                })
+                .collect(),
+        }
+    }
+
+    /// As the result file is written: whole, private (0600 from its creation), renamed into place.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let mut bytes = serde_json::to_vec(self).unwrap_or_else(|_| b"{}".to_vec());
+        bytes.push(b'\n');
+        crate::fleet_ensure::write_private(path, &bytes)
+    }
+}
+
+/// The history file as the last round that ran wrote it; what cannot be read is no history,
+/// which is never a failure.
+pub fn read_history(path: &Path) -> PatrolHistory {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_default()).unwrap_or_default()
+}
 
 pub const OK: &str = "ok";
 pub const ERROR: &str = "error";
@@ -101,6 +165,8 @@ pub struct PatrolRow {
     pub effective_age: Option<i64>,
     pub assigned_by: String,
     pub assigned_at: String,
+    /// How many assignments the role had, this one included, when the row was read.
+    pub generation: Option<i64>,
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -112,9 +178,12 @@ pub enum Decision {
     /// Nothing to do; the line says why. Exit 0.
     Idle(String),
     /// Patrol as `role`; `reason` is put in the result file when the round is a takeover.
+    /// `generation` is the one of this machine's row as it was read: what that row must still say
+    /// when the round ends.
     Patrol {
         role: Role,
         reason: Option<&'static str>,
+        generation: i64,
     },
 }
 
@@ -175,14 +244,15 @@ pub struct PatrolResult {
 #[derive(Debug, Default)]
 pub struct Round {
     pub hosts: Vec<HostResult>,
-    /// A remote was reached, or ensure ran on this machine.
+    /// A remote host was reached: ssh ended by exiting with a code of its own, which 255 is not.
+    /// Ensure run on this machine does not count (5.1).
     pub reached: bool,
 }
 
 pub struct RoundEnv<'a> {
     pub targets: Vec<Target>,
-    /// The hosts of the last result file: where the consecutive counts come from.
-    pub previous: Vec<HostResult>,
+    /// The hosts as the last round that ran left them: where the consecutive counts come from.
+    pub previous: Vec<HostHistory>,
     pub runner: &'a dyn Runner,
     pub ssh: PathBuf,
     pub claudecat: Result<PathBuf, String>,
@@ -233,7 +303,7 @@ fn kind(cell: &Value) -> &str {
 /// One row as Turso sent it, held to 3.3. Whatever is wrong with it, it comes back `invalid`
 /// with the reason: a role table with a row that cannot be read is one nobody may act on.
 pub fn read_patrol_row(row: &Value) -> PatrolRow {
-    const COLUMNS: [(&str, bool); 8] = [
+    const COLUMNS: [(&str, bool); 9] = [
         ("role", false),
         ("host", false),
         ("heartbeat_at", false),
@@ -242,6 +312,7 @@ pub fn read_patrol_row(row: &Value) -> PatrolRow {
         ("effective_age", true),
         ("assigned_by", false),
         ("assigned_at", false),
+        ("generation", true),
     ];
     let mut clauses: Vec<String> = Vec::new();
     for (i, (name, an_age)) in COLUMNS.iter().enumerate() {
@@ -278,6 +349,7 @@ pub fn read_patrol_row(row: &Value) -> PatrolRow {
         effective_age: integer(row, 5),
         assigned_by: text(row, 6).unwrap_or_default(),
         assigned_at: text(row, 7).unwrap_or_default(),
+        generation: integer(row, 8),
     }
 }
 
@@ -303,9 +375,15 @@ impl<H: Http> Store<'_, H> {
         .map(|_| ())
     }
 
-    pub fn patrol_heartbeat(&self, role: Role, host: &str, reached: bool) -> Result<u64, String> {
+    pub fn patrol_heartbeat(
+        &self,
+        role: Role,
+        host: &str,
+        generation: i64,
+        reached: bool,
+    ) -> Result<u64, String> {
         let update = json!({"type": "execute", "stmt": {"sql": HEARTBEAT_SQL,
-            "args": [int_arg(i64::from(u8::from(reached))), text_arg(role.as_str()), text_arg(host)]}});
+            "args": [int_arg(i64::from(u8::from(reached))), text_arg(role.as_str()), text_arg(host), int_arg(generation)]}});
         let results = self.pipeline(vec![execute(CREATE_PATROL_SQL), update])?;
         let count = &results[1]["response"]["result"]["affected_row_count"];
         count
@@ -337,10 +415,16 @@ pub fn decide(rows: &[PatrolRow], me: &str) -> Result<Decision, String> {
         ));
     }
     let of = |role: Role| rows.iter().find(|r| r.role == role.as_str());
+    let generation = |role: Role| {
+        of(role)
+            .and_then(|r| r.generation)
+            .ok_or_else(|| format!("the {} row's generation cannot be read", role.as_str()))
+    };
     if of(Role::Primary).is_some_and(|r| r.host == me) {
         return Ok(Decision::Patrol {
             role: Role::Primary,
             reason: None,
+            generation: generation(Role::Primary)?,
         });
     }
     if !of(Role::Backup).is_some_and(|r| r.host == me) {
@@ -366,6 +450,7 @@ pub fn decide(rows: &[PatrolRow], me: &str) -> Result<Decision, String> {
         Some((reason, _)) => Decision::Patrol {
             role: Role::Backup,
             reason: Some(reason),
+            generation: generation(Role::Backup)?,
         },
         None => Decision::Idle(format!(
             "backup: the primary patrolled effectively within {} minutes: nothing to do",
@@ -380,14 +465,14 @@ pub fn is_stale(age: Option<i64>) -> bool {
     age.is_some_and(|a| a > STALE_AFTER_SECS)
 }
 
-/// 5.2 step 2, as an argument vector (no shell of this machine is in the way): the options, the
-/// port only when there is one, `--`, the destination, the command. `Err` for a row that is not
-/// `user@host[:port]`.
+/// 5.2 step 2, as the argument vector the ssh program is given after its own name (no shell of
+/// this machine is in the way): the options, the port only when there is one, `--`, the
+/// destination, the command. The program's name is not in it: OpenSSH reads the first word that
+/// is no option as the destination. `Err` for a row that is not `user@host[:port]`.
 pub fn ssh_argv(ssh: &str, command: &str) -> Result<Vec<String>, String> {
     let (user, host, port) = split_ssh(ssh)
         .ok_or_else(|| format!("ssh must be `user@host[:port]`, got {}", printable(ssh)))?;
     let mut argv: Vec<String> = [
-        "ssh",
         "-o",
         "BatchMode=yes",
         "-o",
@@ -444,7 +529,7 @@ fn reason(result: &str, code: Option<i32>, timeout: Duration) -> String {
 }
 
 /// Rounds in a row `host` came to `result`.
-pub fn consecutive(previous: &[HostResult], host: &str, result: &str) -> u32 {
+pub fn consecutive(previous: &[HostHistory], host: &str, result: &str) -> u32 {
     previous
         .iter()
         .find(|h| h.host == host && h.result == result)
@@ -540,13 +625,9 @@ pub fn run_round(env: &RoundEnv) -> Round {
             Outcome::TimedOut => (TIMEOUT, reason(TIMEOUT, None, env.timeout)),
             Outcome::Exited(code) => (classify(*code), reason(classify(*code), *code, env.timeout)),
         };
-        // reached: ensure ran here (whatever it came to); over ssh, it ended by exiting with
-        // a code of its own, which 255 is not
-        let reached = match (&outcome, local) {
-            (_, true) => !matches!(outcome, Outcome::NotRun(_)),
-            (Outcome::Exited(Some(code)), false) => *code != 255,
-            _ => false,
-        };
+        // reached: only a remote, and one whose ssh ended by exiting with a code of its own,
+        // which 255 (ssh itself failed) is not. What ran on this machine is not a remote
+        let reached = !local && matches!(&outcome, Outcome::Exited(Some(code)) if *code != 255);
         round.reached |= reached;
         round.hosts.push(HostResult {
             host: target.host.clone(),
@@ -724,6 +805,30 @@ fn local_ready(env: &CheckEnv) -> Result<(), String> {
     }
 }
 
+/// What the readiness check came to over ssh, from its status alone.
+fn readiness(outcome: Outcome, timeout: Duration) -> Result<(), String> {
+    match outcome {
+        Outcome::Exited(Some(0)) => Ok(()),
+        Outcome::Exited(Some(255)) => Err(format!("{UNREACHABLE}: ssh exited 255")),
+        Outcome::Exited(Some(READY_UNIT_MISSING)) => Err(format!(
+            "not ready to notify: the notification unit {NOTIFY_UNIT} is not in ~/.config/systemd/user there"
+        )),
+        Outcome::Exited(Some(READY_KEY_MISSING)) => Err(format!(
+            "not ready to notify: {SECRET_KEY} is not in ~/.secrets there"
+        )),
+        Outcome::Exited(Some(c)) => Err(format!("the readiness check exited {c}")),
+        Outcome::Exited(None) => Err("ssh was killed by a signal".to_owned()),
+        Outcome::TimedOut => Err(format!(
+            "ssh did not end within {} s and was killed",
+            timeout.as_secs()
+        )),
+        Outcome::NotRun(e) => Err(e),
+    }
+}
+
+/// One host: this machine is looked at; any other is asked over ssh whether it can notify. Only
+/// the status of the check is read, so no value of a secrets file, here or there, is ever in
+/// what is said.
 fn check_host(env: &CheckEnv, host: &str, listed: Option<&ListedHost>) -> Line {
     let said = if host == env.me {
         // never ssh'd to: what the patrol needs on it is looked at instead
@@ -742,18 +847,10 @@ fn check_host(env: &CheckEnv, host: &str, listed: Option<&ListedHost>) -> Line {
                         listed.reason.as_deref().unwrap_or("cannot be read")
                     )
                 })
-                .and_then(|row| ssh_argv(&row.ssh, "true").map_err(|e| format!("invalid ssh row: {e}")))
-                .and_then(|argv| match env.runner.ssh(&env.ssh, &argv, env.timeout) {
-                    Outcome::Exited(Some(0)) => Ok(()),
-                    Outcome::Exited(Some(255)) => Err(format!("{UNREACHABLE}: ssh exited 255")),
-                    Outcome::Exited(Some(c)) => Err(format!("ssh `true` exited {c}")),
-                    Outcome::Exited(None) => Err("ssh was killed by a signal".to_owned()),
-                    Outcome::TimedOut => Err(format!(
-                        "ssh did not end within {} s and was killed",
-                        env.timeout.as_secs()
-                    )),
-                    Outcome::NotRun(e) => Err(e),
-                }),
+                .and_then(|row| {
+                    ssh_argv(&row.ssh, READY_COMMAND).map_err(|e| format!("invalid ssh row: {e}"))
+                })
+                .and_then(|argv| readiness(env.runner.ssh(&env.ssh, &argv, env.timeout), env.timeout)),
         }
     };
     Line {
@@ -762,8 +859,8 @@ fn check_host(env: &CheckEnv, host: &str, listed: Option<&ListedHost>) -> Line {
     }
 }
 
-/// `fleet patrol check`: every host of the hosts table, or only `only`: ssh `true` by the
-/// patrol's own road and runner; this machine is looked at instead of being ssh'd to.
+/// `fleet patrol check`: every host of the hosts table, or only `only`: the readiness check over
+/// ssh by the patrol's own road and runner; this machine is looked at instead of being ssh'd to.
 pub fn check(env: &CheckEnv) -> Vec<Line> {
     let listed: Vec<&ListedHost> = env
         .hosts
@@ -908,8 +1005,17 @@ fn result_path() -> PathBuf {
     crate::data_dir::data_dir().join(RESULT_FILE)
 }
 
+fn history_path() -> PathBuf {
+    crate::data_dir::data_dir().join(HISTORY_FILE)
+}
+
+fn lock_path() -> PathBuf {
+    crate::data_dir::data_dir().join(LOCK_FILE)
+}
+
 /// A round that could not begin: said on stderr (exit 1), and written as the result file's
-/// reason, so that the notifier tells of it rather than of an older round.
+/// reason, so that the notifier tells of it rather than of an older round. The history is not
+/// touched: what each host came to in the rounds before is still what it came to.
 fn could_not(reason: String, host: &str, role: Option<&str>) -> i32 {
     let result = PatrolResult {
         host: host.to_owned(),
@@ -960,6 +1066,26 @@ pub fn cmd_run() -> i32 {
         Ok(s) => s,
         Err(e) => return fail(&format!("fleet patrol: {e}.")),
     };
+    // one round at a time on this machine: the lock is held to the end of this function. A
+    // second round finds it taken and does nothing: it would run the same hosts a second time
+    // and both would write the result file
+    let _lock = match crate::fleet_ensure::take_lock(&lock_path()) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            println!(
+                "fleet patrol: another round is still running on this machine: nothing done"
+            );
+            return 0;
+        }
+        // whether a round is running cannot be told: not one to add to it
+        Err(e) => {
+            return could_not(
+                format!("it cannot be told whether another round is running (the lock {LOCK_FILE} cannot be taken): {e}"),
+                &me,
+                None,
+            )
+        }
+    };
     let store = match open_store() {
         Ok(s) => s,
         Err(e) => return could_not(format!("the role table cannot be read: {e}"), &me, None),
@@ -968,12 +1094,16 @@ pub fn cmd_run() -> i32 {
         Ok(d) => d,
         Err(e) => return could_not(format!("the role table cannot be read: {e}"), &me, None),
     };
-    let (role, why) = match decision {
+    let (role, why, generation) = match decision {
         Decision::Idle(line) => {
             println!("fleet patrol: {line}");
             return 0;
         }
-        Decision::Patrol { role, reason } => (role, reason),
+        Decision::Patrol {
+            role,
+            reason,
+            generation,
+        } => (role, reason, generation),
     };
     let read = store
         .enabled_hosts()
@@ -994,7 +1124,9 @@ pub fn cmd_run() -> i32 {
         .map(|r| r.host.clone())
         .collect();
     let path = result_path();
-    let previous = read_result(&path).map(|r| r.hosts).unwrap_or_default();
+    // the counts of a host come from the history, not from the result file: a round that could
+    // not begin replaced that with one holding no hosts
+    let previous = read_history(&history_path()).hosts;
     let round = run_round(&RoundEnv {
         targets: plan(&enabled, &hosts, &me, &macos),
         previous,
@@ -1019,9 +1151,15 @@ pub fn cmd_run() -> i32 {
         ));
     }
     let code = exit_code(why, &result.hosts);
-    match store.patrol_heartbeat(role, &me, round.reached) {
+    if let Err(e) = PatrolHistory::after(&result.hosts).save(&history_path()) {
+        return fail(&format!(
+            "fleet patrol: the history file cannot be written: {e}"
+        ));
+    }
+    match store.patrol_heartbeat(role, &me, generation, round.reached) {
         Ok(1) => {}
-        // replaced in its role while the round ran: not its heartbeat to refresh any more
+        // replaced in its role while the round ran, and given it back as a new assignment: not
+        // its heartbeat to refresh any more
         Ok(_) => eprintln!(
             "fleet patrol: this machine is no longer the {}: its heartbeat was not refreshed",
             role.as_str()
@@ -1058,12 +1196,13 @@ pub fn cmd_show(json: bool) -> i32 {
 pub struct AssignArgs {
     pub primary: String,
     pub backup: String,
-    /// Assign without asking each host over ssh first: for a machine that assigns from where
-    /// the patrol machines cannot be reached, as the check asks from here.
+    /// Assign without asking each host first: for a machine that assigns from where the patrol
+    /// machines cannot be reached, as the check asks from here. The escape hatch, and no more.
     pub skip_check: bool,
 }
 
-/// `fleet patrol assign` (3.3, 5.1): both hosts checked, then both roles written at once.
+/// `fleet patrol assign` (3.3, 5.1): both hosts checked, each for itself (whether it can be
+/// reached and can notify), then both roles written at once.
 pub fn cmd_assign(args: AssignArgs) -> i32 {
     let what = "patrol assign";
     let (me, home) = match self_host() {
@@ -1133,8 +1272,9 @@ pub fn cmd_assign(args: AssignArgs) -> i32 {
     0
 }
 
-/// `fleet patrol check [--host H]`: ssh `true` to each host by the patrol's own road; this
-/// machine is looked at instead (the notification unit's file, and the key the notifier needs).
+/// `fleet patrol check [--host H]`: ask each host over ssh, by the patrol's own road, whether
+/// it can notify (the ssh works, the notification unit's file is there, the key the notifier
+/// needs is in `~/.secrets` there); this machine is looked at instead.
 pub fn cmd_check(host: Option<String>) -> i32 {
     let what = "patrol check";
     let (me, home) = match self_host() {
@@ -1376,6 +1516,7 @@ mod tests {
                 effective_age,
                 assigned_by: "i5".into(),
                 assigned_at: "2026-11-29T00:00:00Z".into(),
+                generation: Some(0),
                 state: "ok",
                 reason: None,
             }
@@ -1400,8 +1541,11 @@ mod tests {
         for r in &rows {
             assert_eq!((r.assigned_by.as_str(), r.state), ("i5", "ok"), "{r:?}");
             // a new assignment has its grace: both clocks start when it is assigned
-            assert!(r.heartbeat_age.unwrap_or(-1) <= 2, "{r:?}");
-            assert!(r.effective_age.unwrap_or(-1) <= 2, "{r:?}");
+            let (heartbeat, effective) = (r.heartbeat_age, r.effective_age);
+            assert!(
+                matches!((heartbeat, effective), (Some(0..=2), Some(0..=2))),
+                "both ages are there and by the database's clock: {r:?}"
+            );
             assert_eq!(
                 (r.effective_at.as_str(), r.assigned_at.as_str()),
                 (r.heartbeat_at.as_str(), r.heartbeat_at.as_str())
@@ -1438,7 +1582,7 @@ mod tests {
         // a round that reached nothing: the patrol is alive, but it got nothing done
         assert_eq!(
             db.store()
-                .patrol_heartbeat(Role::Primary, "nuc", false)
+                .patrol_heartbeat(Role::Primary, "nuc", 0, false)
                 .unwrap(),
             1
         );
@@ -1455,11 +1599,11 @@ mod tests {
             .find(|(sql, _)| sql.starts_with("UPDATE claudecat_fleet_patrol"))
             .unwrap()
             .1;
-        assert_eq!(bound, ["0", "primary", "nuc"]);
+        assert_eq!(bound, ["0", "primary", "nuc", "0"]);
         // a round that reached a host
         assert_eq!(
             db.store()
-                .patrol_heartbeat(Role::Primary, "nuc", true)
+                .patrol_heartbeat(Role::Primary, "nuc", 0, true)
                 .unwrap(),
             1
         );
@@ -1475,16 +1619,16 @@ mod tests {
         db.stamp("UPDATE claudecat_fleet_patrol SET heartbeat_at = '2000-01-01T00:00:00Z'");
         assert_eq!(
             db.store()
-                .patrol_heartbeat(Role::Primary, "nuc", true)
+                .patrol_heartbeat(Role::Primary, "nuc", 0, true)
                 .unwrap(),
             0
         );
         assert_eq!(db.role("primary").unwrap().0, "2000-01-01T00:00:00Z");
         assert_eq!(db.role("backup").unwrap().0, "2000-01-01T00:00:00Z");
-        // the machine that holds the role now can
+        // the machine that holds the role now can, under the generation `assign` gave it
         assert_eq!(
             db.store()
-                .patrol_heartbeat(Role::Primary, "other", true)
+                .patrol_heartbeat(Role::Primary, "other", 1, true)
                 .unwrap(),
             1
         );
@@ -1525,7 +1669,8 @@ mod tests {
             decide(&db.store().list_patrol().unwrap(), "gpu").unwrap(),
             Decision::Patrol {
                 role: Role::Backup,
-                reason: Some(TAKEOVER)
+                reason: Some(TAKEOVER),
+                generation: 0
             }
         );
     }
@@ -1557,7 +1702,8 @@ mod tests {
             decide(&[primary(0, 600), backup.clone()], "nuc").unwrap(),
             Decision::Patrol {
                 role: Role::Primary,
-                reason: None
+                reason: None,
+                generation: 0
             }
         );
         // the primary got something done 10 minutes ago: the backup stays still, whatever its
@@ -1575,7 +1721,8 @@ mod tests {
             decide(&[primary(0, 31 * 60), backup.clone()], "gpu").unwrap(),
             Decision::Patrol {
                 role: Role::Backup,
-                reason: Some(TAKEOVER)
+                reason: Some(TAKEOVER),
+                generation: 0
             }
         );
         // a stalled heartbeat alone does not move the backup while the primary still reaches
@@ -1588,7 +1735,8 @@ mod tests {
             decide(&[primary(0, 45 * 60), backup.clone()], "gpu").unwrap(),
             Decision::Patrol {
                 role: Role::Backup,
-                reason: Some(TAKEOVER)
+                reason: Some(TAKEOVER),
+                generation: 0
             }
         );
         // neither role; or the backup with no primary at all
@@ -1600,7 +1748,8 @@ mod tests {
             decide(std::slice::from_ref(&backup), "gpu").unwrap(),
             Decision::Patrol {
                 role: Role::Backup,
-                reason: Some(TAKEOVER)
+                reason: Some(TAKEOVER),
+                generation: 0
             }
         );
         assert!(matches!(
@@ -1686,13 +1835,14 @@ mod tests {
     }
 
     #[test]
-    fn the_ssh_command_is_exactly_the_vector_of_the_design() {
+    fn the_ssh_program_is_given_exactly_the_vector_of_the_design_and_not_its_own_name() {
         let remote = r#"sh -c "exec \"$HOME/.cargo/bin/claudecat\" fleet ensure""#;
         assert_eq!(REMOTE_COMMAND, remote);
+        // exactly what is passed to the program, its argv[1..]: OpenSSH reads the first word
+        // that is no option as the destination, so the program's own name is not among them
         assert_eq!(
             ssh_argv("yang@nuc.example:2222", REMOTE_COMMAND).unwrap(),
             [
-                "ssh",
                 "-o",
                 "BatchMode=yes",
                 "-o",
@@ -1715,15 +1865,12 @@ mod tests {
         );
         let bare = ssh_argv("u@nuc", REMOTE_COMMAND).unwrap();
         assert_eq!(
-            &bare[13..],
+            &bare[12..],
             &["--", "u@nuc", remote].map(String::from),
             "no -p without a port: {bare:?}"
         );
-        // the check runs `true` by the same road
-        assert_eq!(
-            ssh_argv("u@nuc:22", "true").unwrap()[13..],
-            ["-p", "22", "--", "u@nuc", "true"].map(String::from)
-        );
+        // the destination once in the whole vector: right after `--`, where only ssh reads it
+        assert_eq!(bare.iter().filter(|a| *a == "u@nuc").count(), 1);
         assert!(ssh_argv("local", "true").is_err());
         assert!(ssh_argv("-oProxyCommand=touch x@y", "true").is_err());
         assert!(ssh_argv("a@b:xyz", "true").is_err());
@@ -1762,10 +1909,9 @@ mod tests {
                 && is_error(INVALID, 1)
         );
         assert!(!is_error(OK, 9) && !is_error(ATTENTION, 9));
-        let last = |host: &str, result: &str, n: u32| HostResult {
+        let last = |host: &str, result: &str, n: u32| HostHistory {
             host: host.into(),
             result: result.into(),
-            reason: String::new(),
             consecutive: n,
         };
         let past = vec![last("nuc", UNREACHABLE, 2), last("gpu", OK, 7)];
@@ -1890,7 +2036,7 @@ mod tests {
                 Err("invalid ssh row: it is not `user@host[:port]`".to_owned()),
             ),
         ];
-        let round = |targets: &[Target], fake: &Fake, past: Vec<HostResult>| {
+        let round = |targets: &[Target], fake: &Fake, past: Vec<HostHistory>| {
             run_round(&RoundEnv {
                 targets: targets.to_vec(),
                 previous: past,
@@ -1907,10 +2053,9 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(|| panic!("{host} was not reported: {:?}", done.hosts))
         };
-        let result = |host: &str, result: &str, n: u32| HostResult {
+        let result = |host: &str, result: &str, n: u32| HostHistory {
             host: host.into(),
             result: result.into(),
-            reason: String::new(),
             consecutive: n,
         };
 
@@ -2029,6 +2174,26 @@ mod tests {
             (0, 1),
             "the round of a takeover is told of, and only it"
         );
+        // ensure on this machine alone, whatever it comes to, is no remote that answered
+        for local in [
+            Outcome::Exited(Some(0)),
+            Outcome::Exited(Some(1)),
+            Outcome::TimedOut,
+        ] {
+            let done = run_round(&RoundEnv {
+                targets: targets[..1].to_vec(),
+                previous: vec![],
+                runner: &Fake::new(&Tape::default(), local.clone(), &[]),
+                ssh: PathBuf::from("ssh"),
+                claudecat: Ok(PathBuf::from("/here/claudecat")),
+                timeout: Duration::from_secs(1),
+            });
+            assert_eq!(done.hosts.len(), 1);
+            assert!(
+                !done.reached,
+                "{local:?} on this machine is no remote that answered"
+            );
+        }
         // where the binary cannot be had, nothing runs and it is said
         let nowhere = run_round(&RoundEnv {
             targets: targets[..1].to_vec(),
@@ -2191,7 +2356,7 @@ mod tests {
     }
 
     #[test]
-    fn check_runs_true_by_the_patrol_s_road_and_never_sshto_this_machine() {
+    fn check_runs_the_readiness_command_by_the_patrol_s_road_and_never_sshto_this_machine() {
         // as `fleet hosts` lists them: by host
         let hosts = vec![
             host_row("bad", "-oProxyCommand=x@y", false),
@@ -2210,7 +2375,6 @@ mod tests {
                 .map(|l| l.said.clone())
         };
         let options = [
-            "ssh",
             "-o",
             "BatchMode=yes",
             "-o",
@@ -2229,13 +2393,13 @@ mod tests {
             options
                 .iter()
                 .map(|w| (*w).to_owned())
-                .chain([dest, "true"].map(String::from))
+                .chain([dest, READY_COMMAND].map(String::from))
                 .collect::<Vec<String>>()
         };
         let tape = Tape::default();
         let fine = Fake::new(&tape, Outcome::Exited(Some(0)), &[]);
         let report = check(&check_env(hosts.clone(), None, &fine, Some(dir.path())));
-        // every other usable host once, with `true`; this machine: no ssh at all
+        // every other usable host once, asked whether it can notify; this machine: no ssh at all
         assert_eq!(
             tape.0.borrow().clone(),
             [
@@ -2383,5 +2547,274 @@ mod tests {
         ));
         assert!(report[0].said.clone().unwrap_err().contains(SECRET_KEY));
         assert!(!format!("{report:?}").contains(value));
+    }
+
+    #[test]
+    fn the_readiness_command_is_one_constant_whose_status_alone_is_read() {
+        assert_eq!(
+            READY_COMMAND,
+            "sh -c 'test -f \"$HOME/.config/systemd/user/claudecat-fleet-patrol-notify.service\" || exit 10; grep -qE \"^(export )?AI_BOARD_KEY=.\" \"$HOME/.secrets\" 2>/dev/null || exit 11; exit 0'"
+        );
+        // the command itself, as the far side's `sh` runs it, on homes as the tests make them
+        let run = |home: &Path| -> (Option<i32>, String) {
+            let out = std::process::Command::new("sh")
+                .args(["-c", READY_COMMAND])
+                .env("HOME", home)
+                .output()
+                .unwrap();
+            (
+                out.status.code(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let value = "S3CR3T-remote-value";
+        for (unit, secrets, status) in [
+            (false, None::<String>, READY_UNIT_MISSING),
+            (true, None, READY_KEY_MISSING),
+            (true, Some(String::new()), READY_KEY_MISSING),
+            (
+                true,
+                Some("export AI_BOARD_KEY=\n".to_owned()),
+                READY_KEY_MISSING,
+            ),
+            (
+                true,
+                Some(format!("# export AI_BOARD_KEY={value}\n")),
+                READY_KEY_MISSING,
+            ),
+            (true, Some(format!("export AI_BOARD_KEY=\"{value}\"\n")), 0),
+            (true, Some(format!("AI_BOARD_KEY={value}\n")), 0),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(home.path().join(".config/systemd/user")).unwrap();
+            if unit {
+                std::fs::write(
+                    home.path().join(".config/systemd/user").join(NOTIFY_UNIT),
+                    "[Service]\n",
+                )
+                .unwrap();
+            }
+            if let Some(text) = &secrets {
+                std::fs::write(home.path().join(".secrets"), text).unwrap();
+            }
+            let (code, printed) = run(home.path());
+            assert_eq!(
+                code,
+                Some(status),
+                "unit {unit}, secrets {secrets:?}: {printed:?}"
+            );
+            assert!(
+                printed.is_empty(),
+                "the status is all it says, never a byte of the file: {printed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_says_by_the_status_alone_what_a_remote_machine_lacks() {
+        let hosts = vec![host_row("gpu", "u@gpu", true)];
+        let said = |code: i32| -> Result<(), String> {
+            let report = check(&check_env(
+                hosts.clone(),
+                None,
+                &Fake::new(
+                    &Tape::default(),
+                    Outcome::Exited(Some(0)),
+                    &[("u@gpu", Outcome::Exited(Some(code)))],
+                ),
+                None,
+            ));
+            assert_eq!(report.len(), 1);
+            assert_eq!(report[0].subject, "gpu");
+            report[0].said.clone()
+        };
+        assert_eq!(said(0), Ok(()));
+        let unit = said(READY_UNIT_MISSING).unwrap_err();
+        assert!(
+            unit.contains(NOTIFY_UNIT) && !unit.contains(SECRET_KEY),
+            "{unit}"
+        );
+        let key = said(READY_KEY_MISSING).unwrap_err();
+        assert!(
+            key.contains(SECRET_KEY) && !key.contains(NOTIFY_UNIT),
+            "{key}"
+        );
+        let down = said(255).unwrap_err();
+        assert!(
+            down.contains(UNREACHABLE) && !down.contains(NOTIFY_UNIT),
+            "{down}"
+        );
+        assert!(said(7).unwrap_err().contains("exited 7"));
+        assert!(said(READY_KEY_MISSING | 4).is_err());
+    }
+
+    #[test]
+    fn the_history_is_its_own_file_written_whole_and_private_and_feeds_the_next_round_s_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HISTORY_FILE);
+        let last = |host: &str, result: &str, n: u32| HostResult {
+            host: host.into(),
+            result: result.into(),
+            reason: "said by that round alone".to_owned(),
+            consecutive: n,
+        };
+        let history = PatrolHistory::after(&[last("nuc", UNREACHABLE, 2), last("gpu", OK, 7)]);
+        assert_eq!(
+            history,
+            PatrolHistory {
+                hosts: vec![
+                    HostHistory {
+                        host: "nuc".into(),
+                        result: UNREACHABLE.into(),
+                        consecutive: 2,
+                    },
+                    HostHistory {
+                        host: "gpu".into(),
+                        result: OK.into(),
+                        consecutive: 7,
+                    },
+                ]
+            },
+            "no reason is kept: each round tells its own"
+        );
+        history.save(&path).unwrap();
+        let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600, "the history file is there, and private");
+        // written under a name of its own and renamed into place: nothing else is left behind
+        let left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, [HISTORY_FILE.to_owned()]);
+        assert_eq!(read_history(&path), history);
+        // a file everyone could read is closed as it is replaced
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        PatrolHistory::default().save(&path).unwrap();
+        assert_eq!(
+            (mode(), read_history(&path)),
+            (0o600, PatrolHistory::default())
+        );
+        // what cannot be read is no history, never a failure
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(read_history(&path), PatrolHistory::default());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_history(&path), PatrolHistory::default());
+        // the counts of the next round come from the history
+        assert_eq!(consecutive(&history.hosts, "nuc", UNREACHABLE), 3);
+        assert_eq!(consecutive(&history.hosts, "nuc", ERROR), 1);
+        assert_eq!(consecutive(&history.hosts, "tp", UNREACHABLE), 1);
+        assert_eq!(consecutive(&history.hosts, "gpu", OK), 8);
+    }
+
+    #[test]
+    fn every_assignment_is_a_new_generation_and_an_old_round_refreshes_nothing_of_it() {
+        let db = Sqlite::new();
+        let generations = |db: &Sqlite| -> Vec<Option<i64>> {
+            db.store()
+                .list_patrol()
+                .unwrap()
+                .iter()
+                .map(|r| r.generation)
+                .collect()
+        };
+        db.store().assign_patrol("a", "x", "i5").unwrap();
+        assert_eq!(generations(&db), [Some(0), Some(0)], "a first assignment");
+        // the generation a round that begins now reads, and keeps to the end of the round
+        let round_saw = db
+            .store()
+            .list_patrol()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.role == "primary")
+            .and_then(|r| r.generation)
+            .expect("the primary's generation");
+        // reassigned twice while that round runs: the role is a's again, as a new assignment
+        db.store().assign_patrol("b", "x", "i5").unwrap();
+        db.store().assign_patrol("a", "x", "i5").unwrap();
+        assert_eq!(
+            generations(&db),
+            [Some(2), Some(2)],
+            "every assignment adds one"
+        );
+        db.stamp("UPDATE claudecat_fleet_patrol SET heartbeat_at = '2000-01-01T00:00:00Z', effective_at = '2000-01-01T00:00:00Z'");
+        assert_eq!(
+            db.store()
+                .patrol_heartbeat(Role::Primary, "a", round_saw, true)
+                .unwrap(),
+            0,
+            "the round of the assignment that was replaced, though the host is the same"
+        );
+        assert_eq!(db.role("primary").unwrap().0, "2000-01-01T00:00:00Z");
+        assert_eq!(db.role("primary").unwrap().1, "2000-01-01T00:00:00Z");
+        // the round of the assignment that holds the role now can
+        assert_eq!(
+            db.store()
+                .patrol_heartbeat(Role::Primary, "a", round_saw + 2, true)
+                .unwrap(),
+            1
+        );
+        assert_ne!(db.role("primary").unwrap().0, "2000-01-01T00:00:00Z");
+        let bound = written(&db)
+            .into_iter()
+            .find(|(sql, _)| sql.starts_with("UPDATE claudecat_fleet_patrol"))
+            .unwrap()
+            .1;
+        assert_eq!(bound, ["1", "primary", "a", "2"]);
+    }
+
+    /// Every line of a directive of the `ini` blocks of `doc`, with the section it is in.
+    fn ini_blocks(doc: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for block in doc.split("```ini\n").skip(1) {
+            let mut section = String::new();
+            for line in block.split("```").next().unwrap_or("").lines() {
+                let line = line.trim();
+                if line.starts_with('[') && line.ends_with(']') {
+                    section = line.to_owned();
+                } else if line.contains('=') && !line.starts_with('#') {
+                    out.push((section.clone(), line.to_owned()));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_unit_templates_of_the_readme_put_each_directive_in_the_section_systemd_reads_it() {
+        let readme =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+        // where systemd reads each directive of the templates; elsewhere it is ignored, and
+        // `systemd-analyze verify` does not say so
+        let home_of = [
+            ("OnFailure", "[Unit]"),
+            ("Description", "[Unit]"),
+            ("Type", "[Service]"),
+            ("ExecStart", "[Service]"),
+            ("WantedBy", "[Install]"),
+            ("OnBootSec", "[Timer]"),
+            ("OnUnitActiveSec", "[Timer]"),
+            ("AccuracySec", "[Timer]"),
+        ];
+        let lines = ini_blocks(&readme);
+        assert!(
+            lines.len() >= 15,
+            "the templates are not where the test looks"
+        );
+        let mut seen = [0; 8];
+        for (section, line) in &lines {
+            let key = line.split('=').next().unwrap_or("").trim();
+            if let Some((i, (_, home))) = home_of.iter().enumerate().find(|(_, (k, _))| *k == key) {
+                seen[i] += 1;
+                assert_eq!(section, home, "{line} is in {section}, not {home}");
+            }
+        }
+        assert!(
+            seen.iter().all(|n| *n > 0),
+            "a directive of the templates is gone, so its section is no longer looked at: {seen:?}"
+        );
     }
 }

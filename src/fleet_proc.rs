@@ -143,7 +143,8 @@ pub trait ProcTree {
 }
 
 /// `/proc` (or a directory laid out like it) of one uid. Reads `comm`, `stat`, the directory's
-/// owner, `cwd` of `claude` processes only, and the command line of `tmux` processes only.
+/// owner, `cwd` of `claude` processes only, and the command line of `tmux` processes only. A
+/// process that has exited (`stat` state `Z`, unreaped, or `X`) is left out: it runs nothing.
 pub struct ProcFs {
     pub root: PathBuf,
     pub uid: u32,
@@ -173,6 +174,15 @@ impl ProcTree for ProcFs {
             let (Some(pgid), Some(tpgid)) = (number(2, &fields), signed(5, &fields)) else {
                 continue;
             };
+            // `Z`: exited, waiting to be reaped; `X`: gone. It runs nothing, so a `claude` that
+            // left is no claude of this machine; and its cwd cannot be read, which must not pass
+            // for a claude whose directory is unknown (that makes every row indeterminate).
+            if fields
+                .first()
+                .is_some_and(|state| state == "Z" || state == "X")
+            {
+                continue;
+            }
             // `-1`: no terminal. Not a reason not to see the process -- the tmux server is a
             // daemon, and a claude may be started from nowhere in particular.
             let tpgid = u32::try_from(tpgid).ok();
@@ -669,5 +679,123 @@ mod tests {
             .collect();
         assert_eq!(scanned, by_rule);
         assert_eq!(scanned, vec![100, 104]);
+    }
+
+    /// A child the test started: killed by its pid and reaped when the guard is dropped, panic
+    /// or not, so that nothing of the test is left behind.
+    struct Reap(Option<std::process::Child>);
+
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if let Some(child) = self.0.as_mut() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn a_claude_that_exited_and_waits_to_be_reaped_is_no_running_claude() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("proc");
+        let work = t.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let entry_of = |pid: u32, comm: &str, state: &str, ppid: u32, cwd: Option<&Path>| {
+            let dir = root.join(pid.to_string());
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            // the stat line as the kernel writes it, in the state given
+            fs::write(
+                dir.join("stat"),
+                real_stat(pid, comm, ppid, 21, 20, 34815, 20).replacen(
+                    ") S ",
+                    &format!(") {state} "),
+                    1,
+                ),
+            )
+            .unwrap();
+            fs::write(dir.join("cmdline"), format!("{comm}\0")).unwrap();
+            if let Some(cwd) = cwd {
+                std::os::unix::fs::symlink(cwd, dir.join("cwd")).unwrap();
+            }
+        };
+        entry_of(20, "zsh", "S", 1, None); // the pane's shell
+                                           // below it two `claude` that left: exited and not yet reaped (`Z`), and gone (`X`); a
+                                           // process that exited has no cwd left to read
+        entry_of(21, "claude", "Z", 20, None);
+        entry_of(22, "claude", "X", 20, None);
+        let uid = fs::metadata(&root).unwrap().uid();
+        let s = ProcFs {
+            root: root.clone(),
+            uid,
+        }
+        .snapshot();
+        assert!(
+            !s.has_claude_below(20),
+            "a claude that left is below no pane: {:?}",
+            s.procs
+        );
+        assert!(
+            s.claudes().is_empty() && s.claudes_unreadable().is_empty(),
+            "a claude that exited must not be one whose directory cannot be read: {:?}",
+            s.procs
+        );
+        // a live one is seen as before, in the same tree
+        entry_of(23, "claude", "S", 20, Some(&work));
+        let s = ProcFs { root, uid }.snapshot();
+        assert!(s.has_claude_below(20));
+        assert_eq!(s.claudes(), vec![(23, work.to_string_lossy().into_owned())]);
+        assert!(s.claudes_unreadable().is_empty());
+    }
+
+    #[test]
+    fn a_claude_of_this_uid_that_exited_unreaped_is_not_listed_on_the_real_proc() {
+        let t = tempfile::tempdir().unwrap();
+        // `comm` is the name a program is called by: this one is `claude`, and it exits at once
+        let named = t.path().join("claude");
+        std::os::unix::fs::symlink("/bin/true", &named).unwrap();
+        // not waited for yet, so that it stays in the process table once it has exited
+        let mut child = Reap(Some(std::process::Command::new(&named).spawn().unwrap()));
+        let pid = child.0.as_ref().unwrap().id();
+        let stat = || fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+        let exited = || {
+            stat().is_some_and(|s| {
+                s.rsplit_once(") ")
+                    .is_some_and(|(_, rest)| rest.starts_with("Z"))
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !exited() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(exited(), "the child did not exit: {:?}", stat());
+        assert_eq!(
+            fs::read_to_string(format!("/proc/{pid}/comm"))
+                .unwrap()
+                .trim(),
+            "claude",
+            "the premise: the child is a `claude` as /proc names them"
+        );
+        assert!(
+            fs::read_link(format!("/proc/{pid}/cwd")).is_err(),
+            "the premise: a process that exited has no directory to read"
+        );
+        let s = ProcFs {
+            root: PathBuf::from("/proc"),
+            uid: fs::metadata("/proc/self").unwrap().uid(),
+        }
+        .snapshot();
+        assert!(
+            s.ppids.contains_key(&pid),
+            "the premise: it is still in the process table, waiting to be reaped"
+        );
+        assert!(
+            !s.claudes().iter().any(|(p, _)| *p == pid) && !s.claudes_unreadable().contains(&pid),
+            "a claude that exited is listed (as one whose directory cannot be read?): {:?}",
+            s.claudes_unreadable()
+        );
+        // reaped
+        assert!(child.0.take().unwrap().wait().unwrap().success());
     }
 }

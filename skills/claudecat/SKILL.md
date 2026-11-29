@@ -35,7 +35,7 @@ claudecat fleet sessions [--host H] [--json]          # which tmux sessions each
 claudecat fleet hosts [--json]                        # how each host is reached, `user@addr[:port]`; `hosts set H user@addr[:port]` (`local` is not accepted)
 claudecat fleet ensure [--dry-run]                    # on THIS machine: start the sessions it is missing; exits 0, 3 (a person is needed: busy, attended) or 1 (an error)
 claudecat fleet patrol show [--json]                  # primary and backup, and how long ago each last patrolled; WARNING past 30 minutes
-claudecat fleet patrol check [--host H]               # ssh `true` to each host the way the patrol does; this machine is looked at instead
+claudecat fleet patrol check [--host H]               # asks each host over ssh, the way the patrol does, whether it can notify; this machine is looked at instead
 claudecat fleet patrol assign --primary H --backup H  # name the two patrol machines; refuses same host, unknown host, macOS, or a failed check (--skip-check assigns anyway)
 claudecat fleet patrol                                # one round; exits 1 on an error or when the backup takes over
 ```

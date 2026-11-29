@@ -4094,22 +4094,35 @@ fn a_dry_run_refuses_hold_release_and_retry_as_a_usage_error() {
 const FAKE_SSH: &str = r#"#!/bin/sh
 # ssh of the tests: says its argv; for the destination it is sent to, it lingers in a process of
 # its own while `group/<dest>` is there (which then gets both pids), sleeps as long as
-# `sleep/<dest>` says, and exits with what `exit/<dest>` says.
+# `sleep/<dest>` says, and exits with what `exit/<dest>` says. Asked for the readiness check, it
+# answers as the remote home `home/<dest>` would: the command's own body runs there.
 { for a; do printf '%s\n' "$a"; done; printf -- '---\n'; } >> "$CLAUDECAT_FAKE_SSH_LOG"
-dest= prev=
-for a; do [ "$prev" = "--" ] && dest=$a; prev=$a; done
+# as OpenSSH would: a first word that is no option is the destination, and the call is wrong
+[ "${1:-}" = "-o" ] || { echo "ssh of the tests: the first argument is '${1:-}', not -o" >&2; exit 99; }
+dest= prev= last=
+for a; do [ "$prev" = "--" ] && dest=$a; prev=$a; last=$a; done
 d="$CLAUDECAT_FAKE_SSH_DIR"
 if [ -e "$d/group/$dest" ]; then sleep 40 & echo "$$ $!" > "$d/group/$dest"; fi
 if [ -e "$d/sleep/$dest" ]; then sleep "$(cat "$d/sleep/$dest")"; fi
 code=0
 [ -e "$d/exit/$dest" ] && code=$(cat "$d/exit/$dest")
+[ "$code" = 0 ] || exit "$code"
+case $last in
+"sh -c '"*)
+  # what the far side prints is noise: the status is all the patrol may read
+  echo "$CLAUDECAT_FAKE_SSH_NOISE"
+  echo "$CLAUDECAT_FAKE_SSH_NOISE" >&2
+  HOME="$d/home/$dest" exec sh -c "$last"
+  ;;
+esac
 exit "$code"
 "#;
 
 /// What the patrol runs on every other host, as the design writes it.
 const ENSURE_THERE: &str = "sh -c \"exec \\\"$HOME/.cargo/bin/claudecat\\\" fleet ensure\"";
-const SSH_OPTIONS: [&str; 13] = [
-    "ssh",
+/// Everything the ssh program is given before `--`: its own name is not among it (OpenSSH would
+/// read that as the destination).
+const SSH_OPTIONS: [&str; 12] = [
     "-o",
     "BatchMode=yes",
     "-o",
@@ -4245,6 +4258,9 @@ impl PatrolRig {
             .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
             .env("CLAUDECAT_FAKE_SSH_LOG", self.ssh.join("calls"))
             .env("CLAUDECAT_FAKE_SSH_DIR", &self.ssh)
+            // printed by the ssh of the tests when it is asked for the readiness check: it must
+            // never be in what the patrol says
+            .env("CLAUDECAT_FAKE_SSH_NOISE", "S3CR3T-noise-of-the-far-side")
             .env_remove("CLAUDECAT_PROC_ROOT")
             .env_remove("CLAUDECAT_TMUX_SOCKET_NAME");
         c
@@ -4363,6 +4379,59 @@ impl PatrolRig {
     fn result_file(&self) -> std::path::PathBuf {
         self.path_of("data")
             .join(claudecat::fleet_patrol::RESULT_FILE)
+    }
+
+    /// The home of a remote machine as the ssh of the tests answers for it: the whole of it,
+    /// each time (what an earlier call put there is gone), with the notification unit's file and
+    /// the key as told.
+    fn remote(&self, dest: &str, unit: bool, key: bool) {
+        let home = self.ssh.join("home").join(dest);
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".config/systemd/user")).unwrap();
+        if unit {
+            std::fs::write(
+                home.join(".config/systemd/user")
+                    .join(claudecat::fleet_patrol::NOTIFY_UNIT),
+                "[Service]\n",
+            )
+            .unwrap();
+        }
+        if key {
+            std::fs::write(
+                home.join(".secrets"),
+                "export AI_BOARD_KEY=S3CR3T-remote-value\n",
+            )
+            .unwrap();
+        }
+    }
+
+    /// A time column of a role, as the store wrote it.
+    fn stamp(&self, role: &str, column: &str) -> String {
+        self.db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                &format!("SELECT {column} FROM claudecat_fleet_patrol WHERE role = ?1"),
+                [role],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// A command of the binary started and not waited for, in a process group of its own, with
+    /// `ms` as the most one host may take; its output is kept for when it ended.
+    fn spawn(&self, args: &[&str], ms: u32) -> KillChild {
+        use std::os::unix::process::CommandExt;
+        KillChild(Some(
+            self.command(&self.db.stub.url, args)
+                .env("CLAUDECAT_PATROL_HOST_TIMEOUT_MS", ms.to_string())
+                .process_group(0)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ))
     }
 }
 
@@ -4555,6 +4624,8 @@ fn patrol_assign_refuses_what_the_design_rules_out_and_writes_nothing() {
     let rig = PatrolRig::new();
     rig.host("nuc", "u@nuc");
     rig.host("gpu", "u@gpu");
+    rig.remote("u@nuc", true, true);
+    rig.remote("u@gpu", true, true);
     std::fs::write(rig.ssh.join("exit/u@gpu"), "255\n").unwrap();
     refused(
         &rig,
@@ -4570,10 +4641,9 @@ fn patrol_assign_refuses_what_the_design_rules_out_and_writes_nothing() {
         "gpu: unreachable",
     );
     assert_eq!(rig.ssh_calls().len(), 2, "both hosts were asked");
-    assert!(rig
-        .ssh_calls()
-        .iter()
-        .all(|c| c.last().unwrap() == "true" && c.contains(&"--".to_owned())));
+    assert!(rig.ssh_calls().iter().all(|c| c.last().unwrap()
+        == claudecat::fleet_patrol::READY_COMMAND
+        && c.contains(&"--".to_owned())));
     std::fs::remove_file(rig.ssh.join("exit/u@gpu")).unwrap();
     let o = rig.run(&[
         "fleet",
@@ -4885,6 +4955,11 @@ fn a_host_past_its_timeout_is_killed_with_its_process_group_and_reported() {
     std::fs::write(rig.ssh.join("sleep/u@nuc"), "30\n").unwrap();
     std::fs::write(rig.ssh.join("group/u@nuc"), "").unwrap();
     rig.assign(".", "gpu");
+    // old before the round, so that a round that moved it could be told
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_patrol SET effective_at = '2000-01-01T00:00:00Z'",
+    );
     let began = std::time::Instant::now();
     let o = rig.run(&["fleet", "patrol"]);
     assert_eq!(code(&o), 1);
@@ -4893,12 +4968,10 @@ fn a_host_past_its_timeout_is_killed_with_its_process_group_and_reported() {
         "the timeout was not kept"
     );
     let v = rig.result();
-    assert_eq!(
-        (
-            v["hosts"][0]["result"].clone(),
-            rig.age("primary", "effective_at") > 800_000_000
-        ),
-        (json!("timeout"), false)
+    assert_eq!(v["hosts"][0]["result"].clone(), json!("timeout"));
+    assert!(
+        rig.age("primary", "effective_at") > 800_000_000,
+        "a host past its timeout was not reached: effective_at was old before the round and must stay so"
     );
     assert!(
         v["reason"].as_str().is_none(),
@@ -4934,6 +5007,8 @@ fn patrol_check_says_which_hosts_answer_and_never_says_the_key() {
     rig.host(&me, "u@me");
     rig.host("nuc", "u@nuc");
     rig.host("gpu", "u@gpu");
+    rig.remote("u@nuc", true, true);
+    rig.remote("u@gpu", true, true);
     std::fs::write(rig.ssh.join("exit/u@gpu"), "255\n").unwrap();
     let o = rig.run(&["fleet", "patrol", "check"]);
     assert_eq!(code(&o), 1);
@@ -4947,12 +5022,13 @@ fn patrol_check_says_which_hosts_answer_and_never_says_the_key() {
         "{lines:?}"
     );
     assert!(!format!("{}{}", text(&o.stdout), text(&o.stderr)).contains("S3CR3T"));
-    // every other host once, with `true`; this machine never
+    // every other host once, asked whether it can notify; this machine never
     let calls = rig.ssh_calls();
     assert_eq!(calls.len(), 2, "{calls:?}");
-    assert!(calls
-        .iter()
-        .all(|c| c.last().unwrap() == "true" && !c.contains(&"u@me".to_owned())));
+    assert!(calls.iter().all(
+        |c| c.last().unwrap() == claudecat::fleet_patrol::READY_COMMAND
+            && !c.contains(&"u@me".to_owned())
+    ));
     // the key gone: said, and only that
     std::fs::remove_file(rig.path_of(".secrets")).unwrap();
     let o = rig.run(&["fleet", "patrol", "check"]);
@@ -4991,5 +5067,573 @@ fn patrol_check_says_which_hosts_answer_and_never_says_the_key() {
         text(&o.stdout).contains("claudecat_fleet_hosts"),
         "{}",
         text(&o.stdout)
+    );
+}
+
+/// A child the test started, in a process group of its own: killed by its pid and by that group
+/// -- nothing else is in it -- when the guard is dropped, panic or not.
+struct KillChild(Option<std::process::Child>);
+
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        let Some(child) = self.0.as_mut() else {
+            return;
+        };
+        let pid = i32::try_from(child.id()).unwrap_or(-1);
+        // SAFETY: `kill(2)` takes a process group and a signal and has no other precondition. The
+        // child was started in a process group of its own, whose id is its pid while it lives.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// What a child of the test said, once it ended by itself; past `secs` it is killed by its pid,
+/// and that is the failure it says.
+fn ended(child: &mut KillChild, secs: u64) -> Output {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let c = child.0.as_mut().unwrap();
+    loop {
+        match c.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {}
+            Err(e) => panic!("cannot wait for the child: {e}"),
+        }
+        if std::time::Instant::now() > deadline {
+            let pid = c.id();
+            let _ = c.kill();
+            let _ = c.wait();
+            panic!("the child {pid} did not end within {secs} s: killed");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let done = child.0.take().unwrap().wait_with_output().unwrap();
+    Output {
+        status: done.status,
+        stdout: done.stdout,
+        stderr: done.stderr,
+    }
+}
+
+#[test]
+fn the_ssh_program_is_given_an_option_first_and_the_destination_once() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("nuc", "u@nuc:2222");
+    rig.host("gpu", "u@gpu");
+    rig.session("nuc", "bsrnuc", 1);
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let o = rig.run(&["fleet", "patrol"]);
+    let calls = rig.ssh_calls();
+    assert_eq!(calls.len(), 1, "{}{}", text(&o.stdout), text(&o.stderr));
+    // OpenSSH reads the first word that is no option as the destination: the program's own
+    // name, or anything else, must not come before the options
+    assert_eq!(calls[0][0], "-o", "the first argument: {calls:?}");
+    assert!(
+        !calls[0].iter().any(|a| a == "ssh"),
+        "the program was given its own name: {calls:?}"
+    );
+    for call in &calls {
+        let at = call
+            .iter()
+            .position(|a| a == "--")
+            .expect("no `--` in the call");
+        let dest = &call[at + 1];
+        assert!(dest.starts_with("u@"), "{call:?}");
+        // once in the whole vector, right after `--`; then the fixed command
+        assert_eq!(
+            call.iter().filter(|a| *a == dest).count(),
+            1,
+            "the destination is not once, after `--`: {call:?}"
+        );
+        assert_eq!(call[at + 2], ENSURE_THERE);
+    }
+    assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
+    let mut expected = SSH_OPTIONS.map(String::from).to_vec();
+    expected.extend(["-p", "2222", "--", "u@nuc", ENSURE_THERE].map(String::from));
+    assert_eq!(calls[0], expected);
+}
+
+#[test]
+fn ensure_run_on_this_machine_does_not_make_a_round_effective() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    rig.session(&me, "bsr", 1);
+    rig.session("nuc", "bsrnuc", 1);
+    std::fs::write(rig.ssh.join("exit/u@nuc"), "255\n").unwrap();
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    exec(&rig.db, "UPDATE claudecat_fleet_patrol SET heartbeat_at = '2000-01-01T00:00:00Z', effective_at = '2000-01-01T00:00:00Z'");
+    let o = rig.run(&["fleet", "patrol"]);
+    let v = rig.result();
+    // ensure ran here (the tmux of the rig refuses, so it ends with 1); no remote answered
+    let mine = said_of(&v, &me).expect("this machine's row is not reported");
+    assert!(
+        mine.0 == json!("error") && mine.1.contains("exit 1"),
+        "ensure did not run here: {mine:?}\n{}",
+        text(&o.stdout)
+    );
+    assert_eq!(said_of(&v, "nuc").unwrap().0, json!("unreachable"));
+    assert!(
+        rig.age("primary", "heartbeat_at") <= 5,
+        "the patrol is alive"
+    );
+    assert!(
+        rig.age("primary", "effective_at") > 800_000_000,
+        "a run on this machine is no remote that answered: effective_at must not move"
+    );
+}
+
+#[test]
+fn assign_refuses_a_host_that_cannot_notify_and_shows_nothing_the_far_side_said() {
+    use claudecat::fleet_patrol::{NOTIFY_UNIT, READY_COMMAND, SECRET_KEY};
+    let rig = PatrolRig::new();
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    rig.remote("u@nuc", true, true);
+    let roles = || -> i64 {
+        rig.db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM claudecat_fleet_patrol", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    // `check` and `assign`, each refused for `gpu` saying `has` and not `lacks`
+    let refused = |has: &str, lacks: &str| {
+        for args in [
+            vec!["fleet", "patrol", "check", "--host", "gpu"],
+            vec![
+                "fleet",
+                "patrol",
+                "assign",
+                "--primary",
+                "nuc",
+                "--backup",
+                "gpu",
+            ],
+        ] {
+            let o = rig.run(&args);
+            let err = text(&o.stderr);
+            assert_eq!(
+                code(&o),
+                1,
+                "{args:?}: a host that cannot notify passed the check: {}{}",
+                text(&o.stdout),
+                err
+            );
+            assert_eq!(roles(), 0, "{args:?}: a refused assign writes nothing");
+            let said = out_lines(&o)
+                .into_iter()
+                .chain(err.lines().map(str::to_owned))
+                .find(|l| l.contains("gpu: "))
+                .unwrap_or_else(|| panic!("{args:?}: nothing said of gpu: {err}"));
+            assert!(
+                said.contains(has) && !said.contains(lacks),
+                "{args:?}: {said}"
+            );
+            let all = format!("{}{}", text(&o.stdout), err);
+            assert!(
+                !all.contains("S3CR3T"),
+                "{args:?}: a value of a secrets file, or what the far side printed, is in what was said: {all}"
+            );
+        }
+    };
+    // 10: no notification unit there
+    rig.remote("u@gpu", false, true);
+    refused(NOTIFY_UNIT, SECRET_KEY);
+    // 11: no key there
+    rig.remote("u@gpu", true, false);
+    refused(SECRET_KEY, NOTIFY_UNIT);
+    // 255: ssh cannot reach it at all
+    std::fs::write(rig.ssh.join("exit/u@gpu"), "255\n").unwrap();
+    refused("unreachable", NOTIFY_UNIT);
+    std::fs::remove_file(rig.ssh.join("exit/u@gpu")).unwrap();
+    // 0: both there
+    rig.remote("u@gpu", true, true);
+    let o = rig.run(&["fleet", "patrol", "check", "--host", "gpu"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(out_lines(&o), ["gpu: ok"]);
+    let o = rig.run(&[
+        "fleet",
+        "patrol",
+        "assign",
+        "--primary",
+        "nuc",
+        "--backup",
+        "gpu",
+    ]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(roles(), 2);
+    // every call asked for the readiness check alone, by the patrol's own road
+    let calls = rig.ssh_calls();
+    // three states asked of check (one host) and assign (both), then check and assign once more
+    assert_eq!(calls.len(), 12, "{calls:?}");
+    for call in &calls {
+        assert_eq!(call[0], "-o", "{call:?}");
+        assert_eq!(call.last().unwrap(), READY_COMMAND, "{call:?}");
+        let at = call.iter().position(|a| a == "--").unwrap();
+        assert!(matches!(call[at + 1].as_str(), "u@nuc" | "u@gpu"));
+    }
+}
+
+#[test]
+fn a_round_that_cannot_begin_leaves_the_unreachable_history_as_it_was() {
+    use claudecat::fleet_patrol::{HISTORY_FILE, LOCK_FILE};
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    rig.session("nuc", "bsrnuc", 1);
+    std::fs::write(rig.ssh.join("exit/u@nuc"), "255\n").unwrap();
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    for round in [1, 2] {
+        let o = rig.run(&["fleet", "patrol"]);
+        assert_eq!(code(&o), 0, "round {round}: {}", text(&o.stderr));
+        assert_eq!(
+            rig.result()["hosts"][0]["consecutive"],
+            round,
+            "round {round}"
+        );
+    }
+    let history = rig.path_of("data").join(HISTORY_FILE);
+    let before = std::fs::read(&history).ok();
+    // a round that cannot begin (the role table cannot be read): told of, with no hosts
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_patrol SET heartbeat_at = 'not a time' WHERE role = 'primary'",
+    );
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 1);
+    assert!(
+        rig.result()["hosts"].as_array().unwrap().is_empty(),
+        "{}",
+        text(&o.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&history).ok(),
+        before,
+        "a round that cannot begin touched the history"
+    );
+    exec(&rig.db, "UPDATE claudecat_fleet_patrol SET heartbeat_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE role = 'primary'");
+    // the next round is nuc's third unreachable one in a row
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(
+        rig.result()["hosts"][0]["consecutive"],
+        3,
+        "the two rounds before the one that could not begin are no longer counted: {}",
+        text(&o.stdout)
+    );
+    assert_eq!(code(&o), 1, "unreachable three rounds in a row is an error");
+    // the history is this machine's alone, written whole; and nothing else is left behind
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |name: &str| {
+        std::fs::metadata(rig.path_of("data").join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!((mode(HISTORY_FILE), mode(LOCK_FILE)), (0o600, 0o600));
+    let mut left: Vec<String> = std::fs::read_dir(rig.path_of("data"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    let mut shown = [
+        claudecat::fleet_patrol::RESULT_FILE.to_owned(),
+        HISTORY_FILE.to_owned(),
+        LOCK_FILE.to_owned(),
+    ];
+    shown.sort();
+    assert_eq!(
+        left, shown,
+        "the three files of a round, and no temporary one"
+    );
+}
+
+#[test]
+fn a_round_runs_alone_on_this_machine_and_a_second_does_nothing() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    rig.session("nuc", "bsrnuc", 1);
+    std::fs::write(rig.ssh.join("sleep/u@nuc"), "40\n").unwrap();
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    // one round, busy with a host that does not answer
+    let mut first = rig.spawn(&["fleet", "patrol"], 4000);
+    assert!(
+        wait_until(|| rig.ssh_calls().len() == 1),
+        "the first round never reached its host"
+    );
+    // a second one meanwhile: it runs nothing, writes nothing, and says so
+    let second = rig.run(&["fleet", "patrol"]);
+    assert_eq!(
+        rig.ssh_calls().len(),
+        1,
+        "a second round ran a host while the first was still running: {}{}",
+        text(&second.stdout),
+        text(&second.stderr)
+    );
+    assert_eq!(code(&second), 0, "{}", text(&second.stderr));
+    let said = format!("{}{}", text(&second.stdout), text(&second.stderr));
+    assert!(
+        said.contains("another round"),
+        "the second round said nothing of the first: {said}"
+    );
+    assert!(
+        !rig.result_file().exists(),
+        "the second round wrote a result"
+    );
+    // the first ends by its own timeout, and what it came to is what is written
+    let first = ended(&mut first, 30);
+    assert_eq!(code(&first), 1, "{}", text(&first.stderr));
+    assert_eq!(rig.result()["hosts"][0]["result"], json!("timeout"));
+    // the lock went with it: the next round is a round like any other
+    std::fs::remove_file(rig.ssh.join("sleep/u@nuc")).unwrap();
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert_eq!(rig.ssh_calls().len(), 2);
+}
+
+#[test]
+fn a_round_of_an_assignment_that_was_replaced_refreshes_nothing_of_the_new_one() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    rig.session("nuc", "bsrnuc", 1);
+    std::fs::write(rig.ssh.join("sleep/u@nuc"), "40\n").unwrap();
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    // the round begins under one assignment ...
+    let mut round = rig.spawn(&["fleet", "patrol"], 4000);
+    assert!(
+        wait_until(|| rig.ssh_calls().len() == 1),
+        "the round never reached its host"
+    );
+    // ... and ends under another: reassigned twice meanwhile, so that this machine holds the
+    // primary again, as a new assignment
+    assert_eq!(code(&rig.assign("gpu", "nuc")), 0);
+    assert_eq!(code(&rig.assign(".", "gpu")), 0);
+    let done = ended(&mut round, 30);
+    assert_eq!(code(&done), 1, "{}", text(&done.stderr));
+    assert!(
+        text(&done.stderr).contains("no longer"),
+        "the round said nothing of the assignment that was replaced: {}",
+        text(&done.stderr)
+    );
+    // `assign` wrote the heartbeat of the new assignment; the old round did not touch it
+    assert_eq!(
+        rig.stamp("primary", "heartbeat_at"),
+        rig.stamp("primary", "assigned_at"),
+        "the round of the replaced assignment refreshed the heartbeat of the new one"
+    );
+}
+
+/// The notify script of the docs, run by `sh` on a result file of the tests: the PATH holds a
+/// `llm4cc` that only says what it was asked (the real one is never reached); HOME and the data
+/// directory are the test's own.
+struct NotifyRig {
+    home: tempfile::TempDir,
+    path: std::ffi::OsString,
+}
+
+impl NotifyRig {
+    fn new() -> NotifyRig {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        write_program(
+            &bin.join("llm4cc"),
+            r#"#!/bin/sh
+{ for a; do printf '%s\n' "$a"; done; printf -- '---\n'; } >> "$NOTIFY_TEST_LOG"
+"#,
+        );
+        let mut path = std::ffi::OsString::from(&bin);
+        path.push(":/usr/bin:/bin");
+        NotifyRig { home, path }
+    }
+
+    /// What the script asked of `llm4cc` for `result`, each call as its argv.
+    fn run(&self, script: &std::path::Path, result: &Value) -> Vec<Vec<String>> {
+        let data = self.home.path().join("data");
+        std::fs::create_dir_all(data.join("claudecat")).unwrap();
+        std::fs::write(
+            data.join("claudecat")
+                .join(claudecat::fleet_patrol::RESULT_FILE),
+            serde_json::to_vec(result).unwrap(),
+        )
+        .unwrap();
+        let log = self.home.path().join("asked");
+        let _ = std::fs::remove_file(&log);
+        let o = Command::new("sh")
+            .arg(script)
+            .env("HOME", self.home.path())
+            .env("PATH", &self.path)
+            .env("XDG_DATA_HOME", &data)
+            .env("NOTIFY_TEST_LOG", &log)
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}{}",
+            text(&o.stdout),
+            text(&o.stderr)
+        );
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .split("---\n")
+            .filter(|call| !call.trim().is_empty())
+            .map(|call| call.lines().map(str::to_owned).collect())
+            .collect()
+    }
+
+    fn state(&self) -> std::path::PathBuf {
+        self.home
+            .path()
+            .join(".local/state/claudecat/patrol-notified")
+    }
+}
+
+/// The `sh` block of `doc` that has `marker` in it, as the document shows it.
+fn sh_block_having(doc: &str, marker: &str) -> Option<String> {
+    doc.split("```sh\n").skip(1).find_map(|rest| {
+        let block = rest.split("```").next()?;
+        block.contains(marker).then(|| block.to_owned())
+    })
+}
+
+/// The notify script as the README shows it, written to a file of the test. It is the script of
+/// the docs too: `the_readme_shows_the_notify_script_that_is_in_the_docs` says so.
+fn notify_script(dir: &std::path::Path) -> std::path::PathBuf {
+    let readme =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+    let shown = sh_block_having(&readme, "claudecat-fleet-patrol-notify.sh")
+        .expect("the README shows no notify script");
+    let path = dir.join("notify.sh");
+    std::fs::write(&path, shown).unwrap();
+    path
+}
+
+fn asked_of(asked: &[Vec<String>]) -> Vec<String> {
+    asked
+        .iter()
+        .map(|call| {
+            assert_eq!(
+                &call[..3],
+                ["board", "post", "claude-code"].map(str::to_owned),
+                "each call posts to the board: {call:?}"
+            );
+            assert_eq!(call.len(), 4, "the message is one argument: {call:?}");
+            call[3].clone()
+        })
+        .collect()
+}
+
+#[test]
+fn the_readme_shows_the_notify_script_that_is_in_the_docs() {
+    let doc = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/docs/fleet-patrol-notify.sh"
+    ));
+    assert!(
+        doc.as_ref().is_ok_and(|d| !d.trim().is_empty()),
+        "docs/fleet-patrol-notify.sh is not there: the script is in the README only"
+    );
+    let readme =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+    let shown = sh_block_having(&readme, "claudecat-fleet-patrol-notify.sh").unwrap();
+    assert_eq!(
+        doc.unwrap().trim_end(),
+        shown.trim_end(),
+        "the README and docs/fleet-patrol-notify.sh are not the same script"
+    );
+}
+
+#[test]
+fn the_notify_script_tells_a_takeover_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = NotifyRig::new();
+    // the round in which the backup takes over: a reason of the round and no host
+    let asked = rig.run(
+        &notify_script(dir.path()),
+        &json!({"host": "gpu", "role": "backup", "reason": "primary 停擺", "hosts": []}),
+    );
+    assert_eq!(
+        asked_of(&asked),
+        ["fleet patrol on gpu: primary 停擺".to_owned()],
+        "the takeover is told of, as one message"
+    );
+}
+
+#[test]
+fn the_notify_script_tells_an_unreachable_host_only_from_its_third_round_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = NotifyRig::new();
+    let result = json!({"host": "nuc", "role": "primary", "hosts": [
+        {"host": "a", "result": "unreachable", "reason": "ssh could not reach it (exit 255)", "consecutive": 1},
+        {"host": "b", "result": "unreachable", "reason": "ssh could not reach it (exit 255)", "consecutive": 2},
+        {"host": "c", "result": "unreachable", "reason": "ssh could not reach it (exit 255)", "consecutive": 3},
+        {"host": "d", "result": "error", "reason": "ensure answered exit 1", "consecutive": 1},
+        {"host": "e", "result": "attention", "reason": "ensure answered exit 3: a session is busy or attended", "consecutive": 5},
+        {"host": "f", "result": "ok", "reason": "ensure answered exit 0", "consecutive": 5},
+    ]});
+    let asked = rig.run(&notify_script(dir.path()), &result);
+    assert_eq!(
+        asked_of(&asked),
+        [
+            "nuc patrol c: unreachable x3 — ssh could not reach it (exit 255)".to_owned(),
+            "nuc patrol d: error x1 — ensure answered exit 1".to_owned(),
+        ],
+        "an unreachable host under its third round, a busy one and a fine one are not told of"
+    );
+}
+
+#[test]
+fn the_notify_script_tells_each_thing_once_a_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let rig = NotifyRig::new();
+    let script = notify_script(dir.path());
+    let result = json!({"host": "gpu", "role": "backup", "reason": "primary 停擺", "hosts": [
+        {"host": "c", "result": "unreachable", "reason": "ssh could not reach it (exit 255)", "consecutive": 3},
+    ]});
+    assert_eq!(rig.run(&script, &result).len(), 2, "told of once");
+    // the same round again inside 24 h: nothing
+    assert!(
+        rig.run(&script, &result).is_empty(),
+        "told of again inside 24 h: {:?}",
+        std::fs::read_to_string(rig.state())
+    );
+    // told 24 h ago or more: told of again
+    let old = now() - 86_410;
+    let aged: String = std::fs::read_to_string(rig.state())
+        .unwrap()
+        .lines()
+        .map(|l| format!("{old} {}", l.split_once(' ').unwrap().1))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(rig.state(), aged).unwrap();
+    assert_eq!(
+        rig.run(&script, &result).len(),
+        2,
+        "told of again after 24 h"
     );
 }

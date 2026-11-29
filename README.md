@@ -252,8 +252,8 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 | `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`1` 有錯誤（failed、flapping、invalid、讀不到清單）。macOS 直接結束 |
 | `claudecat fleet patrol` | 跑一輪巡檢（只有主巡檢機與備援巡檢機會做事，見下）。結束碼 `0` 沒有錯誤、`1` 有錯誤（busy 不算）或這一輪是備援接手 |
 | `claudecat fleet patrol show [--json]` | 主巡檢／備援是誰、`heartbeat_at` 與 `effective_at` 各多久以前；超過 30 分鐘標 WARNING。`claudecat fleet` 的表格上方也各有一行 |
-| `claudecat fleet patrol assign --primary <host> --backup <host> [--skip-check]` | 指定主備兩台（`assigned_by` 記本機名）。拒絕：同一台、不在 hosts 表、是 macOS、或 `patrol check` 不過。`--skip-check` 留給「下指令的機器 ssh 不到那兩台」的情形：檢查是從**本機**測的，不是從主巡檢機測的 |
-| `claudecat fleet patrol check [--host H]` | 對 hosts 表每台（或只對 `--host` 那台）以 BatchMode ssh 跑 `true`。本機不 ssh，改看巡檢需要的東西在不在：`~/.config/systemd/user/claudecat-fleet-patrol-notify.service` 與 `~/.secrets` 裡的 `AI_BOARD_KEY`（只回報在不在，值不會印出或寫進任何 log） |
+| `claudecat fleet patrol assign --primary <host> --backup <host> [--skip-check]` | 指定主備兩台（`assigned_by` 記本機名）。拒絕：同一台、不在 hosts 表、是 macOS、或 `patrol check` 不過（兩台**各自**都要能通知）。`--skip-check` 留給「下指令的機器 ssh 不到那兩台」的情形：檢查是從**本機**測的，不是從主巡檢機測的 |
+| `claudecat fleet patrol check [--host H]` | 對 hosts 表每台（或只對 `--host` 那台）以 BatchMode ssh 執行一個固定常數指令，只看結束碼（`0` 通了且能通知、`10` 那台沒有通知 unit、`11` 那台沒有 `AI_BOARD_KEY`、`255` ssh 不到）。查的是**那一台**上的 `~/.config/systemd/user/claudecat-fleet-patrol-notify.service` 與 `~/.secrets` 裡的 `AI_BOARD_KEY`；本機不 ssh，改在 Rust 裡查同樣兩樣。值不會印出、遠端的輸出一律丟棄，只回報在不在 |
 
 ### 巡檢怎麼運作（設計 §5）
 
@@ -263,8 +263,9 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
   `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 [-p <port>] -- <user>@<host> 'sh -c "exec \"$HOME/.cargo/bin/claudecat\" fleet ensure"'`。
   遠端指令是固定常數（不含任何 Turso 的資料）；hosts 表的列每次重新驗證，不能用的列只回報、絕不執行。每台總逾時 10 分鐘，逾時殺掉該子程序與它的 process group。
 - **結束碼分類**：`0` 正常；`3` busy／attended（attention，不算錯誤）；`1` 錯誤；`2` 對方版本過舊、沒有 `ensure`；`127` 對方沒裝 claudecat；`255` unreachable（**連續 3 輪**才算錯誤）；逾時與不能用的列一律是錯誤。
-- **心跳**：只能刷自己那一列（`WHERE role = ? AND host = <本機>`，被換下的機器刷不到）。`effective_at` 只在這一輪至少連上一台遠端（或在本機跑過 ensure）時才動，所以「連得到 Turso 但 ssh 全失敗」的 primary 30 分鐘後會被備援接手。`assign` 把兩個心跳都設為現在（新指定的寬限）。正確性不依賴「只有一台在巡檢」：兩台同時巡檢時，本機鎖讓多出的那份 ensure 直接結束。
+- **心跳**：只能刷自己那一列（`WHERE role = ? AND host = <本機> AND generation = <本輪開始時讀到的世代>`）。`assign` 每次把 `generation` 加 1：被換下的機器刷不到，被換下又換回來的舊一輪也刷不到新指定的心跳。`effective_at` 只在這一輪至少連上一台**遠端**（ssh 的結束碼不是 255）時才動，在本機跑 ensure 不算，所以「連得到 Turso 但 ssh 全失敗」的 primary 30 分鐘後會被備援接手。`assign` 把兩個心跳都設為現在（新指定的寬限）。正確性不依賴「只有一台在巡檢」：兩台同時巡檢時，本機鎖讓多出的那份 ensure 直接結束。
 - **結果檔** `fleet-patrol-result.json`（資料目錄 `~/.local/share/claudecat/`，0600、整檔原子寫入）：`host`、`role`、`reason`（備援接手，或整輪讀不到角色表時）、`hosts[]`——每台的 `host`、`result`、`reason`、`consecutive`（連續幾輪同一結果）。不做事的輪次不寫。
+- **歷史與鎖**：`consecutive` 的來源是另一個檔 `fleet-patrol-history.json`（同樣 0600、原子寫入）：讀不到角色表而**不能開始**的一輪只寫結果檔（原因、沒有 `hosts`），不動歷史，所以 `unreachable` 的連續次數不會被歸零。同一台機器同一時間只跑一輪：資料目錄的 `fleet-patrol.lock`（flock），撞上的第二輪直接 exit 0 並說明。
 
 ### systemd unit 範本（設計 §6.1）
 
@@ -302,12 +303,13 @@ WantedBy=timers.target
 # ~/.config/systemd/user/claudecat-fleet-patrol.service
 [Unit]
 Description=ClaudeCat: one patrol round
+# 結束碼不是 0 時交給通知 unit；它讀 fleet-patrol-result.json。OnFailure 是 [Unit] 的指令：
+# 寫在 [Service] 裡會被忽略，而不會有錯
+OnFailure=claudecat-fleet-patrol-notify.service
 
 [Service]
 Type=oneshot
 ExecStart=%h/.cargo/bin/claudecat fleet patrol
-# 結束碼不是 0 時交給通知 unit；它讀 fleet-patrol-result.json
-OnFailure=claudecat-fleet-patrol-notify.service
 ```
 
 ```ini
@@ -320,7 +322,7 @@ Type=oneshot
 ExecStart=%h/.local/bin/claudecat-fleet-patrol-notify.sh
 ```
 
-**通知 script 範例**（設計 §5.3）。claudecat 是公開 repo，不依賴 AI-Board：這支是巡檢機自己的事，叫 `llm4cc board post claude-code`，依（主機、原因）24 小時去重；busy／正常不通知。它需要 `~/.secrets` 裡有 `AI_BOARD_KEY`——`fleet patrol check` 查的就是這個。
+**通知 script 範例**（設計 §5.3）。claudecat 是公開 repo，不依賴 AI-Board：這支是巡檢機自己的事，叫 `llm4cc board post claude-code`，依（主機、原因）24 小時去重；busy／正常不通知。它需要 `~/.secrets` 裡有 `AI_BOARD_KEY`——`fleet patrol check` 查的就是這個。整份檔案也在 `docs/fleet-patrol-notify.sh`（與下面這段相同，測試會比對並以 `sh` 跑它）。`unreachable` 連續未滿 3 輪不算錯誤，不通知；整輪的原因（備援接手）以固定的鍵 `fleet` 送出——鍵留空會讓 `read` 吃掉開頭的 tab、整行錯位。
 
 ```sh
 #!/bin/sh
@@ -336,12 +338,17 @@ python3 - "$RESULT" <<'PY' > "$STATE.lines"
 import json, sys
 r = json.load(open(sys.argv[1]))
 me = r.get("host", "?")
+# 整輪的原因（備援接手、角色表讀不到）：鍵是固定的 `fleet`。不能留空或以 tab 開頭，
+# `read` 會把開頭的 IFS 空白吃掉，整行就錯位
 if r.get("reason"):
-    print(f"\t{r['reason']}\tfleet patrol on {me}: {r['reason']}")
+    print(f"fleet\t{r['reason']}\tfleet patrol on {me}: {r['reason']}")
 for h in r.get("hosts", []):
     if h["result"] in ("ok", "attention"):
         continue
     n = h.get("consecutive", 1)
+    # unreachable 連續未滿 3 輪還不是錯誤（設計 §5.2）：不通知
+    if h["result"] == "unreachable" and n < 3:
+        continue
     print(f"{h['host']}\t{h['result']}: {h['reason']}\t{me} patrol {h['host']}: {h['result']} x{n} — {h['reason']}")
 PY
 while IFS="$(printf '\t')" read -r host why text; do
