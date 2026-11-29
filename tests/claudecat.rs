@@ -1,3 +1,4 @@
+mod common;
 use std::fs;
 
 #[test]
@@ -190,26 +191,15 @@ impl Drop for EnvVarGuard {
     }
 }
 
-fn temp_project() -> std::path::PathBuf {
-    let base = std::env::temp_dir().join(format!("claudecat-test-{}", std::process::id()));
-    let dir = base.join(format!("{}", rand_suffix()));
-    fs::create_dir_all(&dir).unwrap();
-    dir
+/// A directory of this test's own: under the fixtures' directory of this test binary, which goes
+/// when the process exits. (Fixtures used to be made in `/tmp/claudecat-test-<pid>/` and in
+/// `/tmp/claudecat-cort-*-<pid>-*`, directory by directory, and never removed.)
+fn temp_dir() -> std::path::PathBuf {
+    common::temp_dir()
 }
 
-fn rand_suffix() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    // 測試平行起跑時 nanos 會撞位（macOS 時鐘粒度 > 1ns），兩個 fixture 就會共用
-    // 同一個目錄、互相覆寫對方的 main.rs（症狀：auto_profile 兩個測試隨機互換著掛）。
-    // 時鐘再疊一個進程內單調序號，迴避次序高低位元，保證進程內唯一。
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos() as u64;
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    nanos ^ seq.rotate_left(20)
+fn temp_project() -> std::path::PathBuf {
+    temp_dir()
 }
 
 #[test]
@@ -585,12 +575,7 @@ fn cort_readonly_fallback_when_writer_holds_exclusive_lock() {
 
     // 1) project + cache dir（cache 內放 cort 風格的 WAL DB）
     let proj = temp_project();
-    let cache = std::env::temp_dir().join(format!(
-        "claudecat-cort-cache-{}-{}",
-        std::process::id(),
-        rand_suffix()
-    ));
-    fs::create_dir_all(&cache).unwrap();
+    let cache = temp_dir();
     let real_str = fs::canonicalize(&proj)
         .unwrap()
         .to_str()
@@ -687,12 +672,7 @@ fn cort_readonly_fallback_when_writer_holds_exclusive_lock() {
 #[test]
 fn cort_fts_finds_content_only_match() {
     let proj = temp_project();
-    let cache = std::env::temp_dir().join(format!(
-        "claudecat-cort-cache-{}-{}",
-        std::process::id(),
-        rand_suffix()
-    ));
-    fs::create_dir_all(&cache).unwrap();
+    let cache = temp_dir();
     let real_str = fs::canonicalize(&proj)
         .unwrap()
         .to_str()
@@ -817,12 +797,7 @@ fn navigate_with_cort_includes_content_summary() {
 #[test]
 fn cort_freshness_ms_stale_after_7_days() {
     let proj = temp_project();
-    let cache = std::env::temp_dir().join(format!(
-        "claudecat-cort-cache-{}-{}",
-        std::process::id(),
-        rand_suffix()
-    ));
-    fs::create_dir_all(&cache).unwrap();
+    let cache = temp_dir();
     let real_str = fs::canonicalize(&proj)
         .unwrap()
         .to_str()
@@ -969,12 +944,7 @@ fn host_resolves_on_this_machine() {
 /// `meta` 決定 `_cortex_meta` 的內容：None＝整張表不存在（舊版 cort DB）。
 fn cort_meta_fixture(meta: Option<&[(&str, &str)]>) -> (std::path::PathBuf, std::path::PathBuf) {
     let proj = temp_project();
-    let cache = std::env::temp_dir().join(format!(
-        "claudecat-cort-meta-{}-{}",
-        std::process::id(),
-        rand_suffix()
-    ));
-    fs::create_dir_all(&cache).unwrap();
+    let cache = temp_dir();
     let real_str = fs::canonicalize(&proj)
         .unwrap()
         .to_str()

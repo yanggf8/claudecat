@@ -1,12 +1,66 @@
 #![allow(dead_code)] // shared helpers: 不同 test binary 不一定用到全部
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The one directory this test binary keeps its fixtures in, under the system temp dir
+/// (`/tmp/claudecat-test-XXXXXX`): it goes when the process exits, a run that failed included,
+/// as the test harness ends with a normal exit. A process that was killed or aborted leaves it.
+static BASE: OnceLock<Mutex<Option<tempfile::TempDir>>> = OnceLock::new();
+
+/// Registered with `atexit(3)`: nothing in here may panic.
+extern "C" fn remove_base() {
+    let base = BASE
+        .get()
+        .and_then(|base| base.lock().unwrap_or_else(|e| e.into_inner()).take());
+    if let Some(base) = base {
+        // the fixture of a test that stopped half-way may be a directory of this user's
+        // that nobody may write to, and what is in it could not be removed then
+        let _ = writable(base.path());
+        let _ = base.close();
+    }
+}
+
+/// The owner may read, write and search `dir`, and every directory under it.
+fn writable(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(dir)?.permissions().mode();
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700))?;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            writable(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Where the fixtures of this test binary are made: made once, on the first call.
+pub fn base_dir() -> PathBuf {
+    let base = BASE.get_or_init(|| {
+        // SAFETY: `atexit(3)` keeps the function for the rest of the process and calls it once,
+        // at the exit; `remove_base` returns and takes nothing but the `BASE` it was made for.
+        unsafe { libc::atexit(remove_base) };
+        Mutex::new(Some(
+            tempfile::Builder::new()
+                .prefix("claudecat-test-")
+                .tempdir()
+                .unwrap(),
+        ))
+    });
+    base.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .unwrap()
+        .path()
+        .to_path_buf()
+}
+
+/// A directory of this test's own, empty, under `base_dir`.
 pub fn temp_dir() -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir().join(format!("claudecat-test-{}", std::process::id()));
     // 純 nanos 會在平行測試同 tick 起跑時撞位（兩個 fixture 共用一個目錄、
     // 互相覆寫對方的檔案），疊一個進程內單調序號保證唯一。
     let nanos = SystemTime::now()
@@ -14,7 +68,7 @@ pub fn temp_dir() -> PathBuf {
         .unwrap()
         .as_nanos();
     let seq = SEQ.fetch_add(1, Ordering::Relaxed) as u128;
-    let d = base.join(format!("{nanos}{}", (seq << 20)));
+    let d = base_dir().join(format!("{nanos}{}", (seq << 20)));
     fs::create_dir_all(&d).unwrap();
     d
 }

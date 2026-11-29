@@ -866,7 +866,7 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         .is_some_and(|since| now.saturating_sub(since) >= timing.missing_error_after);
 
     // 5.2-5.5, 5.8
-    let mut judged = match judge_now(env, &row, env.dry_run && !tmux_up) {
+    let judged = match judge_now(env, &row, env.dry_run && !tmux_up) {
         Ok(judged) => judged,
         Err(e) => {
             outcome.state = FAILED;
@@ -930,13 +930,21 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         return outcome;
     }
     // 5.2: the session, then the window, when they are not there
+    let mut made: Option<u64> = None;
     if matches!(judged, Judged::Start(None)) {
         if let Err(e) = create_target(env, &row) {
             outcome.state = FAILED;
             outcome.detail = printable(&format!("cannot create the session or window: {e}{noted}"));
             return outcome;
         }
-        judged = match judge_new_pane(env, &row) {
+        made = Some(env.clock.now());
+    }
+    // 5.6 to the keys, once more for as long as a pane this ensure made may still be starting:
+    // what its shell runs on start can show in any reading before the keys, not only in the
+    // first (`judge_new_pane`). What it ends with is the pane the keys went into.
+    let target = loop {
+        // 5.6: judged once more, right before the keys
+        let again = match judge_new_pane(env, &row, made) {
             Ok(judged) => judged,
             Err(e) => {
                 outcome.state = FAILED;
@@ -944,94 +952,94 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
                 return outcome;
             }
         };
-        if settled(&mut outcome, &judged) {
+        if settled(&mut outcome, &again) {
             return outcome;
         }
-    }
-    // 5.6 judged once more, right before the keys
-    let again = match judge_now(env, &row, false) {
-        Ok(judged) => judged,
-        Err(e) => {
-            outcome.state = FAILED;
-            outcome.detail = printable(&format!("tmux could not be read: {e}{noted}"));
+        let Some(target) = (match &again {
+            Judged::Start(target) => target.clone(),
+            _ => None,
+        }) else {
+            outcome.state = BUSY;
+            outcome.detail = printable(&format!("the pane to type into is gone{noted}"));
             return outcome;
+        };
+        // the attempt is written down first, and counts as a failure until it is confirmed: a run
+        // that stops in between (a crash, a kill) does not lose it, and twice is still twice. A file
+        // that cannot be written means no keys: without it nothing keeps count of the failures.
+        // Written once: after a wait this loop comes round again, and the attempt is on disk
+        // already, counted as one.
+        if !outcome.attempted {
+            let entry = state.rows.entry(key.clone()).or_default();
+            entry.failures = entry.failures.saturating_add(1);
+            entry.attempting = Some(now);
+            if let Err(e) = state.save(&env.paths.state()) {
+                let entry = state.rows.get_mut(&key).unwrap();
+                entry.failures = entry.failures.saturating_sub(1);
+                entry.attempting = None;
+                outcome.state = FAILED;
+                outcome.detail = printable(&format!(
+                    "the state file {} could not be written before the keys, so they were not sent: {e}{noted}",
+                    env.paths.state().display()
+                ));
+                return outcome;
+            }
+            outcome.attempted = true;
+        }
+        // 5.6, the last reading before the keys (4.2): the pane's process tree once more, read
+        // after the attempt is written down, which syncs a file and is slow. tmux cannot see which
+        // process group is in the foreground of a pane, so this reading is the only one that sees a
+        // job whose process is a shell too. From here to the keys nothing is read or written: no
+        // file is synced, nothing is asked of Turso. The window that is left is written at `Guard`.
+        let comm = match idle_shell(&env.procs.snapshot(), target.pane_pid) {
+            Ok(comm) => comm,
+            // its start-up, a moment before the keys: waited for, and all of it read again
+            Err(judged) if matches!(judged, Judged::Busy(_)) && still_starting(env, made) => {
+                env.clock.sleep(timing.poll_every);
+                continue;
+            }
+            Err(judged) => {
+                // nothing was typed: the attempt written down is taken back when the run ends, as
+                // after a refusal by tmux's own guard
+                let _ = settled(&mut outcome, &judged);
+                return outcome;
+            }
+        };
+        // tmux's own guard at the instant of the keys (the race that is left is written at `Guard`)
+        let guard = Guard {
+            pane_pid: target.pane_pid,
+            idle_since: now.saturating_sub(timing.attended_window),
+            comm,
+        };
+        match env.tmux.send(&target.pane_id, &command, &guard) {
+            Ok(Sent::Typed) => break target,
+            // its start-up at the instant of the keys, and nowhere before it: the same
+            Ok(Sent::Refused) if still_starting(env, made) => {
+                env.clock.sleep(timing.poll_every);
+                continue;
+            }
+            Ok(Sent::Refused) => {
+                // what changed is asked once more; where everything still says "type", it is the
+                // session's own activity that tmux saw: somebody's. Busy or attended, never failed.
+                let again = judge_now(env, &row, false).unwrap_or(Judged::Start(None));
+                let judged = if matches!(again, Judged::Start(_)) {
+                    Judged::Attended
+                } else {
+                    again
+                };
+                let _ = settled(&mut outcome, &judged);
+                return outcome;
+            }
+            Err(e) => {
+                outcome.typed = true;
+                outcome.state = FAILED;
+                outcome.detail = printable(&format!(
+                    "the keys could not be sent to {}: {e}{noted}",
+                    target.pane_id
+                ));
+                return outcome;
+            }
         }
     };
-    if settled(&mut outcome, &again) {
-        return outcome;
-    }
-    let Some(target) = (match &again {
-        Judged::Start(target) => target.clone(),
-        _ => None,
-    }) else {
-        outcome.state = BUSY;
-        outcome.detail = printable(&format!("the pane to type into is gone{noted}"));
-        return outcome;
-    };
-    // the attempt is written down first, and counts as a failure until it is confirmed: a run
-    // that stops in between (a crash, a kill) does not lose it, and twice is still twice. A file
-    // that cannot be written means no keys: without it nothing keeps count of the failures.
-    {
-        let entry = state.rows.entry(key.clone()).or_default();
-        entry.failures = entry.failures.saturating_add(1);
-        entry.attempting = Some(now);
-        if let Err(e) = state.save(&env.paths.state()) {
-            let entry = state.rows.get_mut(&key).unwrap();
-            entry.failures = entry.failures.saturating_sub(1);
-            entry.attempting = None;
-            outcome.state = FAILED;
-            outcome.detail = printable(&format!(
-                "the state file {} could not be written before the keys, so they were not sent: {e}{noted}",
-                env.paths.state().display()
-            ));
-            return outcome;
-        }
-    }
-    outcome.attempted = true;
-    // 5.6, the last reading before the keys (4.2): the pane's process tree once more, read
-    // after the attempt is written down, which syncs a file and is slow. tmux cannot see which
-    // process group is in the foreground of a pane, so this reading is the only one that sees a
-    // job whose process is a shell too. From here to the keys nothing is read or written: no
-    // file is synced, nothing is asked of Turso. The window that is left is written at `Guard`.
-    let comm = match idle_shell(&env.procs.snapshot(), target.pane_pid) {
-        Ok(comm) => comm,
-        Err(judged) => {
-            // nothing was typed: the attempt written down is taken back when the run ends, as
-            // after a refusal by tmux's own guard
-            let _ = settled(&mut outcome, &judged);
-            return outcome;
-        }
-    };
-    // tmux's own guard at the instant of the keys (the race that is left is written at `Guard`)
-    let guard = Guard {
-        pane_pid: target.pane_pid,
-        idle_since: now.saturating_sub(timing.attended_window),
-        comm,
-    };
-    match env.tmux.send(&target.pane_id, &command, &guard) {
-        Ok(Sent::Typed) => {}
-        Ok(Sent::Refused) => {
-            // what changed is asked once more; where everything still says "type", it is the
-            // session's own activity that tmux saw: somebody's. Busy or attended, never failed.
-            let again = judge_now(env, &row, false).unwrap_or(Judged::Start(None));
-            let judged = if matches!(again, Judged::Start(_)) {
-                Judged::Attended
-            } else {
-                again
-            };
-            let _ = settled(&mut outcome, &judged);
-            return outcome;
-        }
-        Err(e) => {
-            outcome.typed = true;
-            outcome.state = FAILED;
-            outcome.detail = printable(&format!(
-                "the keys could not be sent to {}: {e}{noted}",
-                target.pane_id
-            ));
-            return outcome;
-        }
-    }
     outcome.typed = true;
     // 5.7: claude has to show in the tree
     let deadline = env.clock.now() + timing.confirm_timeout.as_secs();
@@ -1063,18 +1071,26 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
     }
 }
 
-/// The pane was made a moment ago, and its shell may still be running what it runs on start, in
-/// front of the pane (4.2 would call that `busy`). It is waited for, up to `pane_start`; a pane
-/// that is still not the shell's after that is judged as any pane is.
-fn judge_new_pane(env: &Env, row: &SessionRow) -> Result<Judged, String> {
-    let deadline = env.clock.now() + env.timing.pane_start.as_secs();
+/// A reading before anything is typed into the pane: the first after this ensure made it (at
+/// `made`), and 5.6's right before the keys. A pane made a moment ago may have its shell still
+/// running what it runs on start, in front of the pane (4.2 would call that `busy`) -- one thing
+/// after another, and idle-looking between two -- so of such a pane any reading that says so is
+/// waited for, up to `pane_start` after the pane was made; a pane that is still not the shell's
+/// after that is judged as any pane is. Of a pane that was there already (`None`): one reading.
+fn judge_new_pane(env: &Env, row: &SessionRow, made: Option<u64>) -> Result<Judged, String> {
     loop {
         let judged = judge_now(env, row, false)?;
         match judged {
-            Judged::Busy(_) if env.clock.now() < deadline => env.clock.sleep(env.timing.poll_every),
+            Judged::Busy(_) if still_starting(env, made) => env.clock.sleep(env.timing.poll_every),
             judged => return Ok(judged),
         }
     }
+}
+
+/// A pane this ensure made at `made`: whether its shell may still be starting, `pane_start` not
+/// having passed since. A pane that was there already (`None`) never is.
+fn still_starting(env: &Env, made: Option<u64>) -> bool {
+    made.is_some_and(|made| env.clock.now().saturating_sub(made) < env.timing.pane_start.as_secs())
 }
 
 /// `new-session -d -s <session> -c <dir>` when the session is not there, then
@@ -1930,6 +1946,12 @@ mod tests {
         /// readings of the tree: a login shell still running what it runs on start.
         starting: RefCell<Option<(String, usize)>>,
         front: RefCell<Option<(u32, u32, usize)>>,
+        /// Readings of the tree, from the pane's making, that show its shell idle before what
+        /// `starting` says it runs is in front of it: between two of the things it runs on start.
+        idle_first: Cell<usize>,
+        /// The next `send` is refused with the world as it is: tmux's own guard saw something
+        /// for that instant only.
+        refuse_once: Cell<bool>,
         /// What the next `send` answers: `attended`, `busy` (the world changes at that instant
         /// and tmux's own guard says no), or nothing.
         refuse: Cell<&'static str>,
@@ -1961,6 +1983,8 @@ mod tests {
                 later_procs: RefCell::new(Vec::new()),
                 starting: RefCell::new(None),
                 front: RefCell::new(None),
+                idle_first: Cell::new(0),
+                refuse_once: Cell::new(false),
                 refuse: Cell::new(""),
                 guards: RefCell::new(Vec::new()),
                 at_send: RefCell::new(Vec::new()),
@@ -2202,7 +2226,9 @@ mod tests {
             let pid = self.0.pane(session, "0", "bash", Some(dir));
             if let Some((comm, readings)) = self.0.starting.borrow_mut().take() {
                 let program = self.0.prog(pid, &comm, None);
-                *self.0.front.borrow_mut() = Some((pid, program, readings));
+                let idle_first = self.0.idle_first.get();
+                *self.0.front.borrow_mut() =
+                    Some((pid, program, readings.saturating_add(idle_first)));
             }
             Ok(())
         }
@@ -2245,6 +2271,9 @@ mod tests {
                 .push(at_send.unwrap_or((0, None)));
             if self.0.crash.get() {
                 panic!("a run that stopped between the attempt and its end");
+            }
+            if self.0.refuse_once.replace(false) {
+                return Ok(Sent::Refused);
             }
             match self.0.refuse.get() {
                 // a client attaches, or the pane goes into copy-mode, at the very instant of the keys
@@ -2333,29 +2362,47 @@ mod tests {
     impl ProcTree for FakeProc {
         fn snapshot(&self) -> ProcSnapshot {
             self.0.readings.borrow_mut().push(self.0.attempt_written());
-            let mut later = self.0.later_procs.borrow_mut();
-            if later.len() > 1 {
-                return later.remove(0);
-            }
-            // what a starting shell runs is in front for as many readings as was said, then gone
-            let mut front = self.0.front.borrow_mut();
-            if let Some((_, _, left)) = front.as_mut() {
-                if *left > 1 {
-                    *left -= 1;
-                } else {
-                    let (shell, program, _) = front.take().unwrap();
-                    let mut procs = self.0.procs.borrow_mut();
-                    procs.procs.remove(&program);
-                    procs.ppids.remove(&program);
-                    if let Some(p) = procs.procs.get_mut(&shell) {
-                        p.tpgid = Some(p.pgid);
+            // what a starting shell runs is in front for as many readings as was said, then gone;
+            // for as many readings before that as was said it is not in front yet, and the shell
+            // looks idle
+            let looks_idle = {
+                let mut front = self.0.front.borrow_mut();
+                let idle_first = self.0.idle_first.get();
+                if let Some((_, _, left)) = front.as_mut() {
+                    if idle_first > 0 {
+                        self.0.idle_first.set(idle_first - 1);
+                        *left -= 1;
+                    } else if *left > 1 {
+                        *left -= 1;
+                    } else {
+                        let (shell, program, _) = front.take().unwrap();
+                        let mut procs = self.0.procs.borrow_mut();
+                        procs.procs.remove(&program);
+                        procs.ppids.remove(&program);
+                        if let Some(p) = procs.procs.get_mut(&shell) {
+                            p.tpgid = Some(p.pgid);
+                        }
                     }
                 }
+                (idle_first > 0)
+                    .then(|| front.as_ref().map(|(shell, _, _)| *shell))
+                    .flatten()
+            };
+            let mut later = self.0.later_procs.borrow_mut();
+            let mut shown = if later.len() > 1 {
+                later.remove(0)
+            } else {
+                later
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| self.0.procs.borrow().clone())
+            };
+            if let Some(shell) = looks_idle {
+                if let Some(p) = shown.procs.get_mut(&shell) {
+                    p.tpgid = Some(p.pgid);
+                }
             }
-            later
-                .first()
-                .cloned()
-                .unwrap_or_else(|| self.0.procs.borrow().clone())
+            shown
         }
     }
 
@@ -2743,6 +2790,82 @@ mod tests {
         );
         // a quarter of a minute at most (`Timing::pane_start`)
         assert_eq!(h.clock.0.get() - h.now.get(), 15, "{said:?}");
+    }
+
+    #[test]
+    fn a_pane_just_created_is_waited_for_by_every_reading_before_the_keys_not_only_the_first() {
+        // Found by the end-to-end tests on a real server: a login zsh runs compinit
+        // (/etc/zsh/zshrc), nine short commands one after another in front of the pane, and its
+        // start took a moment longer than usual. The first reading of the pane fell between two of
+        // them and said the shell was idle; a reading right before the keys caught the next (or
+        // the instant after it left, the terminal still naming its group), and the pane this
+        // ensure had made itself was reported `busy`.
+        // (`readings`, polls): for how many readings the shell has something in front of it once
+        // it has looked idle once, and how many polls that costs: one reading before the keys, or
+        // that one and the next judgement too
+        for (readings, polls) in [(2, 1), (3, 2)] {
+            let h = H::new();
+            let row = cells("bsr", "~/work");
+            *h.w.starting.borrow_mut() = Some(("update-motd".to_owned(), readings));
+            h.w.idle_first.set(1);
+            h.push(vec![row.clone()]);
+            let (code, said) = h.run(&Opts::default());
+            assert_eq!(code, 0, "{readings} readings in front: {said:?}");
+            assert_eq!(
+                states(&said),
+                [("bsr".to_owned(), "started".to_owned())],
+                "{readings} readings in front"
+            );
+            assert_eq!(h.w.sent(), [("%1".to_owned(), expected(&h, &row, "bash"))]);
+            // the attempt written down once, before the keys, and counted once
+            assert_eq!(h.w.at_send(), [(1, Some(h.now.get()))]);
+            assert_eq!(h.clock.0.get() - h.now.get(), polls, "{said:?}");
+        }
+        // tmux's own guard at the instant of the keys: the same start-up, seen by nobody before
+        let h = H::new();
+        let row = cells("bsr", "~/work");
+        h.w.refuse_once.set(true);
+        h.push(vec![row.clone()]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(states(&said), [("bsr".to_owned(), "started".to_owned())]);
+        assert_eq!(h.w.sent(), [("%1".to_owned(), expected(&h, &row, "bash"))]);
+        assert_eq!(h.w.guards().len(), 2, "asked twice: {said:?}");
+        assert_eq!(h.clock.0.get() - h.now.get(), 1, "{said:?}");
+        assert_eq!(h.w.at_send(), [(1, Some(h.now.get())); 2]);
+        // ...but not forever: `pane_start` from the pane's making, as for the first reading
+        let h = H::new();
+        *h.w.starting.borrow_mut() = Some(("update-motd".to_owned(), usize::MAX));
+        h.w.idle_first.set(1);
+        h.push(vec![cells("bsr", "~/work")]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, states(&said)),
+            (3, vec![("bsr".to_owned(), "busy".to_owned())]),
+            "{said:?}"
+        );
+        assert!(said[0].contains("update-motd"), "{said:?}");
+        assert!(
+            h.w.sent().is_empty(),
+            "typed into a pane still starting: {said:?}"
+        );
+        assert_eq!(h.clock.0.get() - h.now.get(), 15, "{said:?}");
+        // a pane that was there already gets no such time: one reading before the keys is the pane
+        let h = H::new();
+        h.w.pane("bsr", "0", "bash", None);
+        h.w.refuse_once.set(true);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (
+                code,
+                state(&said, "bsr"),
+                h.w.sent().len(),
+                h.clock.0.get() - h.now.get()
+            ),
+            (3, "attended", 0, 0),
+            "{said:?}"
+        );
     }
 
     #[test]

@@ -2445,6 +2445,15 @@ fn status_pushes_in_the_background_at_most_once_a_minute() {
     let first = run_live(&s, data.path(), &["status"]);
     assert_eq!(first.status.code(), Some(0), "{}", text(&first.stderr));
     assert_eq!(wait_for(&s, 1), 1, "first status must push");
+    // The stamp the first call wrote says "now" of the clock of its moment. A wall clock that was
+    // stepped back since puts it into the future, which counts as due (never to block pushing for
+    // good), and this machine's is stepped back now and then; so the second call is given a
+    // stamp of a push 5 s ago, which no step makes due.
+    std::fs::write(
+        data.path().join("fleet-last-push"),
+        format!("{}\n", now() - 5),
+    )
+    .unwrap();
     run_live(&s, data.path(), &["status"]);
     std::thread::sleep(std::time::Duration::from_millis(1500));
     assert_eq!(
@@ -4369,6 +4378,32 @@ impl PatrolRig {
             .unwrap()
     }
 
+    /// A time of a role, in seconds of the epoch.
+    fn epoch(&self, role: &str, column: &str) -> i64 {
+        self.db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                &format!("SELECT CAST(strftime('%s', {column}) AS INTEGER) FROM claudecat_fleet_patrol WHERE role = ?1"),
+                [role],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The clock of the store, in seconds of the epoch.
+    fn store_now(&self) -> i64 {
+        self.db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT CAST(strftime('%s','now') AS INTEGER)", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
     /// The result file of the last round that ran.
     fn result(&self) -> Value {
         serde_json::from_slice(
@@ -4792,6 +4827,9 @@ fn the_backup_stays_still_while_the_primary_patrols_and_takes_over_when_it_stall
     // the primary's last effective round is 31 minutes old: the backup takes over, sshto to
     // nuc for nuc's rows, and the round is told of
     exec(&rig.db, "UPDATE claudecat_fleet_patrol SET effective_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-31 minutes') WHERE role = 'primary'");
+    // 31 minutes before the store's clock as it was set
+    let set = rig.epoch("primary", "effective_at");
+    assert!((31 * 60..=31 * 60 + 1).contains(&(rig.store_now() - set)));
     let o = rig.run(&["fleet", "patrol"]);
     assert_eq!(code(&o), 1);
     let v = rig.result();
@@ -4807,8 +4845,10 @@ fn the_backup_stays_still_while_the_primary_patrols_and_takes_over_when_it_stall
         rig.age("backup", "heartbeat_at") <= 5,
         "the backup's own heartbeat is refreshed"
     );
-    // 31 minutes when it was set, and some seconds more by now: this machine did not touch it
-    assert!((31 * 60..=31 * 60 + 30).contains(&rig.age("primary", "effective_at")));
+    // this machine did not touch it: still the instant that was set. (Not "how old by now": that
+    // asks the wall clock to have stood still since, and a machine's is stepped now and then --
+    // on the WSL2 this was found on, back by more than a second every half minute.)
+    assert_eq!(rig.epoch("primary", "effective_at"), set);
     // the primary at work again: the backup stands down
     exec(&rig.db, "UPDATE claudecat_fleet_patrol SET effective_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE role = 'primary'");
     let o = rig.run(&["fleet", "patrol"]);
