@@ -185,6 +185,32 @@ enum FleetAction {
         #[arg(long)]
         json: bool,
     },
+    /// Start the desired sessions this machine is missing and leave the rest alone; says what each row came to
+    Ensure {
+        /// Run by the boot unit: waits for the network and for tmux, and marks the boot done
+        #[arg(long)]
+        boot: bool,
+        /// Say what each row would come to; no session is created, nothing is typed or written.
+        /// Not with --hold, --release or --retry: those act, and a dry run acts on nothing
+        #[arg(long, conflicts_with_all = ["hold", "release", "retry"])]
+        dry_run: bool,
+        /// Also the rows disabled with `sessions set --disable`
+        #[arg(long)]
+        include_disabled: bool,
+        /// Stop starting a session automatically until `--release` lifts it
+        #[arg(long)]
+        hold: Option<String>,
+        /// Lift a `--hold`
+        #[arg(long)]
+        release: Option<String>,
+        /// Start a session again although it failed twice this boot
+        #[arg(long)]
+        retry: Option<String>,
+        #[arg(long, hide = true)]
+        confirm_timeout_secs: Option<u64>,
+        #[arg(long, hide = true)]
+        now: Option<u64>,
+    },
     /// How each host is reached, for commands run on it from another machine
     Hosts {
         #[command(subcommand)]
@@ -448,6 +474,25 @@ fn main() {
                     claudecat::fleet_cmd::sessions_rm(&host, &session)
                 }
             },
+            Some(FleetAction::Ensure {
+                boot,
+                dry_run,
+                include_disabled,
+                hold,
+                release,
+                retry,
+                confirm_timeout_secs,
+                now,
+            }) => claudecat::fleet_ensure::ensure_cmd(claudecat::fleet_ensure::EnsureArgs {
+                boot,
+                dry_run,
+                include_disabled,
+                hold,
+                release,
+                retry,
+                confirm_timeout: confirm_timeout_secs.map(std::time::Duration::from_secs),
+                now,
+            }),
             Some(FleetAction::Hosts { action, json }) => match action {
                 None => claudecat::fleet_cmd::hosts_cmd(json),
                 Some(HostsAction::Set { host, ssh }) => {

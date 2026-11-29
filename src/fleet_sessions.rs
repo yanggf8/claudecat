@@ -66,6 +66,34 @@ impl Start {
     }
 }
 
+/// The shell of a pane, as its `comm` names it. The pane line is written for bash, zsh and sh
+/// only: fish reads `\'` inside single quotes as an escape, which is `quote()` escaped out of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Sh,
+    Fish,
+    Other,
+}
+
+impl Shell {
+    /// Never by argv[0]: a login shell is `-zsh` there and `zsh` in `comm`.
+    pub fn from_comm(comm: &str) -> Shell {
+        match comm {
+            "bash" => Shell::Bash,
+            "zsh" => Shell::Zsh,
+            "sh" => Shell::Sh,
+            "fish" => Shell::Fish,
+            _ => Shell::Other,
+        }
+    }
+
+    pub fn is_supported(self) -> bool {
+        !matches!(self, Shell::Fish | Shell::Other)
+    }
+}
+
 /// One row of `claudecat_fleet_sessions_v2` as it is meant to be written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SessionRow {
@@ -455,11 +483,24 @@ impl<H: Http> Store<'_, H> {
             select,
             execute(OLD_SESSIONS_TABLE_EXISTS_SQL),
         ])?;
-        let rows: Vec<Listed> = rows_of(&results[1]).iter().map(read_session_row).collect();
         Ok((
-            revalidate(rows, allow, home, self_host),
+            read_cells(rows_of(&results[1]), allow, home, self_host),
             !rows_of(&results[2]).is_empty(),
         ))
+    }
+
+    /// Host `host`'s rows as Turso sent them, cells and all: what `fleet ensure` keeps as its
+    /// local copy (4.1 step 3). Reading them is `read_cells`, on that copy as on a reply.
+    pub fn session_cells(&self, host: &str) -> Result<Vec<Vec<Value>>, String> {
+        let select = json!({"type": "execute", "stmt": {
+            "sql": SELECT_SESSIONS_OF_HOST_SQL, "args": [text_arg(host)],
+        }});
+        let results = self.pipeline(vec![execute(CREATE_SESSIONS_SQL), select])?;
+        Ok(rows_of(&results[1])
+            .iter()
+            .filter_map(Value::as_array)
+            .cloned()
+            .collect())
     }
 
     /// The session of another row on `row.host` whose directory is `row.dir`'s: the same path
@@ -881,6 +922,24 @@ fn duplicated_dirs(
         .collect()
 }
 
+/// Rows as Turso sent them, or as the local copy of `session_cells` kept them, each read and
+/// held to the rules again, as `list_sessions` holds a reply (3.1: the read side validates, the
+/// local copy included). A row that breaks a rule, or that this machine's allowlist does not
+/// allow, is `invalid` with the reason; none is dropped.
+pub fn read_cells(
+    cells: &[Value],
+    allow: &Allow,
+    home: &str,
+    self_host: Option<&str>,
+) -> Vec<Listed> {
+    revalidate(
+        cells.iter().map(read_session_row).collect(),
+        allow,
+        home,
+        self_host,
+    )
+}
+
 /// (host, session, dir) of a row as Turso sent it, when all three are text.
 fn claim(row: &Value) -> Option<(String, String, String)> {
     Some((
@@ -896,7 +955,7 @@ pub fn quote(s: &str) -> String {
 }
 
 /// `dir` with a leading `~` replaced by `home`: a tilde inside quotes is not expanded.
-fn expand(dir: &str, home: &str) -> String {
+pub(crate) fn expand(dir: &str, home: &str) -> String {
     match dir.strip_prefix("~/") {
         Some(rest) => format!("{home}/{rest}"),
         None if dir == "~" => home.to_owned(),
@@ -904,33 +963,48 @@ fn expand(dir: &str, home: &str) -> String {
     }
 }
 
-/// The whole line typed into an idle pane for `row` (4.4), for a row that `validate` accepted:
+/// The whole line typed into an idle pane for `row` (4.4), for a row that `validate` accepted
+/// and a pane whose shell is `shell`:
 ///
 /// ```text
 /// cd -- '<dir>' && '<launcher>' <start flag> '-n' '<name>' <flag> '<value>'…
 /// ```
 ///
 /// `--` keeps a path that starts with `-` from being read as an option of `cd`. Every word is
-/// one `quote()`d string. The line is for bash, zsh and sh: fish reads `\'` inside single quotes
-/// as an escape, so it must never be typed into a fish pane.
-pub fn pane_command(row: &SessionRow, home: &str) -> String {
-    let mut words = vec![
-        format!("cd -- {}", quote(&expand(&row.dir, home))),
-        "&&".to_owned(),
-        quote(&row.launcher),
-    ];
-    match row.start {
-        Start::Continue => words.push(quote("--continue")),
-        Start::New => {}
-        Start::Resume => {
-            words.push(quote("--resume"));
-            words.push(quote(&row.name));
-        }
+/// one `quote()`d string. `Err` for a shell the line is not written for (fish, anything else).
+pub fn pane_command(shell: Shell, row: &SessionRow, home: &str) -> Result<String, String> {
+    if !shell.is_supported() {
+        return Err(
+            "the pane line is written for bash, zsh and sh only: fish reads `\\'` inside single quotes as an escape, which `quote()` is escaped out of, and of any other shell nothing is known"
+                .to_owned(),
+        );
     }
-    words.push(quote("-n"));
-    words.push(quote(&row.name));
-    words.extend(row.args.iter().map(|arg| quote(arg)));
-    words.join(" ")
+    let dir = quote(&expand(&row.dir, home));
+    let launcher = quote(&row.launcher);
+    // the launcher, `-n`, the name, then each flag and its value: every word one `quote()`d string
+    let call = |lead: Vec<String>| -> String {
+        lead.into_iter()
+            .chain([quote("-n"), quote(&row.name)])
+            .chain(row.args.iter().map(|arg| quote(arg)))
+            .collect::<Vec<String>>()
+            .join(" ")
+    };
+    let line = match row.start {
+        // Nothing to continue: `claude --continue` exits 1 and opens nothing, so the same
+        // pane then starts a new conversation (4.4).
+        Start::Continue => format!(
+            "cd -- {dir} && {{ {launcher} {} {} || {launcher} {}; }}",
+            quote("--continue"),
+            call(Vec::new()),
+            call(Vec::new())
+        ),
+        Start::New => format!("cd -- {dir} && {launcher} {}", call(Vec::new())),
+        Start::Resume => format!(
+            "cd -- {dir} && {launcher} {}",
+            call(vec![quote("--resume"), quote(&row.name)])
+        ),
+    };
+    Ok(line)
 }
 
 /// The sessions table: HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS EN STATE REASON. Every
@@ -1014,7 +1088,6 @@ mod tests {
     use super::*;
     use crate::fleet_allow::{parse_allow, DEFAULT_LAUNCHER};
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     /// A row that breaks no rule.
@@ -1214,58 +1287,189 @@ mod tests {
             args: vec![],
             ..base()
         };
+        let line = |r: &SessionRow| pane_command(Shell::Bash, r, home).unwrap();
+        // nothing to continue: `claude --continue` exits 1, and the pane falls back to a new
+        // conversation (4.4), from the same line
         assert_eq!(
-            pane_command(&r, home),
-            "cd -- '/home/u/c/agent-portal-tpm' && 'claude' '--continue' '-n' 'Bsr nuc'"
+            line(&r),
+            "cd -- '/home/u/c/agent-portal-tpm' && { 'claude' '--continue' '-n' 'Bsr nuc' || 'claude' '-n' 'Bsr nuc'; }"
         );
         r.start = Start::New;
         assert_eq!(
-            pane_command(&r, home),
+            line(&r),
             "cd -- '/home/u/c/agent-portal-tpm' && 'claude' '-n' 'Bsr nuc'"
         );
         r.start = Start::Resume;
         assert_eq!(
-            pane_command(&r, home),
+            line(&r),
             "cd -- '/home/u/c/agent-portal-tpm' && 'claude' '--resume' 'Bsr nuc' '-n' 'Bsr nuc'"
         );
         // a flag and its value are each one word; the launcher is the row's
         r.args = vec!["--remote-control".into(), "finance-engineering".into()];
         r.launcher = "zcode".into();
         assert_eq!(
-            pane_command(&r, home),
+            line(&r),
             "cd -- '/home/u/c/agent-portal-tpm' && 'zcode' '--resume' 'Bsr nuc' '-n' 'Bsr nuc' '--remote-control' 'finance-engineering'"
+        );
+        r.start = Start::Continue;
+        assert_eq!(
+            line(&r),
+            "cd -- '/home/u/c/agent-portal-tpm' && { 'zcode' '--continue' '-n' 'Bsr nuc' '--remote-control' 'finance-engineering' || 'zcode' '-n' 'Bsr nuc' '--remote-control' 'finance-engineering'; }"
         );
         // a quote in a directory or a name ends its word and reopens it
         r.dir = "/o'brien".into();
         r.name = "it's".into();
         r.args.clear();
+        r.start = Start::Resume;
         assert_eq!(
-            pane_command(&r, home),
+            line(&r),
             "cd -- '/o'\\''brien' && 'zcode' '--resume' 'it'\\''s' '-n' 'it'\\''s'"
         );
         // `--` is what keeps a path taken for an option from being one: the line keeps it
         // even for a directory no rule allows (validation refuses the row before this)
         r.dir = "-rf".into();
+        assert!(line(&r).starts_with("cd -- '-rf' && "), "{}", line(&r));
+        // bash, zsh and sh all take it; fish and any other shell are refused, by name
+        for start in [Start::Continue, Start::New, Start::Resume] {
+            r.start = start;
+            for shell in [Shell::Bash, Shell::Zsh, Shell::Sh] {
+                assert_eq!(pane_command(shell, &r, home), Ok(line(&r)));
+            }
+            for shell in [Shell::Fish, Shell::Other] {
+                let err = pane_command(shell, &r, home).unwrap_err();
+                assert!(
+                    err.contains("fish") && err.contains("bash, zsh and sh"),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_shell_is_named_by_its_comm_however_argv0_spells_it() {
+        assert_eq!(Shell::from_comm("zsh"), Shell::Zsh);
+        assert_eq!(Shell::from_comm("bash"), Shell::Bash);
+        assert_eq!(Shell::from_comm("sh"), Shell::Sh);
+        assert_eq!(Shell::from_comm("fish"), Shell::Fish);
+        assert_eq!(Shell::from_comm("-zsh"), Shell::Other);
+        assert_eq!(Shell::from_comm("vim"), Shell::Other);
+        assert_eq!(Shell::from_comm("claude"), Shell::Other);
+        assert!(!Shell::Fish.is_supported() && !Shell::Other.is_supported());
         assert!(
-            pane_command(&r, home).starts_with("cd -- '-rf' && "),
-            "{}",
-            pane_command(&r, home)
+            Shell::Zsh.is_supported() && Shell::Bash.is_supported() && Shell::Sh.is_supported()
         );
     }
 
-    /// A launcher on PATH that prints its cwd and then its argv, one per line. The directory is
-    /// under `home`, as `~` in a row is.
+    #[test]
+    fn rows_kept_as_they_came_are_read_back_through_the_rules() {
+        struct Reply(String);
+        impl Http for Reply {
+            fn post(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: std::time::Duration,
+            ) -> Result<String, String> {
+                Ok(self.0.clone())
+            }
+        }
+        let good = vec![
+            text("me"),
+            text("bsr"),
+            json!({"type":"null"}),
+            text("~/w"),
+            text("Bsr"),
+            text("continue"),
+            text("claude"),
+            text("[]"),
+            json!({"type":"integer","value":"1"}),
+            text("2026-11-20T00:00:00Z"),
+        ];
+        let bad = vec![
+            text("me"),
+            text("evil"),
+            json!({"type":"null"}),
+            text("~/x"),
+            text("-x"),
+            text("continue"),
+            text("zcode"),
+            text("[]"),
+            json!({"type":"integer","value":"0"}),
+            text("2026-11-20T00:00:00Z"),
+        ];
+        let reply = Reply(
+            json!({"results": [
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[good, bad]}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string(),
+        );
+        use crate::fleet_store::Config;
+        let store = Store {
+            config: Config {
+                url: "turso://db.example.io".into(),
+                token: "T".into(),
+            },
+            http: &reply,
+            timeout: std::time::Duration::from_secs(2),
+        };
+        // as Turso sent them: the integer still a decimal string, NULL still a null cell
+        let kept = store.session_cells("me").unwrap();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0][8], json!({"type":"integer","value":"1"}));
+        assert_eq!(kept[1][2], json!({"type":"null"}));
+        assert_eq!(kept[1][6]["value"], "zcode");
+        // read back from the copy, the rules and the allowlist apply again: nothing is dropped
+        let cells: Vec<Value> = kept.iter().map(|c| Value::Array(c.clone())).collect();
+        let read = read_cells(&cells, &Allow::default(), "/home/u", Some("me"));
+        assert_eq!(read.len(), 2);
+        assert_eq!((read[0].state, read[0].reason.as_deref()), ("ok", None));
+        assert_eq!(
+            read[0].row().as_ref().map(|r| r.session.as_str()),
+            Some("bsr")
+        );
+        assert_eq!(read[1].state, "invalid");
+        assert!(
+            read[1]
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("name must not start with -"),
+            "{:?}",
+            read[1].reason
+        );
+        assert!(
+            read[1].row().is_none(),
+            "an invalid row never yields a row to act on"
+        );
+        // the same reply through the listing gives the same verdicts
+        let (listed, _) = store
+            .list_sessions(None, &Allow::default(), "/home/u", Some("me"))
+            .unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!((listed[0].state, listed[1].state), ("ok", "invalid"));
+    }
+
+    /// A launcher on PATH that prints its cwd and then its argv, one per line, and exits 1
+    /// when asked to `--continue`: as Claude Code does in a directory that has no conversation.
+    fn launcher(bin: &std::path::Path) -> std::path::PathBuf {
+        let launcher = bin.join("fake_claude");
+        // written by a child: see `fleet_tmux::write_program`
+        crate::fleet_tmux::write_program(
+            &launcher,
+            "#!/bin/sh\nprintf 'cwd=%s\\n' \"$PWD\"\nfor a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done\nif [ \"$1\" = --continue ]; then printf 'exit=1\\n'; exit 1; fi\nprintf 'exit=0\\n'\n",
+        );
+        launcher
+    }
+
+    /// The directory is under `home`, as `~` in a row is.
     fn round_trip(shell: &str) {
         let t = tempfile::tempdir().unwrap();
         let bin = t.path().join("bin");
         fs::create_dir(&bin).unwrap();
-        let launcher = bin.join("fake_claude");
-        fs::write(
-            &launcher,
-            "#!/bin/sh\nprintf 'cwd=%s\\n' \"$PWD\"\nfor a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done\n",
-        )
-        .unwrap();
-        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+        launcher(&bin);
         let work = "my 'repo' $(x) `y`";
         fs::create_dir(t.path().join(work)).unwrap();
         let home = t.path().to_str().unwrap();
@@ -1280,40 +1484,58 @@ mod tests {
             args: vec!["--remote-control".into(), "fin 'x' $HOME `z`".into()],
             ..base()
         };
+        let shell_kind = Shell::from_comm(shell);
         for start in [Start::Continue, Start::New, Start::Resume] {
             row.start = start;
             validate(&row, &allow, home).unwrap();
+            let line = pane_command(shell_kind, &row, home).unwrap();
             let out = Command::new(shell)
-                .args(["-c", &pane_command(&row, home)])
+                .args(["-c", &line])
                 .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
                 .env("HOME", home)
                 .output()
                 .unwrap();
             let shown = format!(
-                "{shell}: {}{}",
+                "{}: {}{}",
+                line,
                 out.status,
                 String::from_utf8_lossy(&out.stderr)
             );
+            // the pane ends with exit 0 whether or not there was a conversation to continue
+            assert!(out.status.success(), "{shown}");
             let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .map(str::to_owned)
                 .collect();
-            assert_eq!(lines[0], format!("cwd={home}/{work}"), "{shown}");
-            let mut expected: Vec<&str> = vec![];
-            match start {
-                Start::Continue => expected.push("--continue"),
-                Start::New => {}
-                Start::Resume => expected.extend(["--resume", row.name.as_str()]),
+            let tail: Vec<&str> = vec!["-n", &row.name, "--remote-control", &row.args[1]];
+            // each invocation: its argv, then how it ended
+            let invocations: Vec<(Vec<&str>, &str)> = match start {
+                // the fallback: a second launcher, without `--continue`, in the same directory
+                Start::Continue => vec![
+                    (
+                        std::iter::once("--continue")
+                            .chain(tail.iter().copied())
+                            .collect(),
+                        "exit=1",
+                    ),
+                    (tail.clone(), "exit=0"),
+                ],
+                Start::New => vec![(tail.clone(), "exit=0")],
+                Start::Resume => vec![(
+                    vec!["--resume", row.name.as_str()]
+                        .into_iter()
+                        .chain(tail.iter().copied())
+                        .collect(),
+                    "exit=0",
+                )],
+            };
+            let mut expected: Vec<String> = Vec::new();
+            for (invocation, ended) in &invocations {
+                expected.push(format!("cwd={home}/{work}"));
+                expected.extend(invocation.iter().map(|a| format!("arg={a}")));
+                expected.push((*ended).to_owned());
             }
-            expected.extend(["-n", &row.name, "--remote-control", &row.args[1]]);
-            assert_eq!(
-                lines[1..],
-                expected
-                    .iter()
-                    .map(|a| format!("arg={a}"))
-                    .collect::<Vec<_>>(),
-                "{shown}"
-            );
+            assert_eq!(lines, expected, "{shown}");
         }
     }
 

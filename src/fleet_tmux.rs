@@ -1,0 +1,1548 @@
+//! tmux for `fleet ensure`, behind a trait (design 4.1 step 5.2). Sessions and windows are found
+//! by name here and then addressed by id (`$n`, `@n`, `%n`), never by a name tmux could read as
+//! an index or a special target. A command that could start a tmux server goes through a
+//! `ScopeRunner`: in a scope of its own, outside the cgroup of whatever runs ensure (6.1).
+use crate::fleet_sessions::printable;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// One pane of every session, as `list-panes -a` tells it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pane {
+    pub session: String,
+    pub session_id: String,
+    pub window_id: String,
+    pub pane_id: String,
+    pub pane_pid: u32,
+    /// `#{pane_in_mode}`: copy-mode and the like.
+    pub in_mode: bool,
+    pub dead: bool,
+    /// `#{session_attached}`: clients attached to the session, whenever they last typed.
+    pub attached: usize,
+    /// The session has `@claudecat-hold` set.
+    pub held: bool,
+    pub window_index: u32,
+    /// The pane its window shows (`#{pane_active}`).
+    pub active: bool,
+    pub window: String,
+}
+
+/// tmux escapes every control character a value holds (`\037`, `\n`), so no separator can be
+/// one of them: it would be escaped too. One tmux run lists the panes once per field, the
+/// commands chained with `;`: first the fixed fields as space-separated tokens (none of them
+/// has a space in it), then by `PANE_FIELDS`: the session names, the `@claudecat-hold` values and
+/// the window names, one line each. A line per pane and per command, so the chunks are told
+/// apart by their size.
+pub const PANE_TOKENS: &str = "#{session_id} #{window_id} #{pane_id} #{pane_pid} #{pane_in_mode} #{pane_dead} #{session_attached} #{window_index} #{pane_active}";
+pub const PANE_FIELDS: [&str; 3] = ["#{session_name}", "#{@claudecat-hold}", "#{window_name}"];
+
+fn is_id(s: &str, sigil: char) -> bool {
+    s.strip_prefix(sigil)
+        .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// What `list-panes -a` wrote for `PANE_TOKENS` and `PANE_FIELDS`. Output not shaped as
+/// expected is an error: nothing is then addressed by an id that was not certainly read.
+pub fn parse_panes(out: &str) -> Result<Vec<Pane>, String> {
+    let lines: Vec<&str> = out.lines().collect();
+    const CHUNKS: usize = 1 + PANE_FIELDS.len();
+    if !lines.len().is_multiple_of(CHUNKS) {
+        return Err(format!(
+            "`tmux list-panes` wrote {} lines, not {CHUNKS} per pane",
+            lines.len()
+        ));
+    }
+    let per_chunk = lines.len() / CHUNKS;
+    let field = |chunk: usize, i: usize| lines[chunk * per_chunk + i];
+    let flag = |s: &str| match s {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(format!("a pane flag is {s:?}, not 0 or 1")),
+    };
+    (0..per_chunk)
+        .map(|i| {
+            let t: Vec<&str> = field(0, i).split(' ').collect();
+            if t.len() != 9 {
+                return Err(format!(
+                    "a pane's fixed fields came as {} words, not 9",
+                    t.len()
+                ));
+            }
+            if !(is_id(t[0], '$') && is_id(t[1], '@') && is_id(t[2], '%')) {
+                return Err("a pane line names no tmux ids".to_owned());
+            }
+            Ok(Pane {
+                session: field(1, i).to_owned(),
+                session_id: t[0].to_owned(),
+                window_id: t[1].to_owned(),
+                pane_id: t[2].to_owned(),
+                pane_pid: t[3]
+                    .parse()
+                    .map_err(|_| format!("a pane's pid is {:?}", printable(t[3])))?,
+                in_mode: flag(t[4])?,
+                dead: flag(t[5])?,
+                attached: t[6]
+                    .parse()
+                    .map_err(|_| "session_attached is not a number".to_owned())?,
+                held: !field(2, i).is_empty(),
+                window_index: t[7]
+                    .parse()
+                    .map_err(|_| "window_index is not a number".to_owned())?,
+                active: flag(t[8])?,
+                window: field(3, i).to_owned(),
+            })
+        })
+        .collect()
+}
+
+/// A client attached to a session, and when it was last active (`#{client_activity}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Client {
+    pub session: String,
+    pub activity: u64,
+}
+
+/// A client's last activity, then the session it is attached to: the moment has no space in
+/// it, the name may.
+pub const CLIENT_FORMAT: &str = "#{client_activity} #{client_session}";
+
+pub fn parse_clients(out: &str) -> Result<Vec<Client>, String> {
+    out.lines()
+        .map(|line| {
+            let (activity, session) = line.split_once(' ').unwrap_or((line, ""));
+            activity
+                .parse::<u64>()
+                .map(|activity| Client {
+                    session: session.to_owned(),
+                    activity,
+                })
+                .map_err(|_| format!("client_activity is {:?}", printable(activity)))
+        })
+        .collect()
+}
+
+/// What tmux itself checks at the very moment the keys go. The processes are read right before
+/// too, but that is another instant: between it and the write to the pty a person's keystroke, a
+/// copy-mode or a new pane can land, and only tmux is there to see that.
+///
+/// What is left of the race, and is not closed: a keystroke that lands between tmux evaluating
+/// the guard and writing the line to the pty. It is one write of a few hundred bytes, a
+/// millisecond or so, against the minutes a person is away from a pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Guard {
+    /// The pane's process as it was read: the pane was not closed and made anew since.
+    pub pane_pid: u32,
+    /// A session whose last activity is at or before this moment (seconds) counts as unattended.
+    ///
+    /// tmux has no client's last keystroke in a pane's formats. What it has is `session_activity`,
+    /// the last time anything happened in the session (output in any of its windows, a window
+    /// chosen). So a session nobody is attached to is typed into, and one somebody is attached to
+    /// only when nothing happened in it for the whole quarter of an hour: stricter than the
+    /// client's own `client_activity` the row was judged by, and a session that keeps printing
+    /// under an idle client is left alone (`attended`). On a tmux without `session_activity`
+    /// (older than 3.1) an attached session is always left alone.
+    pub idle_since: u64,
+}
+
+/// Whether a send's keys went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Typed,
+    /// The guard did not hold at that instant; nothing was typed.
+    Refused,
+}
+
+/// What the one command says on each side of the guard.
+pub const TYPED: &str = "claudecat-typed";
+pub const REFUSED: &str = "claudecat-refused";
+
+/// `s` as one word of a tmux command string: in single quotes, and each quote of its own as
+/// `'\''`, which tmux reads as the shell does. A `;`, `#`, `{` or `$` inside is nobody's.
+pub fn tmux_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The format `if-shell -F` is given: true only while the pane is as it was read, is nobody's to
+/// use, and is a shell the line is written for. tmux's comparisons and conjunctions take their
+/// two sides between commas.
+pub fn guard_condition(guard: &Guard) -> String {
+    let same = |what: &str, value: &str| format!("#{{==:#{{{what}}},{value}}}");
+    let and = |all: String, term: String| format!("#{{&&:{all},{term}}}");
+    let mut terms = vec![
+        same("pane_in_mode", "0"),
+        same("pane_dead", "0"),
+        same("pane_pid", &guard.pane_pid.to_string()),
+        format!(
+            "#{{||:{},#{{<=:#{{session_activity}},{}}}}}",
+            same("session_attached", "0"),
+            // tmux counts in signed 64 bits: a moment beyond them is any moment at all
+            i64::try_from(guard.idle_since).unwrap_or(i64::MAX / 2)
+        ),
+    ];
+    if cfg!(target_os = "linux") {
+        // `pane_current_command` is the name of the process in front, as tmux guesses it from
+        // the path it was started with: not what the tree says (`-zsh`, a wrapper), but right
+        // often enough to be an extra guard on Linux, where it is read from /proc.
+        let shell = ["bash", "zsh", "sh"]
+            .iter()
+            .map(|s| same("pane_current_command", s))
+            .reduce(|a, b| format!("#{{||:{a},{b}}}"))
+            .unwrap();
+        terms.push(shell);
+    }
+    terms
+        .into_iter()
+        .rev()
+        .reduce(|all, term| and(term, all))
+        .unwrap_or_default()
+}
+
+pub trait Tmux {
+    /// Whether this is tmux's default socket. Only there can the socket be lost (4.1 step 4.2).
+    fn is_default_socket(&self) -> bool;
+    /// The server's pid; `None` when no server answers on the socket. Asking starts none.
+    fn server_pid(&self) -> Result<Option<u32>, String>;
+    fn panes(&self) -> Result<Vec<Pane>, String>;
+    fn clients(&self) -> Result<Vec<Client>, String>;
+    /// `new-session -d -s <session> -c <dir>`. May start a server, so it runs in a scope. The
+    /// session's first window keeps its name (`automatic-rename` off).
+    fn start_session(&self, session: &str, dir: &str) -> Result<(), String>;
+    /// `new-window -d -t <$id> -n <window> -c <dir>`, in a scope; the window keeps its name.
+    fn new_window(&self, session_id: &str, window: &str, dir: &str) -> Result<(), String>;
+    /// `send-keys -t <%id> -l -- '<line>'`, then `Enter`, in one tmux command that tmux runs
+    /// only while `guard` holds at that instant. `Ok(Refused)`: nothing was typed.
+    fn send(&self, pane_id: &str, line: &str, guard: &Guard) -> Result<Sent, String>;
+    /// Set or unset `@claudecat-hold` on a session.
+    fn set_hold(&self, session_id: &str, on: bool) -> Result<(), String>;
+    fn kill_session(&self, session: &str) -> Result<(), String>;
+    /// Every pane and every client, for the report (4.7): within `budget` altogether. With no
+    /// server at all: nothing, which is an answer.
+    fn report_view(&self, _budget: Duration) -> Result<(Vec<Pane>, Vec<Client>), String> {
+        Ok((self.panes()?, self.clients()?))
+    }
+}
+
+/// Runs a tmux command that could start a server, outside the cgroup of the caller.
+pub trait ScopeRunner: Send + Sync {
+    /// Run `<program> <socket…> <args…>`. `Err` when it could not be run that way or failed:
+    /// there is no falling back to running it directly.
+    fn run_tmux(&self, program: &str, socket: &[String], args: &[&str]) -> Result<(), String>;
+}
+
+fn run_scoped(
+    runner: &Path,
+    scope: &[&str],
+    program: &str,
+    socket: &[String],
+    args: &[&str],
+) -> Result<(), String> {
+    let mut command = Command::new(runner);
+    command
+        .args(scope)
+        .arg(program)
+        .args(socket)
+        .args(args)
+        .stdin(Stdio::null());
+    let output: Output = command
+        .output()
+        .map_err(|e| format!("cannot run {} ({runner:?}): {e}", scope.join(" ")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let said = printable(String::from_utf8_lossy(&output.stderr).trim());
+    Err(format!(
+        "{} {} {program} failed ({}): {said}",
+        runner.display(),
+        scope.join(" "),
+        output.status
+    ))
+}
+
+/// `systemd-run --user --scope tmux …`: the server lands in a scope of its own, which the end
+/// of a `Type=oneshot` unit does not kill.
+pub struct SystemdScope {
+    pub program: PathBuf,
+}
+
+impl ScopeRunner for SystemdScope {
+    fn run_tmux(&self, program: &str, socket: &[String], args: &[&str]) -> Result<(), String> {
+        run_scoped(&self.program, &["--user", "--scope"], program, socket, args)
+    }
+}
+
+/// Only for a machine without systemd at all.
+pub struct DirectScope;
+
+impl ScopeRunner for DirectScope {
+    fn run_tmux(&self, program: &str, socket: &[String], args: &[&str]) -> Result<(), String> {
+        let mut command = Command::new(program);
+        command.args(socket).args(args).stdin(Stdio::null());
+        command
+            .status()
+            .map_err(|e| format!("cannot run {program}: {e}"))
+            .and_then(|status| {
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("tmux {} failed ({status})", args[0]))
+                }
+            })
+    }
+}
+
+/// Whether the machine has systemd, and where its boot has got to.
+pub trait Systemd {
+    /// systemd is booted here (`/run/systemd/system` is there): what a tmux server is started
+    /// through is then `systemd-run`, and nothing else.
+    fn present(&self) -> bool;
+    /// The user's manager answers `systemctl --user`: what `systemd-run --user` needs.
+    fn user_manager(&self) -> Result<bool, String>;
+    /// `systemd-tmpfiles-setup.service` is active. Where there is no `systemctl` to ask: not.
+    fn tmpfiles_active(&self) -> Result<bool, String>;
+}
+
+/// The machine's systemd: `systemctl` on PATH, and `root` is `/run`, under which `systemd/system`
+/// is a directory for as long as systemd is booted (what sd_booted(3) looks at).
+pub struct SystemdHost {
+    pub systemctl: PathBuf,
+    pub root: PathBuf,
+}
+
+impl SystemdHost {
+    pub fn new(systemctl: PathBuf, root: PathBuf) -> SystemdHost {
+        SystemdHost { systemctl, root }
+    }
+
+    fn systemctl(&self, args: &[&str]) -> Result<bool, String> {
+        Command::new(&self.systemctl)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .map_err(|e| format!("cannot run {}: {e}", self.systemctl.display()))
+    }
+}
+
+impl Systemd for SystemdHost {
+    fn present(&self) -> bool {
+        self.root.join("systemd/system").is_dir()
+    }
+
+    fn user_manager(&self) -> Result<bool, String> {
+        self.systemctl(&["--user", "show-environment"])
+    }
+
+    fn tmpfiles_active(&self) -> Result<bool, String> {
+        Ok(self
+            .systemctl(&["is-active", "systemd-tmpfiles-setup.service"])
+            .unwrap_or(false))
+    }
+}
+
+/// `tmux`'s command line: the socket (`-L x` in tests, nothing for the default socket), then
+/// the command.
+pub fn tmux_args(socket: &[String], args: &[&str]) -> Vec<String> {
+    socket
+        .iter()
+        .map(String::as_str)
+        .chain(args.iter().copied())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Wait for `child`, at most `budget`. On timeout the child is killed and reaped, and `Err`
+/// says so: the caller never leaves it running.
+pub fn wait_with_timeout(child: &mut Child, budget: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(e) => return Err(format!("cannot wait for the child: {e}")),
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "timed out after {} ms; the child was killed",
+                budget.as_millis()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The pid of the tmux child a listing waits for, so that a report past its deadline kills it.
+#[derive(Clone, Default)]
+pub struct ChildWatch(std::sync::Arc<std::sync::Mutex<Option<u32>>>);
+
+impl ChildWatch {
+    pub fn new() -> ChildWatch {
+        ChildWatch::default()
+    }
+
+    fn set(&self, pid: Option<u32>) {
+        *self.0.lock().unwrap() = pid;
+    }
+
+    /// Kills the child, if one is still noted: a listing past its deadline is not left running.
+    pub fn kill(&self) -> bool {
+        let Some(pid) = self.0.lock().unwrap().take() else {
+            return false;
+        };
+        // SAFETY: `kill(2)` takes a pid and a signal; it has no other precondition.
+        unsafe { libc::kill(i32::try_from(pid).unwrap_or(-1), libc::SIGKILL) == 0 }
+    }
+}
+
+/// A pipe read on a thread of its own, as what it gives comes: what was read is everyone's to
+/// take at any moment (a `read_to_end` would give nothing until the last writer closed it), and
+/// the thread says when it is done.
+fn pump(pipe: impl Read + Send + 'static) -> (Arc<Mutex<Vec<u8>>>, std::sync::mpsc::Receiver<()>) {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let mine = Arc::clone(&buffer);
+    let (done, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut pipe = pipe;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => mine.lock().unwrap().extend_from_slice(&chunk[..n]),
+            }
+        }
+        let _ = done.send(());
+    });
+    (buffer, told)
+}
+
+pub struct RealTmux<'a> {
+    pub program: PathBuf,
+    pub socket: Vec<String>,
+    pub scope: &'a dyn ScopeRunner,
+    pub child: ChildWatch,
+}
+
+/// `work`, with one deadline over all of it: the report's reading of tmux and of the processes
+/// is not more than its budget, whatever inside it hangs. A tmux still running when the deadline
+/// passes is killed (`child` holds its pid), and `Err` says that nothing could be told: never a
+/// late or a partial report.
+pub fn within_deadline<T: Send + 'static>(
+    work: std::thread::JoinHandle<T>,
+    child: &ChildWatch,
+    budget: Duration,
+) -> Result<T, String> {
+    let began = Instant::now();
+    while !work.is_finished() {
+        if began.elapsed() >= budget {
+            child.kill();
+            return Err(format!(
+                "not told within {} s: the report's tmux was stopped",
+                budget.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    work.join()
+        .map_err(|_| "the report's thread stopped with a panic".to_owned())
+}
+
+impl RealTmux<'_> {
+    fn args(&self, args: &[&str]) -> Vec<String> {
+        tmux_args(&self.socket, args)
+    }
+
+    fn run(&self, args: &[&str]) -> Result<Output, String> {
+        Command::new(&self.program)
+            .args(self.args(args))
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("cannot run tmux ({}): {e}", self.program.display()))
+    }
+
+    /// `list-panes` once per field, in one tmux run.
+    fn listing(&self) -> Vec<&'static str> {
+        let mut args = vec!["list-panes", "-a", "-F", PANE_TOKENS];
+        for field in PANE_FIELDS {
+            args.extend([";", "list-panes", "-a", "-F", field]);
+        }
+        args
+    }
+
+    /// Run tmux and collect what it wrote, taking at most `budget`.
+    fn within(&self, args: &[&str], budget: Duration) -> Result<Output, String> {
+        let began = Instant::now();
+        let mut command = Command::new(&self.program);
+        command
+            .args(self.args(args))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("cannot run tmux ({}): {e}", self.program.display()))?;
+        self.child.set(Some(child.id()));
+        let (out, err) = (child.stdout.take(), child.stderr.take());
+        // Each pipe on a thread of its own, and waited for only until the deadline: a child of
+        // tmux's that inherited the pipe (it forked and left) would hold a plain read open long
+        // past it. The threads end when the pipe does; they hold nothing but the pipe.
+        let (stdout, out_done) = pump(out.unwrap());
+        let (stderr, err_done) = pump(err.unwrap());
+        let waited = wait_with_timeout(&mut child, budget.saturating_sub(began.elapsed()));
+        self.child.set(None);
+        let status = child.wait().map_err(|e| format!("tmux: {e}"))?;
+        waited?;
+        let left = || budget.saturating_sub(began.elapsed());
+        // what came by the deadline is had by the deadline; a pipe still open after it is not waited for
+        let _ = out_done.recv_timeout(left());
+        let _ = err_done.recv_timeout(left());
+        let read = |buffer: &Arc<Mutex<Vec<u8>>>| buffer.lock().unwrap().clone();
+        Ok(Output {
+            status,
+            stdout: read(&stdout),
+            stderr: read(&stderr),
+        })
+    }
+
+    /// stdout of a listing; `None` when no server is there to list, which is an answer.
+    fn listed(&self, output: Output, what: &str) -> Result<Option<String>, String> {
+        let said = String::from_utf8_lossy(&output.stderr);
+        if output.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+        }
+        // tmux's own words for a socket nothing listens on
+        if said.contains("no server running") || said.contains("error connecting") {
+            return Ok(None);
+        }
+        Err(format!(
+            "tmux {what} failed ({}): {}",
+            output.status,
+            printable(said.trim())
+        ))
+    }
+
+    /// stdout on success; stderr, made printable, on failure.
+    fn checked(&self, args: &[&str]) -> Result<String, String> {
+        let output = self.run(args)?;
+        if output.status.success() {
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        Err(format!(
+            "tmux {} failed ({}): {}",
+            args[0],
+            output.status,
+            printable(String::from_utf8_lossy(&output.stderr).trim())
+        ))
+    }
+
+    fn pin_window_name(&self, window_id: &str) -> Result<(), String> {
+        self.checked(&[
+            "set-window-option",
+            "-t",
+            window_id,
+            "automatic-rename",
+            "off",
+        ])
+        .map(|_| ())
+    }
+
+    /// The one window of `target` (a session) called `window`; `None` when there is no such one.
+    fn window_named(&self, target: &str, window: &str) -> Result<Option<String>, String> {
+        let listed = self.checked(&[
+            "list-windows",
+            "-t",
+            target,
+            "-F",
+            "#{window_id} #{window_name}",
+        ])?;
+        Ok(listed
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .find(|(_, name)| *name == window)
+            .map(|(id, _)| id.to_owned()))
+    }
+}
+
+impl Tmux for RealTmux<'_> {
+    fn is_default_socket(&self) -> bool {
+        self.socket.is_empty()
+    }
+
+    fn server_pid(&self) -> Result<Option<u32>, String> {
+        // display-message needs a server; it does not start one
+        match self.run(&["display-message", "-p", "#{pid}"]) {
+            Ok(output) if output.status.success() => {
+                let pid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+                pid.parse()
+                    .map(Some)
+                    .map_err(|_| format!("tmux did not tell its server's pid: {pid:?}"))
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Every pane. No server on the socket is no panes, not an error: an ensure that is not
+    /// `--boot` has to be able to make the first server (a socket whose server is running and
+    /// does not answer is the loss 4.1 step 4.2 stops on, and `prepare` looks for that).
+    fn panes(&self) -> Result<Vec<Pane>, String> {
+        match self.listed(self.run(&self.listing())?, "list-panes")? {
+            Some(text) => parse_panes(&text),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn clients(&self) -> Result<Vec<Client>, String> {
+        match self.listed(
+            self.run(&["list-clients", "-F", CLIENT_FORMAT])?,
+            "list-clients",
+        )? {
+            Some(text) => parse_clients(&text),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn start_session(&self, session: &str, dir: &str) -> Result<(), String> {
+        let target = format!("={session}");
+        self.scope.run_tmux(
+            &self.program.to_string_lossy(),
+            &self.socket,
+            &["new-session", "-d", "-s", session, "-c", dir],
+        )?;
+        // Claude not running yet would have the window renamed after the shell, and the next
+        // ensure would open a second one: the first window keeps its name.
+        let listed = self.checked(&["list-windows", "-t", &target, "-F", "#{window_id}"])?;
+        let first = listed
+            .lines()
+            .next()
+            .filter(|id| is_id(id, '@'))
+            .ok_or_else(|| format!("session {session} has no window to keep its name"))?;
+        self.pin_window_name(first)
+    }
+
+    fn new_window(&self, session_id: &str, window: &str, dir: &str) -> Result<(), String> {
+        self.scope.run_tmux(
+            &self.program.to_string_lossy(),
+            &self.socket,
+            &[
+                "new-window",
+                "-d",
+                "-t",
+                session_id,
+                "-n",
+                window,
+                "-c",
+                dir,
+            ],
+        )?;
+        let created = self
+            .window_named(session_id, window)?
+            .ok_or_else(|| format!("the new window `{window}` is not in session {session_id}"))?;
+        self.pin_window_name(&created)
+    }
+
+    fn send(&self, pane_id: &str, line: &str, guard: &Guard) -> Result<Sent, String> {
+        // one tmux run: the guard is tmux's own, read when the keys go, not a moment before.
+        // The line is one word of tmux's command string (`tmux_quote`), so a `;`, `#`, `{`, `$`
+        // or quote of its own is nothing to tmux; `;` and not `&&`, which tmux reads as a word
+        // here. What tmux then says decides whether the keys went.
+        let keys = format!(
+            "send-keys -t {pane_id} -l -- {} ; send-keys -t {pane_id} Enter ; display-message -p {TYPED}",
+            tmux_quote(line)
+        );
+        let said = self.checked(&[
+            "if-shell",
+            "-F",
+            "-t",
+            pane_id,
+            &guard_condition(guard),
+            &keys,
+            &format!("display-message -p {REFUSED}"),
+        ])?;
+        match said.trim() {
+            TYPED => Ok(Sent::Typed),
+            REFUSED => Ok(Sent::Refused),
+            other => Err(format!(
+                "tmux did not say whether the keys went: {}",
+                printable(other)
+            )),
+        }
+    }
+
+    fn set_hold(&self, session_id: &str, on: bool) -> Result<(), String> {
+        if on {
+            self.checked(&["set-option", "-t", session_id, "@claudecat-hold", "on"])
+                .map(|_| ())
+        } else {
+            self.checked(&["set-option", "-t", session_id, "-u", "@claudecat-hold"])
+                .map(|_| ())
+        }
+    }
+
+    fn kill_session(&self, session: &str) -> Result<(), String> {
+        self.checked(&["kill-session", "-t", &format!("={session}")])
+            .map(|_| ())
+    }
+
+    fn report_view(&self, budget: Duration) -> Result<(Vec<Pane>, Vec<Client>), String> {
+        let began = Instant::now();
+        let Some(panes) = self.listed(self.within(&self.listing(), budget)?, "list-panes")? else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let rest = budget.saturating_sub(began.elapsed());
+        let clients = match self.listed(
+            self.within(&["list-clients", "-F", CLIENT_FORMAT], rest)?,
+            "list-clients",
+        )? {
+            Some(text) => parse_clients(&text)?,
+            None => Vec::new(),
+        };
+        Ok((parse_panes(&panes)?, clients))
+    }
+}
+
+/// For tests: a program that is a shell script, mode 755. It is written by a child process,
+/// never by this one: a child that a parallel test forks in the meantime would inherit the
+/// file open for writing until it execs, and exec'ing a file that is open for writing fails
+/// with `Text file busy`.
+/// For tests of other modules too: a program that appends its argv, one per line, then `---`, to
+/// `record`, and exits 0.
+#[cfg(test)]
+pub(crate) fn write_program_to(record: &Path) -> PathBuf {
+    let path = record.with_extension("program");
+    write_program(
+        &path,
+        &format!(
+            "#!/bin/sh\nR={}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$R\"; done\nprintf -- '---\\n' >> \"$R\"\n",
+            crate::fleet_sessions::quote(&record.to_string_lossy())
+        ),
+    );
+    path
+}
+
+#[cfg(test)]
+pub(crate) fn write_program(path: &Path, script: &str) {
+    use std::io::Write;
+    let mut child = Command::new("sh")
+        .args(["-c", "umask 022; cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// What one tmux run writes for panes given in the struct's order of fields.
+    fn listed(panes: &[[&str; 12]]) -> String {
+        let mut out = String::new();
+        for p in panes {
+            out.push_str(&[p[0], p[2], p[3], p[4], p[5], p[6], p[7], p[9], p[10]].join(" "));
+            out.push('\n');
+        }
+        for index in [1, 8, 11] {
+            for p in panes {
+                out.push_str(p[index]);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn panes_are_parsed_by_id_and_every_other_shape_is_an_error() {
+        let first = [
+            "$0", "bsr", "@0", "%0", "1234", "0", "0", "1", "", "0", "1", "zsh",
+        ];
+        let second = [
+            "$1",
+            "other session",
+            "@3",
+            "%5",
+            "99",
+            "1",
+            "1",
+            "0",
+            "on",
+            "3",
+            "0",
+            "we\\037ird",
+        ];
+        let panes = parse_panes(&listed(&[first, second])).unwrap();
+        assert_eq!(
+            panes[0],
+            Pane {
+                session: "bsr".to_owned(),
+                session_id: "$0".to_owned(),
+                window_id: "@0".to_owned(),
+                pane_id: "%0".to_owned(),
+                pane_pid: 1234,
+                in_mode: false,
+                dead: false,
+                attached: 1,
+                held: false,
+                window_index: 0,
+                active: true,
+                window: "zsh".to_owned(),
+            }
+        );
+        assert_eq!(
+            (
+                panes[1].session.as_str(),
+                panes[1].in_mode,
+                panes[1].dead,
+                panes[1].held,
+                panes[1].attached,
+                panes[1].window_index,
+                panes[1].active,
+                panes[1].window.as_str()
+            ),
+            ("other session", true, true, true, 0, 3, false, "we\\037ird")
+        );
+        assert!(parse_panes("").unwrap().is_empty());
+        for (i, value) in [
+            (0, "s"),
+            (2, "{last}"),
+            (2, ""),
+            (4, "x"),
+            (4, "-1"),
+            (5, "2"),
+            (6, "n"),
+            (7, "n"),
+            (9, "base"),
+            (10, "2"),
+        ] {
+            let mut bad = first;
+            bad[i] = value;
+            let err = match parse_panes(&listed(&[bad])) {
+                Err(err) => err,
+                Ok(panes) => panic!("{i}={value:?} was accepted: {panes:?}"),
+            };
+            assert!(!err.is_empty(), "{i}={value:?}");
+        }
+        // not one line per pane and per field
+        let whole = listed(&[first, second]);
+        let short: String = whole.lines().take(7).collect::<Vec<_>>().join("\n");
+        assert!(parse_panes(&short).is_err(), "{short:?}");
+    }
+
+    #[test]
+    fn clients_are_parsed_with_their_last_activity() {
+        let out = "1764700000 bsr\n1764700001 other session\n1764700002 \n";
+        assert_eq!(
+            parse_clients(out).unwrap(),
+            vec![
+                Client {
+                    session: "bsr".to_owned(),
+                    activity: 1_764_700_000
+                },
+                Client {
+                    session: "other session".to_owned(),
+                    activity: 1_764_700_001
+                },
+                Client {
+                    session: String::new(),
+                    activity: 1_764_700_002
+                },
+            ]
+        );
+        assert!(parse_clients("").unwrap().is_empty());
+        for bad in ["x bsr", "12x bsr", "yesterday"] {
+            assert!(parse_clients(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_command_line_puts_the_socket_first() {
+        let socket: Vec<String> = ["-L", "private"].map(str::to_owned).to_vec();
+        assert_eq!(
+            tmux_args(&socket, &["list-panes", "-a"]),
+            vec!["-L", "private", "list-panes", "-a"]
+        );
+        assert_eq!(tmux_args(&[], &["kill-server"]), vec!["kill-server"]);
+    }
+
+    #[test]
+    fn a_command_that_overruns_its_budget_is_killed_and_reaped() {
+        let mut slow = Command::new("sleep").arg("30").spawn().unwrap();
+        let err = wait_with_timeout(&mut slow, Duration::from_millis(50)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(slow.try_wait().unwrap().is_some(), "left running");
+        let mut quick = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+        assert_eq!(
+            wait_with_timeout(&mut quick, Duration::from_secs(5)),
+            Ok(())
+        );
+        assert_eq!(quick.wait().unwrap().code(), Some(3));
+    }
+
+    fn lines(expected: &[&[&str]]) -> Vec<String> {
+        expected
+            .iter()
+            .flat_map(|a| a.iter())
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    /// A program that appends its argv, one per line, then `---`, to `record`, prints what
+    /// `answer` prints, and exits with `exit`.
+    fn fake(record: &std::path::Path, answer: &str, exit: i32) -> PathBuf {
+        let path = record.with_extension("program");
+        write_program(
+            &path,
+            &format!(
+                "#!/bin/sh\nR={}\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$R\"; done\nprintf -- '---\\n' >> \"$R\"\n{answer}\nexit {exit}\n",
+                crate::fleet_sessions::quote(&record.to_string_lossy())
+            ),
+        );
+        path
+    }
+
+    fn recorded(record: &std::path::Path) -> Vec<String> {
+        fs::read_to_string(record)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[derive(Default)]
+    #[allow(clippy::type_complexity)]
+    struct Recording(std::sync::Mutex<Vec<(String, Vec<String>, Vec<String>)>>);
+
+    impl ScopeRunner for Recording {
+        fn run_tmux(&self, program: &str, socket: &[String], args: &[&str]) -> Result<(), String> {
+            self.0.lock().unwrap().push((
+                program.to_owned(),
+                socket.to_vec(),
+                args.iter().map(|a| a.to_string()).collect(),
+            ));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_session_is_started_through_the_scope_runner_and_its_first_window_keeps_its_name() {
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("tmux.args");
+        let program = fake(
+            &record,
+            "case \" $* \" in *\" list-windows \"*) printf '@7\\n';; esac",
+            0,
+        );
+        let scope = Recording::default();
+        // the script is `sh`'s first argument, which also keeps it from being executed as a program
+        let (program, socket) = (
+            PathBuf::from("sh"),
+            vec![
+                program.to_string_lossy().into_owned(),
+                "-L".to_owned(),
+                "private".to_owned(),
+            ],
+        );
+        let tmux = RealTmux {
+            program: program.clone(),
+            socket: socket.clone(),
+            scope: &scope,
+            child: ChildWatch::new(),
+        };
+        assert!(!tmux.is_default_socket());
+        tmux.start_session("bsr", "/home/u/w").unwrap();
+        assert_eq!(
+            scope.0.lock().unwrap().as_slice(),
+            [(
+                program.to_string_lossy().into_owned(),
+                socket,
+                ["new-session", "-d", "-s", "bsr", "-c", "/home/u/w"]
+                    .map(String::from)
+                    .to_vec()
+            )]
+        );
+        // tmux itself ran no new-session: the new session's window was listed, then pinned
+        assert_eq!(
+            recorded(&record),
+            lines(&[
+                &[
+                    "-L",
+                    "private",
+                    "list-windows",
+                    "-t",
+                    "=bsr",
+                    "-F",
+                    "#{window_id}",
+                    "---"
+                ],
+                &[
+                    "-L",
+                    "private",
+                    "set-window-option",
+                    "-t",
+                    "@7",
+                    "automatic-rename",
+                    "off",
+                    "---"
+                ],
+            ])
+        );
+    }
+
+    #[test]
+    fn a_window_is_added_by_the_sessions_id_and_keeps_its_name() {
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("tmux.args");
+        let program = fake(
+            &record,
+            "case \" $* \" in *\" list-windows \"*) printf '@1 zsh\\n@2 claude\\n';; esac",
+            0,
+        );
+        let tmux = RealTmux {
+            program: PathBuf::from("sh"),
+            socket: vec![program.to_string_lossy().into_owned()],
+            scope: &DirectScope,
+            child: ChildWatch::new(),
+        };
+        tmux.new_window("$0", "claude", "/w").unwrap();
+        assert_eq!(
+            recorded(&record),
+            lines(&[
+                &[
+                    "new-window",
+                    "-d",
+                    "-t",
+                    "$0",
+                    "-n",
+                    "claude",
+                    "-c",
+                    "/w",
+                    "---"
+                ],
+                &[
+                    "list-windows",
+                    "-t",
+                    "$0",
+                    "-F",
+                    "#{window_id} #{window_name}",
+                    "---"
+                ],
+                &[
+                    "set-window-option",
+                    "-t",
+                    "@2",
+                    "automatic-rename",
+                    "off",
+                    "---"
+                ],
+            ])
+        );
+    }
+
+    #[test]
+    fn the_keys_go_in_one_command_that_tmux_runs_only_while_the_guard_holds() {
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("tmux.args");
+        let tmux = RealTmux {
+            program: PathBuf::from("sh"),
+            socket: vec![fake(&record, "echo claudecat-typed", 0)
+                .to_string_lossy()
+                .into_owned()],
+            scope: &DirectScope,
+            child: ChildWatch::new(),
+        };
+        let line = "cd -- '/o'\\''brien' && { 'claude' '-n' 'x; y #z {w} $v' || true; }";
+        let guard = Guard {
+            pane_pid: 42,
+            idle_since: 1_700_000_000,
+        };
+        assert_eq!(tmux.send("%3", line, &guard), Ok(Sent::Typed));
+        // one word for tmux whatever the line holds: each quote of its own is `'\''`
+        assert_eq!(
+            tmux_quote(line),
+            "'cd -- '\\''/o'\\''\\'\\'''\\''brien'\\'' && { '\\''claude'\\'' '\\''-n'\\'' '\\''x; y #z {w} $v'\\'' || true; }'"
+        );
+        let condition = guard_condition(&guard);
+        assert_eq!(
+            condition,
+            "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},42},#{&&:#{||:#{==:#{session_attached},0},#{<=:#{session_activity},1700000000}},#{||:#{||:#{==:#{pane_current_command},bash},#{==:#{pane_current_command},zsh}},#{==:#{pane_current_command},sh}}}}}}"
+        );
+        assert_eq!(
+            recorded(&record),
+            lines(&[&[
+                "if-shell",
+                "-F",
+                "-t",
+                "%3",
+                &condition,
+                &format!(
+                    "send-keys -t %3 -l -- {} ; send-keys -t %3 Enter ; display-message -p {TYPED}",
+                    tmux_quote(line)
+                ),
+                &format!("display-message -p {REFUSED}"),
+                "---",
+            ]])
+        );
+        // what tmux says decides; anything else is not a send that can be counted
+        let odd = RealTmux {
+            program: PathBuf::from("sh"),
+            socket: vec![fake(&record, "echo nothing of the kind", 0)
+                .to_string_lossy()
+                .into_owned()],
+            scope: &DirectScope,
+            child: ChildWatch::new(),
+        };
+        assert!(odd.send("%3", line, &guard).is_err());
+        let refused = RealTmux {
+            program: PathBuf::from("sh"),
+            socket: vec![fake(&record, "echo claudecat-refused", 0)
+                .to_string_lossy()
+                .into_owned()],
+            scope: &DirectScope,
+            child: ChildWatch::new(),
+        };
+        assert_eq!(refused.send("%3", line, &guard), Ok(Sent::Refused));
+    }
+
+    #[test]
+    fn systemd_runs_tmux_in_a_scope_and_a_failure_is_an_error_not_a_fallback() {
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("systemd-run.args");
+        let scope = SystemdScope {
+            program: fake(&record, "echo 'Failed to start scope' >&2", 0),
+        };
+        scope
+            .run_tmux(
+                "tmux",
+                &["-L".to_owned(), "x".to_owned()],
+                &["new-session", "-d", "-s", "claudecat-boot", "-c", "/home/u"],
+            )
+            .unwrap();
+        assert_eq!(
+            recorded(&record),
+            lines(&[&[
+                "--user",
+                "--scope",
+                "tmux",
+                "-L",
+                "x",
+                "new-session",
+                "-d",
+                "-s",
+                "claudecat-boot",
+                "-c",
+                "/home/u",
+                "---"
+            ]])
+        );
+        // systemd-run itself failing is an error that says what it said
+        let failing = SystemdScope {
+            program: fake(&record, "echo 'Failed to start scope' >&2", 5),
+        };
+        let err = failing.run_tmux("tmux", &[], &["new-session"]).unwrap_err();
+        assert!(
+            err.contains("systemd-run") && err.contains("Failed to start scope"),
+            "{err}"
+        );
+        // a missing systemd-run is an error too
+        let absent = SystemdScope {
+            program: PathBuf::from("/nonexistent/systemd-run"),
+        };
+        assert!(absent.run_tmux("tmux", &[], &["new-session"]).is_err());
+    }
+
+    #[test]
+    fn systemd_is_present_where_it_is_booted_and_the_user_manager_is_asked_apart() {
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("systemctl.args");
+        let booted = t.path().join("run");
+        fs::create_dir_all(booted.join("systemd/system")).unwrap();
+        let not_booted = t.path().join("elsewhere");
+        fs::create_dir_all(&not_booted).unwrap();
+        // booted, and the user's manager answers
+        let up = SystemdHost::new(fake(&record, "", 0), booted.clone());
+        assert!(up.present());
+        assert_eq!(up.user_manager(), Ok(true));
+        assert_eq!(up.tmpfiles_active(), Ok(true));
+        // booted, but the user's manager does not answer: systemd is there all the same, so
+        // nothing may be started without a scope
+        let cut_off = SystemdHost::new(fake(&record, "", 1), booted);
+        assert!(
+            cut_off.present(),
+            "systemd is booted, whatever systemctl says"
+        );
+        assert_eq!(cut_off.user_manager(), Ok(false));
+        assert_eq!(cut_off.tmpfiles_active(), Ok(false));
+        // not booted at all, whatever systemctl would say
+        let down = SystemdHost::new(fake(&record, "", 0), not_booted);
+        assert!(!down.present());
+        let absent = SystemdHost::new(
+            PathBuf::from("/nonexistent/systemctl"),
+            PathBuf::from("/run"),
+        );
+        assert!(absent.present() == PathBuf::from("/run/systemd/system").is_dir());
+        assert!(absent.user_manager().is_err(), "no systemctl to ask");
+        assert_eq!(
+            recorded(&record),
+            lines(&[
+                &["--user", "show-environment", "---"],
+                &["is-active", "systemd-tmpfiles-setup.service", "---"],
+                &["--user", "show-environment", "---"],
+                &["is-active", "systemd-tmpfiles-setup.service", "---"],
+            ])
+        );
+    }
+
+    #[test]
+    fn a_server_that_is_not_there_is_an_empty_view_not_an_error() {
+        // a non-boot ensure has to be able to make the first server: "nothing answers" is an
+        // answer, and only a socket whose server is running is a loss
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("tmux.args");
+        let tmux = RealTmux {
+            program: PathBuf::from("sh"),
+            socket: vec![fake(
+                &record,
+                "echo 'no server running on /tmp/tmux-1000/default' >&2",
+                1,
+            )
+            .to_string_lossy()
+            .into_owned()],
+            scope: &DirectScope,
+            child: ChildWatch::new(),
+        };
+        assert_eq!(tmux.panes(), Ok(Vec::new()));
+        assert_eq!(tmux.clients(), Ok(Vec::new()));
+        // any other failure is still an error
+        let broken = RealTmux {
+            program: PathBuf::from("sh"),
+            socket: vec![fake(&record, "echo 'lost the server' >&2", 1)
+                .to_string_lossy()
+                .into_owned()],
+            scope: &DirectScope,
+            child: ChildWatch::new(),
+        };
+        assert!(broken.panes().unwrap_err().contains("lost the server"));
+    }
+
+    #[test]
+    fn a_grandchild_holding_the_pipe_does_not_hold_a_listing_past_its_deadline() {
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("tmux.args");
+        // the child answers at once and exits; a child of its own keeps the pipe open
+        let holder = RealTmux {
+            program: PathBuf::from("sh"),
+            socket: vec![fake(&record, "(sleep 4 &) ; printf 'partial\\n'", 0)
+                .to_string_lossy()
+                .into_owned()],
+            scope: &DirectScope,
+            child: ChildWatch::new(),
+        };
+        let began = Instant::now();
+        let listed = holder.listed(
+            holder
+                .within(&["list-panes"], Duration::from_millis(300))
+                .unwrap(),
+            "list-panes",
+        );
+        assert_eq!(listed, Ok(Some("partial\n".to_owned())));
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        // a tmux that does not answer at all is killed at the deadline and said so
+        let sleeping = RealTmux {
+            program: PathBuf::from("sh"),
+            socket: vec![fake(&record, "sleep 4", 0).to_string_lossy().into_owned()],
+            scope: &DirectScope,
+            child: ChildWatch::new(),
+        };
+        let began = Instant::now();
+        let err = sleeping
+            .within(&["list-panes"], Duration::from_millis(300))
+            .unwrap_err();
+        assert!(err.contains("timed out") && err.contains("killed"), "{err}");
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn one_deadline_covers_the_whole_report_and_stops_tmux_when_it_passes() {
+        // a process standing in for a tmux nobody waits for any more
+        struct Kill(std::process::Child);
+        impl Drop for Kill {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut tmux = Kill(Command::new("sleep").arg("30").spawn().unwrap());
+        let watch = ChildWatch::new();
+        watch.set(Some(tmux.0.id()));
+        let began = Instant::now();
+        let slow = std::thread::spawn(|| -> Result<(), String> {
+            std::thread::sleep(Duration::from_secs(4));
+            Ok(())
+        });
+        let err = within_deadline(slow, &watch, Duration::from_millis(300)).unwrap_err();
+        assert!(err.contains("not told within"), "{err}");
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        // it was killed, and is nobody's to kill twice
+        assert!(tmux.0.wait().unwrap().code().is_none(), "it was not killed");
+        assert!(!watch.kill());
+        // work that is done in time is returned as it is
+        let quick = std::thread::spawn(|| Ok::<_, String>(vec!["bsr".to_owned()]));
+        assert_eq!(
+            within_deadline(quick, &watch, Duration::from_secs(2)),
+            Ok(Ok(vec!["bsr".to_owned()]))
+        );
+        let panicking = std::thread::spawn(|| -> () { panic!("in the report's thread") });
+        assert!(within_deadline(panicking, &watch, Duration::from_secs(2)).is_err());
+    }
+
+    /// A private tmux server of this test, killed when the guard is dropped, panic or not.
+    struct Server(String);
+
+    impl Server {
+        fn new() -> Option<Server> {
+            Command::new("tmux")
+                .args(["-V"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .ok()?;
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .subsec_nanos();
+            Some(Server(format!(
+                "claudecat-test-{}-{nanos}",
+                std::process::id()
+            )))
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = Command::new("tmux")
+                .args(["-f", "/dev/null", "-L", &self.0, "kill-server"])
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    /// A private server whose `HOME` is `home`'s, so no startup file of the user's is read, and
+    /// whose panes from here on are `/bin/sh`. A first session keeps the server up.
+    fn private(home: &Path) -> Option<(Server, RealTmux<'static>)> {
+        let server = Server::new()?;
+        fs::create_dir_all(home).ok()?;
+        fs::write(home.join(".zshrc"), "").ok()?;
+        fs::write(home.join(".motd_shown"), "").ok()?;
+        let tmux = RealTmux {
+            program: PathBuf::from("env"),
+            socket: vec![
+                format!("HOME={}", home.display()),
+                "tmux".to_owned(),
+                "-f".to_owned(),
+                "/dev/null".to_owned(),
+                "-L".to_owned(),
+                server.0.clone(),
+            ],
+            scope: &DirectScope,
+            child: ChildWatch::new(),
+        };
+        tmux.start_session("setup", home.to_str()?).ok()?;
+        tmux.checked(&["set-option", "-g", "default-shell", "/bin/sh"])
+            .ok()?;
+        Some((server, tmux))
+    }
+
+    fn wait_idle(pid: u32) -> bool {
+        wait_until(|| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                let fields: Vec<&str> = stat
+                    .rsplit_once(") ")
+                    .unwrap_or_default()
+                    .1
+                    .split(' ')
+                    .collect();
+                fields.len() > 5
+                    && fields[2] == fields[5]
+                    && !fields[5].is_empty()
+                    && fields[5] != "-1"
+            })
+        })
+    }
+
+    fn wait_until(mut ok: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && !ok() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        ok()
+    }
+
+    #[test]
+    fn on_a_private_socket_a_session_is_started_listed_typed_into_and_held() {
+        let t = tempfile::tempdir().unwrap();
+        let Some((_server, tmux)) = private(&t.path().join("home")) else {
+            eprintln!("SKIP: tmux is not installed");
+            return;
+        };
+        assert!(!tmux.is_default_socket());
+        // asking for the server starts none: not this one, and none is there
+        assert!(tmux.server_pid().unwrap().unwrap() > 0);
+        tmux.start_session("probe", t.path().join("home/w").to_str().unwrap())
+            .unwrap();
+        let panes = tmux.panes().unwrap();
+        let pane = &panes.iter().find(|p| p.session == "probe").unwrap();
+        assert!(
+            pane.session_id.starts_with('$')
+                && pane.window_id.starts_with('@')
+                && pane.pane_id.starts_with('%'),
+            "{pane:?}"
+        );
+        assert!(!pane.in_mode && !pane.dead && !pane.held, "{pane:?}");
+        // the pane's process is a shell the line is written for, whatever argv[0] says
+        let comm = fs::read_to_string(format!("/proc/{}/comm", pane.pane_pid)).unwrap();
+        assert_eq!(comm.trim(), "sh", "{comm}");
+        assert!(fs::read(format!("/proc/{}/cmdline", pane.pane_pid))
+            .unwrap()
+            .starts_with(b"-"));
+        // the first window keeps its name
+        let rename = tmux
+            .checked(&[
+                "show-window-options",
+                "-t",
+                &pane.window_id,
+                "automatic-rename",
+            ])
+            .unwrap();
+        assert_eq!(rename.trim(), "automatic-rename off");
+        assert!(tmux.clients().unwrap().is_empty());
+        let out = t.path().join("out");
+        let line = format!(
+            "printf 'typed' > {}",
+            crate::fleet_sessions::quote(out.to_str().unwrap())
+        );
+        assert!(wait_idle(pane.pane_pid), "the pane's shell is not in front");
+        assert_eq!(
+            tmux.send(
+                &pane.pane_id,
+                &line,
+                &Guard {
+                    pane_pid: pane.pane_pid,
+                    idle_since: u64::MAX
+                }
+            ),
+            Ok(Sent::Typed)
+        );
+        assert!(wait_until(|| out.exists()), "the line was not run");
+        assert_eq!(fs::read_to_string(&out).unwrap(), "typed");
+        tmux.new_window(&pane.session_id, "w2", "/tmp").unwrap();
+        let panes = tmux.panes().unwrap();
+        assert_eq!(
+            panes.iter().filter(|p| p.window == "w2").count(),
+            1,
+            "{panes:?}"
+        );
+        tmux.set_hold(&pane.session_id, true).unwrap();
+        assert!(tmux
+            .panes()
+            .unwrap()
+            .iter()
+            .filter(|p| p.session == "probe")
+            .all(|p| p.held));
+        tmux.set_hold(&pane.session_id, false).unwrap();
+        assert!(!tmux
+            .panes()
+            .unwrap()
+            .iter()
+            .any(|p| p.session == "probe" && p.held));
+        // the report's view: one run, both lists
+        assert_eq!(
+            tmux.report_view(Duration::from_secs(2))
+                .map(|(p, c)| (p.len(), c.len())),
+            Ok((3, 0))
+        );
+        // a window name with control characters cannot break the lines
+        let w2 = panes.iter().find(|p| p.window == "w2").unwrap();
+        tmux.checked(&["rename-window", "-t", &w2.window_id, "a\nb\u{1f}c"])
+            .unwrap();
+        let panes = tmux.panes().unwrap();
+        assert_eq!(panes.len(), 3, "{panes:?}");
+        assert!(panes.iter().any(|p| p.window.starts_with("a")), "{panes:?}");
+        tmux.kill_session("probe").unwrap();
+        assert!(
+            wait_until(|| !tmux.panes().unwrap().iter().any(|p| p.session == "probe")),
+            "the session outlived its end"
+        );
+    }
+
+    #[test]
+    fn in_one_guarded_command_the_line_arrives_intact_and_a_refusal_types_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let Some((_server, tmux)) = private(&home) else {
+            eprintln!("SKIP: tmux is not installed");
+            return;
+        };
+        // a directory the line has to quote its way into
+        let dir = t.path().join("it's {x}");
+        fs::create_dir_all(&dir).unwrap();
+        tmux.start_session("bsr", dir.to_str().unwrap()).unwrap();
+        let pane = tmux
+            .panes()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.session == "bsr")
+            .unwrap();
+        assert!(wait_idle(pane.pane_pid), "the pane's shell is not in front");
+        let out = t.path().join("out");
+        // quotes of both kinds, a `;` that would split commands, a `#` that would start a
+        // comment, braces, a dollar tmux or a shell could read, a backslash, and `#{…}` that
+        // tmux could take for a format
+        let line = format!(
+            "cd -- {} && {{ printf '%s\\n' 'a'\\'';b' 'c;d' '#e' '{{f}}' '$g' \"h;#\" '#{{pane_id}}' 'i\\j' > {} || true; }}",
+            crate::fleet_sessions::quote(&dir.to_string_lossy()),
+            crate::fleet_sessions::quote(out.to_str().unwrap())
+        );
+        let guard = Guard {
+            pane_pid: pane.pane_pid,
+            idle_since: u64::MAX,
+        };
+        assert_eq!(tmux.send(&pane.pane_id, &line, &guard), Ok(Sent::Typed));
+        assert!(wait_until(|| out.exists()), "the line was not run");
+        assert_eq!(
+            fs::read_to_string(&out).unwrap(),
+            "a';b\nc;d\n#e\n{f}\n$g\nh;#\n#{pane_id}\ni\\j\n"
+        );
+        // the guard as it was read is not the pane's any more: nothing is typed
+        fs::remove_file(&out).unwrap();
+        let gone = Guard {
+            pane_pid: pane.pane_pid + 1,
+            idle_since: u64::MAX,
+        };
+        assert_eq!(tmux.send(&pane.pane_id, &line, &gone), Ok(Sent::Refused));
+        // in copy-mode: refused as well
+        tmux.checked(&["copy-mode", "-t", &pane.pane_id]).unwrap();
+        assert_eq!(tmux.send(&pane.pane_id, &line, &guard), Ok(Sent::Refused));
+        assert!(!out.exists(), "a refused send typed all the same");
+    }
+}

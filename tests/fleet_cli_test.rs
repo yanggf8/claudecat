@@ -588,7 +588,7 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
         lines[0],
         [
             "HOST", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED",
-            "WARM", "RUN", "COMP", "SESS",
+            "WARM", "RUN", "COMP", "SESS", "MISS",
         ],
         "{out}"
     );
@@ -614,7 +614,8 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
             "3",
             "2",
             "1",
-            "0"
+            "0",
+            "-"
         ],
         "{out}"
     );
@@ -635,7 +636,8 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
             "-",
             "-",
             "0",
-            "0"
+            "0",
+            "-"
         ],
         "{out}"
     );
@@ -655,12 +657,13 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
             "-",
             "-",
             "0",
+            "-",
         ],
         "{out}"
     );
     assert_eq!(
         row(4),
-        ["mac", "UNKNOWN", "-", "-", "-", "-", "-", "-", "-", "-", "-", "0",],
+        ["mac", "UNKNOWN", "-", "-", "-", "-", "-", "-", "-", "-", "-", "0", "-"],
         "{out}"
     );
     assert!(lines[5][0].starts_with('*'), "{out}");
@@ -2517,4 +2520,1558 @@ fn fixture_proc_root_never_pushes() {
         .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1500));
     assert!(s.requests.lock().unwrap().is_empty());
+}
+
+// ---- `fleet ensure`, end to end on a private tmux server ------------------------------------------
+//
+// The binary runs with a PATH whose first directory holds: `tmux`, a shim that puts every call
+// on the private socket (`-L <name>`) and reads no configuration (`-f /dev/null`, so no plugin
+// restores anything into that server); `systemctl` and `systemd-run`, fakes -- the real ones are
+// never run; a fake `claude`, which says where and with what it was started and then becomes a
+// process whose comm is `claude` (a copy of `sleep` under that name); and `zcode`, a wrapper
+// around it. HOME (allowlist, `~/.claude.json`, data), the runtime directory and the store are
+// the test's own.
+
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+# Claude Code as the tests need it: says its directory and its argv, then becomes a process
+# called `claude`. `--continue` finds no conversation (and exits 1, as the real one does) while
+# CLAUDECAT_FAKE_NO_HISTORY is there; nothing starts at all while CLAUDECAT_FAKE_FAIL is.
+{
+    printf 'cwd=%s\n' "$PWD"
+    for a in "$@"; do printf 'arg=%s\n' "$a"; done
+    if { [ "$1" = --continue ] && [ -e "$CLAUDECAT_FAKE_NO_HISTORY" ]; } || [ -e "$CLAUDECAT_FAKE_FAIL" ]; then
+        printf 'exit=1\n---\n'
+        exit 1
+    fi
+    printf 'start\n---\n'
+} >> "$CLAUDECAT_FAKE_LOG"
+exec "$CLAUDECAT_FAKE_REAL" 100000
+"#;
+
+/// A program of the tests that is a shell script, mode 755. It is written by a child process,
+/// never by this one: a child that a parallel test forks in the meantime would inherit the file
+/// open for writing until it execs, and exec'ing a file that is open for writing fails with
+/// `Text file busy`.
+fn write_program(path: &std::path::Path, script: &str) {
+    let mut child = Command::new("sh")
+        .args(["-c", r#"umask 022; cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+/// Where a program is on the PATH of this test; empty when it is not.
+fn on_path(program: &str) -> String {
+    text(
+        &Command::new("sh")
+            .args(["-c", &format!("command -v {program}")])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned()
+}
+
+fn my_uid() -> String {
+    // SAFETY: `geteuid` has no preconditions.
+    unsafe { libc::geteuid() }.to_string()
+}
+
+fn real_tmux() -> Option<std::path::PathBuf> {
+    let found = on_path("tmux");
+    (found.starts_with('/')).then(|| std::path::PathBuf::from(found))
+}
+
+/// Up to 15 s: whether `ok` came to hold.
+fn wait_until(mut ok: impl FnMut() -> bool) -> bool {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && !ok() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ok()
+}
+
+/// The real `/proc`, as `fleet ensure` reads it.
+fn procs() -> claudecat::fleet_proc::ProcSnapshot {
+    use claudecat::fleet_proc::{ProcFs, ProcTree};
+    ProcFs {
+        root: std::path::PathBuf::from("/proc"),
+        // SAFETY: `geteuid` has no preconditions.
+        uid: unsafe { libc::geteuid() },
+    }
+    .snapshot()
+}
+
+fn sql_text(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// The line ensure said of `who` (a session, or `session/window`).
+fn line_of(said: &[String], who: &str) -> String {
+    let starts = format!("{who}: ");
+    said.iter()
+        .find(|l| l.starts_with(&starts))
+        .cloned()
+        .unwrap_or_else(|| panic!("{who} was not reported: {said:?}"))
+}
+
+fn state_of(line: &str) -> &str {
+    line.split_once(": ")
+        .map_or("", |(_, rest)| rest.split(" — ").next().unwrap_or(""))
+}
+
+struct Rig {
+    home: tempfile::TempDir,
+    tmux: std::path::PathBuf,
+    socket: String,
+    path: std::ffi::OsString,
+    real_claude: std::path::PathBuf,
+    fake_log: std::path::PathBuf,
+    db: Sqlited,
+}
+
+impl Rig {
+    fn new(tmux: &std::path::Path) -> Rig {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::path::Path;
+        let home = tempfile::tempdir().unwrap();
+        for dir in [
+            "bin",
+            "real",
+            "run/claudecat",
+            "data",
+            "gate",
+            ".config/claudecat",
+        ] {
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        // whatever the umask of the test run, as the allowlist wants its directory
+        std::fs::set_permissions(
+            home.path().join(".config/claudecat"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        // no shell of this home asks anything on start (zsh's new-user prompt wants no .zshrc)
+        std::fs::write(home.path().join(".zshrc"), "").unwrap();
+        // the message of the day already shown in this home today, as in any home that has
+        // logged in: Ubuntu's login shell runs update-motd in front of the pane the first time
+        // (once a day), and twelve homes logging in at once wait a quarter of a minute for it
+        std::fs::write(home.path().join(".motd_shown"), "").unwrap();
+        // the runtime directory as systemd's tmpfiles makes it: `<root>/<uid>`, 0700, with
+        // `claudecat/` 0700 inside; not booted just now, so an ensure that is not `--boot` goes
+        let runtime = home.path().join("run").join(my_uid());
+        for dir in ["", "claudecat"] {
+            let _ = std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(runtime.join(dir));
+        }
+        std::fs::write(runtime.join("claudecat/boot-done"), "done\n").unwrap();
+        // every directory under the home is trusted, unless a test says otherwise
+        let me = serde_json::to_string(&home.path().to_string_lossy()).unwrap();
+        std::fs::write(
+            home.path().join(".claude.json"),
+            format!("{{\"projects\": {{{me}: {{\"hasTrustDialogAccepted\": true}}}}}}"),
+        )
+        .unwrap();
+        std::fs::write(home.path().join("no-history"), "").unwrap();
+        // a process called `claude`: `comm` is the name of the file that was exec'd
+        let real_claude = home.path().join("real/claude");
+        let sleep = on_path("sleep");
+        assert!(!sleep.is_empty(), "sleep is not on the PATH");
+        std::fs::copy(&sleep, &real_claude).unwrap();
+        let shown = |p: &Path| claudecat::fleet_sessions::quote(&p.to_string_lossy());
+        let bin = home.path().join("bin");
+        // The private socket or nothing: were the binary ever to leave the socket out, the call
+        // is refused here, so no call of it can reach the server of the machine running the tests.
+        write_program(
+            &bin.join("tmux"),
+            &format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "for a; do case $a in -L|-S|-L?*|-S?*|--socket-name|--socket-name=*|--socket-path|--socket-path=*) p=1;; esac; done\n",
+                    "[ \"$p\" = 1 ] || {{ echo \"the tmux of the tests: no private socket was named\" >&2; exit 97; }}\n",
+                    "for a; do [ \"$a\" = default ] && {{ echo \"the tmux of the tests: the default socket is nobody's to test on\" >&2; exit 98; }}; done\n",
+                    "{{ for a; do printf '%s\\n' \"$a\"; done; printf -- '---\\n'; }} >> {}\n",
+                    "exec {} -f /dev/null \"$@\"\n"
+                ),
+                shown(&home.path().join("tmux.calls")),
+                shown(tmux),
+            ),
+        );
+        // the user's systemd manager answers (0) or not (1); `is-active` answers the same
+        std::fs::write(home.path().join("systemctl.exit"), "0\n").unwrap();
+        write_program(
+            &bin.join("systemctl"),
+            &format!(
+                "#!/bin/sh\nexit \"$(cat {} 2>/dev/null)\"\n",
+                shown(&home.path().join("systemctl.exit"))
+            ),
+        );
+        // says what it was asked to run in a scope, then runs it without one
+        write_program(
+            &bin.join("systemd-run"),
+            &format!(
+                "#!/bin/sh\n{{ printf '%s\\n' \"$@\"; printf -- '---\\n'; }} >> {}\nshift 2\nexec \"$@\"\n",
+                shown(&home.path().join("systemd-run.args"))
+            ),
+        );
+        write_program(&bin.join("claude"), FAKE_CLAUDE);
+        // a launcher that is not claude: claude ends up below it
+        write_program(&bin.join("zcode"), "#!/bin/sh\nclaude \"$@\"\n");
+        let mut path = std::ffi::OsString::from(&bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()));
+        let db = sqlited();
+        exec(&db, claudecat::fleet_sessions::CREATE_SESSIONS_SQL);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let fake_log = home.path().join("fake-claude.log");
+        Rig {
+            home,
+            tmux: tmux.to_path_buf(),
+            socket: format!("claudecat-test-{}-{nanos}", std::process::id()),
+            path,
+            real_claude,
+            fake_log,
+            db,
+        }
+    }
+
+    fn path_of(&self, rest: &str) -> std::path::PathBuf {
+        self.home.path().join(rest)
+    }
+
+    fn marker(&self) -> std::path::PathBuf {
+        self.path_of(&format!("run/{}/claudecat/boot-done", my_uid()))
+    }
+
+    /// The runtime directory of the rig: `<root>/<uid>`.
+    fn runtime(&self) -> std::path::PathBuf {
+        self.path_of(&format!("run/{}", my_uid()))
+    }
+
+    /// What the binary asked of tmux, each call as its argv.
+    fn tmux_calls(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(self.path_of("tmux.calls"))
+            .unwrap_or_default()
+            .split("---\n")
+            .filter(|call| !call.trim().is_empty())
+            .map(|call| call.lines().map(str::to_owned).collect())
+            .collect()
+    }
+
+    /// Everything the binary may read is the test's: no config, no runtime directory, no tmux
+    /// server, no systemd and no store of the machine running the tests.
+    fn env(&self, c: &mut Command) {
+        c.env("HOME", self.home.path())
+            .env("PATH", &self.path)
+            .env("XDG_RUNTIME_DIR", self.runtime())
+            // the seams of the tests, behind their gate: where the runtime root is, and the socket
+            .env("CLAUDECAT_TEST_SEAMS", "1")
+            .env("CLAUDECAT_RUNTIME_ROOT", self.path_of("run"))
+            .env("CLAUDECAT_DATA_DIR", self.path_of("data"))
+            .env("CLAUDECAT_GATE_DIR", self.path_of("gate"))
+            .env("CLAUDECAT_FLEET_URL", &self.db.stub.url)
+            .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+            .env("CLAUDECAT_TMUX_SOCKET_NAME", &self.socket)
+            .env("CLAUDECAT_FAKE_LOG", &self.fake_log)
+            .env("CLAUDECAT_FAKE_REAL", &self.real_claude)
+            .env("CLAUDECAT_FAKE_NO_HISTORY", self.path_of("no-history"))
+            .env("CLAUDECAT_FAKE_FAIL", self.path_of("fails"))
+            .env_remove("CLAUDECAT_PROC_ROOT");
+    }
+
+    /// The binary with `args`, on this rig's environment as it is.
+    fn binary(&self, args: &[&str]) -> Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        c.args(args);
+        self.env(&mut c);
+        c.output().unwrap()
+    }
+
+    /// This test's own tmux: the private socket, and no configuration.
+    fn tmux(&self, args: &[&str]) -> Output {
+        let mut c = Command::new(&self.tmux);
+        c.args(["-f", "/dev/null", "-L", &self.socket]).args(args);
+        self.env(&mut c);
+        c.output().unwrap()
+    }
+
+    fn tmux_ok(&self, args: &[&str]) -> String {
+        let out = self.tmux(args);
+        assert!(
+            out.status.success(),
+            "tmux {args:?} failed: {}",
+            text(&out.stderr)
+        );
+        text(&out.stdout)
+    }
+
+    /// The id and pid of the one pane of `target`.
+    fn pane_ids(&self, target: &str) -> (String, u32) {
+        let listed = self.tmux_ok(&["list-panes", "-t", target, "-F", "#{pane_id} #{pane_pid}"]);
+        let mut fields = listed.split_whitespace();
+        let id = fields.next().unwrap().to_owned();
+        let pid: u32 = fields.next().unwrap().parse().unwrap();
+        (id, pid)
+    }
+
+    /// Whether a session is there (asked in a way that starts no server).
+    fn has_session(&self, session: &str) -> bool {
+        let target = format!("={session}");
+        self.tmux(&["list-panes", "-t", &target, "-F", "#{pane_id}"])
+            .status
+            .success()
+    }
+
+    fn row(&self, session: &str, dir: &str, launcher: &str) {
+        exec(
+            &self.db,
+            &format!(
+                "INSERT INTO claudecat_fleet_sessions_v2 (host, session, dir, name, start, launcher, args, enabled, updated_at) VALUES ({}, {}, {}, 'Bsr nuc', 'continue', {}, '[]', 1, '2026-11-29T00:00:00Z')",
+                sql_text(&this_host()),
+                sql_text(session),
+                sql_text(dir),
+                sql_text(launcher)
+            ),
+        );
+    }
+
+    /// `fleet ensure <args>`: its exit code, what it said, what it complained of.
+    fn ensure(&self, args: &[&str]) -> (i32, Vec<String>, String) {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        c.args(["fleet", "ensure"]).args(args);
+        self.env(&mut c);
+        let out = c.output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            text(&out.stdout).lines().map(str::to_owned).collect(),
+            text(&out.stderr),
+        )
+    }
+
+    /// Each start of the fake claude: its directory, its argv, and how it ended.
+    fn invocations(&self) -> Vec<(String, Vec<String>, String)> {
+        let mut out = Vec::new();
+        let mut current: Option<(String, Vec<String>, String)> = None;
+        for line in std::fs::read_to_string(&self.fake_log)
+            .unwrap_or_default()
+            .lines()
+        {
+            let Some(at) = current.as_mut() else {
+                assert!(line.starts_with("cwd="), "{line:?} before any start");
+                current = Some((line[4..].to_owned(), Vec::new(), String::new()));
+                continue;
+            };
+            match line.strip_prefix("arg=") {
+                Some(arg) => at.1.push(arg.to_owned()),
+                None if line == "---" => out.push(current.take().unwrap()),
+                None if line == "start" || line.starts_with("exit=") => at.2 = line.to_owned(),
+                None => panic!("a line of the fake's log that is not known: {line:?}"),
+            }
+        }
+        out
+    }
+
+    /// What the last `fleet push` told the fleet of this host's desired sessions.
+    fn pushed_desired(&self) -> Vec<(String, String)> {
+        let requests = self.db.stub.requests.lock().unwrap();
+        let found = requests.iter().rev().find_map(|(_, body)| {
+            let stmt = body["requests"].as_array()?.iter().find(|r| {
+                r["stmt"]["sql"]
+                    .as_str()
+                    .is_some_and(|sql| sql.starts_with("INSERT INTO claudecat_fleet ("))
+            })?;
+            let payload: Value =
+                serde_json::from_str(stmt["stmt"]["args"][2]["value"].as_str()?).ok()?;
+            Some(payload)
+        });
+        found
+            .and_then(|p| {
+                p["desired_sessions"].as_array().map(|a| {
+                    a.iter()
+                        .map(|d| {
+                            (
+                                d["session"].as_str().unwrap_or("").to_owned(),
+                                d["state"].as_str().unwrap_or("").to_owned(),
+                            )
+                        })
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    fn pushes(&self) -> usize {
+        self.db
+            .stub
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body.to_string().contains("INSERT INTO claudecat_fleet ("))
+            .count()
+    }
+
+    /// What `systemd-run` was asked to run: each call as its argv.
+    fn scoped_runs(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(self.path_of("systemd-run.args"))
+            .unwrap_or_default()
+            .split("---\n")
+            .filter(|call| !call.trim().is_empty())
+            .map(|call| call.lines().map(str::to_owned).collect())
+            .collect()
+    }
+
+    /// A file under the home that was written, and its mode.
+    fn file_mode(&self, rest: &str) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(self.path_of(rest))
+            .unwrap_or_else(|e| panic!("{rest} was not written: {e}"))
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    /// A session whose one pane is an idle shell in `dir`: its pane's id and pid.
+    fn idle_session(&self, session: &str, dir: &std::path::Path) -> (String, u32) {
+        let dir = dir.to_string_lossy().into_owned();
+        self.tmux_ok(&[
+            "new-session",
+            "-d",
+            "-s",
+            session,
+            "-c",
+            dir.as_str(),
+            "-x",
+            "80",
+            "-y",
+            "24",
+        ]);
+        self.pane_of(&format!("={session}"))
+    }
+
+    /// The id and pid of the one pane of `target`, once it is a shell with nothing in front.
+    fn pane_of(&self, target: &str) -> (String, u32) {
+        let (id, pid) = self.pane_ids(target);
+        let idle = || {
+            let s = procs();
+            s.comm(pid)
+                .is_some_and(|c| claudecat::fleet_sessions::Shell::from_comm(c).is_supported())
+                && s.is_foreground(pid)
+        };
+        assert!(
+            wait_until(idle),
+            "pane {id} is not a shell in the foreground: comm {:?}, in front {:?}",
+            procs().comm(pid).unwrap_or("gone"),
+            procs().foreground_program(pid)
+        );
+        // that has read whatever it reads on start
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        (id, pid)
+    }
+
+    fn run_in(&self, target: &str, line: &str) {
+        self.tmux_ok(&["send-keys", "-t", target, "-l", "--", line]);
+        self.tmux_ok(&["send-keys", "-t", target, "Enter"]);
+    }
+
+    /// Waits for the fake claude under `pane`; its pid.
+    fn wait_claude(&self, pane: u32) -> u32 {
+        assert!(
+            wait_until(|| procs().has_claude_below(pane)),
+            "no claude below pane {pane}"
+        );
+        let s = procs();
+        *s.below(pane)
+            .iter()
+            .find(|&&p| s.comm(p) == Some("claude"))
+            .unwrap()
+    }
+
+    /// A session that runs `launcher` from an idle shell in `dir`, as the sessions this is for
+    /// do; the pid of the claude it became.
+    fn claude_in(&self, session: &str, dir: &std::path::Path, launcher: &str) -> u32 {
+        // typed into the pane by its id: tmux 3.4 takes `=session` for `list-panes`, but not as
+        // the target of `send-keys`, `show-options` or `attach-session`
+        let (id, pane) = self.idle_session(session, dir);
+        self.run_in(
+            &id,
+            &format!(
+                "cd -- {} && {launcher} 100000",
+                claudecat::fleet_sessions::quote(&dir.to_string_lossy())
+            ),
+        );
+        self.wait_claude(pane)
+    }
+}
+
+/// The test's private server, killed when the guard is dropped, panic or not.
+struct Server {
+    tmux: std::path::PathBuf,
+    socket: String,
+    home: std::path::PathBuf,
+}
+
+impl Server {
+    fn guard(rig: &Rig) -> Server {
+        Server {
+            tmux: rig.tmux.clone(),
+            socket: rig.socket.clone(),
+            home: rig.home.path().to_path_buf(),
+        }
+    }
+
+    /// The server is up, with a session of its own to keep it so; `shell` is the shell of the
+    /// panes made from here on.
+    fn start(rig: &Rig, shell: &str) -> Server {
+        let server = Self::guard(rig);
+        let home = rig.home.path().to_string_lossy().into_owned();
+        rig.tmux_ok(&[
+            "new-session",
+            "-d",
+            "-s",
+            "setup",
+            "-c",
+            home.as_str(),
+            "-x",
+            "80",
+            "-y",
+            "24",
+        ]);
+        rig.tmux_ok(&["set-option", "-g", "default-shell", shell]);
+        server
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = Command::new(&self.tmux)
+            .args(["-f", "/dev/null", "-L", &self.socket, "kill-server"])
+            .env("HOME", &self.home)
+            .stderr(std::process::Stdio::null())
+            .output();
+    }
+}
+
+/// A child of the test, killed when the guard is dropped, panic or not.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A process group of the test, killed when the guard is dropped, panic or not.
+struct Group(u32);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        // `--`: to procps' `kill`, a negative number on its own is an option, not a group
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", self.0)])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+#[test]
+fn ensure_creates_a_missing_session_types_the_line_and_sees_the_fake_claude() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    for shell in ["/bin/sh", "/bin/bash", "/usr/bin/zsh"] {
+        if std::fs::metadata(shell).is_err() {
+            eprintln!("SKIP: {shell} is not installed");
+            continue;
+        }
+        let rig = Rig::new(&tmux);
+        let _server = Server::start(&rig, shell);
+        // a directory the line has to quote its way into: a quote, spaces, a dollar, brackets
+        let dir = rig.path_of("work/it's $x (y)");
+        std::fs::create_dir_all(&dir).unwrap();
+        rig.row("bsr", "~/work/it's $x (y)", "claude");
+        let (code, said, err) = rig.ensure(&[]);
+        assert_eq!(code, 0, "{shell}: {said:?} {err}");
+        let line = line_of(&said, "bsr");
+        assert!(line.contains(": started — typed into %"), "{shell}: {line}");
+        // through a real tty, the line as the official function writes it: nothing to continue,
+        // so the first claude exits 1 and the second, in the same directory, is the one that stays
+        let shown = dir.to_string_lossy().into_owned();
+        assert_eq!(
+            rig.invocations(),
+            vec![
+                (
+                    shown.clone(),
+                    ["--continue", "-n", "Bsr nuc"].map(str::to_owned).to_vec(),
+                    "exit=1".to_owned()
+                ),
+                (
+                    shown.clone(),
+                    ["-n", "Bsr nuc"].map(str::to_owned).to_vec(),
+                    "start".to_owned()
+                ),
+            ],
+            "{shell}"
+        );
+        // claude is below the pane's shell -- named by its comm, whatever argv[0] says -- in the
+        // row's directory
+        let (_, pane) = rig.pane_ids("=bsr");
+        rig.wait_claude(pane);
+        let procs = procs();
+        assert!(
+            claudecat::fleet_sessions::Shell::from_comm(procs.comm(pane).unwrap()).is_supported(),
+            "{shell}: {:?}",
+            procs.comm(pane)
+        );
+        assert_eq!(
+            procs
+                .claudes()
+                .into_iter()
+                .filter(|(_, cwd)| *cwd == shown)
+                .count(),
+            1,
+            "{shell}: one claude in the row's directory"
+        );
+        // the window keeps its name while claude is what runs in it
+        let window = rig.tmux_ok(&["list-panes", "-t", "=bsr", "-F", "#{window_id}"]);
+        assert_eq!(
+            rig.tmux_ok(&[
+                "show-window-options",
+                "-t",
+                window.trim(),
+                "automatic-rename"
+            ])
+            .trim(),
+            "automatic-rename off",
+            "{shell}"
+        );
+        assert_ne!(
+            rig.tmux_ok(&["list-windows", "-t", "=bsr", "-F", "#{window_name}"])
+                .trim(),
+            "claude",
+            "{shell}"
+        );
+        // the copy, the state and the log: written, and for this user only
+        for name in [
+            "data/fleet-sessions.json",
+            "data/fleet-ensure-state.json",
+            "data/fleet-ensure.log",
+        ] {
+            assert_eq!(rig.file_mode(name), 0o600, "{shell}: {name}");
+        }
+        let log = std::fs::read_to_string(rig.path_of("data/fleet-ensure.log")).unwrap();
+        assert_eq!(log.lines().count(), 1, "{shell}: {log}");
+        assert!(
+            log.contains("\"state\":\"started\"") && log.contains("\"session\":\"bsr\""),
+            "{log}"
+        );
+        // what the fleet is told: there, and running
+        assert_eq!(
+            rig.pushed_desired(),
+            [("bsr".to_owned(), "ok".to_owned())],
+            "{shell}"
+        );
+        // the next ensure finds it and leaves it alone
+        let (code, said, err) = rig.ensure(&[]);
+        assert_eq!(
+            (code, state_of(&line_of(&said, "bsr"))),
+            (0, "ok"),
+            "{shell}: {said:?} {err}"
+        );
+        assert_eq!(
+            rig.invocations().len(),
+            2,
+            "{shell}: typed into a session that runs claude: {said:?}"
+        );
+    }
+}
+
+#[test]
+fn ensure_waits_for_a_login_shell_that_still_runs_what_it_runs_on_start() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, "/bin/sh");
+    // the message of the day not shown in this home yet, as after a boot: Ubuntu's login shell
+    // runs update-motd in front of the pane then, and the first ensure of the day used to answer
+    // `busy` to the pane it had made itself (on a machine whose shell runs nothing, this is the
+    // plain case)
+    std::fs::remove_file(rig.path_of(".motd_shown")).unwrap();
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(
+        (code, state_of(&line_of(&said, "bsr"))),
+        (0, "started"),
+        "{said:?} {err}"
+    );
+    assert_eq!(rig.invocations().len(), 2, "{said:?}");
+}
+
+#[test]
+fn ensure_leaves_a_session_that_already_runs_claude_alone() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, "/bin/sh");
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    let claude = rig.claude_in("bsr", &dir, "claude");
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(
+        (code, state_of(&line_of(&said, "bsr"))),
+        (0, "ok"),
+        "{said:?} {err}"
+    );
+    assert_eq!(
+        rig.invocations().len(),
+        1,
+        "typed into a session that runs claude: {said:?}"
+    );
+    let (_, pane) = rig.pane_ids("=bsr");
+    assert_eq!(
+        procs().below(pane),
+        vec![pane, claude],
+        "the same processes: nothing was restarted"
+    );
+    assert_eq!(rig.pushed_desired(), [("bsr".to_owned(), "ok".to_owned())]);
+}
+
+#[test]
+fn ensure_sees_a_claude_that_is_a_grandchild_through_a_wrapper() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, "/bin/sh");
+    // the wrapper is one of this machine's launchers
+    let allow = rig.path_of(".config/claudecat/fleet-allow.toml");
+    std::fs::write(&allow, "launchers = [\"claude\", \"zcode\"]\n").unwrap();
+    std::fs::set_permissions(&allow, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (id, pane) = rig.idle_session("bsr", &dir);
+    rig.run_in(
+        &id,
+        &format!(
+            "cd -- {} && zcode -n 'Bsr nuc'",
+            claudecat::fleet_sessions::quote(&dir.to_string_lossy())
+        ),
+    );
+    let claude = rig.wait_claude(pane);
+    // shell, wrapper, claude: the pane's shell is not claude's parent, and the wrapper is named
+    // after its own file, not after the shell that runs it
+    let procs = procs();
+    let mut chain = procs.below(pane);
+    chain.retain(|&p| p != pane);
+    assert_eq!(chain.len(), 2, "{chain:?}");
+    assert_eq!((procs.comm(chain[0]), chain[1]), (Some("zcode"), claude));
+    assert_eq!(procs.ppids.get(&claude), Some(&chain[0]));
+    rig.row("bsr", &dir.to_string_lossy(), "zcode");
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(
+        (code, state_of(&line_of(&said, "bsr"))),
+        (0, "ok"),
+        "{said:?} {err}"
+    );
+    assert_eq!(
+        rig.invocations(),
+        vec![(
+            dir.to_string_lossy().into_owned(),
+            vec!["-n".to_owned(), "Bsr nuc".to_owned()],
+            "start".to_owned(),
+        )],
+        "typed into a session that runs claude: {said:?}"
+    );
+}
+
+#[test]
+fn ensure_reports_a_claude_in_the_same_directory_in_another_session_as_running_elsewhere() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, "/bin/sh");
+    let dir = |name: &str| {
+        let dir = rig.path_of(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    // a row that names its directory through a link, one with a trailing slash, and one whose
+    // session was started through a link: one physical directory each, as the rules ask
+    let (real, real2, real3) = (dir("real"), dir("real2"), dir("real3"));
+    let (link, link2) = (rig.path_of("link"), rig.path_of("link2"));
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    std::os::unix::fs::symlink(&real2, &link2).unwrap();
+    let claude = rig.claude_in("other", &real, "claude");
+    rig.claude_in("other2", &real3, "claude");
+    rig.claude_in("mine", &link2, "claude");
+    rig.row("link", &link.to_string_lossy(), "claude");
+    rig.row("slash", &format!("{}/", real3.display()), "claude");
+    rig.row("mine", &link2.to_string_lossy(), "claude");
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(code, 3, "{said:?} {err}");
+    let elsewhere = line_of(&said, "link");
+    assert_eq!(state_of(&elsewhere), "running-elsewhere", "{elsewhere}");
+    assert!(
+        elsewhere.contains(&format!("pid {claude} ")) && elsewhere.contains("`other`"),
+        "{elsewhere}"
+    );
+    let slash = line_of(&said, "slash");
+    assert_eq!(state_of(&slash), "running-elsewhere", "{slash}");
+    assert!(slash.contains("`other2`"), "{slash}");
+    assert_eq!(state_of(&line_of(&said, "mine")), "ok", "{said:?}");
+    // a second conversation was not started, not even an empty session for it
+    assert!(
+        !rig.has_session("link") && !rig.has_session("slash"),
+        "{said:?}"
+    );
+    assert_eq!(rig.invocations().len(), 3, "{said:?}");
+    let mut told = rig.pushed_desired();
+    told.sort();
+    assert_eq!(
+        told,
+        [
+            ("link", "running-elsewhere"),
+            ("mine", "ok"),
+            ("slash", "running-elsewhere")
+        ]
+        .map(|(session, state)| (session.to_owned(), state.to_owned()))
+    );
+}
+
+#[test]
+fn ensure_calls_a_pane_in_copy_mode_busy_and_types_nothing() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, "/bin/sh");
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (id, pane) = rig.idle_session("bsr", &dir);
+    rig.tmux_ok(&["copy-mode", "-t", &id]);
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    let (code, said, err) = rig.ensure(&[]);
+    let line = line_of(&said, "bsr");
+    assert_eq!((code, state_of(&line)), (3, "busy"), "{said:?} {err}");
+    assert!(line.contains("copy-mode"), "{line}");
+    assert!(rig.invocations().is_empty(), "{line}");
+    assert_eq!(procs().below(pane), vec![pane], "{line}");
+    assert!(
+        !rig.tmux_ok(&["capture-pane", "-p", "-J", "-t", &id])
+            .contains("cd --"),
+        "the line is in the pane"
+    );
+}
+
+#[test]
+fn ensure_reports_a_held_session_as_held_and_starts_it_once_released() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, "/bin/sh");
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.idle_session("bsr", &dir);
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    let (code, said, err) = rig.ensure(&["--hold", "bsr"]);
+    assert_eq!(code, 0, "{said:?} {err}");
+    // `@claudecat-hold` on the row's session, as the panes of the server tell it
+    let hold = |rig: &Rig| -> String {
+        rig.tmux_ok(&[
+            "list-panes",
+            "-a",
+            "-F",
+            "#{session_name} #{@claudecat-hold}",
+        ])
+        .lines()
+        .filter_map(|l| l.strip_prefix("bsr "))
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+    };
+    assert_eq!(hold(&rig), "on");
+    let (code, said, err) = rig.ensure(&[]);
+    let line = line_of(&said, "bsr");
+    assert_eq!((code, state_of(&line)), (0, "held"), "{said:?} {err}");
+    assert!(line.contains("--release bsr"), "{line}");
+    assert!(rig.invocations().is_empty(), "typed into a held session");
+    let (code, said, err) = rig.ensure(&["--release", "bsr"]);
+    assert_eq!(code, 0, "{said:?} {err}");
+    assert_eq!(hold(&rig), "", "still held");
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(
+        (
+            code,
+            state_of(&line_of(&said, "bsr")),
+            rig.invocations().len()
+        ),
+        (0, "started", 2),
+        "{said:?} {err}"
+    );
+}
+
+#[test]
+fn ensure_dry_run_creates_no_session_types_nothing_and_writes_nothing() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    // systemd or not, nothing is to be started
+    std::fs::write(rig.path_of("systemctl.exit"), "0\n").unwrap();
+    std::fs::remove_file(rig.marker()).unwrap();
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    let (code, said, err) = rig.ensure(&["--dry-run", "--boot"]);
+    assert_eq!(code, 0, "{said:?} {err}");
+    let line = line_of(&said, "bsr");
+    assert_eq!(state_of(&line), "would-start", "{line}");
+    assert!(
+        line.contains(&format!(
+            "would type into a session or window that would be created: cd -- {} && ",
+            claudecat::fleet_sessions::quote(&dir.to_string_lossy())
+        )),
+        "{line}"
+    );
+    // no server, no keys, no scope
+    assert!(
+        !rig.tmux(&["list-sessions"]).status.success(),
+        "a tmux server was started"
+    );
+    assert!(rig.invocations().is_empty());
+    assert!(
+        rig.scoped_runs().is_empty(),
+        "systemd-run was asked to run something"
+    );
+    // nothing written: not the copy, not the state, not the log, not the boot marker
+    for name in [
+        "data/fleet-sessions.json",
+        "data/fleet-ensure-state.json",
+        "data/fleet-ensure.log",
+    ] {
+        assert!(
+            std::fs::metadata(rig.path_of(name)).is_err(),
+            "{name} was written"
+        );
+    }
+    assert!(!rig.marker().exists(), "the boot was marked done");
+    assert!(
+        !rig.runtime().join("claudecat/fleet-ensure.lock").exists(),
+        "the lock file was made"
+    );
+    assert!(
+        said.iter()
+            .any(|l| l.contains("a dry run makes nothing, so it takes no lock")),
+        "{said:?}"
+    );
+    // and nothing pushed: the one request is the read
+    assert_eq!(rig.pushes(), 0);
+    assert_eq!(rig.db.stub.requests.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn ensure_stops_sending_after_two_failures_in_this_boot_until_retry() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, "/bin/sh");
+    // nothing the keys bring up stays up
+    std::fs::write(rig.path_of("fails"), "").unwrap();
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    for failure in [1, 2] {
+        let (code, said, err) = rig.ensure(&["--confirm-timeout-secs", "1"]);
+        let line = line_of(&said, "bsr");
+        assert_eq!((code, state_of(&line)), (1, "failed"), "{said:?} {err}");
+        assert!(line.contains(&format!("(failure {failure})")), "{line}");
+        // both halves of the line ran, and neither brought claude up
+        assert_eq!(rig.invocations().len(), 2 * failure, "{line}");
+    }
+    let (code, said, err) = rig.ensure(&["--confirm-timeout-secs", "1"]);
+    let line = line_of(&said, "bsr");
+    assert_eq!((code, state_of(&line)), (1, "failed"), "{said:?} {err}");
+    assert!(
+        line.contains("twice") && line.contains("--retry bsr"),
+        "{line}"
+    );
+    assert_eq!(rig.invocations().len(), 4, "sent a third time: {line}");
+    let state = std::fs::read_to_string(rig.path_of("data/fleet-ensure-state.json")).unwrap();
+    assert!(state.contains("\"failures\":2"), "{state}");
+    // a person says try again: once more, and no more
+    let (code, said, err) = rig.ensure(&["--retry", "bsr", "--confirm-timeout-secs", "1"]);
+    assert_eq!(
+        (
+            code,
+            state_of(&line_of(&said, "bsr")),
+            rig.invocations().len()
+        ),
+        (1, "failed", 6),
+        "{said:?} {err}"
+    );
+}
+
+#[test]
+fn ensure_calls_a_row_whose_session_runs_claude_in_another_window_ok() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, "/bin/sh");
+    let (dir, start) = (rig.path_of("w"), rig.path_of("x"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&start).unwrap();
+    // claude runs in the row's directory, in another window of the row's session; the window a
+    // row without one is typed into is idle
+    let (_, first) = rig.idle_session("bsr", &start);
+    let start = start.to_string_lossy().into_owned();
+    rig.tmux_ok(&[
+        "new-window",
+        "-d",
+        "-t",
+        "=bsr",
+        "-n",
+        "other",
+        "-c",
+        start.as_str(),
+    ]);
+    let (id, pane) = rig.pane_of("=bsr:other");
+    rig.run_in(
+        &id,
+        &format!(
+            "cd -- {} && claude 100000",
+            claudecat::fleet_sessions::quote(&dir.to_string_lossy())
+        ),
+    );
+    rig.wait_claude(pane);
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(
+        (code, state_of(&line_of(&said, "bsr"))),
+        (0, "ok"),
+        "{said:?} {err}"
+    );
+    assert_eq!(
+        rig.invocations().len(),
+        1,
+        "typed into the idle window: {said:?}"
+    );
+    assert_eq!(procs().below(first), vec![first], "{said:?}");
+    assert_eq!(rig.pushed_desired(), [("bsr".to_owned(), "ok".to_owned())]);
+}
+
+#[test]
+fn ensure_leaves_a_session_someone_typed_in_alone_and_fills_one_whose_client_is_idle() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    if on_path("script").is_empty() {
+        eprintln!("SKIP: script is not installed");
+        return;
+    }
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, "/bin/sh");
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_, pane) = rig.idle_session("bsr", &dir);
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    // a client attached to the session, on a terminal of its own
+    let attach = format!(
+        "stty rows 24 cols 80 2>/dev/null; exec {} -f /dev/null -L {} attach-session -t bsr",
+        tmux.display(),
+        rig.socket
+    );
+    let mut client = Command::new("script")
+        .args(["-q", "-c", &attach, "/dev/null"])
+        .env("HOME", rig.home.path())
+        .env("TERM", "xterm-256color")
+        // the terminal's input stays open, and nothing ends it: closed, the client is hung up
+        // on at once
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _input = client.stdin.take();
+    let _client = ChildGuard(client);
+    assert!(
+        wait_until(|| {
+            rig.tmux_ok(&["list-clients", "-F", "#{client_session}"])
+                .lines()
+                .any(|l| l == "bsr")
+        }),
+        "the client did not attach"
+    );
+    // someone on it a moment ago: left alone
+    let (code, said, err) = rig.ensure(&[]);
+    let line = line_of(&said, "bsr");
+    assert_eq!((code, state_of(&line)), (3, "attended"), "{said:?} {err}");
+    assert!(rig.invocations().is_empty(), "{line}");
+    // still attached, but an hour since the last keys (the clock is turned): filled
+    let (code, said, err) = rig.ensure(&["--now", &(now() + 3600).to_string()]);
+    assert_eq!(
+        (
+            code,
+            state_of(&line_of(&said, "bsr")),
+            rig.invocations().len()
+        ),
+        (0, "started", 2),
+        "{said:?} {err}"
+    );
+    rig.wait_claude(pane);
+}
+
+#[test]
+fn ensure_types_nothing_into_an_untrusted_directory_and_says_when_it_cannot_tell() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, "/bin/sh");
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    // the trust dialog was answered, and not with yes
+    std::fs::write(rig.path_of(".claude.json"), r#"{"projects":{}}"#).unwrap();
+    let (code, said, err) = rig.ensure(&[]);
+    let line = line_of(&said, "bsr");
+    assert_eq!((code, state_of(&line)), (3, "untrusted"), "{said:?} {err}");
+    assert!(line.contains("trust"), "{line}");
+    assert!(!rig.has_session("bsr"), "not even an empty session: {line}");
+    assert!(rig.invocations().is_empty());
+    // whether it was cannot be told: typed all the same, and said so
+    std::fs::remove_file(rig.path_of(".claude.json")).unwrap();
+    std::fs::create_dir(rig.path_of(".claude.json")).unwrap();
+    let (code, said, err) = rig.ensure(&[]);
+    let line = line_of(&said, "bsr");
+    assert_eq!((code, state_of(&line)), (0, "started"), "{said:?} {err}");
+    assert!(line.contains("trust-unknown"), "{line}");
+    assert_eq!(rig.invocations().len(), 2, "{line}");
+    assert_eq!(
+        std::fs::read_dir(rig.path_of(".claude.json"))
+            .unwrap()
+            .count(),
+        0,
+        "something was written there"
+    );
+}
+
+#[test]
+fn boot_ensure_starts_the_server_through_systemd_run_and_closes_the_temporary_session() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    std::fs::write(rig.path_of("systemctl.exit"), "0\n").unwrap();
+    std::fs::remove_file(rig.marker()).unwrap();
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    let (code, said, err) = rig.ensure(&["--boot"]);
+    assert_eq!(code, 0, "{said:?} {err}");
+    assert_eq!(state_of(&line_of(&said, "bsr")), "started", "{said:?}");
+    // the server (kept by a session of its own for now), then the row's session: each in a scope
+    let home = rig.home.path().to_string_lossy().into_owned();
+    let shown = dir.to_string_lossy().into_owned();
+    assert_eq!(
+        rig.scoped_runs(),
+        vec![
+            [
+                "--user",
+                "--scope",
+                "tmux",
+                "-L",
+                rig.socket.as_str(),
+                "new-session",
+                "-d",
+                "-s",
+                "claudecat-boot",
+                "-c",
+                home.as_str()
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            [
+                "--user",
+                "--scope",
+                "tmux",
+                "-L",
+                rig.socket.as_str(),
+                "new-session",
+                "-d",
+                "-s",
+                "bsr",
+                "-c",
+                shown.as_str()
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        ],
+        "{said:?}"
+    );
+    // the temporary session is closed, the boot is done, and claude is up in the row's session
+    assert!(
+        !rig.has_session("claudecat-boot") && rig.has_session("bsr"),
+        "the temporary session closed, and only it: {said:?}"
+    );
+    assert!(rig.marker().exists(), "the boot was not marked done");
+    assert_eq!(rig.invocations().len(), 2, "{said:?}");
+    let (_, pane) = rig.pane_ids("=bsr");
+    rig.wait_claude(pane);
+}
+
+#[test]
+fn an_ensure_that_is_not_boot_does_nothing_until_the_boot_is_done() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    std::fs::remove_file(rig.marker()).unwrap();
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(code, 0, "{said:?} {err}");
+    assert!(
+        said.iter()
+            .any(|l| l.contains("fleet ensure --boot` has not finished")),
+        "{said:?}"
+    );
+    assert!(
+        !rig.tmux(&["list-sessions"]).status.success(),
+        "a tmux server was started"
+    );
+    assert!(rig.invocations().is_empty());
+    for name in ["data/fleet-ensure-state.json", "data/fleet-ensure.log"] {
+        assert!(
+            std::fs::metadata(rig.path_of(name)).is_err(),
+            "{name} was written"
+        );
+    }
+    assert_eq!(rig.pushes(), 0);
+}
+
+#[test]
+fn proc_fs_finds_a_child_called_claude_under_a_real_process() {
+    if on_path("setsid").is_empty() {
+        eprintln!("SKIP: setsid is not installed");
+        return;
+    }
+    // by its path: the PATH given below is the child's, and holds `claude` and nothing else
+    let setsid = on_path("setsid");
+    let t = tempfile::tempdir().unwrap();
+    let sleep = on_path("sleep");
+    assert!(!sleep.is_empty(), "sleep is not on the PATH");
+    let claude = t.path().join("claude");
+    std::fs::copy(&sleep, &claude).unwrap();
+    let work = t.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    // a shell of this test, in a process group of its own, with claude under it
+    let mut sh = Command::new(&setsid)
+        .args(["/bin/sh", "-c", "claude 100000"])
+        .current_dir(&work)
+        .env("PATH", t.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let shell = sh.id();
+    let group = Group(shell);
+    assert!(
+        wait_until(|| procs().has_claude_below(shell)),
+        "no claude below {shell}"
+    );
+    let s = procs();
+    let work = work.canonicalize().unwrap().to_string_lossy().into_owned();
+    assert_eq!(s.comm(shell), Some("sh"));
+    let below = s.below(shell);
+    assert_eq!(below.len(), 2, "{below:?}");
+    let found = below[1];
+    assert_eq!(
+        (s.comm(found), s.ppids.get(&found)),
+        (Some("claude"), Some(&shell))
+    );
+    assert_eq!(s.procs[&found].cwd.as_deref(), Some(work.as_str()));
+    assert!(
+        s.claudes().contains(&(found, work)),
+        "not among this user's claudes"
+    );
+    // gone for good
+    drop(group);
+    let _ = sh.wait();
+    assert!(
+        wait_until(|| !procs().procs.contains_key(&found)),
+        "claude {found} was left running"
+    );
+}
+
+// ---- what the review of batch 2 found, at the binary ----
+
+#[test]
+fn a_non_boot_ensure_with_no_server_at_all_creates_the_session_through_the_scope_runner() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(
+        (code, state_of(&line_of(&said, "bsr"))),
+        (0, "started"),
+        "{said:?} {err}"
+    );
+    assert!(rig.has_session("bsr"), "{said:?}");
+    // where systemd is booted the first server went through systemd-run, in a scope
+    if std::path::Path::new("/run/systemd/system").is_dir() {
+        let (home, dir) = (
+            rig.home.path().to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            rig.scoped_runs(),
+            vec![[
+                "--user",
+                "--scope",
+                "tmux",
+                "-L",
+                rig.socket.as_str(),
+                "new-session",
+                "-d",
+                "-s",
+                "bsr",
+                "-c",
+                dir.as_str()
+            ]
+            .map(str::to_owned)
+            .to_vec()],
+            "{said:?} {home}"
+        );
+    }
+}
+
+#[test]
+fn ensure_takes_no_runtime_directory_but_the_users_own_under_the_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    // the root itself: refused before anything is read
+    let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    c.args(["fleet", "ensure"]);
+    rig.env(&mut c);
+    c.env("XDG_RUNTIME_DIR", rig.path_of("run"));
+    let out = c.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    assert!(
+        said.contains("XDG_RUNTIME_DIR") && said.contains("nothing is done")
+            || said.contains("Nothing is done"),
+        "{said}"
+    );
+    assert!(
+        rig.db.stub.requests.lock().unwrap().is_empty() && rig.tmux_calls().is_empty(),
+        "something was read or asked: {said}"
+    );
+    // 0755 instead of 0700: refused, and not closed by ensure
+    let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    c.args(["fleet", "ensure"]);
+    rig.env(&mut c);
+    std::fs::set_permissions(rig.runtime(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = c.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("not 0700"),
+        "{}",
+        text(&out.stdout)
+    );
+    assert_eq!(
+        std::fs::metadata(rig.runtime())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    assert!(rig.tmux_calls().is_empty(), "tmux was asked something");
+}
+
+#[test]
+fn a_socket_by_any_other_name_is_refused_and_the_seams_say_so() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    // the machine's own socket is no test's
+    let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    c.args(["fleet", "ensure"]);
+    rig.env(&mut c);
+    c.env("CLAUDECAT_TMUX_SOCKET_NAME", "default");
+    let out = c.output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("CLAUDECAT_TMUX_SOCKET_NAME") && err.contains("claudecat-test-"),
+        "{err}"
+    );
+    assert!(
+        rig.db.stub.requests.lock().unwrap().is_empty() && rig.tmux_calls().is_empty(),
+        "something was read or asked: {err}"
+    );
+    // seams in use are said, once, on stderr
+    let out = rig.binary(&["fleet", "ensure", "--now", "1"]);
+    let err = text(&out.stderr);
+    assert_eq!(
+        err.lines()
+            .filter(|l| l.contains("seams of the tests are in use"))
+            .count(),
+        1,
+        "{err}"
+    );
+    assert!(err.contains("--now"), "{err}");
+}
+
+#[test]
+fn seams_are_ignored_without_their_gate() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    // no gate: the runtime root is no seam either, so the temporary runtime directory is refused
+    // as any other would be, and no tmux is asked anything
+    let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    c.args(["fleet", "ensure", "--now", "1"]);
+    rig.env(&mut c);
+    c.env_remove("CLAUDECAT_TEST_SEAMS");
+    let out = c.output().unwrap();
+    let (said, err) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "{said} {err}");
+    assert!(said.contains("XDG_RUNTIME_DIR"), "{said}");
+    assert!(!err.contains("seams of the tests"), "{err}");
+    assert!(rig.tmux_calls().is_empty(), "tmux was asked something");
+}
+
+#[test]
+fn where_systemd_is_booted_but_its_user_manager_does_not_answer_nothing_is_started() {
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        eprintln!("SKIP: systemd is not booted on this machine");
+        return;
+    }
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    std::fs::write(rig.path_of("systemctl.exit"), "1\n").unwrap();
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(code, 1, "{said:?} {err}");
+    assert!(
+        said.iter()
+            .any(|l| l.contains("systemd-run --user") && l.contains("nothing is done")),
+        "{said:?}"
+    );
+    // never without a scope: no tmux was asked anything, and no server is there
+    assert!(rig.scoped_runs().is_empty(), "{said:?}");
+    assert!(rig.tmux_calls().is_empty(), "{said:?}");
+    assert!(
+        !rig.tmux(&["list-sessions"]).status.success(),
+        "a server was started"
+    );
+}
+
+#[test]
+fn a_dry_run_refuses_hold_release_and_retry_as_a_usage_error() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    for flag in ["--hold", "--release", "--retry"] {
+        let out = rig.binary(&["fleet", "ensure", "--dry-run", flag, "bsr"]);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{flag}: {}{}",
+            text(&out.stdout),
+            text(&out.stderr)
+        );
+        assert!(
+            text(&out.stderr).contains("cannot be used with"),
+            "{flag}: {}",
+            text(&out.stderr)
+        );
+    }
+    // a usage error comes before anything is read or asked
+    assert!(rig.db.stub.requests.lock().unwrap().is_empty());
+    assert!(rig.tmux_calls().is_empty());
 }
