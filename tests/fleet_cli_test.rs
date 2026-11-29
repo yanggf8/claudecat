@@ -3064,6 +3064,12 @@ impl Drop for Server {
             .env("HOME", &self.home)
             .stderr(std::process::Stdio::null())
             .output();
+        // the socket file outlives the server that made it: the tests leave none behind
+        let base = std::env::var_os("TMUX_TMPDIR").map_or_else(
+            || std::path::PathBuf::from("/tmp"),
+            std::path::PathBuf::from,
+        );
+        let _ = std::fs::remove_file(base.join(format!("tmux-{}/{}", my_uid(), self.socket)));
     }
 }
 
@@ -4074,4 +4080,916 @@ fn a_dry_run_refuses_hold_release_and_retry_as_a_usage_error() {
     // a usage error comes before anything is read or asked
     assert!(rig.db.stub.requests.lock().unwrap().is_empty());
     assert!(rig.tmux_calls().is_empty());
+}
+
+// ---- `fleet patrol`, end to end with an ssh of the tests ------------------------------------------
+//
+// The binary runs with a PATH whose first directory holds: `ssh`, a fake that says its argv and
+// answers as the test told it for the host it is sent to -- the real one is never run, and the
+// binary is told its path; `systemctl` and `systemd-run`, which say systemd is not booted and
+// refuse; and a `tmux` that refuses everything, so that no run of these tests can start a
+// server, on any socket. HOME (secrets, units, data), the runtime directory and the store are
+// the test's own.
+
+const FAKE_SSH: &str = r#"#!/bin/sh
+# ssh of the tests: says its argv; for the destination it is sent to, it lingers in a process of
+# its own while `group/<dest>` is there (which then gets both pids), sleeps as long as
+# `sleep/<dest>` says, and exits with what `exit/<dest>` says.
+{ for a; do printf '%s\n' "$a"; done; printf -- '---\n'; } >> "$CLAUDECAT_FAKE_SSH_LOG"
+dest= prev=
+for a; do [ "$prev" = "--" ] && dest=$a; prev=$a; done
+d="$CLAUDECAT_FAKE_SSH_DIR"
+if [ -e "$d/group/$dest" ]; then sleep 40 & echo "$$ $!" > "$d/group/$dest"; fi
+if [ -e "$d/sleep/$dest" ]; then sleep "$(cat "$d/sleep/$dest")"; fi
+code=0
+[ -e "$d/exit/$dest" ] && code=$(cat "$d/exit/$dest")
+exit "$code"
+"#;
+
+/// What the patrol runs on every other host, as the design writes it.
+const ENSURE_THERE: &str = "sh -c \"exec \\\"$HOME/.cargo/bin/claudecat\\\" fleet ensure\"";
+const SSH_OPTIONS: [&str; 13] = [
+    "ssh",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ForwardAgent=no",
+    "-o",
+    "ClearAllForwardings=yes",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=4",
+];
+
+struct PatrolRig {
+    home: tempfile::TempDir,
+    path: std::ffi::OsString,
+    db: Sqlited,
+    ssh: std::path::PathBuf,
+}
+
+impl PatrolRig {
+    fn new() -> PatrolRig {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let home = tempfile::tempdir().unwrap();
+        for dir in [
+            "bin",
+            "data",
+            "gate",
+            "run",
+            "work",
+            ".config/claudecat",
+            ".config/systemd/user",
+        ] {
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        std::fs::set_permissions(
+            home.path().join(".config/claudecat"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        // what the patrol needs on a machine of its own: the unit's file, and the key
+        std::fs::write(
+            home.path().join(".secrets"),
+            "AI_BOARD_KEY=S3CR3T-integration-value\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.path()
+                .join(".config/systemd/user")
+                .join(claudecat::fleet_patrol::NOTIFY_UNIT),
+            "[Service]\n",
+        )
+        .unwrap();
+        // the runtime directory as systemd's tmpfiles makes it, and the boot done
+        let runtime = home.path().join("run").join(my_uid());
+        for dir in ["", "claudecat"] {
+            let _ = std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(runtime.join(dir));
+        }
+        std::fs::write(runtime.join("claudecat/boot-done"), "done\n").unwrap();
+        let bin = home.path().join("bin");
+        write_program(&bin.join("ssh"), FAKE_SSH);
+        write_program(&bin.join("systemctl"), "#!/bin/sh\nexit 1\n");
+        write_program(
+            &bin.join("systemd-run"),
+            "#!/bin/sh\necho 'systemd-run of the tests: refused' >&2\nexit 1\n",
+        );
+        write_program(
+            &bin.join("tmux"),
+            "#!/bin/sh\necho 'tmux of the tests: the patrol tests start no server' >&2\nexit 97\n",
+        );
+        assert!(
+            std::fs::metadata(bin.join("ssh"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111
+                != 0,
+            "the ssh of the tests is not there to be run"
+        );
+        let ssh = home.path().join("ssh");
+        for dir in ["exit", "sleep", "group"] {
+            std::fs::create_dir_all(ssh.join(dir)).unwrap();
+        }
+        let mut path = std::ffi::OsString::from(&bin);
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()));
+        let db = sqlited();
+        for sql in [
+            claudecat::fleet_sessions::CREATE_SESSIONS_SQL,
+            claudecat::fleet_sessions::CREATE_HOSTS_SQL,
+            claudecat::fleet_store::CREATE_SQL,
+            claudecat::fleet_patrol::CREATE_PATROL_SQL,
+        ] {
+            exec(&db, sql);
+        }
+        PatrolRig {
+            home,
+            path,
+            db,
+            ssh,
+        }
+    }
+
+    fn path_of(&self, rest: &str) -> std::path::PathBuf {
+        self.home.path().join(rest)
+    }
+
+    /// The binary on `url`, with everything of this rig and no tmux socket of any test.
+    fn command(&self, url: &str, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        c.args(args)
+            .env("HOME", self.home.path())
+            .env("PATH", &self.path)
+            .env(
+                "XDG_RUNTIME_DIR",
+                self.path_of(&format!("run/{}", my_uid())),
+            )
+            .env("CLAUDECAT_TEST_SEAMS", "1")
+            .env("CLAUDECAT_RUNTIME_ROOT", self.path_of("run"))
+            .env("CLAUDECAT_SSH_PROGRAM", self.path_of("bin/ssh"))
+            .env("CLAUDECAT_PATROL_HOST_TIMEOUT_MS", "1500")
+            .env(
+                "CLAUDECAT_SYSTEMD_UNIT_DIR",
+                self.path_of(".config/systemd/user"),
+            )
+            .env("CLAUDECAT_SECRETS_PATH", self.path_of(".secrets"))
+            .env("CLAUDECAT_DATA_DIR", self.path_of("data"))
+            .env("CLAUDECAT_GATE_DIR", self.path_of("gate"))
+            .env("CLAUDECAT_FLEET_URL", url)
+            .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+            .env("CLAUDECAT_FAKE_SSH_LOG", self.ssh.join("calls"))
+            .env("CLAUDECAT_FAKE_SSH_DIR", &self.ssh)
+            .env_remove("CLAUDECAT_PROC_ROOT")
+            .env_remove("CLAUDECAT_TMUX_SOCKET_NAME");
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(&self.db.stub.url, args).output().unwrap()
+    }
+
+    /// `fleet patrol assign` of both roles, the check left out.
+    fn assign(&self, primary: &str, backup: &str) -> Output {
+        self.run(&[
+            "fleet",
+            "patrol",
+            "assign",
+            "--primary",
+            primary,
+            "--backup",
+            backup,
+            "--skip-check",
+        ])
+    }
+
+    /// Each call of the ssh of the tests, as its argv.
+    fn ssh_calls(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(self.ssh.join("calls"))
+            .unwrap_or_default()
+            .split("---\n")
+            .filter(|call| !call.trim().is_empty())
+            .map(|call| call.lines().map(str::to_owned).collect())
+            .collect()
+    }
+
+    fn host(&self, host: &str, ssh: &str) {
+        exec(
+            &self.db,
+            &format!(
+                "INSERT INTO claudecat_fleet_hosts (host, ssh, updated_at) VALUES ({}, {}, '2026-11-29T00:00:00Z')",
+                sql_text(host),
+                sql_text(ssh)
+            ),
+        );
+    }
+
+    fn session(&self, host: &str, session: &str, enabled: i64) {
+        exec(
+            &self.db,
+            &format!(
+                "INSERT INTO claudecat_fleet_sessions_v2 (host, session, dir, name, start, launcher, args, enabled, updated_at) VALUES ({}, {}, {}, 'Bsr', 'continue', 'claude', '[]', {enabled}, '2026-11-29T00:00:00Z')",
+                sql_text(host),
+                sql_text(session),
+                sql_text(&format!("/tmp/{session}"))
+            ),
+        );
+    }
+
+    /// A latest snapshot of `host` saying its os is `os`.
+    fn pushed(&self, host: &str, os: &str) {
+        let st = if os == "linux" {
+            Ok(status(5000, 0.5, 0))
+        } else {
+            Err("no /proc".to_owned())
+        };
+        let snap = assemble(host, os, now() - 10, st, Some(vec![]));
+        exec(
+            &self.db,
+            &format!(
+                "INSERT INTO claudecat_fleet (host, updated_at, payload) VALUES ({}, {}, {})",
+                sql_text(host),
+                sql_text(&snap.collected_at),
+                sql_text(&serde_json::to_string(&snap).unwrap())
+            ),
+        );
+    }
+
+    /// (host, heartbeat_at, effective_at) of a role.
+    fn role(&self, role: &str) -> Option<(String, String, String)> {
+        self.db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT host, heartbeat_at, effective_at FROM claudecat_fleet_patrol WHERE role = ?1",
+                [role],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok()
+    }
+
+    /// How old a time of a role is, by the clock of the store.
+    fn age(&self, role: &str, column: &str) -> i64 {
+        self.db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                &format!("SELECT CAST(strftime('%s','now') - strftime('%s', {column}) AS INTEGER) FROM claudecat_fleet_patrol WHERE role = ?1"),
+                [role],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    /// The result file of the last round that ran.
+    fn result(&self) -> Value {
+        serde_json::from_slice(
+            &std::fs::read(
+                self.path_of("data")
+                    .join(claudecat::fleet_patrol::RESULT_FILE),
+            )
+            .expect("no result file was written"),
+        )
+        .unwrap()
+    }
+
+    fn result_file(&self) -> std::path::PathBuf {
+        self.path_of("data")
+            .join(claudecat::fleet_patrol::RESULT_FILE)
+    }
+}
+
+fn code(o: &Output) -> i32 {
+    o.status.code().unwrap_or(-1)
+}
+
+fn out_lines(o: &Output) -> Vec<String> {
+    text(&o.stdout).lines().map(squeeze).collect()
+}
+
+fn said_of(v: &Value, host: &str) -> Option<(Value, String)> {
+    v["hosts"]
+        .as_array()?
+        .iter()
+        .find(|h| h["host"] == host)
+        .map(|h| {
+            (
+                h["result"].clone(),
+                h["reason"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+}
+
+#[test]
+fn patrol_assign_writes_both_roles_and_show_and_the_fleet_table_list_them() {
+    let rig = PatrolRig::new();
+    rig.pushed("nuc", "linux");
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    let o = rig.assign("nuc", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(
+        (
+            rig.role("primary").map(|r| r.0),
+            rig.role("backup").map(|r| r.0)
+        ),
+        (Some("nuc".to_owned()), Some("gpu".to_owned()))
+    );
+    assert_eq!(
+        rig.role("primary").unwrap().1,
+        rig.role("primary").unwrap().2
+    );
+    assert!(
+        rig.age("primary", "heartbeat_at") <= 5,
+        "a new assignment starts now"
+    );
+    // show: a table, and JSON
+    let o = rig.run(&["fleet", "patrol", "show"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let lines = out_lines(&o);
+    assert_eq!(
+        lines[0],
+        "ROLE HOST HEARTBEAT EFFECTIVE STATE ASSIGNED_BY ASSIGNED_AT"
+    );
+    let me = this_host();
+    // by role: the backup is listed first
+    assert!(lines[1].starts_with("backup gpu "), "{}", lines[1]);
+    assert!(
+        lines[2].starts_with("primary nuc ") && lines[2].contains(" ok ") && lines[2].contains(&me),
+        "{}",
+        lines[2]
+    );
+    let o = rig.run(&["fleet", "patrol", "show", "--json"]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        (
+            v[1]["role"].clone(),
+            v[1]["host"].clone(),
+            v[1]["state"].clone()
+        ),
+        (json!("primary"), json!("nuc"), json!("ok"))
+    );
+    assert_eq!(
+        (v[0]["role"].clone(), v[0]["assigned_by"].clone()),
+        (json!("backup"), json!(me))
+    );
+    // the fleet table: a line per role above it, and a warning past 30 minutes
+    let o = rig.run(&["fleet"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    assert!(
+        out.lines().any(|l| l.contains("patrol primary nuc:")),
+        "{out}"
+    );
+    assert!(
+        out.lines().any(|l| l.contains("patrol backup gpu:")),
+        "{out}"
+    );
+    assert!(!out.contains("WARNING"), "{out}");
+    exec(&rig.db, "UPDATE claudecat_fleet_patrol SET heartbeat_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-47 minutes') WHERE role = 'backup'");
+    let o = rig.run(&["fleet"]);
+    let out = text(&o.stdout);
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("patrol backup gpu:"))
+        .unwrap_or_else(|| panic!("{out}"));
+    assert!(
+        line.contains("heartbeat 47m ago (WARNING: over 30 min)")
+            && line.matches("WARNING").count() == 1,
+        "{line}"
+    );
+    assert!(out_lines(&rig.run(&["fleet", "patrol", "show"]))[1].contains("WARNING: over 30 min"));
+    // no role assigned: nothing is put above the table
+    exec(&rig.db, "DELETE FROM claudecat_fleet_patrol");
+    assert!(text(&rig.run(&["fleet"]).stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .starts_with("HOST"));
+}
+
+#[test]
+fn patrol_assign_refuses_what_the_design_rules_out_and_writes_nothing() {
+    let rig = PatrolRig::new();
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    rig.host("mac", "u@mac");
+    rig.pushed("mac", "macos");
+    rig.pushed("nuc", "linux");
+    let roles = |rig: &PatrolRig| -> i64 {
+        rig.db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM claudecat_fleet_patrol", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    let refused = |rig: &PatrolRig, args: &[&str], said: &str| {
+        let o = rig.run(args);
+        assert_eq!(code(&o), 1, "{args:?}: {}", text(&o.stderr));
+        let err = text(&o.stderr);
+        assert!(err.contains(said), "{args:?}: {err}");
+        assert_eq!(roles(rig), 0, "{args:?}: a refused assign writes nothing");
+    };
+    refused(
+        &rig,
+        &[
+            "fleet",
+            "patrol",
+            "assign",
+            "--primary",
+            "nuc",
+            "--backup",
+            "nuc",
+            "--skip-check",
+        ],
+        "two different machines",
+    );
+    refused(
+        &rig,
+        &[
+            "fleet",
+            "patrol",
+            "assign",
+            "--primary",
+            "nowhere",
+            "--backup",
+            "gpu",
+            "--skip-check",
+        ],
+        "claudecat_fleet_hosts",
+    );
+    refused(
+        &rig,
+        &[
+            "fleet",
+            "patrol",
+            "assign",
+            "--primary",
+            "nuc",
+            "--backup",
+            "mac",
+            "--skip-check",
+        ],
+        "macOS",
+    );
+    // a host no machine has pushed under is allowed, and said
+    let o = rig.assign("nuc", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert!(
+        text(&o.stderr).contains("no machine has pushed under host `gpu`"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert_eq!(roles(&rig), 2);
+    // the check: both hosts are asked over ssh; one that cannot be reached refuses the assign
+    let rig = PatrolRig::new();
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    std::fs::write(rig.ssh.join("exit/u@gpu"), "255\n").unwrap();
+    refused(
+        &rig,
+        &[
+            "fleet",
+            "patrol",
+            "assign",
+            "--primary",
+            "nuc",
+            "--backup",
+            "gpu",
+        ],
+        "gpu: unreachable",
+    );
+    assert_eq!(rig.ssh_calls().len(), 2, "both hosts were asked");
+    assert!(rig
+        .ssh_calls()
+        .iter()
+        .all(|c| c.last().unwrap() == "true" && c.contains(&"--".to_owned())));
+    std::fs::remove_file(rig.ssh.join("exit/u@gpu")).unwrap();
+    let o = rig.run(&[
+        "fleet",
+        "patrol",
+        "assign",
+        "--primary",
+        "nuc",
+        "--backup",
+        "gpu",
+    ]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(roles(&rig), 2);
+}
+
+#[test]
+fn the_primary_patrols_over_ssh_and_only_a_reached_round_is_effective() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    rig.session("nuc", "bsrnuc", 1);
+    rig.session("nuc", "off", 0);
+    rig.session("quiet", "never", 0);
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    // a round that reaches nuc: its row is the only one with an enabled session
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let calls = rig.ssh_calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let mut expected = SSH_OPTIONS.map(String::from).to_vec();
+    expected.extend(["--".to_owned(), "u@nuc".to_owned(), ENSURE_THERE.to_owned()]);
+    assert_eq!(calls[0], expected);
+    assert!(
+        out_lines(&o).iter().any(|l| l.starts_with("nuc: ok")),
+        "{}",
+        text(&o.stdout)
+    );
+    assert!(rig.age("primary", "heartbeat_at") <= 5 && rig.age("primary", "effective_at") <= 5);
+    // the result file: this machine only may read it; one host, first round
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(rig.result_file())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let v = rig.result();
+    assert_eq!(
+        (
+            v["host"].clone(),
+            v["role"].clone(),
+            v.get("reason").is_none()
+        ),
+        (json!(me), json!("primary"), true)
+    );
+    assert_eq!(
+        said_of(&v, "nuc"),
+        Some((json!("ok"), "ensure answered exit 0".to_owned()))
+    );
+    // nuc goes away: the patrol is alive but reaches nothing, so nothing is effective; and it
+    // is no error for two rounds
+    std::fs::write(rig.ssh.join("exit/u@nuc"), "255\n").unwrap();
+    exec(&rig.db, "UPDATE claudecat_fleet_patrol SET heartbeat_at = '2000-01-01T00:00:00Z', effective_at = '2000-01-01T00:00:00Z'");
+    for round in [1, 2] {
+        let o = rig.run(&["fleet", "patrol"]);
+        assert_eq!(code(&o), 0, "round {round}: {}", text(&o.stderr));
+        let said = said_of(&rig.result(), "nuc").unwrap();
+        assert_eq!(
+            (said.0.clone(), said.1.as_str()),
+            (json!("unreachable"), "ssh could not reach it (exit 255)")
+        );
+        assert_eq!(
+            rig.result()["hosts"][0]["consecutive"],
+            round,
+            "round {round}"
+        );
+    }
+    assert!(
+        rig.age("primary", "heartbeat_at") <= 5,
+        "the heartbeat went on"
+    );
+    assert!(
+        rig.age("primary", "effective_at") > 800_000_000,
+        "nothing was reached"
+    );
+    // the third round in a row is an error
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 1);
+    assert_eq!(rig.result()["hosts"][0]["consecutive"], 3);
+}
+
+#[test]
+fn the_backup_stays_still_while_the_primary_patrols_and_takes_over_when_it_stalls() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host("nuc", "u@nuc");
+    rig.host(&me, "u@me");
+    rig.session("nuc", "bsrnuc", 1);
+    let o = rig.assign("nuc", ".");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    // the primary's heartbeat is old but it still gets rounds done: the backup does nothing
+    exec(&rig.db, "UPDATE claudecat_fleet_patrol SET heartbeat_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-40 minutes') WHERE role = 'primary'");
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert!(rig.ssh_calls().is_empty(), "{:?}", rig.ssh_calls());
+    assert!(
+        !rig.result_file().exists(),
+        "an idle round writes no result"
+    );
+    // the primary's last effective round is 31 minutes old: the backup takes over, sshto to
+    // nuc for nuc's rows, and the round is told of
+    exec(&rig.db, "UPDATE claudecat_fleet_patrol SET effective_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-31 minutes') WHERE role = 'primary'");
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 1);
+    let v = rig.result();
+    assert_eq!(
+        (v["host"].clone(), v["role"].clone(), v["reason"].clone()),
+        (json!(me), json!("backup"), json!("primary 停擺"))
+    );
+    assert_eq!(said_of(&v, "nuc").unwrap().0, json!("ok"));
+    let calls = rig.ssh_calls();
+    assert_eq!(calls.len(), 1, "NUC's rows are ensured on NUC: {calls:?}");
+    assert!(calls[0].contains(&"u@nuc".to_owned()));
+    assert!(
+        rig.age("backup", "heartbeat_at") <= 5,
+        "the backup's own heartbeat is refreshed"
+    );
+    // 31 minutes when it was set, and some seconds more by now: this machine did not touch it
+    assert!((31 * 60..=31 * 60 + 30).contains(&rig.age("primary", "effective_at")));
+    // the primary at work again: the backup stands down
+    exec(&rig.db, "UPDATE claudecat_fleet_patrol SET effective_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE role = 'primary'");
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(rig.ssh_calls().len(), 1);
+}
+
+#[test]
+fn a_role_table_that_cannot_be_read_is_not_patrolled() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    rig.session("nuc", "bsrnuc", 1);
+    rig.assign(".", "gpu");
+    // a row nobody can read
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_patrol SET heartbeat_at = 'not a time' WHERE role = 'primary'",
+    );
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 1);
+    assert!(
+        text(&o.stderr).contains("cannot be read"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert!(
+        rig.ssh_calls().is_empty(),
+        "nothing is run on a table that cannot be read"
+    );
+    let v = rig.result();
+    assert!(
+        v["reason"].as_str().unwrap().contains("cannot be read"),
+        "{v}"
+    );
+    assert!(v["hosts"].as_array().unwrap().is_empty(), "{v}");
+    // Turso not answering at all
+    let down = serve(500, |_| json!({}));
+    let o = rig
+        .command(&down.url, &["fleet", "patrol"])
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 1);
+    assert!(rig.ssh_calls().is_empty());
+    // neither role: nothing to do, exit 0
+    exec(&rig.db, "DELETE FROM claudecat_fleet_patrol");
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert!(rig.ssh_calls().is_empty());
+}
+
+#[test]
+fn this_machine_s_own_rows_are_ensured_here_and_never_over_ssh() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    rig.session(&me, "bsr", 1);
+    rig.session("nuc", "bsrnuc", 1);
+    rig.assign(".", "gpu");
+    let o = rig.run(&["fleet", "patrol"]);
+    // the tmux of the rig refuses everything, so ensure here ends with 1: an error, and reported
+    let calls = rig.ssh_calls();
+    assert_eq!(calls.len(), 1, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert!(calls[0].contains(&"u@nuc".to_owned()) && !calls[0].contains(&"u@me".to_owned()));
+    let v = rig.result();
+    assert_eq!(said_of(&v, "nuc").unwrap().0, json!("ok"));
+    let mine = said_of(&v, &me).unwrap();
+    assert_eq!(mine.0, json!("error"), "{v}");
+    assert!(mine.1.contains("exit 1"), "{v}");
+    assert_eq!(code(&o), 1);
+    // ensure really ran here, as a child of the patrol: what it said is in what the patrol
+    // said (its report goes on as it is). On a machine where systemd is booted the fake
+    // `systemctl` of the rig makes it refuse before it reads a row, which is fine here.
+    assert!(
+        text(&o.stdout)
+            .lines()
+            .chain(text(&o.stderr).lines())
+            .any(|l| l.starts_with("fleet ensure:")),
+        "{}|{}",
+        text(&o.stdout),
+        text(&o.stderr)
+    );
+}
+
+#[test]
+fn each_exit_code_means_what_the_design_says_and_an_invalid_row_is_never_run() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    for (host, exit) in [
+        ("a-ok", 0),
+        ("b-err", 1),
+        ("c-old", 2),
+        ("d-busy", 3),
+        ("e-missing", 127),
+    ] {
+        rig.host(host, &format!("u@{host}"));
+        rig.session(host, "s", 1);
+        std::fs::write(rig.ssh.join(format!("exit/u@{host}")), format!("{exit}\n")).unwrap();
+    }
+    // a row that cannot be used, put there as it is, rules or no rules
+    exec(&rig.db, "INSERT INTO claudecat_fleet_hosts (host, ssh, updated_at) VALUES ('bad', '-oProxyCommand=touch x@y', '2026-11-29T00:00:00Z')");
+    rig.session("bad", "s", 1);
+    rig.session("mac", "s", 1);
+    rig.pushed("mac", "macos");
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(
+        code(&o),
+        1,
+        "error, too-old, not-installed and invalid are errors"
+    );
+    let v = rig.result();
+    let result = |host: &str| said_of(&v, host).map(|s| s.0);
+    assert_eq!(
+        (
+            result("a-ok"),
+            result("b-err"),
+            result("c-old"),
+            result("d-busy"),
+            result("e-missing"),
+            result("bad")
+        ),
+        (
+            Some(json!("ok")),
+            Some(json!("error")),
+            Some(json!("too-old")),
+            Some(json!("attention")),
+            Some(json!("not-installed")),
+            Some(json!("invalid"))
+        )
+    );
+    assert!(
+        said_of(&v, "mac").is_none(),
+        "macOS is left to the system: {v}"
+    );
+    assert_eq!(
+        said_of(&v, "e-missing").unwrap().1,
+        "claudecat is not installed there (exit 127)"
+    );
+    assert!(said_of(&v, "c-old").unwrap().1.contains("too old"));
+    assert!(said_of(&v, "bad").unwrap().1.contains("invalid ssh row"));
+    // five hosts over ssh, each with `--` before its destination and the fixed command; the row
+    // that cannot be used and the Mac are not run
+    let calls = rig.ssh_calls();
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    for call in &calls {
+        let dashdash = call.iter().position(|a| a == "--").unwrap();
+        assert_eq!(&call[..dashdash], &SSH_OPTIONS);
+        assert!(call[dashdash + 1].starts_with("u@") && !call[dashdash + 1].contains("bad"));
+        assert_eq!(call[dashdash + 2], ENSURE_THERE);
+    }
+    assert!(
+        out_lines(&o)
+            .iter()
+            .any(|l| l.starts_with("d-busy: attention")),
+        "{}",
+        text(&o.stdout)
+    );
+}
+
+#[test]
+fn a_host_past_its_timeout_is_killed_with_its_process_group_and_reported() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    rig.session("nuc", "bsrnuc", 1);
+    std::fs::write(rig.ssh.join("sleep/u@nuc"), "30\n").unwrap();
+    std::fs::write(rig.ssh.join("group/u@nuc"), "").unwrap();
+    rig.assign(".", "gpu");
+    let began = std::time::Instant::now();
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 1);
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(20),
+        "the timeout was not kept"
+    );
+    let v = rig.result();
+    assert_eq!(
+        (
+            v["hosts"][0]["result"].clone(),
+            rig.age("primary", "effective_at") > 800_000_000
+        ),
+        (json!("timeout"), false)
+    );
+    assert!(
+        v["reason"].as_str().is_none(),
+        "a hung host is not a takeover: {v}"
+    );
+    // the ssh of the tests and the process it started are gone: killed by pid and by group
+    let pids: Vec<u32> = std::fs::read_to_string(rig.ssh.join("group/u@nuc"))
+        .unwrap()
+        .split(' ')
+        .map(|p| p.trim().parse().unwrap())
+        .collect();
+    let _guard = Group(pids[0]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline
+        && pids
+            .iter()
+            .any(|&p| std::path::Path::new(&format!("/proc/{p}")).exists())
+    {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    for &p in &pids {
+        assert!(
+            !std::path::Path::new(&format!("/proc/{p}")).exists(),
+            "{p} was left running"
+        );
+    }
+}
+
+#[test]
+fn patrol_check_says_which_hosts_answer_and_never_says_the_key() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    std::fs::write(rig.ssh.join("exit/u@gpu"), "255\n").unwrap();
+    let o = rig.run(&["fleet", "patrol", "check"]);
+    assert_eq!(code(&o), 1);
+    let lines = out_lines(&o);
+    assert!(
+        lines.contains(&"nuc: ok".to_owned()) && lines.contains(&format!("{me}: ok")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("gpu: unreachable")),
+        "{lines:?}"
+    );
+    assert!(!format!("{}{}", text(&o.stdout), text(&o.stderr)).contains("S3CR3T"));
+    // every other host once, with `true`; this machine never
+    let calls = rig.ssh_calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls
+        .iter()
+        .all(|c| c.last().unwrap() == "true" && !c.contains(&"u@me".to_owned())));
+    // the key gone: said, and only that
+    std::fs::remove_file(rig.path_of(".secrets")).unwrap();
+    let o = rig.run(&["fleet", "patrol", "check"]);
+    assert_eq!(code(&o), 1);
+    let lines = out_lines(&o);
+    assert!(
+        lines.contains(&format!(
+            "{me}: AI_BOARD_KEY is not in {}",
+            rig.path_of(".secrets").display()
+        )),
+        "{lines:?}"
+    );
+    // the unit's file gone
+    std::fs::write(
+        rig.path_of(".secrets"),
+        "AI_BOARD_KEY=S3CR3T-integration-value\n",
+    )
+    .unwrap();
+    let unit = rig
+        .path_of(".config/systemd/user")
+        .join(claudecat::fleet_patrol::NOTIFY_UNIT);
+    std::fs::remove_file(&unit).unwrap();
+    let o = rig.run(&["fleet", "patrol", "check"]);
+    assert_eq!(code(&o), 1);
+    assert!(out_lines(&o)
+        .iter()
+        .any(|l| l.starts_with(&me) && l.contains(claudecat::fleet_patrol::NOTIFY_UNIT)));
+    // one host only
+    std::fs::write(&unit, "[Service]\n").unwrap();
+    let o = rig.run(&["fleet", "patrol", "check", "--host", "nuc"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(out_lines(&o), ["nuc: ok"]);
+    let o = rig.run(&["fleet", "patrol", "check", "--host", "nowhere"]);
+    assert_eq!(code(&o), 1);
+    assert!(
+        text(&o.stdout).contains("claudecat_fleet_hosts"),
+        "{}",
+        text(&o.stdout)
+    );
 }

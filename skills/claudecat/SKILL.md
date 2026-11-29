@@ -28,6 +28,23 @@ claudecat fleet pick --need-mb 3072 --need-load 1    # machines with that much m
 - **`fleet` figures of who runs.** RUN is `holders` (the `gate run` jobs) and COMP is `compiling` (compiler processes); they are two figures and never summed. `-` in the table and `null` in the JSON mean the row cannot tell, not that nothing runs: every `IDLE` row (the machine has stopped reporting), and `holders` on a machine still running a build from before #5955.
 - On a denial, wait as the message says and then retry; do not poll with `sleep` in the foreground.
 
+**Fleet sessions and patrol** (design: `docs/2026-11-28-fleet-sessions-design.md`). Each machine except a Mac starts its missing Claude sessions at boot; a primary patrol machine then asks every machine to do the same every 10 minutes, and a backup takes over when the primary stalls.
+
+```sh
+claudecat fleet sessions [--host H] [--json]          # which tmux sessions each host should keep; `sessions set H S --dir D --name N` writes one (`.` is this machine)
+claudecat fleet hosts [--json]                        # how each host is reached, `user@addr[:port]`; `hosts set H user@addr[:port]` (`local` is not accepted)
+claudecat fleet ensure [--dry-run]                    # on THIS machine: start the sessions it is missing; exits 0, 3 (a person is needed: busy, attended) or 1 (an error)
+claudecat fleet patrol show [--json]                  # primary and backup, and how long ago each last patrolled; WARNING past 30 minutes
+claudecat fleet patrol check [--host H]               # ssh `true` to each host the way the patrol does; this machine is looked at instead
+claudecat fleet patrol assign --primary H --backup H  # name the two patrol machines; refuses same host, unknown host, macOS, or a failed check (--skip-check assigns anyway)
+claudecat fleet patrol                                # one round; exits 1 on an error or when the backup takes over
+```
+
+- `fleet patrol` does nothing (exit 0) on a machine that is neither the primary nor the backup, and on the backup while the primary's last effective round is under 30 minutes old. It reads the roles from Turso; when they cannot be read it patrols nothing and exits 1.
+- A round runs `fleet ensure` on every host with an enabled session row: directly on this machine, elsewhere over `ssh -o BatchMode=yes … -- user@host '<fixed command>'`. Exit 3 is attention and never an error; exit 255 is unreachable and is an error only on the third round in a row.
+- `fleet ensure` and `fleet patrol` start what is missing and never stop, restart or type into anything that runs. To find out what a round came to read `~/.local/share/claudecat/fleet-patrol-result.json` or `claudecat fleet patrol show`; `claudecat fleet` prints one line per role above its table.
+- `claudecat fleet` (which machine has room) stays the query for dispatch; nothing here assigns work.
+
 ## Commands
 
 ```bash

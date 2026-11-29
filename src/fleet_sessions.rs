@@ -593,7 +593,7 @@ pub fn check_ssh(ssh: &str) -> Result<(), String> {
 }
 
 /// `user@host[:port]` in pieces; `None` for anything else.
-fn split_ssh(ssh: &str) -> Option<(&str, &str, Option<u32>)> {
+pub(crate) fn split_ssh(ssh: &str) -> Option<(&str, &str, Option<u32>)> {
     let (user, rest) = ssh.split_once('@')?;
     let alnum_dot_dash = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
     let user_ok = |u: &str| {
@@ -1069,7 +1069,7 @@ pub fn render_hosts_json(rows: &[ListedHost]) -> String {
     shown_json(rows)
 }
 
-fn shown_json<T: Serialize>(rows: &[T]) -> String {
+pub(crate) fn shown_json<T: Serialize>(rows: &[T]) -> String {
     fn show(value: &mut Value) {
         match value {
             Value::String(text) => *text = printable(text),

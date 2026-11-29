@@ -241,6 +241,117 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
   表格以 `*` 標示（AGE 為資料年齡），pick JSON 的 `idle: true` 同義。
   因此不需要 crontab 或常駐程式定時回報；讀不到資源的機器（`UNKNOWN`）不論新舊都不選。
 
+## Fleet sessions：期望清單、開機自動起與巡檢
+
+把關（gating）仍是 ClaudeCat 的主要功能；這一段是它的延伸：每台機器（Mac 除外）開機後自己補起缺的 Claude session，再由主巡檢機定期叫各台自己補。設計見 `docs/2026-11-28-fleet-sessions-design.md`。
+
+| 指令 | 做什麼 |
+|---|---|
+| `claudecat fleet sessions [set … \| rm …] [--host H] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--disable]` 寫一列（`.` 是本機）。launcher 與旗標只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
+| `claudecat fleet hosts [set <host> <user@addr[:port]> \| rm <host>] [--json]` | 各台怎麼連（`claudecat_fleet_hosts`），給另一台機器跑指令用。只接受 `user@host[:port]`，不接受 `local` |
+| `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、untrusted）；`1` 有錯誤（failed、flapping、invalid、讀不到清單）。macOS 直接結束 |
+| `claudecat fleet patrol` | 跑一輪巡檢（只有主巡檢機與備援巡檢機會做事，見下）。結束碼 `0` 沒有錯誤、`1` 有錯誤（busy 不算）或這一輪是備援接手 |
+| `claudecat fleet patrol show [--json]` | 主巡檢／備援是誰、`heartbeat_at` 與 `effective_at` 各多久以前；超過 30 分鐘標 WARNING。`claudecat fleet` 的表格上方也各有一行 |
+| `claudecat fleet patrol assign --primary <host> --backup <host> [--skip-check]` | 指定主備兩台（`assigned_by` 記本機名）。拒絕：同一台、不在 hosts 表、是 macOS、或 `patrol check` 不過。`--skip-check` 留給「下指令的機器 ssh 不到那兩台」的情形：檢查是從**本機**測的，不是從主巡檢機測的 |
+| `claudecat fleet patrol check [--host H]` | 對 hosts 表每台（或只對 `--host` 那台）以 BatchMode ssh 跑 `true`。本機不 ssh，改看巡檢需要的東西在不在：`~/.config/systemd/user/claudecat-fleet-patrol-notify.service` 與 `~/.secrets` 裡的 `AI_BOARD_KEY`（只回報在不在，值不會印出或寫進任何 log） |
+
+### 巡檢怎麼運作（設計 §5）
+
+- **角色表** `claudecat_fleet_patrol`：`role`（primary｜backup）、`host`、`heartbeat_at`、`effective_at`、`assigned_by`、`assigned_at`。時間一律是 **Turso 的時鐘**：寫入用 SQL 的 `strftime('%Y-%m-%dT%H:%M:%SZ','now')`，年齡也在 SQL 裡算，WSL2 休眠後本機時鐘落後不會造成誤判。
+- 本機是 **primary** → 巡檢。本機是 **backup** → 只有 primary 的 `effective_at` 超過 30 分鐘才接手；那一輪以 exit 1 結束，結果檔的原因寫「primary 停擺」。兩者都不是 → exit 0 不做事。角色表讀不到 → 不巡檢、exit 1。
+- **一輪的內容**：對每台有 enabled 列的 host（最新快照說是 macOS 的跳過）跑 `fleet ensure`。目標是本機 → 以同一個 binary 起子程序，不經 ssh；否則以**參數陣列**（不經本機 shell）執行：
+  `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 [-p <port>] -- <user>@<host> 'sh -c "exec \"$HOME/.cargo/bin/claudecat\" fleet ensure"'`。
+  遠端指令是固定常數（不含任何 Turso 的資料）；hosts 表的列每次重新驗證，不能用的列只回報、絕不執行。每台總逾時 10 分鐘，逾時殺掉該子程序與它的 process group。
+- **結束碼分類**：`0` 正常；`3` busy／attended（attention，不算錯誤）；`1` 錯誤；`2` 對方版本過舊、沒有 `ensure`；`127` 對方沒裝 claudecat；`255` unreachable（**連續 3 輪**才算錯誤）；逾時與不能用的列一律是錯誤。
+- **心跳**：只能刷自己那一列（`WHERE role = ? AND host = <本機>`，被換下的機器刷不到）。`effective_at` 只在這一輪至少連上一台遠端（或在本機跑過 ensure）時才動，所以「連得到 Turso 但 ssh 全失敗」的 primary 30 分鐘後會被備援接手。`assign` 把兩個心跳都設為現在（新指定的寬限）。正確性不依賴「只有一台在巡檢」：兩台同時巡檢時，本機鎖讓多出的那份 ensure 直接結束。
+- **結果檔** `fleet-patrol-result.json`（資料目錄 `~/.local/share/claudecat/`，0600、整檔原子寫入）：`host`、`role`、`reason`（備援接手，或整輪讀不到角色表時）、`hosts[]`——每台的 `host`、`result`、`reason`、`consecutive`（連續幾輪同一結果）。不做事的輪次不寫。
+
+### systemd unit 範本（設計 §6.1）
+
+**只是範本**：claudecat 不安裝、不寫 `~/.config/systemd`。逐台安裝與換機順序見設計 §6，要用戶確認後才做。換掉舊 unit 時對它**不下 `stop`、不 `disable --now`**，只 `disable`。
+
+```ini
+# ~/.config/systemd/user/claudecat-fleet-ensure.service — 開機補起本機缺的 session
+[Unit]
+Description=ClaudeCat: start the Claude sessions this machine is missing
+
+[Service]
+Type=oneshot
+# 不設 RemainAfterExit：設了之後 stop 這個 unit 會連 cgroup 裡的 tmux 與 Claude 一起殺
+ExecStart=%h/.cargo/bin/claudecat fleet ensure --boot
+
+[Install]
+WantedBy=default.target
+```
+
+```ini
+# ~/.config/systemd/user/claudecat-fleet-patrol.timer — 每 10 分鐘一輪
+[Unit]
+Description=ClaudeCat: run the fleet patrol every 10 minutes
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=10min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+```
+
+```ini
+# ~/.config/systemd/user/claudecat-fleet-patrol.service
+[Unit]
+Description=ClaudeCat: one patrol round
+
+[Service]
+Type=oneshot
+ExecStart=%h/.cargo/bin/claudecat fleet patrol
+# 結束碼不是 0 時交給通知 unit；它讀 fleet-patrol-result.json
+OnFailure=claudecat-fleet-patrol-notify.service
+```
+
+```ini
+# ~/.config/systemd/user/claudecat-fleet-patrol-notify.service
+[Unit]
+Description=ClaudeCat: tell the board what the patrol found
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/claudecat-fleet-patrol-notify.sh
+```
+
+**通知 script 範例**（設計 §5.3）。claudecat 是公開 repo，不依賴 AI-Board：這支是巡檢機自己的事，叫 `llm4cc board post claude-code`，依（主機、原因）24 小時去重；busy／正常不通知。它需要 `~/.secrets` 裡有 `AI_BOARD_KEY`——`fleet patrol check` 查的就是這個。
+
+```sh
+#!/bin/sh
+# ~/.local/bin/claudecat-fleet-patrol-notify.sh
+set -eu
+RESULT="${XDG_DATA_HOME:-$HOME/.local/share}/claudecat/fleet-patrol-result.json"
+STATE="$HOME/.local/state/claudecat/patrol-notified"   # 一行一筆：<時間> <主機>|<原因>
+mkdir -p "$(dirname "$STATE")"
+now=$(date +%s)
+# 只留 24 小時內通知過的
+[ -f "$STATE" ] && awk -v cut=$((now - 86400)) '$1 > cut' "$STATE" > "$STATE.new" && mv "$STATE.new" "$STATE"
+python3 - "$RESULT" <<'PY' > "$STATE.lines"
+import json, sys
+r = json.load(open(sys.argv[1]))
+me = r.get("host", "?")
+if r.get("reason"):
+    print(f"\t{r['reason']}\tfleet patrol on {me}: {r['reason']}")
+for h in r.get("hosts", []):
+    if h["result"] in ("ok", "attention"):
+        continue
+    n = h.get("consecutive", 1)
+    print(f"{h['host']}\t{h['result']}: {h['reason']}\t{me} patrol {h['host']}: {h['result']} x{n} — {h['reason']}")
+PY
+while IFS="$(printf '\t')" read -r host why text; do
+    if grep -qF " $host|$why" "$STATE" 2>/dev/null; then continue; fi
+    llm4cc board post claude-code "$text"
+    echo "$now $host|$why" >> "$STATE"
+done < "$STATE.lines"
+rm -f "$STATE.lines"
+```
+
 ## 不再提供的東西
 
 - **V2 導航地圖**（`scan`、`update`、`navigate`、`explore`、`track`）：做出來過，也寫進過 agent 的

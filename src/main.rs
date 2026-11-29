@@ -211,6 +211,11 @@ enum FleetAction {
         #[arg(long, hide = true)]
         now: Option<u64>,
     },
+    /// Run one patrol round: ask every host with enabled sessions to ensure them (this machine does its own here, the others over ssh); exit 1 when something is an error
+    Patrol {
+        #[command(subcommand)]
+        action: Option<PatrolAction>,
+    },
     /// How each host is reached, for commands run on it from another machine
     Hosts {
         #[command(subcommand)]
@@ -269,6 +274,33 @@ enum HostsAction {
     },
     /// Forget how a host is reached
     Rm { host: String },
+}
+
+#[derive(Subcommand)]
+enum PatrolAction {
+    /// The primary and the backup, and how long ago each last patrolled
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Name the two patrol machines. Each is asked over ssh first; a machine that is this one is looked at instead (its notification unit and AI_BOARD_KEY)
+    Assign {
+        /// The machine that patrols (`.` is this machine)
+        #[arg(long)]
+        primary: String,
+        /// The machine that patrols only while the primary is stalled (`.` is this machine)
+        #[arg(long)]
+        backup: String,
+        /// Assign without the check: for a machine from which the two cannot be reached over ssh
+        #[arg(long)]
+        skip_check: bool,
+    },
+    /// Ask each host (or one) to run `true` over ssh, by the road the patrol takes
+    Check {
+        /// Only this host (`.` is this machine)
+        #[arg(long)]
+        host: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -493,6 +525,20 @@ fn main() {
                 confirm_timeout: confirm_timeout_secs.map(std::time::Duration::from_secs),
                 now,
             }),
+            Some(FleetAction::Patrol { action }) => match action {
+                None => claudecat::fleet_patrol::cmd_run(),
+                Some(PatrolAction::Show { json }) => claudecat::fleet_patrol::cmd_show(json),
+                Some(PatrolAction::Assign {
+                    primary,
+                    backup,
+                    skip_check,
+                }) => claudecat::fleet_patrol::cmd_assign(claudecat::fleet_patrol::AssignArgs {
+                    primary,
+                    backup,
+                    skip_check,
+                }),
+                Some(PatrolAction::Check { host }) => claudecat::fleet_patrol::cmd_check(host),
+            },
             Some(FleetAction::Hosts { action, json }) => match action {
                 None => claudecat::fleet_cmd::hosts_cmd(json),
                 Some(HostsAction::Set { host, ssh }) => {

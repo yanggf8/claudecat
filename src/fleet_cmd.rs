@@ -22,7 +22,7 @@ fn config() -> Result<Config, String> {
     resolve_config(&|k| std::env::var(k).ok())
 }
 
-fn fail(msg: &str) -> i32 {
+pub(crate) fn fail(msg: &str) -> i32 {
     let _ = writeln!(std::io::stderr(), "{msg}");
     1
 }
@@ -73,6 +73,22 @@ pub fn show(json: bool) -> i32 {
             "fleet: no machine has pushed yet; run `claudecat fleet push` on each machine",
         );
     } else {
+        // 5.1: who patrols, and how long ago each last did; nothing while no role is assigned,
+        // and a table that cannot be read is no reason to hide this one
+        match with_store("patrol", |s| s.list_patrol()) {
+            Ok(roles) if !roles.is_empty() => {
+                for line in crate::fleet_patrol::header_lines(&roles) {
+                    println!("{line}");
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "fleet: the patrol roles cannot be read: {e}"
+                );
+            }
+        }
         print!("{}", render_table(&rows));
     }
     0
@@ -144,7 +160,7 @@ pub fn pick_cmd(
 }
 
 /// A store for an explicit `fleet` command, with the default timeout.
-fn open_store() -> Result<Store<'static, UreqHttp>, String> {
+pub(crate) fn open_store() -> Result<Store<'static, UreqHttp>, String> {
     Ok(Store {
         config: config()?,
         http: &UreqHttp,
@@ -154,7 +170,7 @@ fn open_store() -> Result<Store<'static, UreqHttp>, String> {
 
 /// Run `f` against Turso. A config problem prints as it is (the NO_CONFIG message); a failing
 /// statement prints as `fleet <what>: ...`.
-fn with_store<T>(
+pub(crate) fn with_store<T>(
     what: &str,
     f: impl FnOnce(&Store<'static, UreqHttp>) -> Result<T, String>,
 ) -> Result<T, String> {
@@ -163,7 +179,7 @@ fn with_store<T>(
 }
 
 /// The host a command names: `.` is this machine, anything else is stored as given.
-fn host_arg(host: &str) -> Result<String, String> {
+pub(crate) fn host_arg(host: &str) -> Result<String, String> {
     if host == "." {
         crate::host::resolve_host()
             .ok_or_else(|| "cannot determine this machine's host name for `.`".to_owned())
@@ -178,7 +194,7 @@ fn now() -> String {
 }
 
 /// This machine's home directory: where `~` in a row leads, and where its allowlist is.
-fn home() -> Result<String, String> {
+pub(crate) fn home() -> Result<String, String> {
     std::env::var("HOME")
         .ok()
         .filter(|h| h.starts_with('/'))
