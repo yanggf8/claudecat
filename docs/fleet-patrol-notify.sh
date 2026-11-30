@@ -3,6 +3,8 @@
 set -eu
 # 這支寫的每個檔都只有本人讀得到
 umask 077
+# systemd 的 user unit 只給系統 PATH：llm4cc 在 ~/.local/bin，不加就找不到、通知永遠發不出去
+PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; export PATH
 # 結果檔在 claudecat 的資料目錄，順序同 claudecat 的 data_dir()：CLAUDECAT_DATA_DIR（空字串視同
 # 未設），再來 XDG_DATA_HOME/claudecat，再來 ~/.local/share/claudecat
 if [ -n "${CLAUDECAT_DATA_DIR:-}" ]; then
