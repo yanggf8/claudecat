@@ -1,8 +1,5 @@
-pub mod claude_md;
-pub mod cort;
 pub mod data_dir;
 pub mod dates;
-pub mod explore;
 pub mod fleet;
 pub mod fleet_allow;
 pub mod fleet_cmd;
@@ -15,16 +12,7 @@ pub mod fleet_tmux;
 pub mod fleet_view;
 pub mod gate;
 pub mod gate_stats;
-pub mod guardrails;
 pub mod host;
 #[cfg(target_os = "macos")]
 pub mod host_macos;
-pub mod manifest;
-pub mod markdown;
 pub mod memory_eval;
-pub mod model;
-pub mod navigate;
-pub mod outline;
-pub mod symbols;
-pub mod usage;
-pub mod walk;

@@ -1,7 +1,13 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 use std::process::Command;
+
+/// The arguments the stand-in cort was called with, one per line; empty when it was not called.
+fn calls_of(calls: &Path) -> String {
+    fs::read_to_string(calls).unwrap_or_default()
+}
 
 #[test]
 fn memory_commands_delegate_to_cort_without_echoing_a_private_query_on_launch_failure() {
@@ -52,7 +58,7 @@ fn every_ledger_verb_forwards_to_cort() {
     }
 }
 
-/// `memory --help` used to forward too, so it printed cort's help and hid the two verbs only
+/// `memory --help` used to forward too, so it printed cort's help and hid the verb only
 /// ClaudeCat answers. It is answered here and points at cort for the rest; a verb's own `--help`
 /// still forwards, because that verb's options live in cort.
 #[test]
@@ -70,7 +76,11 @@ fn memory_help_is_answered_here_and_names_cort_for_the_ledger_verbs() {
             "{spelling}: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(stdout.contains("usage"), "{spelling}: {stdout}");
+        // ClaudeCat's own help, not cort's: its usage line names this program.
+        assert!(
+            stdout.contains("Usage: claudecat memory"),
+            "{spelling}: {stdout}"
+        );
         assert!(stdout.contains("eval-report"), "{spelling}: {stdout}");
         assert!(
             stdout.contains("cort memory --help"),
@@ -85,35 +95,111 @@ fn memory_help_is_answered_here_and_names_cort_for_the_ledger_verbs() {
     assert!(String::from_utf8_lossy(&verb_help.stderr).contains("cannot run cort memory"));
 }
 
+/// `memory usage` is not a verb ClaudeCat answers any more (#5950): like every other ledger
+/// verb it goes through the forwarder, which hands cort the arguments as they came, and cort's
+/// exit code is ClaudeCat's.
 #[test]
-fn old_recall_rows_keep_an_unknown_machine_instead_of_being_relabelled() {
+fn memory_usage_is_forwarded_to_cort_as_it_came_and_with_corts_exit_code() {
     let t = common::Tmp(common::temp_dir());
-    let data = t.0.join("local-data");
-    fs::create_dir_all(&data).unwrap();
-    let conn = rusqlite::Connection::open(data.join("usage.db")).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE memory_recall_log (
-            ts INTEGER NOT NULL, project_id TEXT NOT NULL, harness_declared TEXT NOT NULL,
-            outcome TEXT NOT NULL, ledger_status TEXT NOT NULL, hit_count INTEGER NOT NULL,
-            unchanged_hits INTEGER NOT NULL, changed_hits INTEGER NOT NULL,
-            missing_hits INTEGER NOT NULL, conflict_hits INTEGER NOT NULL,
-            elapsed_ms INTEGER NOT NULL);
-         INSERT INTO memory_recall_log VALUES
-            (9999999999999, 'project', 'codex', 'ok', 'present', 1, 1, 0, 0, 0, 1);",
-    )
-    .unwrap();
-    drop(conn);
+    let (cort, calls) = common::fake_cort(&t.0);
     let result = Command::new(env!("CARGO_BIN_EXE_claudecat"))
-        .env("CLAUDECAT_DATA_DIR", &data)
-        .args(["memory", "usage", "--json"])
+        .env("CORT_BIN", &cort)
+        .args(["memory", "usage", "--days", "7", "--json"])
         .output()
         .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+    assert_eq!(
+        calls_of(&calls),
+        "memory\nusage\n--days\n7\n--json\n",
+        "the fake cort did not receive the verb as it came"
     );
-    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(report["recall_calls"], 1);
-    assert_eq!(report["by_machine"]["legacy_no_stamp:legacy_unknown"], 1);
+    assert_eq!(
+        result.status.code(),
+        Some(7),
+        "cort's exit code is ClaudeCat's"
+    );
+}
+
+/// `memory help <X>` used to be answered by clap, which knows none of cort's verbs, so it
+/// refused them (`record` on main too, `usage` since #5950). The help of a forwarded verb is
+/// cort's to give: cort is asked for it as `memory <X> --help`, and its exit code comes back.
+#[test]
+fn memory_help_of_a_forwarded_verb_asks_cort_for_that_verbs_help() {
+    for verb in ["record", "usage", "sync"] {
+        let t = common::Tmp(common::temp_dir());
+        let (cort, calls) = common::fake_cort(&t.0);
+        let result = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+            .env("CORT_BIN", &cort)
+            .args(["memory", "help", verb])
+            .output()
+            .unwrap();
+        assert_eq!(
+            calls_of(&calls),
+            format!("memory\n{verb}\n--help\n"),
+            "`memory help {verb}` did not reach cort"
+        );
+        assert_eq!(result.status.code(), Some(7), "`memory help {verb}`");
+    }
+}
+
+/// What follows the verb is cort's too (`memory help record --key K` asks about `--key`): it
+/// goes after the `--help`, in the order it came.
+#[test]
+fn memory_help_of_a_forwarded_verb_keeps_what_follows_the_verb() {
+    let t = common::Tmp(common::temp_dir());
+    let (cort, calls) = common::fake_cort(&t.0);
+    let result = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+        .env("CORT_BIN", &cort)
+        .args([
+            "memory", "help", "record", "--key", "k", "--claim", "a claim",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        calls_of(&calls),
+        "memory\nrecord\n--help\n--key\nk\n--claim\na claim\n",
+        "what followed the verb did not reach cort"
+    );
+    assert_eq!(result.status.code(), Some(7));
+}
+
+/// The help ClaudeCat gives itself is not cort's business: the help of `memory`, in its three
+/// spellings, and of the one verb ClaudeCat answers, `eval-report`. A flag where the verb would
+/// be names no verb, so it stays here as well.
+#[test]
+fn memory_help_of_memory_itself_and_of_eval_report_stays_here() {
+    for (args, answers) in [
+        (vec!["memory", "help"], "Usage: claudecat memory"),
+        (vec!["memory", "--help"], "Usage: claudecat memory"),
+        (vec!["memory", "-h"], "Usage: claudecat memory"),
+        (
+            vec!["memory", "help", "eval-report"],
+            "Usage: claudecat memory eval-report",
+        ),
+    ] {
+        let t = common::Tmp(common::temp_dir());
+        let (cort, calls) = common::fake_cort(&t.0);
+        let result = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+            .env("CORT_BIN", &cort)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!calls.exists(), "{args:?}: cort was called");
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(stdout.contains(answers), "{args:?}: {stdout}");
+    }
+    for flag in ["-h", "--help"] {
+        let t = common::Tmp(common::temp_dir());
+        let (cort, calls) = common::fake_cort(&t.0);
+        Command::new(env!("CARGO_BIN_EXE_claudecat"))
+            .env("CORT_BIN", &cort)
+            .args(["memory", "help", flag])
+            .output()
+            .unwrap();
+        assert!(!calls.exists(), "`memory help {flag}`: cort was called");
+    }
 }

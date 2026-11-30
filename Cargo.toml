@@ -12,19 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-ignore = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
-tree-sitter = "0.26"
-tree-sitter-javascript = "0.25"
-tree-sitter-typescript = "0.23"
-tree-sitter-python = "0.25"
-tree-sitter-rust = "0.24"
-tree-sitter-go = "0.25"
-tree-sitter-c = "0.24"
-tree-sitter-cpp = "0.23"
-rusqlite = { version = "0.40.2", features = ["bundled"] }
 libc = "0.2"
 sha2 = "0.11.0"
 ureq = { version = "2", default-features = false, features = ["tls", "native-certs"] }
@@ -32,6 +22,8 @@ regex = "1"
 
 [dev-dependencies]
 tempfile = "3"
+# Only tests open a SQLite file (the Turso stand-in): fleet_patrol's unit tests, fleet_cli_test.
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 
 [profile.release]
 lto = "thin"

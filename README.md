@@ -16,7 +16,7 @@ agent 把重工跑得不擾民。
 | 機器資源規則：負載（含預留負載）、記憶體壓力與可用記憶體（含預留）、`nice`、殘留程序；沒有名額、沒有編譯鎖 | **ClaudeCat** | 門檻只在這裡維護一份。這些規則跟專案無關，以前散在各專案的派工腳本與各 session 的記憶裡。 |
 | 各專案自己的派工流程：誰寫誰審、工單、認領、推送規矩 | 各專案 | 各專案只管流程，要開重工前問 ClaudeCat（`claudecat gate check`），不再自己維護門檻。 |
 | Agent 與專案記憶 | cortexyoung/cort | `cort memory` 是唯一的帳本；ClaudeCat 不另存一份。 |
-| Agent 工作方式的量測：收集與分析 | cortexyoung/cort | `cort measure` 由 cort 自己的 hook 觸發、自己分析。ClaudeCat 不再上傳或稽核任何東西；V2 導航仍在本機 `usage.db` 記自己的統計（`CLAUDECAT_NO_USAGE=1` 可停用），隨 V2 一起移除。 |
+| Agent 工作方式的量測：收集與分析 | cortexyoung/cort | `cort measure` 由 cort 自己的 hook 觸發、自己分析。ClaudeCat 不再上傳或稽核任何東西；V2 導航的本機統計（`usage.db`）已隨 V2 導航一起移除，ClaudeCat 不再記任何本機統計。 |
 | Claude Code／Codex／Kimi 上的 hook | cortexyoung/cort | ClaudeCat 不另裝 hook，經 cort 的通用轉交點被呼叫。 |
 
 依賴方向只有一個：ClaudeCat → cort。cort 不指名 ClaudeCat，拿掉 ClaudeCat 對 cort 沒有任何影響。
@@ -379,9 +379,14 @@ rm -f "$STATE.lines"
 
 ## 不再提供的東西
 
-- **V2 導航地圖**（`scan`、`update`、`navigate`、`explore`、`track`）：做出來過，也寫進過 agent 的
-  指示檔，但 30 天內 agent 呼叫 0 次（`claudecat usage`），Claude Code 的 transcript 裡沒有任何一次
-  呼叫；相關程式碼會隨 V3 移除。
+- **V2 導航地圖**（`scan`、`update`、`navigate`、`explore`、`track`、`cort-status`，與本機導覽統計
+  `claudecat usage`、`memory usage`）：做出來過，也寫進過 agent 的指示檔，但 30 天內 agent 呼叫 0 次
+  （當時的 `claudecat usage`），Claude Code 的 transcript 裡沒有任何一次呼叫；相關程式碼已隨 V3 移除
+  （#5950）。最上層的這七個子命令（`scan`、`update`、`navigate`、`explore`、`track`、`cort-status`、
+  `usage`）現在一律被拒絕（`unrecognized subcommand`，exit 2）。`claudecat memory usage` 不再由
+  ClaudeCat 自己回答：它不是被拒絕，而是和其他 memory 子指令一樣原樣轉交給 cort。各機器上既有的 `usage.db`
+  與 `projects/` 下的地圖檔是使用者資料，原樣留在原地：ClaudeCat 不再讀寫，也不會刪除。
+  還留著舊指令的 skill 或指示檔，改掉即可。
 - **用量上傳與每日稽核**（`claudecat telemetry`、`cort-audit`、`findings`、`doctor`、`CORT-AUDIT.md`）：
   改由 `cort measure` 負責；表格的歷史已匯入 cort 的量測資料庫（`cort measure import-audit`）。
   **升級前先清舊排程**：這些子命令已經不存在，還留著舊條目的機器在升級後會每天報 unknown
