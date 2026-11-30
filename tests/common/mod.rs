@@ -1,8 +1,28 @@
 #![allow(dead_code)] // shared helpers: 不同 test binary 不一定用到全部
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// A stand-in for `cort`: it writes the arguments it was called with, one per line, to a file
+/// and exits 7, so a test can read what reached cort and see whose exit code came back.
+/// Returns the program, for `CORT_BIN`, and the file of its calls, which is not there until the
+/// stand-in has run.
+pub fn fake_cort(dir: &Path) -> (PathBuf, PathBuf) {
+    let calls = dir.join("cort-calls");
+    let bin = dir.join("cort");
+    fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 7\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    (bin, calls)
+}
 
 /// The one directory this test binary keeps its fixtures in, under the system temp dir
 /// (`/tmp/claudecat-test-XXXXXX`): it goes when the process exits, a run that failed included,
