@@ -27,8 +27,9 @@ pub const SELECT_PATROL_SQL: &str = "SELECT role, host, heartbeat_at, CAST(strft
 /// one, in the same statement. Args: primary host, who assigns, backup host, who assigns. No
 /// time is bound.
 pub const ASSIGN_SQL: &str = "INSERT INTO claudecat_fleet_patrol (role, host, heartbeat_at, effective_at, assigned_by, assigned_at, generation) VALUES ('primary', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), 0), ('backup', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), 0) ON CONFLICT(role) DO UPDATE SET host = excluded.host, heartbeat_at = excluded.heartbeat_at, effective_at = excluded.effective_at, assigned_by = excluded.assigned_by, assigned_at = excluded.assigned_at, generation = claudecat_fleet_patrol.generation + 1";
-/// The end of a round of the machine that holds `role`. Args: 1 when this round reached a remote
-/// host (then `effective_at` moves too), the role, the host, the generation the round began
+/// The end of a round of the machine that holds `role`, and of a backup's standing by. Args: 1
+/// when this round reached a remote host (then `effective_at` moves too; a backup that stands by
+/// reached none, so only its heartbeat moves), the role, the host, the generation the round began
 /// under. A machine that was replaced in its role meanwhile, or replaced and given the role back
 /// as a new assignment, matches no row and refreshes nothing. No time is bound.
 pub const HEARTBEAT_SQL: &str = "UPDATE claudecat_fleet_patrol SET heartbeat_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), effective_at = CASE WHEN ? = 1 THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') ELSE effective_at END WHERE role = ? AND host = ? AND generation = ?";
@@ -47,7 +48,9 @@ pub const ADD_GENERATION_SQL: &str =
 
 /// Written at the end of every round that ran (5.2 step 4), for the notifier: in the data dir.
 pub const RESULT_FILE: &str = "fleet-patrol-result.json";
-/// A heartbeat or an effective round older than this means the role's machine is stalled.
+/// A heartbeat older than this means the role's machine is stalled; an effective round older
+/// than this means the primary is (the backup's `effective_at` moves only when it takes over, so
+/// while it stands by it is old and well).
 pub const STALE_AFTER_SECS: i64 = 30 * 60;
 /// The reason of the round in which the backup takes over.
 pub const TAKEOVER: &str = "primary 停擺";
@@ -213,6 +216,10 @@ pub struct PatrolRow {
 pub enum Decision {
     /// Nothing to do; the line says why. Exit 0.
     Idle(String),
+    /// The backup while the primary's last effective round is fresh: no round, but its own
+    /// heartbeat is written, so that `show` can tell a backup that stands by from one that died.
+    /// Exit 0. `generation` is carried as `Patrol` carries it.
+    Standby { generation: i64 },
     /// Patrol as `role`; `reason` is put in the result file when the round is a takeover.
     /// `generation` is the one of this machine's row as it was read: what that row must still say
     /// when the round ends.
@@ -551,11 +558,20 @@ pub fn decide(rows: &[PatrolRow], me: &str) -> Result<Decision, String> {
             reason: Some(reason),
             generation: generation(Role::Backup)?,
         },
-        None => Decision::Idle(format!(
-            "backup: the primary patrolled effectively within {} minutes: nothing to do",
-            STALE_AFTER_SECS / 60
-        )),
+        // the primary is well: no round, and the backup's heartbeat is written all the same,
+        // else `show` could not tell a backup that stands by from one that died
+        None => Decision::Standby {
+            generation: generation(Role::Backup)?,
+        },
     })
+}
+
+/// What the round of a backup that stands by says.
+fn standby_line() -> String {
+    format!(
+        "backup: the primary patrolled effectively within {} minutes: nothing to do",
+        STALE_AFTER_SECS / 60
+    )
 }
 
 /// Past the limit by Turso's clock; an age that cannot be told is not called stale here (a row
@@ -780,11 +796,35 @@ pub fn age_text(secs: Option<i64>) -> String {
     }
 }
 
-/// `ok`, `warning` (a clock past 30 minutes) or `invalid`.
-fn shown_state(r: &PatrolRow) -> &'static str {
+/// The primary's row; `None` while the table has none.
+fn primary_row(rows: &[PatrolRow]) -> Option<&PatrolRow> {
+    rows.iter().find(|r| r.role == Role::Primary.as_str())
+}
+
+/// `[heartbeat, effective]`: whether each clock of a role is past the limit, as that role is held
+/// to it (5.1) -- the one rule every telling of the roles goes by. The primary is judged on both.
+/// The backup writes its heartbeat each time it sees the primary's row (`primary`) well, and its
+/// `effective_at` moves only when it takes over: behind a primary whose last effective round is
+/// within the limit that clock is old and well, so it is told and not judged. While the backup is
+/// the one meant to patrol -- the primary's last effective round is past the limit, or there is no
+/// primary -- both its clocks are judged: one that took over and reaches nothing is stalled all
+/// the same. The heartbeat of a role is judged whatever the other role says.
+fn stale_clocks(r: &PatrolRow, primary: Option<&PatrolRow>) -> [bool; 2] {
+    let the_backup_is_to_patrol = primary.is_none_or(|p| is_stale(p.effective_age));
+    [
+        is_stale(r.heartbeat_age),
+        match Role::parse(&r.role) {
+            Some(Role::Backup) => the_backup_is_to_patrol && is_stale(r.effective_age),
+            _ => is_stale(r.effective_age),
+        },
+    ]
+}
+
+/// `ok`, `warning` (a clock the role is held to is past 30 minutes) or `invalid`.
+fn shown_state(r: &PatrolRow, primary: Option<&PatrolRow>) -> &'static str {
     if r.state != "ok" {
         "invalid"
-    } else if is_stale(r.heartbeat_age) || is_stale(r.effective_age) {
+    } else if stale_clocks(r, primary).into_iter().any(|past| past) {
         "warning"
     } else {
         "ok"
@@ -804,13 +844,14 @@ pub fn render_show(rows: &[PatrolRow]) -> String {
     ];
     let ago = |age: &Option<i64>| format!("{} ago", age_text(*age));
     let mut cells: Vec<Vec<String>> = vec![HEADER.map(str::to_owned).to_vec()];
+    let primary = primary_row(rows);
     for r in rows {
         cells.push(vec![
             printable(&r.role),
             printable(&r.host),
             ago(&r.heartbeat_age),
             ago(&r.effective_age),
-            match shown_state(r) {
+            match shown_state(r, primary) {
                 "warning" => "WARNING: over 30 min".to_owned(),
                 other => other.to_owned(),
             },
@@ -823,6 +864,7 @@ pub fn render_show(rows: &[PatrolRow]) -> String {
 
 /// The same as JSON, with the ages in seconds.
 pub fn render_show_json(rows: &[PatrolRow]) -> String {
+    let primary = primary_row(rows);
     let shown: Vec<Value> = rows
         .iter()
         .map(|r| {
@@ -835,7 +877,7 @@ pub fn render_show_json(rows: &[PatrolRow]) -> String {
                 "effective_age_secs": r.effective_age,
                 "assigned_by": r.assigned_by,
                 "assigned_at": r.assigned_at,
-                "state": shown_state(r),
+                "state": shown_state(r, primary),
             });
             if let Some(why) = &r.reason {
                 v["reason"] = json!(why);
@@ -847,19 +889,22 @@ pub fn render_show_json(rows: &[PatrolRow]) -> String {
 }
 
 /// The lines `claudecat fleet` puts above its table, one per role: none while none is assigned.
+/// Both ages of a role are told; the warning is on a clock the role is held to alone.
 pub fn header_lines(rows: &[PatrolRow]) -> Vec<String> {
+    let primary = primary_row(rows);
     rows.iter()
         .map(|r| {
-            let part = |what: &str, age: &Option<i64>| match age.filter(|a| is_stale(Some(*a))) {
-                Some(_) => format!("{what} {} ago (WARNING: over 30 min)", age_text(*age)),
-                None => format!("{what} {} ago", age_text(*age)),
+            let [heartbeat, effective] = stale_clocks(r, primary);
+            let part = |what: &str, age: &Option<i64>, past: bool| match past {
+                true => format!("{what} {} ago (WARNING: over 30 min)", age_text(*age)),
+                false => format!("{what} {} ago", age_text(*age)),
             };
             format!(
                 "patrol {} {}: {}, {}",
                 printable(&r.role),
                 printable(&r.host),
-                part("heartbeat", &r.heartbeat_age),
-                part("effective", &r.effective_age)
+                part("heartbeat", &r.heartbeat_age, heartbeat),
+                part("effective", &r.effective_age, effective)
             )
         })
         .collect()
@@ -1125,9 +1170,10 @@ fn lock_path() -> PathBuf {
     crate::data_dir::data_dir().join(LOCK_FILE)
 }
 
-/// A round that could not begin: said on stderr (exit 1), and written as the result file's
-/// reason, so that the notifier tells of it rather than of an older round. The history is not
-/// touched: what each host came to in the rounds before is still what it came to.
+/// A round that could not begin, or a backup's standing by whose heartbeat could not be written:
+/// said on stderr (exit 1), and written as the result file's reason, with no hosts, so that the
+/// notifier tells of it rather than of an older round. The history is not touched: what each
+/// host came to in the rounds before is still what it came to.
 fn could_not(reason: String, host: &str, role: Option<&str>) -> i32 {
     let result = PatrolResult {
         host: host.to_owned(),
@@ -1168,7 +1214,8 @@ fn runner_env(
     }
 }
 
-/// `fleet patrol`: one round, when this machine has a role in it (5.1, 5.2).
+/// `fleet patrol`: one round, when this machine has a role in it (5.1, 5.2); a backup behind a
+/// primary that is well writes its heartbeat alone.
 pub fn cmd_run() -> i32 {
     // the round's clock starts here: what the round reads from Turso is part of its budget
     let clock = SystemClock(std::time::Instant::now());
@@ -1220,6 +1267,20 @@ pub fn cmd_run() -> i32 {
     let (role, why, generation) = match decision {
         Decision::Idle(line) => {
             println!("fleet patrol: {line}");
+            return 0;
+        }
+        // The backup, behind a primary that is well: no round, so neither the result file nor the
+        // history is written. Its heartbeat is, though it reached no host: the standing by is
+        // what `show` tells a backup that died by. The lock is taken as for any round
+        Decision::Standby { generation } => {
+            println!("fleet patrol: {}", standby_line());
+            // A heartbeat that cannot be written is told of as a round that could not begin is:
+            // exit 1, and a result file holding this failure alone. The notifier runs on that
+            // exit and reads that file: without one it has nothing to post, and with an older
+            // round's it posts that one, and never says the heartbeat failed
+            if let Err(reason) = write_heartbeat(&store, Role::Backup, &me, generation, false) {
+                return could_not(reason, &me, Some(Role::Backup.as_str()));
+            }
             return 0;
         }
         Decision::Patrol {
@@ -1281,21 +1342,36 @@ pub fn cmd_run() -> i32 {
             "fleet patrol: the history file cannot be written: {e}"
         ));
     }
-    match store.patrol_heartbeat(role, &me, generation, round.reached) {
-        Ok(1) => {}
-        // replaced in its role while the round ran, and given it back as a new assignment: not
-        // its heartbeat to refresh any more
-        Ok(_) => eprintln!(
-            "fleet patrol: this machine is no longer the {}: its heartbeat was not refreshed",
-            role.as_str()
-        ),
-        Err(e) => {
-            return fail(&format!(
-                "fleet patrol: the heartbeat cannot be written: {e}"
-            ))
-        }
+    // the end of the round: only a round that reached a remote host is effective
+    if let Err(reason) = write_heartbeat(&store, role, &me, generation, round.reached) {
+        return fail(&format!("fleet patrol: {reason}"));
     }
     code
+}
+
+/// This machine's heartbeat for `role` written under the `generation` its round began with, the
+/// same for a round that patrolled and for one that stood by. `Err` holds the reason (what came
+/// after `fleet patrol:`) when it cannot be written. A machine that was replaced in its role
+/// meanwhile, and given it back as a new assignment, refreshed nothing: said on stderr, and no
+/// error.
+fn write_heartbeat<H: Http>(
+    store: &Store<'_, H>,
+    role: Role,
+    me: &str,
+    generation: i64,
+    reached: bool,
+) -> Result<(), String> {
+    match store.patrol_heartbeat(role, me, generation, reached) {
+        Ok(1) => Ok(()),
+        Ok(_) => {
+            eprintln!(
+                "fleet patrol: this machine is no longer the {}: its heartbeat was not refreshed",
+                role.as_str()
+            );
+            Ok(())
+        }
+        Err(e) => Err(format!("the heartbeat cannot be written: {e}")),
+    }
 }
 
 /// `fleet patrol show`: the two roles and how long ago each last patrolled.
@@ -1829,9 +1905,11 @@ mod tests {
         }
         assert!(is_stale(of("primary").heartbeat_age) && !is_stale(of("primary").effective_age));
         assert!(!is_stale(of("backup").heartbeat_age) && !is_stale(None) && !is_stale(Some(-5)));
-        // an old heartbeat alone moves nothing: the primary still gets rounds done
-        assert!(
-            matches!(decide(&rows, "gpu").unwrap(), Decision::Idle(_)),
+        // an old heartbeat alone moves nothing: the primary still gets rounds done, and the
+        // backup stands by
+        assert_eq!(
+            decide(&rows, "gpu").unwrap(),
+            Decision::Standby { generation: 0 },
             "{rows:?}"
         );
         // once its effective round is old too, the backup takes over
@@ -1877,14 +1955,12 @@ mod tests {
                 generation: 0
             }
         );
-        // the primary got something done 10 minutes ago: the backup stays still, whatever its
-        // own heartbeat is
+        // the primary got something done 10 minutes ago: the backup stands by, whatever its own
+        // heartbeat is, and says so under the generation of its row
         for fresh in [0, 29 * 60, -60] {
-            assert!(
-                matches!(
-                    decide(&[primary(0, fresh), backup.clone()], "gpu").unwrap(),
-                    Decision::Idle(_)
-                ),
+            assert_eq!(
+                decide(&[primary(0, fresh), backup.clone()], "gpu").unwrap(),
+                Decision::Standby { generation: 0 },
                 "effective age {fresh}"
             );
         }
@@ -1898,10 +1974,10 @@ mod tests {
         );
         // a stalled heartbeat alone does not move the backup while the primary still reaches
         // the fleet; the other way round it does
-        assert!(matches!(
+        assert_eq!(
             decide(&[primary(45 * 60, 60), backup.clone()], "gpu").unwrap(),
-            Decision::Idle(_)
-        ));
+            Decision::Standby { generation: 0 }
+        );
         assert_eq!(
             decide(&[primary(0, 45 * 60), backup.clone()], "gpu").unwrap(),
             Decision::Patrol {
@@ -1933,6 +2009,164 @@ mod tests {
         blind.state = "ok";
         blind.reason = None;
         assert!(decide(&[blind, backup], "gpu").is_err());
+    }
+
+    #[test]
+    fn a_backup_behind_a_fresh_primary_stands_by_under_the_generation_of_its_row() {
+        let primary =
+            |effective_age: i64| PatrolRow::like("primary", "nuc", Some(0), Some(effective_age));
+        // as a backup that has stood by for two hours looks: both of its clocks are old
+        let mut backup = PatrolRow::like("backup", "gpu", Some(2 * 3600), Some(2 * 3600));
+        backup.generation = Some(7);
+        let standing = Decision::Standby { generation: 7 };
+        for fresh in [STALE_AFTER_SECS, 600, 0] {
+            assert_eq!(
+                decide(&[primary(fresh), backup.clone()], "gpu").unwrap(),
+                standing,
+                "the primary's effective age {fresh}"
+            );
+        }
+        // one second past the limit the backup takes over, under the same generation
+        assert_eq!(
+            decide(&[primary(STALE_AFTER_SECS + 1), backup.clone()], "gpu").unwrap(),
+            Decision::Patrol {
+                role: Role::Backup,
+                reason: Some(TAKEOVER),
+                generation: 7
+            }
+        );
+        assert_eq!(
+            decide(&[primary(45 * 60), backup.clone()], "gpu").unwrap(),
+            Decision::Patrol {
+                role: Role::Backup,
+                reason: Some(TAKEOVER),
+                generation: 7
+            }
+        );
+        // neither role: nothing to do, and nothing to write
+        assert!(matches!(
+            decide(&[primary(0), backup.clone()], "tp").unwrap(),
+            Decision::Idle(_)
+        ));
+        // the backup's generation cannot be read: a table that cannot be acted on
+        backup.generation = None;
+        assert!(decide(&[primary(0), backup.clone()], "gpu").is_err());
+    }
+
+    /// How the three tellings of the roles speak of the first role of `rows`: its line of the
+    /// table, its state and its effective age as the JSON says them, and its line above the
+    /// fleet table.
+    fn told(rows: &[PatrolRow]) -> (String, Value, Value, String) {
+        let table = render_show(rows)
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let shown: Value = serde_json::from_str(&render_show_json(rows)).unwrap();
+        (
+            table,
+            shown[0]["state"].clone(),
+            shown[0]["effective_age_secs"].clone(),
+            header_lines(rows)[0].clone(),
+        )
+    }
+
+    #[test]
+    fn show_holds_the_primary_to_both_clocks() {
+        // either clock of the primary past the limit is a warning
+        for (heartbeat, effective) in [(0, 2 * 3600), (2 * 3600, 0), (0, 31 * 60), (31 * 60, 0)] {
+            let rows = [PatrolRow::like(
+                "primary",
+                "nuc",
+                Some(heartbeat),
+                Some(effective),
+            )];
+            let (table, state, _, header) = told(&rows);
+            assert_eq!(
+                state,
+                json!("warning"),
+                "heartbeat {heartbeat}, effective {effective}"
+            );
+            assert!(
+                table.contains("WARNING: over 30 min") && header.contains("WARNING"),
+                "heartbeat {heartbeat}, effective {effective}: {table} | {header}"
+            );
+        }
+        // exactly 30 minutes on both is not past it
+        let rows = [PatrolRow::like(
+            "primary",
+            "nuc",
+            Some(30 * 60),
+            Some(30 * 60),
+        )];
+        let (table, state, _, header) = told(&rows);
+        assert_eq!(
+            (state, table.contains(" ok "), header.contains("WARNING")),
+            (json!("ok"), true, false)
+        );
+    }
+
+    #[test]
+    fn show_judges_the_backup_s_effective_round_only_while_the_backup_is_the_one_to_patrol() {
+        let primary = |heartbeat_age: i64, effective_age: i64| {
+            PatrolRow::like("primary", "nuc", Some(heartbeat_age), Some(effective_age))
+        };
+        // a backup with a fresh heartbeat whose last effective round is two hours old
+        let backup = PatrolRow::like("backup", "gpu", Some(2 * 60), Some(2 * 3600));
+        let stalled = (
+            "backup gpu 2m ago 2h ago WARNING: over 30 min i5 2026-11-29T00:00:00Z".to_owned(),
+            json!("warning"),
+            json!(7200),
+            "patrol backup gpu: heartbeat 2m ago, effective 2h ago (WARNING: over 30 min)"
+                .to_owned(),
+        );
+        // behind a well primary that is how a backup is meant to be: it stands by and reaches
+        // nothing. The age is told, and not judged
+        let rows = [backup.clone(), primary(0, 600)];
+        assert_eq!(
+            told(&rows),
+            (
+                "backup gpu 2m ago 2h ago ok i5 2026-11-29T00:00:00Z".to_owned(),
+                json!("ok"),
+                json!(7200),
+                "patrol backup gpu: heartbeat 2m ago, effective 2h ago".to_owned(),
+            )
+        );
+        // only the primary's effective round makes the backup the one to patrol: a primary whose
+        // heartbeat alone is stalled still gets rounds done, and the backup's clock is not judged
+        assert_eq!(told(&[backup.clone(), primary(45 * 60, 60)]).1, json!("ok"));
+        // the primary's last effective round past the limit, its heartbeat fresh or not: the
+        // backup is the one to patrol, and one that reached nothing for two hours is stalled
+        for stalled_primary in [primary(0, 31 * 60), primary(2 * 3600, 2 * 3600)] {
+            assert_eq!(
+                told(&[backup.clone(), stalled_primary.clone()]),
+                stalled,
+                "primary {:?}",
+                stalled_primary.effective_age
+            );
+        }
+        // no primary at all: the backup patrols, and is held to both clocks
+        assert_eq!(told(std::slice::from_ref(&backup)), stalled);
+        // the backup that patrols and gets rounds done is well, with a primary behind it or none
+        let working = PatrolRow::like("backup", "gpu", Some(60), Some(60));
+        assert_eq!(
+            (
+                told(std::slice::from_ref(&working)).1,
+                told(&[working, primary(0, 2 * 3600)]).1
+            ),
+            (json!("ok"), json!("ok"))
+        );
+        // its heartbeat is judged whenever, whatever its effective round says
+        let rows = [
+            PatrolRow::like("backup", "gpu", Some(31 * 60), Some(60)),
+            primary(0, 600),
+        ];
+        assert_eq!(
+            told(&rows).3,
+            "patrol backup gpu: heartbeat 31m ago (WARNING: over 30 min), effective 1m ago"
+        );
     }
 
     #[test]

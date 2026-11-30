@@ -151,6 +151,12 @@ struct Sqlited {
 }
 
 fn sqlited() -> Sqlited {
+    store_with(|_, _| {})
+}
+
+/// `sqlited()`, with `hook` run on the same database after each pipeline was served, told the
+/// body it was asked: what another machine wrote between two calls of this one.
+fn store_with(hook: impl Fn(&rusqlite::Connection, &Value) + Send + 'static) -> Sqlited {
     let conn = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
     let seen = Arc::clone(&conn);
     let stub = serve(200, move |body| {
@@ -161,22 +167,36 @@ fn sqlited() -> Sqlited {
                 requests
                     .iter()
                     .map(|r| match r["type"].as_str() {
-                        Some("execute") => json!({"type":"ok","response":{"type":"execute",
-                            "result": sql_result(&db, r["stmt"]["sql"].as_str().unwrap_or_default(),
-                                r["stmt"]["args"].as_array())}}),
+                        // what this database refuses is answered as Turso answers it: an
+                        // error of its own, in the place of the statement's result
+                        Some("execute") => match sql_result(
+                            &db,
+                            r["stmt"]["sql"].as_str().unwrap_or_default(),
+                            r["stmt"]["args"].as_array(),
+                        ) {
+                            Ok(result) => json!({"type":"ok","response":{"type":"execute",
+                                "result": result}}),
+                            Err(message) => json!({"type":"error","error": {"message": message}}),
+                        },
                         _ => json!({"type":"ok","response":{"type":"close"}}),
                     })
                     .collect()
             })
             .unwrap_or_default();
+        hook(&db, body);
         json!({"results": results})
     });
     Sqlited { stub, conn }
 }
 
 /// One statement on SQLite, answered as Turso answers: the rows of a SELECT, else how many rows
-/// changed. Integers travel as decimal strings, as in a Turso reply.
-fn sql_result(db: &rusqlite::Connection, sql: &str, args: Option<&Vec<Value>>) -> Value {
+/// changed. Integers travel as decimal strings, as in a Turso reply. `Err` is what the database
+/// refuses (a trigger's `RAISE(ABORT, ...)`), by its message.
+fn sql_result(
+    db: &rusqlite::Connection,
+    sql: &str,
+    args: Option<&Vec<Value>>,
+) -> Result<Value, String> {
     use rusqlite::types::{Value as Sql, ValueRef};
     let sql_value = |v: &Value| match v["type"].as_str() {
         Some("null") => Sql::Null,
@@ -208,10 +228,11 @@ fn sql_result(db: &rusqlite::Connection, sql: &str, args: Option<&Vec<Value>>) -
             }
             out.push(Value::Array(cells));
         }
-        json!({"cols": [], "rows": out})
+        Ok(json!({"cols": [], "rows": out}))
     } else {
-        let n = stmt.execute(rusqlite::params_from_iter(values)).unwrap();
-        json!({"cols": [], "rows": [], "affected_row_count": n})
+        stmt.execute(rusqlite::params_from_iter(values))
+            .map(|n| json!({"cols": [], "rows": [], "affected_row_count": n}))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -4160,6 +4181,11 @@ impl PatrolRig {
 
     /// The rig on a database whose role table is the one `table` makes.
     fn on(table: &str) -> PatrolRig {
+        PatrolRig::on_store(table, sqlited())
+    }
+
+    /// The rig on a database whose role table is the one `table` makes, served by `db`.
+    fn on_store(table: &str, db: Sqlited) -> PatrolRig {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         let home = tempfile::tempdir().unwrap();
         for dir in [
@@ -4226,7 +4252,6 @@ impl PatrolRig {
         let mut path = std::ffi::OsString::from(&bin);
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()));
-        let db = sqlited();
         for sql in [
             claudecat::fleet_sessions::CREATE_SESSIONS_SQL,
             claudecat::fleet_sessions::CREATE_HOSTS_SQL,
@@ -4854,6 +4879,415 @@ fn the_backup_stays_still_while_the_primary_patrols_and_takes_over_when_it_stall
     let o = rig.run(&["fleet", "patrol"]);
     assert_eq!(code(&o), 0, "{}", text(&o.stderr));
     assert_eq!(rig.ssh_calls().len(), 1);
+}
+
+#[test]
+fn a_backup_standing_by_refreshes_its_heartbeat_and_writes_nothing_else() {
+    use claudecat::fleet_patrol::HISTORY_FILE;
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host("nuc", "u@nuc");
+    rig.host(&me, "u@me");
+    rig.session("nuc", "bsrnuc", 1);
+    let o = rig.assign("nuc", ".");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    // the primary patrolled effectively just now; the backup's own clocks are two hours old, as
+    // they are on a backup that has stood by since it was assigned. Half a minute past the hour,
+    // so that a wall clock stepped back (this machine's is, every half minute) still reads 2h
+    let old = "'-2 hours','-30 seconds'";
+    exec(&rig.db, &format!("UPDATE claudecat_fleet_patrol SET heartbeat_at = strftime('%Y-%m-%dT%H:%M:%SZ','now',{old}), effective_at = strftime('%Y-%m-%dT%H:%M:%SZ','now',{old}) WHERE role = 'backup'"));
+    let primary = (
+        rig.stamp("primary", "heartbeat_at"),
+        rig.stamp("primary", "effective_at"),
+    );
+    let effective = rig.stamp("backup", "effective_at");
+    let two_hours = 2 * 3600 + 25..=2 * 3600 + 40;
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert_eq!(
+        out_lines(&o),
+        ["fleet patrol: backup: the primary patrolled effectively within 30 minutes: nothing to do"],
+        "{}",
+        text(&o.stderr)
+    );
+    // its heartbeat is the store's now ...
+    assert!(
+        rig.age("backup", "heartbeat_at") <= 5,
+        "the heartbeat of a backup that stands by was not refreshed: {} s old",
+        rig.age("backup", "heartbeat_at")
+    );
+    // ... and it reached no host, so the instant of its last effective round is the one that was
+    // set, not "how old by now"
+    assert_eq!(rig.stamp("backup", "effective_at"), effective);
+    assert!(two_hours.contains(&rig.age("backup", "effective_at")));
+    // the primary's row is not this machine's to touch
+    assert_eq!(
+        (
+            rig.stamp("primary", "heartbeat_at"),
+            rig.stamp("primary", "effective_at"),
+        ),
+        primary
+    );
+    assert!(rig.ssh_calls().is_empty(), "{:?}", rig.ssh_calls());
+    // no round patrolled: the result file and the history belong to rounds that did
+    assert!(
+        !rig.result_file().exists(),
+        "a round that stood by wrote a result file"
+    );
+    assert!(
+        !rig.path_of("data").join(HISTORY_FILE).exists(),
+        "a round that stood by wrote a history"
+    );
+    // and from then on the backup is not warned of for an effective round that is two hours old
+    let lines = out_lines(&rig.run(&["fleet", "patrol", "show"]));
+    assert!(
+        lines[1].starts_with(&format!("backup {me} ")) && lines[1].contains(" 2h ago ok "),
+        "{}",
+        lines[1]
+    );
+    let o = rig.run(&["fleet", "patrol", "show", "--json"]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        (v[0]["role"].clone(), v[0]["state"].clone()),
+        (json!("backup"), json!("ok"))
+    );
+    let age = |role: usize, what: &str| v[role][what].as_i64().unwrap();
+    assert!(age(0, "heartbeat_age_secs") <= 5, "{v}");
+    assert!(two_hours.contains(&age(0, "effective_age_secs")), "{v}");
+}
+
+/// What the store does to the heartbeat of the backup from then on: refuses it.
+const REFUSE_BACKUP_HEARTBEAT: &str = "CREATE TRIGGER refuse_heartbeat BEFORE UPDATE OF heartbeat_at ON claudecat_fleet_patrol WHEN NEW.role = 'backup' BEGIN SELECT RAISE(ABORT, 'refused by the test'); END";
+
+#[test]
+fn a_backup_whose_heartbeat_cannot_be_written_tells_of_it_in_a_result_file() {
+    use claudecat::fleet_patrol::HISTORY_FILE;
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host("nuc", "u@nuc");
+    rig.host(&me, "u@me");
+    rig.session("nuc", "bsrnuc", 1);
+    assert_eq!(code(&rig.assign("nuc", ".")), 0);
+    assert!(
+        !rig.result_file().exists(),
+        "nothing patrolled on this machine yet"
+    );
+    // the store refuses the backup's heartbeat
+    exec(&rig.db, REFUSE_BACKUP_HEARTBEAT);
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 1, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert_eq!(
+        out_lines(&o),
+        ["fleet patrol: backup: the primary patrolled effectively within 30 minutes: nothing to do"]
+    );
+    assert!(
+        text(&o.stderr).contains(
+            "fleet patrol: the heartbeat cannot be written: Turso statement failed: refused by the test"
+        ),
+        "{}",
+        text(&o.stderr)
+    );
+    // the notifier is told of this failure, not of nothing: a result file with the reason and no
+    // hosts, where there was none. (Its unit runs on the exit 1 and reads this file.)
+    let v = rig.result();
+    assert_eq!(
+        (
+            v["host"].clone(),
+            v["role"].clone(),
+            v["hosts"].as_array().map(Vec::len),
+        ),
+        (json!(me), json!("backup"), Some(0)),
+        "{v}"
+    );
+    let reason = v["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.starts_with("the heartbeat cannot be written: ") && reason.contains("refused"),
+        "{v}"
+    );
+    // no round ran: the history is not one of this failure's, and nothing was reached
+    assert!(!rig.path_of("data").join(HISTORY_FILE).exists());
+    assert!(rig.ssh_calls().is_empty(), "{:?}", rig.ssh_calls());
+    // the heartbeat is as `assign` left it
+    assert_eq!(
+        rig.stamp("backup", "heartbeat_at"),
+        rig.stamp("backup", "assigned_at")
+    );
+}
+
+#[test]
+fn a_failed_standby_heartbeat_replaces_the_result_of_an_older_round_and_leaves_the_history() {
+    use claudecat::fleet_patrol::HISTORY_FILE;
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host("nuc", "u@nuc");
+    rig.host(&me, "u@me");
+    rig.session("nuc", "bsrnuc", 1);
+    std::fs::write(rig.ssh.join("exit/u@nuc"), "1\n").unwrap();
+    assert_eq!(code(&rig.assign("nuc", ".")), 0);
+    // an older round of this backup: a takeover in which nuc's ensure failed
+    exec(&rig.db, "UPDATE claudecat_fleet_patrol SET effective_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-45 minutes') WHERE role = 'primary'");
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 1);
+    let older = rig.result();
+    assert_eq!(
+        (
+            older["reason"].clone(),
+            older["hosts"].as_array().map(Vec::len),
+        ),
+        (json!("primary 停擺"), Some(1)),
+        "{older}"
+    );
+    let history = rig.path_of("data").join(HISTORY_FILE);
+    let history_before = std::fs::read(&history).ok();
+    assert!(history_before.is_some(), "the takeover wrote a history");
+    // the primary is well again, so the next round stands by -- and its heartbeat is refused
+    exec(&rig.db, "UPDATE claudecat_fleet_patrol SET effective_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE role = 'primary'");
+    exec(&rig.db, REFUSE_BACKUP_HEARTBEAT);
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 1, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert_eq!(
+        rig.ssh_calls().len(),
+        1,
+        "the round that stood by ran a host"
+    );
+    // the result file is this failure's now: the host of the older round is gone from it, so the
+    // notifier does not post that round again as if it were this one
+    let v = rig.result();
+    assert_eq!(
+        (
+            v["host"].clone(),
+            v["role"].clone(),
+            v["hosts"].as_array().map(Vec::len),
+        ),
+        (json!(me), json!("backup"), Some(0)),
+        "{v}"
+    );
+    let reason = v["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.starts_with("the heartbeat cannot be written: "),
+        "the result is still the older round's: {v}"
+    );
+    // the history is the older round's still: what each host came to is not un-done by a round
+    // that did not run
+    assert_eq!(std::fs::read(&history).ok(), history_before);
+}
+
+#[test]
+fn a_backup_replaced_in_its_role_while_it_stood_by_refreshes_nothing_of_the_new_assignment() {
+    use claudecat::fleet_patrol::{ASSIGN_SQL, SELECT_PATROL_SQL};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let me = this_host();
+    let armed = Arc::new(AtomicBool::new(false));
+    let set = Arc::clone(&armed);
+    let who = me.clone();
+    // between the round's reading the roles and writing its heartbeat: the commander reassigns
+    // twice, so that this machine holds the backup again, as a new assignment -- whose heartbeat
+    // is then set old, so that a write that touched it could be told
+    let db = store_with(move |db, body| {
+        let read = body["requests"].as_array().is_some_and(|rs| {
+            rs.iter()
+                .any(|r| r["stmt"]["sql"] == json!(SELECT_PATROL_SQL))
+        });
+        if !(set.load(Ordering::SeqCst) && read) {
+            return;
+        }
+        for backup in ["gpu", who.as_str()] {
+            db.execute(ASSIGN_SQL, rusqlite::params!["nuc", "i5", backup, "i5"])
+                .unwrap();
+        }
+        db.execute_batch(
+            "UPDATE claudecat_fleet_patrol SET heartbeat_at = '2000-01-01T00:00:00Z' WHERE role = 'backup'",
+        )
+        .unwrap();
+    });
+    let rig = PatrolRig::on_store(claudecat::fleet_patrol::CREATE_PATROL_SQL, db);
+    rig.host("nuc", "u@nuc");
+    rig.host(&me, "u@me");
+    rig.session("nuc", "bsrnuc", 1);
+    assert_eq!(code(&rig.assign("nuc", ".")), 0);
+    let generation = |rig: &PatrolRig| -> i64 {
+        rig.db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT generation FROM claudecat_fleet_patrol WHERE role = 'backup'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(generation(&rig), 0);
+    armed.store(true, Ordering::SeqCst);
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert_eq!(
+        generation(&rig),
+        2,
+        "the round did not come between the two assigns"
+    );
+    assert!(
+        text(&o.stderr).contains("fleet patrol: this machine is no longer the backup"),
+        "the round said nothing of the assignment that was replaced: {}{}",
+        text(&o.stdout),
+        text(&o.stderr)
+    );
+    assert!(
+        out_lines(&o).iter().any(|l| l.ends_with(": nothing to do")),
+        "{}",
+        text(&o.stdout)
+    );
+    // the row is as the commander left it: the heartbeat of the old assignment refreshed nothing
+    assert_eq!(rig.stamp("backup", "heartbeat_at"), "2000-01-01T00:00:00Z");
+    assert!(rig.ssh_calls().is_empty(), "{:?}", rig.ssh_calls());
+    assert!(!rig.result_file().exists());
+    // the next round is one of the new assignment: under its generation, the heartbeat moves
+    armed.store(false, Ordering::SeqCst);
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert!(rig.age("backup", "heartbeat_at") <= 5);
+    assert!(rig.ssh_calls().is_empty());
+}
+
+#[test]
+fn show_does_not_judge_the_effective_round_of_a_backup_behind_a_well_primary() {
+    let rig = PatrolRig::new();
+    rig.pushed("nuc", "linux");
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    assert_eq!(code(&rig.assign("nuc", "gpu")), 0);
+    // (the backup's heartbeat is the one `assign` wrote, a moment ago)
+    // how the three outputs tell of `role`: its line of the table, its state and effective age
+    // as JSON says them, and its line above the fleet table
+    let said = |rig: &PatrolRig, role: &str| {
+        let table = out_lines(&rig.run(&["fleet", "patrol", "show"]))
+            .into_iter()
+            .find(|l| l.starts_with(&format!("{role} ")))
+            .unwrap();
+        let o = rig.run(&["fleet", "patrol", "show", "--json"]);
+        let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+        let r = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["role"] == role)
+            .unwrap();
+        let header = text(&rig.run(&["fleet"]).stdout)
+            .lines()
+            .find(|l| l.starts_with(&format!("patrol {role} ")))
+            .unwrap()
+            .to_owned();
+        (
+            table,
+            r["state"].clone(),
+            r["effective_age_secs"].as_i64().unwrap(),
+            header,
+        )
+    };
+    // Ages are set half a minute past the round figure: a wall clock that is stepped back (this
+    // machine's is, by more than a second every half minute) then still reads `2h` or `47m`, and
+    // never the minute below.
+    let set = |role: &str, column: &str, age: &str| {
+        exec(
+            &rig.db,
+            &format!(
+                "UPDATE claudecat_fleet_patrol SET {column} = strftime('%Y-%m-%dT%H:%M:%SZ','now',{age}) WHERE role = '{role}'"
+            ),
+        );
+    };
+    // a backup that stands by: its heartbeat is fresh and its last effective round is two hours
+    // old. Told, and not held against it
+    set("backup", "effective_at", "'-2 hours','-30 seconds'");
+    let (table, state, effective_age, header) = said(&rig, "backup");
+    assert!(table.contains(" ok "), "{table}");
+    assert_eq!(state, json!("ok"), "{table}");
+    assert!(
+        (2 * 3600 + 25..=2 * 3600 + 40).contains(&effective_age),
+        "{table}"
+    );
+    // The heartbeat is the one `assign` wrote a moment ago: seconds, well short of the limit.
+    // How many is for the wall clock to say -- it is stepped back on some machines, and a run may
+    // be slow -- so the age is read, and anything up to half a minute is fresh
+    let heartbeat_secs = header
+        .split("heartbeat ")
+        .nth(1)
+        .and_then(|rest| rest.split('s').next())
+        .and_then(|secs| secs.parse::<i64>().ok())
+        .unwrap_or_else(|| panic!("no heartbeat age in `{header}`"));
+    assert!(
+        (0..=30).contains(&heartbeat_secs) && header.ends_with(", effective 2h ago"),
+        "{header}"
+    );
+    // its heartbeat past the limit: warned, though its effective round (of a takeover a while
+    // ago) is newer
+    set("backup", "heartbeat_at", "'-47 minutes','-30 seconds'");
+    set("backup", "effective_at", "'-1 minute','-30 seconds'");
+    let (table, state, _, header) = said(&rig, "backup");
+    assert!(
+        table.contains("WARNING: over 30 min") && state == json!("warning"),
+        "{table} {state}"
+    );
+    assert!(
+        header.contains("heartbeat 47m ago (WARNING: over 30 min)")
+            && header.ends_with(", effective 1m ago")
+            && header.matches("WARNING").count() == 1,
+        "{header}"
+    );
+    // the primary: past the limit on its effective round alone is a warning
+    set("backup", "heartbeat_at", "'-0 seconds'");
+    set("backup", "effective_at", "'-0 seconds'");
+    set("primary", "effective_at", "'-47 minutes','-30 seconds'");
+    let (table, state, _, header) = said(&rig, "primary");
+    assert!(
+        table.contains("WARNING: over 30 min") && state == json!("warning"),
+        "{table} {state}"
+    );
+    assert!(
+        header.contains("effective 47m ago (WARNING: over 30 min)")
+            && header.matches("WARNING").count() == 1,
+        "{header}"
+    );
+}
+
+#[test]
+fn show_judges_the_effective_round_of_a_backup_whose_primary_is_stalled() {
+    let rig = PatrolRig::new();
+    rig.pushed("nuc", "linux");
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    assert_eq!(code(&rig.assign("nuc", "gpu")), 0);
+    // the primary's last effective round is past the limit, so the backup is the one to patrol
+    // now; its heartbeat is fresh, but it has not reached a host for two hours
+    exec(&rig.db, "UPDATE claudecat_fleet_patrol SET effective_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-47 minutes','-30 seconds') WHERE role = 'primary'");
+    exec(&rig.db, "UPDATE claudecat_fleet_patrol SET effective_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 hours','-30 seconds') WHERE role = 'backup'");
+    let lines = out_lines(&rig.run(&["fleet", "patrol", "show"]));
+    assert!(
+        lines[1].starts_with("backup gpu ") && lines[1].contains(" 2h ago WARNING: over 30 min "),
+        "{}",
+        lines[1]
+    );
+    let o = rig.run(&["fleet", "patrol", "show", "--json"]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        (
+            v[0]["role"].clone(),
+            v[0]["state"].clone(),
+            v[1]["state"].clone(),
+        ),
+        (json!("backup"), json!("warning"), json!("warning")),
+        "{v}"
+    );
+    let header = text(&rig.run(&["fleet"]).stdout)
+        .lines()
+        .find(|l| l.starts_with("patrol backup "))
+        .unwrap()
+        .to_owned();
+    // on that clock alone: the warning is on the effective round, not on the heartbeat
+    assert!(
+        header.ends_with("s ago, effective 2h ago (WARNING: over 30 min)")
+            && header.matches("WARNING").count() == 1,
+        "{header}"
+    );
 }
 
 #[test]

@@ -251,14 +251,14 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 | `claudecat fleet hosts [set <host> <user@addr[:port]> \| rm <host>] [--json]` | 各台怎麼連（`claudecat_fleet_hosts`），給另一台機器跑指令用。只接受 `user@host[:port]`，不接受 `local` |
 | `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`1` 有錯誤（failed、flapping、invalid、讀不到清單）。macOS 直接結束 |
 | `claudecat fleet patrol` | 跑一輪巡檢（只有主巡檢機與備援巡檢機會做事，見下）。結束碼 `0` 沒有錯誤、`1` 有錯誤（busy 不算）或這一輪是備援接手 |
-| `claudecat fleet patrol show [--json]` | 主巡檢／備援是誰、`heartbeat_at` 與 `effective_at` 各多久以前；超過 30 分鐘標 WARNING。`claudecat fleet` 的表格上方也各有一行 |
+| `claudecat fleet patrol show [--json]` | 主巡檢／備援是誰、`heartbeat_at` 與 `effective_at` 各多久以前；超過 30 分鐘標 WARNING（primary 兩個都看；備援的 `heartbeat_at` 一律看，`effective_at` 只在 primary 停擺或沒有 primary 時才看——待命時它本來就不會動）。`claudecat fleet` 的表格上方也各有一行 |
 | `claudecat fleet patrol assign --primary <host> --backup <host> [--skip-check]` | 指定主備兩台（`assigned_by` 記本機名）。拒絕：同一台、不在 hosts 表、是 macOS、或 `patrol check` 不過（兩台**各自**都要能通知）。`--skip-check` 留給「下指令的機器 ssh 不到那兩台」的情形：檢查是從**本機**測的，不是從主巡檢機測的 |
 | `claudecat fleet patrol check [--host H]` | 對 hosts 表每台（或只對 `--host` 那台）以 BatchMode ssh 執行一個固定常數指令，只看結束碼（`0` 通了且能通知、`10` 那台沒有通知 unit、`11` 那台沒有 `AI_BOARD_KEY`、`255` ssh 不到）。查的是**那一台**上的 `~/.config/systemd/user/claudecat-fleet-patrol-notify.service` 與 `~/.secrets` 裡的 `AI_BOARD_KEY`；本機不 ssh，改在 Rust 裡查同樣兩樣。值不會印出、遠端的輸出一律丟棄，只回報在不在 |
 
 ### 巡檢怎麼運作（設計 §5）
 
 - **角色表** `claudecat_fleet_patrol`：`role`（primary｜backup）、`host`、`heartbeat_at`、`effective_at`、`assigned_by`、`assigned_at`。時間一律是 **Turso 的時鐘**：寫入用 SQL 的 `strftime('%Y-%m-%dT%H:%M:%SZ','now')`，年齡也在 SQL 裡算，WSL2 休眠後本機時鐘落後不會造成誤判。
-- 本機是 **primary** → 巡檢。本機是 **backup** → 只有 primary 的 `effective_at` 超過 30 分鐘才接手；那一輪以 exit 1 結束，結果檔的原因寫「primary 停擺」。兩者都不是 → exit 0 不做事。角色表讀不到 → 不巡檢、exit 1。
+- 本機是 **primary** → 巡檢。本機是 **backup** → 只有 primary 的 `effective_at` 超過 30 分鐘才接手；那一輪以 exit 1 結束，結果檔的原因寫「primary 停擺」。primary 正常時 exit 0 不巡檢，只更新自己的 `heartbeat_at`（不動 `effective_at`、不寫結果檔），所以備援在待命時心跳仍是新的、`show` 不會標 WARNING；心跳寫不進去時 exit 1，結果檔寫明原因（不帶主機），歷史不動。兩者都不是 → exit 0 不做事。角色表讀不到 → 不巡檢、exit 1。
 - **一輪的內容**：對每台有 enabled 列的 host（最新快照說是 macOS 的跳過）跑 `fleet ensure`。目標是本機 → 以同一個 binary 起子程序，不經 ssh；否則以**參數陣列**（不經本機 shell）執行：
   `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 [-p <port>] -- <user>@<host> 'sh -c "exec \"$HOME/.cargo/bin/claudecat\" fleet ensure"'`。
   遠端指令是固定常數（不含任何 Turso 的資料）；hosts 表的列每次重新驗證，不能用的列只回報、絕不執行。每台總逾時 10 分鐘，逾時殺掉該子程序與它的 process group。整輪有預算 2 小時（`ROUND_BUDGET`；unit 的 `TimeoutStartSec=2h15m`）：用完後不再開始新的主機，還沒輪到的回報 `skipped`（原因 `round budget`）。

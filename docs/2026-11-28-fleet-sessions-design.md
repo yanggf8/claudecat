@@ -184,7 +184,7 @@ v3 補充（N2）：
 - 每台排同一個定時器（每 10 分鐘），跑 `claudecat fleet patrol`。
 - 讀 `claudecat_fleet_patrol`：
   - 本機是 `primary` → 巡檢，完成後更新 primary 的 `heartbeat_at`。
-  - 本機是 `backup` → primary 的心跳超過 30 分鐘才巡檢（並更新 backup 的心跳、在結果裡標明「primary 停擺」）；否則 exit 0 不做事。
+  - 本機是 `backup` → primary 的有效巡檢（`effective_at`）超過 30 分鐘才巡檢（並更新 backup 的心跳、在結果裡標明「primary 停擺」）；否則 exit 0 不巡檢，只更新自己的 `heartbeat_at`（不動 `effective_at`：這一輪沒有連到任何機器），不寫結果檔與歷史——這樣才分得出「備援在待命」與「備援掛了」。心跳寫不進去時 exit 1，結果檔寫明原因、不帶任何主機，歷史不動。
   - 兩者都不是 → exit 0 不做事。
 - 這樣平常只有一台在 ssh；primary 掛掉 30 分鐘內 backup 接手；primary 恢復後自動接回。
 - 指揮改指定時立即生效（下一輪讀到）。
@@ -198,7 +198,7 @@ v3 補充（Fable 複審 N1）：
 - **讀不到角色表** → 不巡檢、exit 1。
 - **assign 驗證**：primary ≠ backup；兩者都在 hosts 表；不得是 macOS；兩列同一筆交易寫入。
 - **接手要通知**：backup 接手的那一輪以 exit 1 結束，結果檔原因寫「primary 停擺」。
-- `claudecat fleet` 顯示 primary／backup 與兩個心跳的年齡，超過 30 分鐘標示警告。
+- `claudecat fleet` 顯示 primary／backup 與兩個心跳的年齡，超過 30 分鐘標示警告。警告看角色：primary 的 `heartbeat_at` 或 `effective_at` 超過 30 分鐘都算。backup 的 `heartbeat_at` 一律要看；它的 `effective_at` 只在 backup 是該巡檢的那台時才看——primary 的有效巡檢超過 30 分鐘，或沒有 primary——因為接手了卻連不到任何機器也是停擺。primary 正常時 backup 在待命，`effective_at` 本來就不會動：仍然顯示，不列入判斷。`patrol show` 的 STATE 與 `--json` 的 `state` 同此規則。
 - **`fleet patrol check`**：對 hosts 表每台以 BatchMode ssh 跑 `true`，並確認通知 unit 與 `AI_BOARD_KEY` 存在；`assign` 時對兩台各跑一次，不過就拒絕。
 
 ### 5.2 巡檢內容
