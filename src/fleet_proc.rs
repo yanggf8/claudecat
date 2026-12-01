@@ -23,6 +23,9 @@ pub struct Proc {
     /// `comm` is `tmux` and its command line has no `-L`/`-S`: a server of the default socket,
     /// or a client of one.
     pub default_socket_tmux: bool,
+    /// `stat` field 22, the start time in clock ticks after boot: what tells this process from an
+    /// earlier one that had its pid. Only read for `claude`.
+    pub start: Option<u64>,
 }
 
 /// Every process of this uid (`procs`, by pid) and every process's parent (`ppids`).
@@ -192,6 +195,10 @@ impl ProcTree for ProcFs {
                 .map(|p| p.to_string_lossy().into_owned());
             let default_socket_tmux = comm == "tmux"
                 && fs::read(dir.join("cmdline")).is_ok_and(|c| !names_own_socket(&c));
+            // field 22 is the 20th after `(comm)`
+            let start = is_claude_comm(&comm)
+                .then(|| fields.get(19).and_then(|s| s.parse::<u64>().ok()))
+                .flatten();
             procs.insert(
                 pid,
                 Proc {
@@ -200,6 +207,7 @@ impl ProcTree for ProcFs {
                     tpgid,
                     cwd,
                     default_socket_tmux,
+                    start,
                 },
             );
         }
@@ -258,6 +266,7 @@ mod tests {
                     tpgid: Some(tpgid),
                     cwd: None,
                     default_socket_tmux: false,
+                    start: None,
                 },
             );
             self

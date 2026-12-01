@@ -151,6 +151,9 @@ pub const OK: &str = "ok";
 pub const ERROR: &str = "error";
 /// Exit 3 of a remote ensure: busy or attended. Never an error.
 pub const ATTENTION: &str = "attention";
+/// Exit 4 (4.8): a Claude there runs without the remote control its row asks for. An error, so
+/// that it is told of: Claude Code restarting itself drops it, and nothing else would say so.
+pub const NO_RC: &str = "no-rc";
 /// Exit 2: the host's claudecat is too old to have `ensure`.
 pub const TOO_OLD: &str = "too-old";
 /// Exit 127: claudecat is not installed there.
@@ -621,6 +624,7 @@ pub fn classify(code: Option<i32>) -> &'static str {
         Some(1) => ERROR,
         Some(2) => TOO_OLD,
         Some(3) => ATTENTION,
+        Some(crate::fleet_ensure::NO_RC_EXIT) => NO_RC,
         Some(127) => NOT_INSTALLED,
         Some(255) => UNREACHABLE,
         Some(_) | None => ERROR,
@@ -635,6 +639,9 @@ fn reason(result: &str, code: Option<i32>, timeout: Duration) -> String {
         .unwrap_or_else(|| "killed by a signal".to_owned());
     match result {
         ATTENTION => format!("ensure answered {exit}: a session is busy or attended"),
+        NO_RC => format!(
+            "ensure answered {exit}: a session runs claude with remote control off (`claudecat fleet ensure --dry-run` there names it)"
+        ),
         TOO_OLD => format!("the claudecat there is too old to have `ensure` ({exit})"),
         NOT_INSTALLED => format!("claudecat is not installed there ({exit})"),
         UNREACHABLE => format!("ssh could not reach it ({exit})"),
@@ -656,7 +663,7 @@ pub fn consecutive(previous: &[HostHistory], host: &str, result: &str) -> u32 {
 /// it found well.
 pub fn is_error(result: &str, consecutive: u32) -> bool {
     match result {
-        ERROR | TOO_OLD | NOT_INSTALLED | INVALID | TIMEOUT | SKIPPED => true,
+        ERROR | NO_RC | TOO_OLD | NOT_INSTALLED | INVALID | TIMEOUT | SKIPPED => true,
         UNREACHABLE => consecutive >= UNREACHABLE_ROUNDS,
         _ => false,
     }
@@ -2288,6 +2295,7 @@ mod tests {
             (Some(1), ERROR),
             (Some(2), TOO_OLD),
             (Some(3), ATTENTION),
+            (Some(4), NO_RC),
             (Some(127), NOT_INSTALLED),
             (Some(255), UNREACHABLE),
             (Some(9), ERROR),
@@ -2312,7 +2320,14 @@ mod tests {
                 && is_error(TIMEOUT, 1)
                 && is_error(NOT_INSTALLED, 1)
                 && is_error(INVALID, 1)
+                && is_error(NO_RC, 1)
         );
+        // told of from the first round, by a reason that stays the same from round to round
+        assert_eq!(
+            reason(NO_RC, Some(4), HOST_TIMEOUT),
+            reason(NO_RC, Some(4), HOST_TIMEOUT)
+        );
+        assert!(reason(NO_RC, Some(4), HOST_TIMEOUT).contains("remote control off"));
         assert!(!is_error(OK, 9) && !is_error(ATTENTION, 9));
         let last = |host: &str, result: &str, n: u32| HostHistory {
             host: host.into(),

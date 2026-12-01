@@ -59,6 +59,10 @@ pub struct Summary {
     /// nothing of them, which is not 0 (and is not written).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desired_missing: Option<usize>,
+    /// Desired sessions whose Claude runs with the remote control its row asks for off (4.8):
+    /// None where the machine told nothing of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desired_no_rc: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -273,6 +277,10 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
             .desired_sessions
             .as_deref()
             .map(crate::fleet_ensure::miss_count),
+        desired_no_rc: snap
+            .desired_sessions
+            .as_deref()
+            .map(crate::fleet_ensure::no_rc_count),
     }
 }
 
@@ -301,14 +309,14 @@ pub(crate) fn align(cells: &[Vec<String>]) -> String {
 
 /// The table of `claudecat fleet`: one line per host. Memory is in GB with one decimal, load and
 /// its headroom in cores. MISS counts the desired sessions that are not running, where the
-/// machine told of them. RUN counts the `gate run` jobs and COMP the compiler processes, each on
+/// machine told of them; NORC those whose Claude runs with remote control off (4.8). RUN counts the `gate run` jobs and COMP the compiler processes, each on
 /// its own; a dash says the row cannot tell, which is the case for every idle row. Idle rows show
 /// the last reported load and memory, marked as old values.
 pub fn render_table(rows: &[Summary]) -> String {
-    const COLUMNS: usize = 14;
+    const COLUMNS: usize = 15;
     let mut cells: Vec<[String; COLUMNS]> = vec![[
         "HOST", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED", "WARM",
-        "RUN", "COMP", "SESS", "MISS",
+        "RUN", "COMP", "SESS", "MISS", "NORC",
     ]
     .map(str::to_owned)];
     let dash = || "-".to_owned();
@@ -352,6 +360,7 @@ pub fn render_table(rows: &[Summary]) -> String {
             // not told is a dash: 0 would say that none is missing
             r.desired_missing
                 .map_or_else(dash, |missing| missing.to_string()),
+            r.desired_no_rc.map_or_else(dash, |n| n.to_string()),
         ]);
     }
     let widths: Vec<usize> = (0..COLUMNS)
@@ -517,33 +526,53 @@ mod tests {
     }
 
     #[test]
-    fn the_table_has_a_miss_column_and_shows_a_dash_where_it_cannot_tell() {
+    fn the_table_has_miss_and_norc_columns_and_shows_a_dash_where_it_cannot_tell() {
         let two = unreported("nuc", 0, 0.0, 4000);
-        assert_eq!(two.desired_missing, None, "a row that told nothing");
+        assert_eq!(
+            (two.desired_missing, two.desired_no_rc),
+            (None, None),
+            "a row that told nothing"
+        );
         let mut rows = vec![two, unreported("gpu", 0, 0.0, 4000)];
         rows[0].desired_missing = Some(2);
+        rows[0].desired_no_rc = Some(1);
         rows[1].desired_missing = Some(0);
+        rows[1].desired_no_rc = Some(0);
         let out = render_table(&rows);
-        assert_eq!(
-            out.lines().next().unwrap().split_whitespace().last(),
-            Some("MISS"),
-            "{out}"
-        );
         let cells: Vec<Vec<&str>> = out
             .lines()
             .map(|l| l.split_whitespace().collect())
             .collect();
-        assert_eq!((cells[1].last(), cells[2].last()), (Some(&"2"), Some(&"0")));
+        let tail = |i: usize| cells[i][cells[i].len() - 2..].to_vec();
+        assert_eq!(tail(0), ["MISS", "NORC"], "{out}");
+        assert_eq!((tail(1), tail(2)), (vec!["2", "1"], vec!["0", "0"]));
         let three = unreported("mac", 0, 0.0, 4000);
         let out = render_table(std::slice::from_ref(&three));
-        let mut lines = out.lines();
-        let last = lines
-            .nth(1)
-            .and_then(|l| l.split_whitespace().last().map(str::to_owned));
-        assert_eq!(last.as_deref(), Some("-"), "{out}");
+        let line: Vec<&str> = out.lines().nth(1).unwrap().split_whitespace().collect();
+        assert_eq!(line[line.len() - 2..], ["-", "-"], "{out}");
         // the JSON of a row that told nothing has no figure, rather than a 0
         assert!(json_of(&three).get("desired_missing").is_none());
+        assert!(json_of(&three).get("desired_no_rc").is_none());
         assert_eq!(json_of(&rows[0])["desired_missing"], serde_json::json!(2));
+        assert_eq!(json_of(&rows[0])["desired_no_rc"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn norc_counts_the_reported_rows_in_no_rc() {
+        let desired = |session: &str, state: &str| crate::fleet_ensure::DesiredSession {
+            session: session.to_owned(),
+            window: None,
+            enabled: true,
+            state: state.to_owned(),
+        };
+        let mut r = row("nuc", 0, Ok(status(None)));
+        r.snapshot.desired_sessions = Some(vec![
+            desired("a", "no-rc"),
+            desired("b", "ok"),
+            desired("c", "missing"),
+        ]);
+        let s = summarize(&r, NOW);
+        assert_eq!((s.desired_missing, s.desired_no_rc), (Some(1), Some(1)));
     }
 
     fn hosts(picked: &[Pick]) -> Vec<&str> {
@@ -693,7 +722,7 @@ mod tests {
             lines[0],
             [
                 "HOST", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED",
-                "WARM", "RUN", "COMP", "SESS", "MISS",
+                "WARM", "RUN", "COMP", "SESS", "MISS", "NORC",
             ]
         );
         // A build with capacity: 6 - 0.5 - 2.0 cores left, 5120 - 1536 MB free, three runs
@@ -716,6 +745,7 @@ mod tests {
                 "1",
                 "3",
                 "-",
+                "-",
             ]
         );
         // A build that counted slots, with all of them used: read on its top-level figures; a dash
@@ -736,6 +766,7 @@ mod tests {
                 "-",
                 "1",
                 "3",
+                "-",
                 "-",
             ]
         );
@@ -758,6 +789,7 @@ mod tests {
                 "-",
                 "3",
                 "-",
+                "-",
             ]
         );
         // A build with neither capacity nor slots: the same figures, and holders, so who runs.
@@ -778,11 +810,12 @@ mod tests {
                 "0",
                 "3",
                 "-",
+                "-",
             ]
         );
         assert_eq!(
             lines[5],
-            ["mac", "UNKNOWN", "5s", "-", "-", "-", "-", "-", "-", "-", "-", "-", "3", "-",]
+            ["mac", "UNKNOWN", "5s", "-", "-", "-", "-", "-", "-", "-", "-", "-", "3", "-", "-",]
         );
         assert!(lines[6][0].starts_with('*'), "{out}");
         assert!(out.contains("AGE"), "{out}");

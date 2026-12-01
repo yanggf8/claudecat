@@ -46,6 +46,8 @@ pub struct Paths {
     pub data_dir: PathBuf,
     /// Claude Code's own file, read only (4.4).
     pub claude_json: PathBuf,
+    /// Claude Code's file of each running process, read only (4.8).
+    pub claude_sessions: PathBuf,
 }
 
 impl Paths {
@@ -171,6 +173,11 @@ pub struct Env<'a> {
 }
 
 pub const OK: &str = "ok";
+/// Claude runs in the session, but the row asks for remote control and it is off (4.8): Claude
+/// Code restarting itself does not bring it back. Told, never typed into.
+pub const NO_RC: &str = "no-rc";
+/// The exit code of an ensure whose only finding is a row in `NO_RC` (4.1 step 8, 4.8).
+pub const NO_RC_EXIT: i32 = 4;
 pub const STARTED: &str = "started";
 /// A dry run's `started`: the keys would have been sent.
 pub const WOULD_START: &str = "would-start";
@@ -205,11 +212,14 @@ pub struct RowOutcome {
 
 /// 4.1 step 8: `0` all ok, started or held; `3` what needs a person but is no error (busy,
 /// attended, running elsewhere, indeterminate, untrusted); `1` failed, flapping, invalid, or
-/// missing for an hour.
+/// missing for an hour. `4` (4.8): a Claude runs without the remote control its row asks for;
+/// above `3`, since the patrol tells of it, below `1`.
 pub fn exit_code(rows: &[RowOutcome]) -> i32 {
     let any = |states: &[&'static str]| rows.iter().any(|r| states.contains(&r.state));
     if rows.iter().any(|r| r.long_missing) || any(&[FAILED, FLAPPING, INVALID]) {
         1
+    } else if any(&[NO_RC]) {
+        NO_RC_EXIT
     } else if any(&[BUSY, ATTENDED, ELSEWHERE, INDETERMINATE, UNTRUSTED]) {
         3
     } else {
@@ -548,6 +558,83 @@ pub fn trust(claude_json: &Path, dir: &Path) -> Trust {
     Trust::Untrusted
 }
 
+/// The flag a row starts its Claude with to have remote control on (4.8).
+pub const REMOTE_CONTROL_FLAG: &str = "--remote-control";
+
+/// Whether a row asks for remote control: its args name the flag (4.8). A row that does not is
+/// never told to have it off.
+pub fn asks_remote_control(args: &[String]) -> bool {
+    args.chunks(2).any(|pair| pair[0] == REMOTE_CONTROL_FLAG)
+}
+
+/// Where Claude Code writes one file per running process (`<pid>.json`): `$CLAUDE_CONFIG_DIR`
+/// when that is set to an absolute path, else `~/.claude`, and `sessions/` in it.
+pub fn claude_sessions_dir(home: &str, config_dir: Option<&str>) -> PathBuf {
+    config_dir
+        .filter(|d| d.starts_with('/'))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(home).join(".claude"))
+        .join("sessions")
+}
+
+/// What the Claude of a row says of its remote control (4.8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteControl {
+    On,
+    /// A claude of the session whose file has no bridge session: remote control is off.
+    Off(u32),
+    /// No claude of the session has a file that can be read as its own.
+    Unknown,
+}
+
+/// 4.8: whether the claude below the panes `pane_pids` has remote control on, by the file Claude
+/// Code keeps of each running process (`<sessions>/<pid>.json`). It is on when a claude's file
+/// has a `bridgeSessionId` that is a string and not empty; off when a file of one is read and has
+/// none (missing or `null`). A file is a claude's own only when its `pid` is that pid and, where
+/// both are known, its `procStart` is the process's start time: a file an earlier process of the
+/// same pid left is no answer. Claude Code's file is its own internal format, so a file that
+/// cannot be read is `Unknown`, never `Off`. Any claude that is on makes the session on.
+pub fn remote_control(procs: &ProcSnapshot, pane_pids: &[u32], sessions: &Path) -> RemoteControl {
+    let mut claudes: Vec<u32> = pane_pids
+        .iter()
+        .flat_map(|p| procs.below(*p))
+        .filter(|p| procs.comm(*p).is_some_and(crate::fleet::is_claude_comm))
+        .collect();
+    claudes.sort_unstable();
+    claudes.dedup();
+    let mut off = None;
+    for pid in claudes {
+        let Some(file) = fs::read_to_string(sessions.join(format!("{pid}.json")))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        else {
+            continue;
+        };
+        if file.get("pid").and_then(Value::as_u64) != Some(u64::from(pid)) {
+            continue;
+        }
+        let said_start = file.get("procStart").and_then(|v| match v {
+            Value::String(s) => s.parse::<u64>().ok(),
+            other => other.as_u64(),
+        });
+        let start = procs.procs.get(&pid).and_then(|p| p.start);
+        if let (Some(said), Some(start)) = (said_start, start) {
+            if said != start {
+                continue;
+            }
+        }
+        match file.get("bridgeSessionId") {
+            Some(Value::String(id)) if !id.is_empty() => return RemoteControl::On,
+            None | Some(Value::Null) | Some(Value::String(_)) => {
+                off.get_or_insert(pid);
+            }
+            // a value of some other kind: not a format this build knows
+            Some(_) => {}
+        }
+    }
+    off.map_or(RemoteControl::Unknown, RemoteControl::Off)
+}
+
 /// One desired session of this host as `fleet push` reports it (4.7).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesiredSession {
@@ -555,8 +642,8 @@ pub struct DesiredSession {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window: Option<String>,
     pub enabled: bool,
-    /// ok, missing, failed, attended, held, busy, invalid, running-elsewhere, indeterminate or
-    /// disabled.
+    /// ok, no-rc, missing, failed, attended, held, busy, invalid, running-elsewhere,
+    /// indeterminate or disabled.
     pub state: String,
 }
 
@@ -572,6 +659,11 @@ pub fn miss_count(rows: &[DesiredSession]) -> usize {
             )
         })
         .count()
+}
+
+/// The `NORC` figure (4.8): rows whose Claude runs with the remote control they ask for off.
+pub fn no_rc_count(rows: &[DesiredSession]) -> usize {
+    rows.iter().filter(|d| d.state == NO_RC).count()
 }
 
 /// One reading of tmux and the processes, by which a row is judged.
@@ -826,6 +918,47 @@ fn settled(outcome: &mut RowOutcome, judged: &Judged) -> bool {
     true
 }
 
+/// 4.8 on a row whose Claude runs in its session: the pid of a claude there without the remote
+/// control the row asks for. `None`: the row does not ask, it is on, or it cannot be told.
+fn remote_control_off(view: &View, row: &SessionRow, sessions: &Path) -> Option<u32> {
+    if !asks_remote_control(&row.args) {
+        return None;
+    }
+    let panes: Vec<u32> = view
+        .panes
+        .iter()
+        .filter(|p| p.session == row.session)
+        .map(|p| p.pane_pid)
+        .collect();
+    match remote_control(view.procs, &panes, sessions) {
+        RemoteControl::Off(pid) => Some(pid),
+        RemoteControl::On | RemoteControl::Unknown => None,
+    }
+}
+
+/// 4.8 for ensure, from a reading of its own: an `ok` row whose Claude has remote control off
+/// becomes `no-rc`. A reading that fails leaves it `ok`: what cannot be told is not told.
+fn remote_control_now(env: &Env, row: &SessionRow, outcome: &mut RowOutcome) {
+    let Ok(panes) = env.tmux.panes() else {
+        return;
+    };
+    let procs = env.procs.snapshot();
+    let view = View {
+        panes: &panes,
+        clients: &[],
+        procs: &procs,
+        now: env.clock.now(),
+        attended_window: env.timing.attended_window,
+        home: &env.home,
+    };
+    if let Some(pid) = remote_control_off(&view, row, &env.paths.claude_sessions) {
+        outcome.state = NO_RC;
+        outcome.detail = format!(
+            "claude runs in the session (pid {pid}), but remote control is off though the row asks for {REMOTE_CONTROL_FLAG}: turn it on there (/remote-control); ensure does not type into a running Claude"
+        );
+    }
+}
+
 fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) -> RowOutcome {
     let timing = &env.timing;
     let mut outcome = RowOutcome {
@@ -875,6 +1008,9 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         }
     };
     if settled(&mut outcome, &judged) {
+        if outcome.state == OK {
+            remote_control_now(env, &row, &mut outcome);
+        }
         return outcome;
     }
     // 4.4: read right before anything is typed; an untrusted directory is not typed into
@@ -1517,7 +1653,7 @@ fn finish(
             }
             // a typed start not confirmed was counted before the keys went
             FAILED => {}
-            OK | HELD | INVALID => entry.missing_since = None,
+            OK | NO_RC | HELD | INVALID => entry.missing_since = None,
             _ => {}
         }
     }
@@ -1566,6 +1702,7 @@ fn finish(
 pub fn desired_sessions(
     cache: &Path,
     state: &Path,
+    sessions: &Path,
     allow: &Allow,
     home: &str,
     self_host: Option<&str>,
@@ -1596,7 +1733,7 @@ pub fn desired_sessions(
         .iter()
         .filter(|l| Some(l.host.as_str()) == self_host)
         .map(|l| {
-            let name = state_name(&view, &state, l);
+            let name = state_name(&view, &state, l, sessions);
             DesiredSession {
                 session: l.session.clone(),
                 window: l.window.clone(),
@@ -1607,7 +1744,7 @@ pub fn desired_sessions(
         .collect())
 }
 
-fn state_name(view: &View, state: &StateFile, l: &Listed) -> &'static str {
+fn state_name(view: &View, state: &StateFile, l: &Listed, sessions: &Path) -> &'static str {
     let Some(row) = l.row() else {
         return INVALID;
     };
@@ -1628,6 +1765,7 @@ fn state_name(view: &View, state: &StateFile, l: &Listed) -> &'static str {
                 "missing"
             }
         }
+        Judged::ClaudeHere if remote_control_off(view, &row, sessions).is_some() => NO_RC,
         Judged::ClaudeHere => OK,
         Judged::Elsewhere(..) => ELSEWHERE,
         Judged::Indeterminate(_) => INDETERMINATE,
@@ -1655,6 +1793,10 @@ pub fn collect_desired(
         uid: unsafe { libc::geteuid() },
         data_dir: crate::data_dir::data_dir(),
         claude_json: PathBuf::from(&home).join(".claude.json"),
+        claude_sessions: claude_sessions_dir(
+            &home,
+            std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+        ),
     };
     if !paths.cache().exists() {
         return Err("this machine has no local copy of its desired sessions (`claudecat fleet ensure` writes one)".to_owned());
@@ -1679,6 +1821,7 @@ pub fn collect_desired(
         desired_sessions(
             &paths.cache(),
             &paths.state(),
+            &paths.claude_sessions,
             &allow,
             &home,
             crate::host::resolve_host().as_deref(),
@@ -1815,6 +1958,10 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
             .filter(|dir| dir.is_absolute()),
         data_dir: crate::data_dir::data_dir(),
         claude_json: PathBuf::from(&home).join(".claude.json"),
+        claude_sessions: claude_sessions_dir(
+            &home,
+            std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+        ),
     };
     let rows = || -> Result<Vec<Vec<Value>>, String> {
         let config = resolve_config(&|k| std::env::var(k).ok())?;
@@ -2018,6 +2165,7 @@ mod tests {
                     tpgid: Some(tpgid),
                     cwd,
                     default_socket_tmux: false,
+                    start: None,
                 },
             );
         }
@@ -2525,6 +2673,7 @@ mod tests {
                 uid: fs::metadata(self.tmp.path()).unwrap().uid(),
                 data_dir: self.tmp.path().join("data"),
                 claude_json: self.tmp.path().join("home/.claude.json"),
+                claude_sessions: self.tmp.path().join("home/.claude/sessions"),
             }
         }
 
@@ -4031,6 +4180,7 @@ mod tests {
         let report = desired_sessions(
             &paths.cache(),
             &paths.state(),
+            &paths.claude_sessions,
             &Allow::default(),
             &h.home(),
             Some("me"),
@@ -4074,6 +4224,7 @@ mod tests {
         assert!(desired_sessions(
             &paths.cache(),
             &paths.state(),
+            &paths.claude_sessions,
             &Allow::default(),
             &h.home(),
             Some("me"),
@@ -4085,6 +4236,7 @@ mod tests {
         assert!(desired_sessions(
             &paths.cache().join("absent"),
             &paths.state(),
+            &paths.claude_sessions,
             &Allow::default(),
             &h.home(),
             Some("me"),
@@ -4362,6 +4514,7 @@ mod tests {
         desired_sessions(
             &paths.cache(),
             &paths.state(),
+            &paths.claude_sessions,
             &Allow::default(),
             &h.home(),
             Some("me"),
@@ -4707,5 +4860,172 @@ mod tests {
                 words(&["new-session"]),
             ]
         );
+    }
+
+    /// `me`'s row `session` started with `--remote-control <session>` (4.8).
+    fn rc_cells(session: &str) -> Vec<Value> {
+        with(
+            cells(session, &format!("~/{session}")),
+            7,
+            text(&format!(r#"["--remote-control","{session}"]"#)),
+        )
+    }
+
+    /// Claude Code's file of process `pid`, as `body`.
+    fn session_file(h: &H, pid: u32, body: Value) {
+        let dir = h.paths(&Opts::default()).claude_sessions;
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{pid}.json")), body.to_string()).unwrap();
+    }
+
+    /// A session `bsr` with a claude in it, and the row given: what ensure and the report say.
+    fn rc_round(row: Vec<Value>, file: Option<Value>, start: Option<u64>) -> (i32, String, String) {
+        let h = H::new();
+        let pane = h.w.pane("bsr", "0", "zsh", None);
+        let home = h.home();
+        let pid = h.w.prog(pane, "claude", Some(&format!("{home}/bsr")));
+        h.w.procs.borrow_mut().procs.get_mut(&pid).unwrap().start = start;
+        if let Some(mut body) = file {
+            if body.get("pid").is_none() {
+                body["pid"] = json!(pid);
+            }
+            session_file(&h, pid, body);
+        }
+        h.push(vec![row.clone()]);
+        let (code, said) = h.run(&Opts::default());
+        assert!(
+            h.w.sent().is_empty(),
+            "a running Claude is never typed into: {said:?}"
+        );
+        let reported = report(&h, &[row], &StateFile::default());
+        (code, state(&said, "bsr").to_owned(), reported[0].1.clone())
+    }
+
+    #[test]
+    fn a_claude_without_the_remote_control_its_row_asks_for_is_no_rc_and_exit_4() {
+        let off = |v: Value| rc_round(rc_cells("bsr"), Some(json!({"bridgeSessionId": v})), None);
+        let no_rc = (NO_RC_EXIT, NO_RC.to_owned(), NO_RC.to_owned());
+        let ok = (0, OK.to_owned(), OK.to_owned());
+        assert_eq!(off(Value::Null), no_rc, "null is off");
+        assert_eq!(off(json!("")), no_rc, "an empty id is off");
+        assert_eq!(off(json!("session_017x")), ok, "a bridge session is on");
+        assert_eq!(
+            rc_round(rc_cells("bsr"), Some(json!({})), None),
+            no_rc,
+            "no key is off"
+        );
+        // a row that does not ask is never told
+        assert_eq!(
+            rc_round(
+                cells("bsr", "~/bsr"),
+                Some(json!({"bridgeSessionId": null})),
+                None
+            ),
+            ok
+        );
+        // what cannot be told is not told: no file, another pid's file, an earlier process's
+        assert_eq!(rc_round(rc_cells("bsr"), None, None), ok, "no file");
+        assert_eq!(
+            rc_round(
+                rc_cells("bsr"),
+                Some(json!({"pid": 1, "bridgeSessionId": null})),
+                None
+            ),
+            ok,
+            "a file of another pid"
+        );
+        let started = |said: Value| {
+            rc_round(
+                rc_cells("bsr"),
+                Some(json!({"procStart": said, "bridgeSessionId": null})),
+                Some(500),
+            )
+        };
+        assert_eq!(
+            started(json!("499")),
+            ok,
+            "a file an earlier process of the pid left"
+        );
+        assert_eq!(
+            started(json!("500")),
+            no_rc,
+            "its own file, by its start time"
+        );
+        assert_eq!(
+            started(json!(500)),
+            no_rc,
+            "a start time written as a number"
+        );
+    }
+
+    #[test]
+    fn no_rc_is_below_an_error_above_attention_and_neither_missing_nor_counted_long_missing() {
+        let outcome = |state: &'static str, long_missing: bool| RowOutcome {
+            session: "bsr".to_owned(),
+            window: None,
+            state,
+            detail: String::new(),
+            long_missing,
+            typed: false,
+            attempted: false,
+        };
+        assert_eq!(exit_code(&[outcome(NO_RC, false), outcome(OK, false)]), 4);
+        assert_eq!(
+            exit_code(&[outcome(NO_RC, false), outcome(ATTENDED, false)]),
+            4
+        );
+        assert_eq!(
+            exit_code(&[outcome(NO_RC, false), outcome(FAILED, false)]),
+            1
+        );
+        assert_eq!(exit_code(&[outcome(NO_RC, false), outcome(BUSY, true)]), 1);
+        let row = |state: &str| DesiredSession {
+            session: "bsr".to_owned(),
+            window: None,
+            enabled: true,
+            state: state.to_owned(),
+        };
+        let rows = [row(NO_RC), row(OK), row("missing"), row(NO_RC)];
+        assert_eq!((no_rc_count(&rows), miss_count(&rows)), (2, 1));
+        // a row that was missing and now runs without remote control has its Claude again
+        let h = H::new();
+        let pane = h.w.pane("bsr", "0", "zsh", None);
+        h.push(vec![rc_cells("bsr")]);
+        h.w.client("bsr", h.now.get());
+        assert_eq!(h.run(&Opts::default()).0, 3, "attended: missing since now");
+        let pid = h.w.prog(pane, "claude", Some(&format!("{}/bsr", h.home())));
+        session_file(&h, pid, json!({"pid": pid, "bridgeSessionId": null}));
+        h.push(vec![rc_cells("bsr")]);
+        assert_eq!(h.run(&Opts::default()).0, NO_RC_EXIT);
+        let state = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        let entry = state.rows.values().next().unwrap();
+        assert_eq!(
+            (entry.last_result.as_deref(), entry.missing_since),
+            (Some(NO_RC), None)
+        );
+    }
+
+    #[test]
+    fn the_sessions_directory_is_claude_config_dir_when_absolute_else_under_home() {
+        assert_eq!(
+            claude_sessions_dir("/h", None),
+            PathBuf::from("/h/.claude/sessions")
+        );
+        assert_eq!(
+            claude_sessions_dir("/h", Some("/c")),
+            PathBuf::from("/c/sessions")
+        );
+        assert_eq!(
+            claude_sessions_dir("/h", Some("rel")),
+            PathBuf::from("/h/.claude/sessions")
+        );
+        assert!(asks_remote_control(&[
+            "--remote-control".into(),
+            "x".into()
+        ]));
+        assert!(!asks_remote_control(&[
+            "--name".into(),
+            "--remote-control".into()
+        ]));
     }
 }
