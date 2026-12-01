@@ -609,7 +609,7 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
         lines[0],
         [
             "HOST", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED",
-            "WARM", "RUN", "COMP", "SESS", "MISS",
+            "WARM", "RUN", "COMP", "SESS", "MISS", "NORC",
         ],
         "{out}"
     );
@@ -636,6 +636,7 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
             "2",
             "1",
             "0",
+            "-",
             "-"
         ],
         "{out}"
@@ -658,6 +659,7 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
             "-",
             "0",
             "0",
+            "-",
             "-"
         ],
         "{out}"
@@ -679,12 +681,13 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
             "-",
             "0",
             "-",
+            "-",
         ],
         "{out}"
     );
     assert_eq!(
         row(4),
-        ["mac", "UNKNOWN", "-", "-", "-", "-", "-", "-", "-", "-", "-", "0", "-"],
+        ["mac", "UNKNOWN", "-", "-", "-", "-", "-", "-", "-", "-", "-", "0", "-", "-"],
         "{out}"
     );
     assert!(lines[5][0].starts_with('*'), "{out}");

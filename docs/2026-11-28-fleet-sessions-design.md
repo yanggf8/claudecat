@@ -108,7 +108,7 @@
    8. 前景是其他程式 → `busy`，回報程式名。
 6. `--dry-run`：只印出每列會怎麼做；**不建 session、不送鍵、不寫快取／狀態檔／log、不 push**。
 7. 結束：寫 log、更新狀態檔、觸發一次 `fleet push`。
-8. 結束碼：`0` 全部 ok／started／held；`3` 需要注意但不算錯誤（busy、attended、running-elsewhere、untrusted）；`1` 有 failed／flapping／invalid／socket 遺失／讀不到期望清單。
+8. 結束碼：`0` 全部 ok／started／held；`3` 需要注意但不算錯誤（busy、attended、running-elsewhere、untrusted）；`4` 有列是 `no-rc`（4.8；優先於 `3`，低於 `1`）；`1` 有 failed／flapping／invalid／socket 遺失／讀不到期望清單。
 9. **缺 Claude 但被壓住的列也算缺**（v3，M3）：attended、running-elsewhere 計入 `MISS`；同一列連續 1 小時處於「缺 Claude」（不論原因，**`held` 除外**：hold 是人刻意設的，升級只會一直吵；held 照樣顯示在表上）→ 升級為錯誤（exit 1），巡檢會通知。
 
 ### 4.2 判斷：shell 還是 Claude
@@ -176,6 +176,19 @@ v3 補充（N2）：
 - 這段計算的時間預算 2 秒（v3，N6：push 是背景子程序，本來就睡 300 ms 取樣），`tmux list-panes` 逾時就殺掉子程序；超過只回報 `desired_sessions_error`，表格上顯示「不知道」，與 0 分開。
 - `FleetSnapshot` 新欄位一律 `#[serde(default)]`。
 - `claudecat fleet` 表格加 `MISS` 欄（missing＋failed 數）。
+- 狀態另有 `no-rc`（4.8）；表格加 `NORC` 欄（`no-rc` 列數，JSON `desired_no_rc`）。沿用 `state` 欄位，快照格式不變，舊版讀到只是不認得的狀態。
+
+### 4.8 Remote control 沒開（#6300／#6301，2026-12-01）
+
+Claude Code 新版自己重啟後 remote control（RC）會掉，session 還在 tmux 裡，4.1 步驟 5.3 照樣判 `ok`，沒人知道 RC 沒了。
+
+- **只看要 RC 的列**：`args` 裡有 `--remote-control` 才判斷；沒要求的列永遠不報。
+- **判斷依據**：該列 session 所有 pane 底下的 claude 程序，讀 Claude Code 每個程序一份的 `<設定目錄>/sessions/<pid>.json`（設定目錄 = 絕對路徑的 `$CLAUDE_CONFIG_DIR`，否則 `~/.claude`）。檔內 `bridgeSessionId` 是非空字串 → 開著；缺欄、`null`、空字串 → 沒開。
+- **檔案要是這個程序的**：檔內 `pid` 要等於該 pid；檔內 `procStart` 與 `/proc/<pid>/stat` 第 22 欄（starttime）都有時必須相等，否則是同 pid 先前程序留下的舊檔，不算數。
+- **說不準就不報**：沒有檔、讀不到、格式不認得 → 當作不知道，維持 `ok`（這是 Claude Code 的內部格式，不能當保證）。同一 session 任一 claude 開著就算開著。
+- 判定為沒開 → 狀態 `no-rc`、ensure 結束碼 `4`。**不自動補開、不打字進在跑的 Claude**（4.1 原則不變）；處理方式是到那個 session 開 `/remote-control`，或重起它（列上的 `--remote-control` 會帶上）。
+- `no-rc` 不算缺（不計入 MISS、不起算「缺 Claude 1 小時」），清掉 `missing_since`。
+- 巡檢（5.2）把結束碼 `4` 分類為 `no-rc`，算錯誤、第一輪就算，經 5.3 通知（依主機＋原因 24 小時去重）。總管下 `claudecat fleet` 看 `NORC` 欄。
 
 ## 5. 第三批：巡檢 `claudecat fleet patrol`
 
@@ -213,7 +226,7 @@ v3 補充（Fable 複審 N1）：
    ```
 
    以參數陣列呼叫（不經本機 shell）；遠端指令是固定常數；`sh -c` 是因為各機登入 shell 是 zsh，`=name` 會被展開。
-3. 結果分類（v3）：ssh 結束碼 255 → `unreachable`（同一台連續 3 輪才算錯誤）；127 → 對方沒裝 claudecat；2 → 對方版本過舊、沒有 `ensure`；3 → busy／attended（不算錯誤）；1 → 錯誤；0 → 正常。每台總逾時 10 分鐘，ssh 另加 `-o ServerAliveInterval=15 -o ServerAliveCountMax=4`。
+3. 結果分類（v3）：ssh 結束碼 255 → `unreachable`（同一台連續 3 輪才算錯誤）；127 → 對方沒裝 claudecat；2 → 對方版本過舊、沒有 `ensure`；3 → busy／attended（不算錯誤）；4 → `no-rc`（4.8，算錯誤）；1 → 錯誤；0 → 正常。每台總逾時 10 分鐘，ssh 另加 `-o ServerAliveInterval=15 -o ServerAliveCountMax=4`。
 4. 寫結果檔 `fleet-patrol-result.json`（每台：結果、原因、連續次數）供通知使用；結束碼 `0` 無錯誤、`1` 有錯誤（busy 不算）。
 
 ### 5.3 通知（不在 claudecat 內）

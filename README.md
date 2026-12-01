@@ -190,13 +190,16 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 | RUN | `gate run` 的工作數（登記的持有者，JSON 的 `holders`）。一件工作底下有幾個編譯程序在跑，都只算一件 |
 | COMP | 編譯程序數（rustc、吃 CPU 的 Gradle worker，即 `status` 的 `compiling`；JSON 的 `compiling`）。純供參考，不參與判斷 |
 | SESS | 執行中的 Claude session 數 |
+| MISS | 期望清單（`fleet sessions`）裡缺 Claude 的列數（missing、failed、attended、running-elsewhere、indeterminate）；`-` 表示那台沒回報 |
+| NORC | 期望清單裡 Claude 在跑、但列上要求的 `--remote-control` 沒開的列數（`no-rc`，例如 Claude 新版自己重啟後 RC 會掉）；`-` 表示那台沒回報 |
 
 RUN 與 COMP 是兩個數字，不相加。`-` 表示這一列說不上來，不是 0：`IDLE` 的列兩欄都是 `-`（機器沒在回報，現在跑著什麼不得而知）；
 WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列的 COMP 照它的 `compiling` 顯示）。
 
 名額不再是任何地方的判斷依據，表裡也沒有這一欄。`fleet --json` 每台一個物件，欄位是 `host`、`os`、`state`、
 `updated_at`、`age_secs`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、`load_headroom`、`mem_available_mb`、
-`mem_headroom_mb`、`blocked`、`warming`、`holders`、`compiling`、`sessions_busy`、`sessions_total`、`sessions_unsupported`。
+`mem_headroom_mb`、`blocked`、`warming`、`holders`、`compiling`、`sessions_busy`、`sessions_total`、`sessions_unsupported`，
+有回報期望清單時另有 `desired_missing`、`desired_no_rc`（MISS、NORC）。
 `holders`、`compiling` 是上面 RUN、COMP 的兩個數；說不上來時是 `null`（`IDLE` 的列、沒有該欄位的舊版列），不是 0。
 `fleet pick --json` 每筆有 `host`、`load_headroom`、`mem_headroom_mb`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、
 `blocked`（列得出來的主機一律是 `[]`）與 `idle`；`idle: true` 表示記憶體與 load 是舊值。文字版每台一行：
@@ -249,7 +252,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 |---|---|
 | `claudecat fleet sessions [set … \| rm …] [--host H] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--disable]` 寫一列（`.` 是本機）。launcher 與旗標只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
 | `claudecat fleet hosts [set <host> <user@addr[:port]> \| rm <host>] [--json]` | 各台怎麼連（`claudecat_fleet_hosts`），給另一台機器跑指令用。只接受 `user@host[:port]`，不接受 `local` |
-| `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`1` 有錯誤（failed、flapping、invalid、讀不到清單）。macOS 直接結束 |
+| `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`4` 有列是 `no-rc`（Claude 在跑但列上要求的 remote control 沒開；不打字補開）；`1` 有錯誤（failed、flapping、invalid、讀不到清單）。macOS 直接結束 |
 | `claudecat fleet patrol` | 跑一輪巡檢（只有主巡檢機與備援巡檢機會做事，見下）。結束碼 `0` 沒有錯誤、`1` 有錯誤（busy 不算）或這一輪是備援接手 |
 | `claudecat fleet patrol show [--json]` | 主巡檢／備援是誰、`heartbeat_at` 與 `effective_at` 各多久以前；超過 30 分鐘標 WARNING（primary 兩個都看；備援的 `heartbeat_at` 一律看，`effective_at` 只在 primary 停擺或沒有 primary 時才看——待命時它本來就不會動）。`claudecat fleet` 的表格上方也各有一行 |
 | `claudecat fleet patrol assign --primary <host> --backup <host> [--skip-check]` | 指定主備兩台（`assigned_by` 記本機名）。拒絕：同一台、不在 hosts 表、是 macOS、或 `patrol check` 不過（兩台**各自**都要能通知）。`--skip-check` 留給「下指令的機器 ssh 不到那兩台」的情形：檢查是從**本機**測的，不是從主巡檢機測的 |
@@ -262,7 +265,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 - **一輪的內容**：對每台有 enabled 列的 host（最新快照說是 macOS 的跳過）跑 `fleet ensure`。目標是本機 → 以同一個 binary 起子程序，不經 ssh；否則以**參數陣列**（不經本機 shell）執行：
   `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 [-p <port>] -- <user>@<host> 'sh -c "exec \"$HOME/.cargo/bin/claudecat\" fleet ensure"'`。
   遠端指令是固定常數（不含任何 Turso 的資料）；hosts 表的列每次重新驗證，不能用的列只回報、絕不執行。每台總逾時 10 分鐘，逾時殺掉該子程序與它的 process group。整輪有預算 2 小時（`ROUND_BUDGET`；unit 的 `TimeoutStartSec=2h15m`）：用完後不再開始新的主機，還沒輪到的回報 `skipped`（原因 `round budget`）。
-- **結束碼分類**：`0` 正常；`3` busy／attended（attention，不算錯誤）；`1` 錯誤；`2` 對方版本過舊、沒有 `ensure`；`127` 對方沒裝 claudecat；`255` unreachable（**連續 3 輪**才算錯誤）；逾時、不能用的列與 `skipped` 一律是錯誤。
+- **結束碼分類**：`0` 正常；`3` busy／attended（attention，不算錯誤）；`4` `no-rc`（有 session 的 RC 沒開，算錯誤、會通知，第一輪就算）；`1` 錯誤；`2` 對方版本過舊、沒有 `ensure`；`127` 對方沒裝 claudecat；`255` unreachable（**連續 3 輪**才算錯誤）；逾時、不能用的列與 `skipped` 一律是錯誤。
 - **心跳**：只能刷自己那一列（`WHERE role = ? AND host = <本機> AND generation = <本輪開始時讀到的世代>`）。`assign` 每次把 `generation` 加 1：被換下的機器刷不到，被換下又換回來的舊一輪也刷不到新指定的心跳。`effective_at` 只在這一輪至少連上一台**遠端**（ssh 的結束碼不是 255）時才動，在本機跑 ensure 不算，所以「連得到 Turso 但 ssh 全失敗」的 primary 30 分鐘後會被備援接手。`assign` 把兩個心跳都設為現在（新指定的寬限）。正確性不依賴「只有一台在巡檢」：兩台同時巡檢時，本機鎖讓多出的那份 ensure 直接結束。
 - **結果檔** `fleet-patrol-result.json`（資料目錄 `~/.local/share/claudecat/`，0600、整檔原子寫入）：`host`、`role`、`reason`（備援接手，或整輪讀不到角色表時）、`hosts[]`——每台的 `host`、`result`、`reason`、`consecutive`（連續幾輪同一結果）。不做事的輪次不寫。
 - **歷史與鎖**：`consecutive` 的來源是另一個檔 `fleet-patrol-history.json`（同樣 0600、原子寫入）：讀不到角色表而**不能開始**的一輪只寫結果檔（原因、沒有 `hosts`），不動歷史，所以 `unreachable` 的連續次數不會被歸零。同一台機器同一時間只跑一輪：資料目錄的 `fleet-patrol.lock`（flock），撞上的第二輪直接 exit 0 並說明。
