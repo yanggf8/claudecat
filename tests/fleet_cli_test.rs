@@ -2766,6 +2766,9 @@ impl Rig {
         )
         .unwrap();
         std::fs::write(home.path().join("no-history"), "").unwrap();
+        // zsh with no startup file runs zsh-newuser-install, a menu that eats the typed line
+        // (Ubuntu 26.04's zsh does; fleet_tmux's private server writes the same empty file)
+        std::fs::write(home.path().join(".zshrc"), "").unwrap();
         // what the fake claude becomes: a process called `claude`, with `sleep` below it
         let real_claude = home.path().join("real/claude");
         write_claude_that_sleeps(&real_claude);
