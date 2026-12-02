@@ -3194,7 +3194,26 @@ fn ensure_creates_a_missing_session_types_the_line_and_sees_the_fake_claude() {
         rig.row("bsr", "~/work/it's $x (y)", "claude");
         let (code, said, err) = rig.ensure(&[]);
         // what the pane shows, for a failure to tell what the shell did with the line
-        let screen = || text(&rig.tmux(&["capture-pane", "-p", "-t", "=bsr"]).stdout);
+        let screen = || {
+            let panes = text(
+                &rig.tmux(&[
+                    "list-panes",
+                    "-a",
+                    "-F",
+                    "#{session_name} #{pane_id} dead=#{pane_dead} status=#{pane_dead_status} cmd=#{pane_current_command}",
+                ])
+                .stdout,
+            );
+            let mut shown = panes.clone();
+            for id in panes.lines().filter_map(|l| l.split_whitespace().nth(1)) {
+                let seen = text(
+                    &rig.tmux(&["capture-pane", "-p", "-S", "-", "-t", id])
+                        .stdout,
+                );
+                shown.push_str(&format!("--- {id}\n{}\n", seen.trim_end()));
+            }
+            shown
+        };
         assert_eq!(code, 0, "{shell}: {said:?} {err}\n{}", screen());
         let line = line_of(&said, "bsr");
         assert!(line.contains(": started — typed into %"), "{shell}: {line}");
