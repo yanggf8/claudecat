@@ -3193,7 +3193,9 @@ fn ensure_creates_a_missing_session_types_the_line_and_sees_the_fake_claude() {
         std::fs::create_dir_all(&dir).unwrap();
         rig.row("bsr", "~/work/it's $x (y)", "claude");
         let (code, said, err) = rig.ensure(&[]);
-        assert_eq!(code, 0, "{shell}: {said:?} {err}");
+        // what the pane shows, for a failure to tell what the shell did with the line
+        let screen = || text(&rig.tmux(&["capture-pane", "-p", "-t", "=bsr"]).stdout);
+        assert_eq!(code, 0, "{shell}: {said:?} {err}\n{}", screen());
         let line = line_of(&said, "bsr");
         assert!(line.contains(": started — typed into %"), "{shell}: {line}");
         // through a real tty, the line as the official function writes it: nothing to continue,
