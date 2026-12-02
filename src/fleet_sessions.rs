@@ -795,12 +795,52 @@ pub fn validate(row: &SessionRow, allow: &Allow, home: &str) -> Result<(), Strin
 }
 
 /// `dir` with `~` expanded, as the key "(host, dir) is unique" and the `dirs` allowlist compare
-/// on. Where the path exists on the machine that checks, it is where the path really is (links
-/// and `..` resolved); where it does not, the path as `normalized_key` writes it.
+/// on: where the path really is, as far as the machine that checks can tell. A path that is
+/// there is canonical (links and `..` resolved). One that is not made yet is its longest part
+/// from the root that is there, canonical, with the rest tidied in text: so a directory still to
+/// be made under `~/work` is compared by where `~/work` really is, as one that is made is --
+/// through `~/work` or through a link to it, under a home that is a link itself (macOS's
+/// `/var`, an automounted `/home`). A path of which nothing is there (another machine's
+/// directory, read from here) is as `normalized_key` writes it.
 pub fn dir_key(dir: &str, home: &str) -> String {
-    std::fs::canonicalize(expand(dir, home))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| normalized_key(dir, home))
+    let path = std::path::PathBuf::from(expand(dir, home));
+    resolve_far(&path).map_or_else(
+        || normalized_key(dir, home),
+        |p| p.to_string_lossy().into_owned(),
+    )
+}
+
+/// Where `path` really is, as far as it is there: the longest stretch of it from the root that
+/// exists, as `canonicalize` gives it (links and `..` followed), then what comes after, tidied in
+/// text as `tidy` does since nothing there can be asked. `None` where not even its first
+/// component can be resolved, a relative path that is not there.
+fn resolve_far(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::path::{Component, PathBuf};
+    let parts: Vec<Component> = path.components().collect();
+    for at in (1..=parts.len()).rev() {
+        let Ok(there) = std::fs::canonicalize(parts[..at].iter().collect::<PathBuf>()) else {
+            continue;
+        };
+        let mut key: Vec<OsString> = there
+            .components()
+            .map(|c| c.as_os_str().to_owned())
+            .collect();
+        for part in &parts[at..] {
+            match part {
+                // over what is not there: in text, and never above the root
+                Component::ParentDir => {
+                    if key.len() > 1 {
+                        key.pop();
+                    }
+                }
+                Component::CurDir => {}
+                _ => key.push(part.as_os_str().to_owned()),
+            }
+        }
+        return Some(key.iter().collect());
+    }
+    None
 }
 
 /// `dir` with `~` expanded (`home`) and the path tidied in text: nothing is read from the file
@@ -1851,11 +1891,50 @@ mod tests {
         let linked_home = format!("{home}/home_link");
         assert_eq!(dir_key("~/real", &linked_home), canon);
         assert_eq!(dir_key(&canon, home), canon);
-        // one that does not (another host's directory, read from here) is expanded and tidied
-        assert_eq!(dir_key("~/nope/../x//y/", home), format!("{home}/x/y"));
+        // one that is not made yet: where its nearest ancestor that is made really is (the home
+        // itself may be behind a link, as macOS's `/var` is), with the rest tidied
+        let there = fs::canonicalize(home).unwrap();
+        let shown = |rest: &str| there.join(rest).to_str().unwrap().to_owned();
+        assert_eq!(dir_key("~/nope/../x//y/", home), shown("x/y"));
+        assert_eq!(dir_key("~/x", home), shown("x"));
+        // one of which nothing is here (another host's directory, read from here): expanded and tidied
         assert_eq!(dir_key("/srv/./x", home), "/srv/x");
-        assert_eq!(dir_key("~/x", home), format!("{home}/x"));
         assert_eq!(dir_key("/srv/x/../y/z/..", home), "/srv/y");
+    }
+
+    /// Found where the tests ran on a Mac, whose temporary directory is `/var/…`, a link to
+    /// `/private/var/…`: an allowed `~/a` was compared by where it really is and a row's `~/a/x`,
+    /// not made yet, by its text, so the row was refused under its own allowed directory.
+    #[test]
+    fn the_directory_key_of_a_path_that_is_not_made_yet_is_where_its_nearest_ancestor_is() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().to_str().unwrap();
+        fs::create_dir(format!("{home}/real")).unwrap();
+        std::os::unix::fs::symlink("real", format!("{home}/link")).unwrap();
+        let real = fs::canonicalize(format!("{home}/real"))
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        // through the link, under the link, deep under it: followed as far as it is there
+        for (dir, key) in [
+            ("~/link/x", format!("{real}/x")),
+            ("~/link/x/y", format!("{real}/x/y")),
+            ("~/real/../link/x//y/", format!("{real}/x/y")),
+        ] {
+            assert_eq!(dir_key(dir, home), key, "{dir}");
+        }
+        // under an ancestor that is not made either: the part that is, is; the rest is as written
+        let there = fs::canonicalize(home).unwrap();
+        assert_eq!(
+            dir_key("~/gone/x/y", home),
+            there.join("gone/x/y").to_str().unwrap()
+        );
+        // `..` over what is not there is tidied in text, and never above what is
+        assert_eq!(dir_key("~/link/gone/../x", home), format!("{real}/x"));
+        assert_eq!(dir_key("/gone/../x", home), "/x");
+        // the same key whether the path is written through the link or by where it is
+        assert_eq!(dir_key("~/link/gone", home), dir_key("~/real/gone", home));
     }
 
     #[test]
