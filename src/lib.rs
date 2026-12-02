@@ -11,6 +11,7 @@ pub mod fleet_store;
 pub mod fleet_tmux;
 pub mod fleet_view;
 pub mod gate;
+pub mod gate_cpu_busy;
 pub mod gate_stats;
 pub mod host;
 #[cfg(target_os = "macos")]

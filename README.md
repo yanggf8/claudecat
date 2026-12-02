@@ -47,6 +47,19 @@ agent 把重工跑得不擾民。
   可用 `CLAUDECAT_MAX_LOAD`、`CLAUDECAT_MAX_MEM_PRESSURE`、`CLAUDECAT_MIN_AVAILABLE_MB` 調整（不是正數就用預設）。
   kernel 沒有 PSI 時只看 MemAvailable。swap 已用量照樣顯示，但不是擋下的理由：WSL2 上長駐程序的閒置分頁會一直留在 swap，
   已用量不會降，機器閒著也會被永遠擋住。
+  - **macOS 上 `load_1m` 是「忙碌核心數」的一分鐘平均，不是 load average。** macOS 的 load average 遠高於機器真的
+    要的 CPU：8 核的 Mac 幾乎閒置（CPU 約 90% idle）時也有 3.2–3.7，照它擋會在機器很閒時拒絕工作。macOS 因此改由
+    CPU tick 算兩次讀取之間「忙碌／全部」的比例 × CPU 數，再做時間常數 60 秒的指數平均（跟上、放下的速度同
+    `load_1m`）。欄位名不變，規則照舊；`status --json` 在 macOS 的頂層與 `capacity` 另帶 `load_source` 與
+    `loadavg_1m`（getloadavg 的原始值，供對照）：`load_source: "cpu_busy_ewma60"` 表示數字是忙碌核心數，文字版
+    `capacity:` 行印成 `load_1m=1.23 (cpu busy, 1-min avg; loadavg 3.40)`。
+    忙碌核心數不會超過 CPU 數，所以預設 `max_load` = CPU 數 × 1.0 時，滿載的機器單看它也從不超載，`other` 列
+    （`load_1m > max_load`）照樣放行。因此忙碌核心數 ≥ 0.9 × CPU 數時，數字改取它與 load average 的較大者；
+    取到 load average 時 `load_source: "loadavg_saturated"`，文字版印成
+    `load_1m=9.57 (loadavg; cpu ≥ 90% busy, 1-min avg)`。Linux 沒有這兩欄。
+    上次讀取的 tick 與平滑值存在 gate 目錄的 `cpu-busy.json`：沒有狀態、狀態超過 120 秒或計數對不上時，現場取樣
+    500 ms 重新起算（那一次多花 0.5 秒）。讀取只在 gate 被呼叫時發生，隔很久的兩次讀取之間的平均不代表此刻，
+    所以不把它平均進來。CPU tick 讀不到就退回 load average，跟沒有這項功能時一樣。
 - **`duplicate`**：hook 在負載判斷前找同目錄、同 target、同參數的執行中 Cargo 指令，找到就擋，即使機器閒置（詳見下面「`gate hook`」）。
 - **沒有名額、沒有編譯鎖**：`gate run` 要開幾個就開幾個，只受上面的規則約束；不同專案的 cargo 可以同時編，同一個 target 目錄由
   cargo 自己的檔案鎖排隊。已經有人在跑 `rustc`，或有 Gradle worker 正在吃 CPU，都不再是拒絕的理由：`status` 的 `compiling`
@@ -183,7 +196,7 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 | HOST、STATE、AGE | 主機、狀態（`ok`／`IDLE`／`UNKNOWN`）、資料年齡 |
 | CPUS、MEM_GB | CPU 數、記憶體總量（GB） |
 | LOAD | `load_1m/max_load` |
-| HEADROOM | 負載餘裕（核，不小於 0）。近似值：Linux 的 load 含 D 狀態，WSL2 看不到 Windows 主機的負載 |
+| HEADROOM | 負載餘裕（核，不小於 0）。近似值：Linux 的 load 含 D 狀態，WSL2 看不到 Windows 主機的負載；macOS 的 `load_1m` 是忙碌核心數的一分鐘平均（見「管理」的門檻） |
 | FREE_GB | 記憶體餘裕（GB，一位小數）：可用記憶體扣掉暖機預留 |
 | BLOCKED | 此刻會擋下一件 build／test 的原因（`load`、`memory`），逗號分隔；`-` 表示不擋 |
 | WARM | 暖機中的工作數 |
@@ -219,7 +232,8 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
   不含環境變數、指令列參數、檔案內容。session 掃描支援 Linux 與 macOS（macOS 把原生安裝的程序命名成版號，所以認執行檔路徑 `…/claude/versions/`，或核心名稱正好是 `claude`）；其他系統回報 `sessions_unsupported: true` 與空清單。
 - **容量（`status --json` 的 `capacity`，也是 `fleet push` 上傳的內容）：**`cpus`、`mem_total_mb`、`max_load`、`load_1m`、
   `reserved_load`、`load_headroom`、`mem_available_mb`、`reserved_mb`、`mem_headroom_mb`、`mem_pressure`、`blocked`、`warming`、
-  `warmup_secs`（這台機器生效中的暖機窗，即 `CLAUDECAT_RESERVE_WARMUP_SECS`，沒設或不是正數就是 60；預留只能相信這麼久）。
+  `warmup_secs`（這台機器生效中的暖機窗，即 `CLAUDECAT_RESERVE_WARMUP_SECS`，沒設或不是正數就是 60；預留只能相信這麼久）；
+  macOS 另帶 `load_source` 與 `loadavg_1m`（`load_1m` 在那裡是哪一種數字，見「管理」的門檻）。
   `load_headroom` = `max(0, max_load − load_1m − reserved_load)`，**不為負**：餘裕是還能再承受多少，最少是 0，超載多少看
   `load_1m` 與 `blocked`。`blocked` 是此刻會擋下一件 build／test 的原因，讓總管不被「看起來有餘裕」誤導。頂層的 `load_1m`、
   `mem_available_mb`、`swap_used_mb`、`mem_pressure_some_avg10`、`limits.max_load`、`limits.cpus`、`limits.mem_total_mb` 保留，
