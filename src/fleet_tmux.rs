@@ -1788,6 +1788,21 @@ mod tests {
             .unwrap();
         assert!(wait_idle(pane.pane_pid));
         let comm = pane_comm(pane.pane_pid).expect("the pane's process is not named");
+        // The shell at its prompt, as tmux sees it too: while it starts, a program it runs can be
+        // in front for a moment, and the guard then rightly refuses (seen once on Ubuntu 26.04).
+        #[cfg(target_os = "linux")]
+        assert!(
+            wait_until(|| tmux
+                .checked(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    &pane.pane_id,
+                    "#{pane_current_command}"
+                ])
+                .is_ok_and(|c| c.trim() == comm)),
+            "tmux never named the pane's process {comm}"
+        );
         let activity: u64 = tmux
             .checked(&[
                 "display-message",
