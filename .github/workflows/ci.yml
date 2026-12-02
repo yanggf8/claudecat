@@ -63,3 +63,20 @@ jobs:
 
       - name: Tests
         run: cargo test --locked --no-fail-fast
+
+      # TEMPORARY debug step (to be removed before merge)
+      - name: Debug tmux and zsh
+        if: always() && runner.os == 'Linux'
+        run: |
+          set -x
+          tmux -V; zsh --version; echo "SHELL=$SHELL"
+          H=$(mktemp -d)
+          for sh in /bin/sh /bin/bash /usr/bin/zsh; do
+            HOME=$H tmux -L dbg -f /dev/null new-session -d -s x -x 120 -y 30 "$sh" || true
+            sleep 2
+            p=$(tmux -L dbg display -p -t x '#{pane_pid}')
+            tmux -L dbg display -p -t x "cmd=[#{pane_current_command}] pid=#{pane_pid} att=#{session_attached} act=[#{session_activity}] mode=#{pane_in_mode} dead=#{pane_dead}"
+            echo "comm=[$(cat /proc/$p/comm)] cmdline=[$(tr '\0' ' ' < /proc/$p/cmdline)]"
+            tmux -L dbg capture-pane -p -t x | head -15
+            tmux -L dbg kill-server || true
+          done
