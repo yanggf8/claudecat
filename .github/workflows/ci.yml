@@ -1,0 +1,63 @@
+# Formatting, clippy and the tests, on Linux and on a Mac.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to the same branch, or to the same pull request, replaces the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      # A leg that fails must not cancel the other one: each is read on its own.
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest] # x64 Ubuntu, Apple Silicon macOS
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # A job that fails keeps what it built for the next run.
+          cache-on-failure: true
+
+      # The `fleet ensure` tests drive a private tmux server, and with no tmux on the PATH they
+      # print "SKIP: tmux is not installed" and pass. zsh is one of the shells they type into
+      # (macOS has it already). The runner images come with neither tmux nor, on Ubuntu, zsh.
+      - name: Install tmux (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux zsh
+
+      - name: Install tmux (macOS)
+        if: runner.os == 'macOS'
+        run: brew install tmux
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked --no-fail-fast
