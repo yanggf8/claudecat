@@ -1,4 +1,8 @@
 //! `claudecat fleet ...` end to end against a local stub of Turso's HTTP pipeline endpoint.
+// The tests of `fleet ensure` at work are compiled on Linux only (`#[cfg(target_os = "linux")]`):
+// it does nothing on a Mac by design (#5983), and reads /proc, which a Mac has not. On another
+// system part of what they use is never called.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use claudecat::fleet::assemble;
 use claudecat::fleet_store::NO_CONFIG;
 use serde_json::{json, Value};
@@ -1168,9 +1172,15 @@ fn sessions_list_is_empty_with_exit_0_in_text_and_json_and_host_narrows_it() {
         json!([])
     );
 
-    // `--host` reads that host's rows only; `.` is this machine, stored under its name
+    // `--host` reads that host's rows only; `.` is this machine, stored under its name. This
+    // machine may be called anything -- a runner `fv-az…` or `Mac-…`, one of the fleet's own
+    // machines even -- so where its row comes is not written as a constant: the store lists
+    // `ORDER BY host, session`, byte by byte, and the listing is asked for in that order.
     let me = this_host();
-    for (host, session) in [("nuc", "a"), ("gpu", "b"), (me.as_str(), "c")] {
+    let mut rows = [("nuc", "a"), ("gpu", "b"), (me.as_str(), "c")]
+        .map(|(host, session)| (host.to_owned(), session.to_owned()));
+    rows.sort();
+    for (host, session) in &rows {
         let o = run(
             &db.stub,
             &[
@@ -1187,8 +1197,9 @@ fn sessions_list_is_empty_with_exit_0_in_text_and_json_and_host_narrows_it() {
         );
         assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     }
-    let keys = |args: &[&str]| {
-        let mut keys: Vec<String> = listed(&db.stub, args)
+    // What a `fleet sessions --json` run listed, in its order: one `host session` per row
+    let in_order = |args: &[&str]| -> Vec<String> {
+        listed(&db.stub, args)
             .iter()
             .map(|r| {
                 format!(
@@ -1197,24 +1208,29 @@ fn sessions_list_is_empty_with_exit_0_in_text_and_json_and_host_narrows_it() {
                     r["session"].as_str().unwrap()
                 )
             })
-            .collect();
-        keys.sort();
-        keys
+            .collect()
+    };
+    // The rows of `hosts`, in the store's order
+    let of = |hosts: &[&str]| -> Vec<String> {
+        rows.iter()
+            .filter(|(host, _)| hosts.contains(&host.as_str()))
+            .map(|(host, session)| format!("{host} {session}"))
+            .collect()
     };
     assert_eq!(
-        keys(&["fleet", "sessions", "--json"]),
-        ["gpu b", &format!("{me} c"), "nuc a"]
+        in_order(&["fleet", "sessions", "--json"]),
+        of(&["nuc", "gpu", &me])
     );
     assert_eq!(
-        keys(&["fleet", "sessions", "--json", "--host", "nuc"]),
-        ["nuc a"]
+        in_order(&["fleet", "sessions", "--json", "--host", "nuc"]),
+        of(&["nuc"])
     );
     assert_eq!(
-        keys(&["fleet", "sessions", "--json", "--host", "."]),
-        [format!("{me} c")]
+        in_order(&["fleet", "sessions", "--json", "--host", "."]),
+        of(&[&me])
     );
     assert_eq!(
-        keys(&["fleet", "sessions", "--json", "--host", "nowhere"]),
+        in_order(&["fleet", "sessions", "--json", "--host", "nowhere"]),
         Vec::<String>::new()
     );
 }
@@ -3129,6 +3145,7 @@ impl Drop for Group {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_creates_a_missing_session_types_the_line_and_sees_the_fake_claude() {
     let Some(tmux) = real_tmux() else {
@@ -3242,6 +3259,7 @@ fn ensure_creates_a_missing_session_types_the_line_and_sees_the_fake_claude() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_waits_for_a_login_shell_that_still_runs_what_it_runs_on_start() {
     let Some(tmux) = real_tmux() else {
@@ -3267,6 +3285,7 @@ fn ensure_waits_for_a_login_shell_that_still_runs_what_it_runs_on_start() {
     assert_eq!(rig.invocations().len(), 2, "{said:?}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_leaves_a_session_that_already_runs_claude_alone() {
     let Some(tmux) = real_tmux() else {
@@ -3299,6 +3318,7 @@ fn ensure_leaves_a_session_that_already_runs_claude_alone() {
     assert_eq!(rig.pushed_desired(), [("bsr".to_owned(), "ok".to_owned())]);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_sees_a_claude_that_is_a_grandchild_through_a_wrapper() {
     let Some(tmux) = real_tmux() else {
@@ -3349,6 +3369,7 @@ fn ensure_sees_a_claude_that_is_a_grandchild_through_a_wrapper() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_reports_a_claude_in_the_same_directory_in_another_session_as_running_elsewhere() {
     let Some(tmux) = real_tmux() else {
@@ -3405,6 +3426,7 @@ fn ensure_reports_a_claude_in_the_same_directory_in_another_session_as_running_e
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_calls_a_pane_in_copy_mode_busy_and_types_nothing() {
     let Some(tmux) = real_tmux() else {
@@ -3431,6 +3453,7 @@ fn ensure_calls_a_pane_in_copy_mode_busy_and_types_nothing() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_reports_a_held_session_as_held_and_starts_it_once_released() {
     let Some(tmux) = real_tmux() else {
@@ -3480,6 +3503,7 @@ fn ensure_reports_a_held_session_as_held_and_starts_it_once_released() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_dry_run_creates_no_session_types_nothing_and_writes_nothing() {
     let Some(tmux) = real_tmux() else {
@@ -3541,6 +3565,7 @@ fn ensure_dry_run_creates_no_session_types_nothing_and_writes_nothing() {
     assert_eq!(rig.db.stub.requests.lock().unwrap().len(), 1);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_stops_sending_after_two_failures_in_this_boot_until_retry() {
     let Some(tmux) = real_tmux() else {
@@ -3585,6 +3610,7 @@ fn ensure_stops_sending_after_two_failures_in_this_boot_until_retry() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_calls_a_row_whose_session_runs_claude_in_another_window_ok() {
     let Some(tmux) = real_tmux() else {
@@ -3635,6 +3661,7 @@ fn ensure_calls_a_row_whose_session_runs_claude_in_another_window_ok() {
     assert_eq!(rig.pushed_desired(), [("bsr".to_owned(), "ok".to_owned())]);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_leaves_a_session_someone_typed_in_alone_and_fills_one_whose_client_is_idle() {
     let Some(tmux) = real_tmux() else {
@@ -3697,6 +3724,7 @@ fn ensure_leaves_a_session_someone_typed_in_alone_and_fills_one_whose_client_is_
     rig.wait_claude(pane);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_types_nothing_into_an_untrusted_directory_and_says_when_it_cannot_tell() {
     let Some(tmux) = real_tmux() else {
@@ -3733,6 +3761,7 @@ fn ensure_types_nothing_into_an_untrusted_directory_and_says_when_it_cannot_tell
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn boot_ensure_starts_the_server_through_systemd_run_and_closes_the_temporary_session() {
     let Some(tmux) = real_tmux() else {
@@ -3799,6 +3828,7 @@ fn boot_ensure_starts_the_server_through_systemd_run_and_closes_the_temporary_se
     rig.wait_claude(pane);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_ensure_that_is_not_boot_does_nothing_until_the_boot_is_done() {
     let Some(tmux) = real_tmux() else {
@@ -3832,6 +3862,7 @@ fn an_ensure_that_is_not_boot_does_nothing_until_the_boot_is_done() {
     assert_eq!(rig.pushes(), 0);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn proc_fs_finds_a_child_called_claude_under_a_real_process() {
     if on_path("setsid").is_empty() {
@@ -3889,6 +3920,7 @@ fn proc_fs_finds_a_child_called_claude_under_a_real_process() {
 
 // ---- what the review of batch 2 found, at the binary ----
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_non_boot_ensure_with_no_server_at_all_creates_the_session_through_the_scope_runner() {
     let Some(tmux) = real_tmux() else {
@@ -3935,6 +3967,7 @@ fn a_non_boot_ensure_with_no_server_at_all_creates_the_session_through_the_scope
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn ensure_takes_no_runtime_directory_but_the_users_own_under_the_root() {
     use std::os::unix::fs::PermissionsExt;
@@ -4027,6 +4060,7 @@ fn a_socket_by_any_other_name_is_refused_and_the_seams_say_so() {
     assert!(err.contains("--now"), "{err}");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn seams_are_ignored_without_their_gate() {
     let Some(tmux) = real_tmux() else {
@@ -4052,6 +4086,7 @@ fn seams_are_ignored_without_their_gate() {
     assert!(rig.tmux_calls().is_empty(), "tmux was asked something");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn where_systemd_is_booted_but_its_user_manager_does_not_answer_nothing_is_started() {
     if !std::path::Path::new("/run/systemd/system").is_dir() {
@@ -4113,6 +4148,54 @@ fn a_dry_run_refuses_hold_release_and_retry_as_a_usage_error() {
     // a usage error comes before anything is read or asked
     assert!(rig.db.stub.requests.lock().unwrap().is_empty());
     assert!(rig.tmux_calls().is_empty());
+}
+
+/// The other side of the tests above, which run on Linux only: a Mac does no boot recovery, as
+/// macOS restores its sessions itself (#5983). So there `fleet ensure` says so and does nothing
+/// at all, asked plainly, `--dry-run` or `--boot`: no row is read, nothing is pushed, tmux and
+/// systemd-run are asked nothing, claude is not started, nothing is made or written. The exit is 0.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_a_mac_ensure_says_the_system_restores_the_sessions_and_does_nothing() {
+    // tmux is never reached: were it asked anything, the shim of the rig would say so
+    let tmux = real_tmux().unwrap_or_else(|| std::path::PathBuf::from("/nonexistent/tmux"));
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    let said = ["fleet ensure: a Mac is restored by the system itself; nothing is done."]
+        .map(str::to_owned)
+        .to_vec();
+    for args in [
+        &[][..],
+        &["--dry-run"][..],
+        &["--boot"][..],
+        &["--dry-run", "--boot"][..],
+    ] {
+        let (code, lines, err) = rig.ensure(args);
+        assert_eq!((code, lines.clone()), (0, said.clone()), "{args:?}: {err}");
+        // the seams of the rig are announced, and nothing else is said
+        assert!(
+            err.lines()
+                .all(|l| l.contains("seams of the tests are in use")),
+            "{args:?}: {err}"
+        );
+    }
+    // nothing was read or pushed, nothing asked, nothing started
+    assert!(
+        rig.db.stub.requests.lock().unwrap().is_empty(),
+        "the store was read or pushed to"
+    );
+    assert!(
+        rig.tmux_calls().is_empty() && rig.scoped_runs().is_empty(),
+        "tmux or systemd-run was asked something"
+    );
+    assert!(rig.invocations().is_empty(), "claude was started");
+    // nothing made or written: no copy, state, log or lock, and the boot marker as it was
+    assert_eq!(std::fs::read_dir(rig.path_of("data")).unwrap().count(), 0);
+    assert!(!rig.runtime().join("claudecat/fleet-ensure.lock").exists());
+    assert_eq!(std::fs::read_to_string(rig.marker()).unwrap(), "done\n");
 }
 
 // ---- `fleet patrol`, end to end with an ssh of the tests ------------------------------------------
@@ -4492,7 +4575,7 @@ impl PatrolRig {
     fn command_in(
         &self,
         data: &std::path::Path,
-        umask: Option<u32>,
+        umask: Option<libc::mode_t>,
         env: &[(&str, &str)],
         args: &[&str],
     ) -> Command {
@@ -4550,6 +4633,15 @@ fn said_of(v: &Value, host: &str) -> Option<(Value, String)> {
             )
         })
 }
+
+/// What the patrol is told of this machine when it runs `fleet ensure` here under a rig whose
+/// tmux refuses everything, and the patrol's exit for it. Where ensure acts the tmux of the rig
+/// makes it end with 1: an error. A Mac does nothing by design, macOS restoring its sessions
+/// itself (#5983): there ensure answers 0, which is `ok`.
+#[cfg(not(target_os = "macos"))]
+const ENSURE_HERE: (&str, &str, i32) = ("error", "exit 1", 1);
+#[cfg(target_os = "macos")]
+const ENSURE_HERE: (&str, &str, i32) = ("ok", "exit 0", 0);
 
 #[test]
 fn patrol_assign_writes_both_roles_and_show_and_the_fleet_table_list_them() {
@@ -5350,16 +5442,17 @@ fn this_machine_s_own_rows_are_ensured_here_and_never_over_ssh() {
     rig.session("nuc", "bsrnuc", 1);
     rig.assign(".", "gpu");
     let o = rig.run(&["fleet", "patrol"]);
-    // the tmux of the rig refuses everything, so ensure here ends with 1: an error, and reported
+    // the tmux of the rig refuses everything, so where ensure acts it ends with 1: an error, and
+    // reported (`ENSURE_HERE` for what a Mac answers)
     let calls = rig.ssh_calls();
     assert_eq!(calls.len(), 1, "{}{}", text(&o.stdout), text(&o.stderr));
     assert!(calls[0].contains(&"u@nuc".to_owned()) && !calls[0].contains(&"u@me".to_owned()));
     let v = rig.result();
     assert_eq!(said_of(&v, "nuc").unwrap().0, json!("ok"));
     let mine = said_of(&v, &me).unwrap();
-    assert_eq!(mine.0, json!("error"), "{v}");
-    assert!(mine.1.contains("exit 1"), "{v}");
-    assert_eq!(code(&o), 1);
+    assert_eq!(mine.0, json!(ENSURE_HERE.0), "{v}");
+    assert!(mine.1.contains(ENSURE_HERE.1), "{v}");
+    assert_eq!(code(&o), ENSURE_HERE.2);
     // ensure really ran here, as a child of the patrol: what it said is in what the patrol
     // said (its report goes on as it is). On a machine where systemd is booted the fake
     // `systemctl` of the rig makes it refuse before it reads a row, which is fine here.
@@ -5682,10 +5775,10 @@ fn ensure_run_on_this_machine_does_not_make_a_round_effective() {
     exec(&rig.db, "UPDATE claudecat_fleet_patrol SET heartbeat_at = '2000-01-01T00:00:00Z', effective_at = '2000-01-01T00:00:00Z'");
     let o = rig.run(&["fleet", "patrol"]);
     let v = rig.result();
-    // ensure ran here (the tmux of the rig refuses, so it ends with 1); no remote answered
+    // ensure ran here (under the tmux of the rig, which refuses: `ENSURE_HERE`); no remote answered
     let mine = said_of(&v, &me).expect("this machine's row is not reported");
     assert!(
-        mine.0 == json!("error") && mine.1.contains("exit 1"),
+        mine.0 == json!(ENSURE_HERE.0) && mine.1.contains(ENSURE_HERE.1),
         "ensure did not run here: {mine:?}\n{}",
         text(&o.stdout)
     );
@@ -6231,7 +6324,8 @@ impl NotifyRig {
             r#"#!/bin/sh
 { for a; do printf '%s\n' "$a"; done; printf -- '---\n'; } >> "$NOTIFY_TEST_LOG"
 # while the script that called this waits for it: how private the files NOTIFY_TEST_MODES names are
-for f in ${NOTIFY_TEST_MODES:-}; do stat -c '%a' "$f" >> "$NOTIFY_TEST_MODE_LOG" 2>/dev/null || echo missing >> "$NOTIFY_TEST_MODE_LOG"; done
+# (GNU stat's %a; BSD stat's %Lp where there is no GNU one, as on a Mac)
+for f in ${NOTIFY_TEST_MODES:-}; do { stat -c '%a' "$f" 2>/dev/null || stat -f '%Lp' "$f"; } >> "$NOTIFY_TEST_MODE_LOG" 2>/dev/null || echo missing >> "$NOTIFY_TEST_MODE_LOG"; done
 "#,
         );
         let mut path = std::ffi::OsString::from(&bin);
