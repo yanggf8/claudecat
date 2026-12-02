@@ -3,7 +3,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # The CI branches too, so that a change to this workflow is run from its own branch before
+    # it is merged.
+    branches: [main, 'ci/**']
   pull_request:
 
 # A newer push to the same branch, or to the same pull request, replaces the run in progress.

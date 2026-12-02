@@ -2580,9 +2580,9 @@ fn fixture_proc_root_never_pushes() {
 // on the private socket (`-L <name>`) and reads no configuration (`-f /dev/null`, so no plugin
 // restores anything into that server); `systemctl` and `systemd-run`, fakes -- the real ones are
 // never run; a fake `claude`, which says where and with what it was started and then becomes a
-// process whose comm is `claude` (a copy of `sleep` under that name); and `zcode`, a wrapper
-// around it. HOME (allowlist, `~/.claude.json`, data), the runtime directory and the store are
-// the test's own.
+// process whose comm is `claude` (a shell script named so, with `sleep` below it); and `zcode`,
+// a wrapper around it. HOME (allowlist, `~/.claude.json`, data), the runtime directory and the
+// store are the test's own.
 
 const FAKE_CLAUDE: &str = r#"#!/bin/sh
 # Claude Code as the tests need it: says its directory and its argv, then becomes a process
@@ -2634,6 +2634,26 @@ fn on_path(program: &str) -> String {
     .to_owned()
 }
 
+/// `path` as the program a claude of the tests ends as: a process called `claude` with `sleep`
+/// below it, which stays for as long as it is left alone. A shell script, since on Linux `comm`
+/// names the shell that runs a script after the script's file. `sleep` itself is not copied under
+/// that name: on Ubuntu 26.04 it is the Rust coreutils, one program of many names that goes by
+/// its `argv[0]`, and a copy called `claude` answers `function/utility not found` and exits at
+/// once. The script calls `sleep` by its path, so it asks nothing of the PATH it runs with; and
+/// it does not end with that call (`:` follows), or a shell that puts its last command in its own
+/// place would turn `claude` into `sleep`.
+fn write_claude_that_sleeps(path: &std::path::Path) {
+    let sleep = on_path("sleep");
+    assert!(!sleep.is_empty(), "sleep is not on the PATH");
+    write_program(
+        path,
+        &format!(
+            "#!/bin/sh\n{} \"$@\"\n:\n",
+            claudecat::fleet_sessions::quote(&sleep)
+        ),
+    );
+}
+
 fn my_uid() -> String {
     // SAFETY: `geteuid` has no preconditions.
     unsafe { libc::geteuid() }.to_string()
@@ -2663,6 +2683,15 @@ fn procs() -> claudecat::fleet_proc::ProcSnapshot {
         uid: unsafe { libc::geteuid() },
     }
     .snapshot()
+}
+
+/// The first `claude` below `pid` once it is whole: the `sleep` it runs is below it too. `None`
+/// while there is none or it is not that far yet -- its name is there from the `exec` on, its
+/// `sleep` from a fork after it, and a tree read in between has one process less.
+fn whole_claude_below(s: &claudecat::fleet_proc::ProcSnapshot, pid: u32) -> Option<u32> {
+    s.below(pid)
+        .into_iter()
+        .find(|&p| s.comm(p) == Some("claude") && s.below(p).len() > 1)
 }
 
 fn sql_text(s: &str) -> String {
@@ -2737,11 +2766,9 @@ impl Rig {
         )
         .unwrap();
         std::fs::write(home.path().join("no-history"), "").unwrap();
-        // a process called `claude`: `comm` is the name of the file that was exec'd
+        // what the fake claude becomes: a process called `claude`, with `sleep` below it
         let real_claude = home.path().join("real/claude");
-        let sleep = on_path("sleep");
-        assert!(!sleep.is_empty(), "sleep is not on the PATH");
-        std::fs::copy(&sleep, &real_claude).unwrap();
+        write_claude_that_sleeps(&real_claude);
         let shown = |p: &Path| claudecat::fleet_sessions::quote(&p.to_string_lossy());
         let bin = home.path().join("bin");
         // The private socket or nothing: were the binary ever to leave the socket out, the call
@@ -3041,17 +3068,13 @@ impl Rig {
         self.tmux_ok(&["send-keys", "-t", target, "Enter"]);
     }
 
-    /// Waits for the fake claude under `pane`; its pid.
+    /// Waits for the fake claude under `pane`, whole (with its `sleep` below it); its pid.
     fn wait_claude(&self, pane: u32) -> u32 {
         assert!(
-            wait_until(|| procs().has_claude_below(pane)),
+            wait_until(|| whole_claude_below(&procs(), pane).is_some()),
             "no claude below pane {pane}"
         );
-        let s = procs();
-        *s.below(pane)
-            .iter()
-            .find(|&&p| s.comm(p) == Some("claude"))
-            .unwrap()
+        whole_claude_below(&procs(), pane).unwrap()
     }
 
     /// A session that runs `launcher` from an idle shell in `dir`, as the sessions this is for
@@ -3313,11 +3336,15 @@ fn ensure_leaves_a_session_that_already_runs_claude_alone() {
         "typed into a session that runs claude: {said:?}"
     );
     let (_, pane) = rig.pane_ids("=bsr");
+    // the pane, the claude it ran before, and the `sleep` that claude of the tests runs below
+    // itself: the same processes, nothing restarted
+    let below = procs().below(pane);
     assert_eq!(
-        procs().below(pane),
-        vec![pane, claude],
-        "the same processes: nothing was restarted"
+        below.first_chunk::<2>(),
+        Some(&[pane, claude]),
+        "the same processes: nothing was restarted: {below:?}"
     );
+    assert_eq!(below.len(), 3, "{below:?}");
     assert_eq!(rig.pushed_desired(), [("bsr".to_owned(), "ok".to_owned())]);
 }
 
@@ -3346,14 +3373,18 @@ fn ensure_sees_a_claude_that_is_a_grandchild_through_a_wrapper() {
         ),
     );
     let claude = rig.wait_claude(pane);
-    // shell, wrapper, claude: the pane's shell is not claude's parent, and the wrapper is named
-    // after its own file, not after the shell that runs it
+    // shell, wrapper, claude, and the `sleep` the claude of the tests runs below itself: the
+    // pane's shell is not claude's parent, and the wrapper is named after its own file, not after
+    // the shell that runs it
     let procs = procs();
     let mut chain = procs.below(pane);
     chain.retain(|&p| p != pane);
-    assert_eq!(chain.len(), 2, "{chain:?}");
+    assert_eq!(chain.len(), 3, "{chain:?}");
     assert_eq!((procs.comm(chain[0]), chain[1]), (Some("zcode"), claude));
-    assert_eq!(procs.ppids.get(&claude), Some(&chain[0]));
+    assert_eq!(
+        (procs.ppids.get(&claude), procs.ppids.get(&chain[2])),
+        (Some(&chain[0]), Some(&claude))
+    );
     rig.row("bsr", &dir.to_string_lossy(), "zcode");
     let (code, said, err) = rig.ensure(&[]);
     assert_eq!(
@@ -3875,10 +3906,8 @@ fn proc_fs_finds_a_child_called_claude_under_a_real_process() {
     // by its path: the PATH given below is the child's, and holds `claude` and nothing else
     let setsid = on_path("setsid");
     let t = tempfile::tempdir().unwrap();
-    let sleep = on_path("sleep");
-    assert!(!sleep.is_empty(), "sleep is not on the PATH");
     let claude = t.path().join("claude");
-    std::fs::copy(&sleep, &claude).unwrap();
+    write_claude_that_sleeps(&claude);
     let work = t.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
     // a shell of this test, in a process group of its own, with claude under it
@@ -3894,30 +3923,32 @@ fn proc_fs_finds_a_child_called_claude_under_a_real_process() {
     let shell = sh.id();
     let group = Group(shell);
     assert!(
-        wait_until(|| procs().has_claude_below(shell)),
+        wait_until(|| whole_claude_below(&procs(), shell).is_some()),
         "no claude below {shell}"
     );
     let s = procs();
     let work = work.canonicalize().unwrap().to_string_lossy().into_owned();
     assert_eq!(s.comm(shell), Some("sh"));
+    // the shell, the claude, and the `sleep` the claude of the tests runs below itself
     let below = s.below(shell);
-    assert_eq!(below.len(), 2, "{below:?}");
-    let found = below[1];
+    assert_eq!(below.len(), 3, "{below:?}");
+    let (found, sleep) = (below[1], below[2]);
     assert_eq!(
         (s.comm(found), s.ppids.get(&found)),
         (Some("claude"), Some(&shell))
     );
+    assert_eq!(s.ppids.get(&sleep), Some(&found));
     assert_eq!(s.procs[&found].cwd.as_deref(), Some(work.as_str()));
     assert!(
         s.claudes().contains(&(found, work)),
         "not among this user's claudes"
     );
-    // gone for good
+    // gone for good, the `sleep` with it: all three were of the group
     drop(group);
     let _ = sh.wait();
     assert!(
-        wait_until(|| !procs().procs.contains_key(&found)),
-        "claude {found} was left running"
+        wait_until(|| below.iter().all(|p| !procs().procs.contains_key(p))),
+        "{below:?} was left running"
     );
 }
 
