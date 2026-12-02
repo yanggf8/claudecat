@@ -2010,6 +2010,10 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
 }
 
 #[cfg(test)]
+// `fleet ensure` acts on Linux only: a Mac is left to the system at the first step of `run`
+// (#5983), so every test that drives a run is Linux-only (`#[cfg(target_os = "linux")]`), and on
+// another system part of the world below is never used.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod tests {
     use super::*;
     use crate::fleet_proc::Proc;
@@ -2813,6 +2817,7 @@ mod tests {
         assert!(said[0].contains("Mac"), "{said:?}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn without_a_runtime_directory_nothing_is_done() {
         let h = H::new();
@@ -2831,6 +2836,7 @@ mod tests {
         assert!(h.w.sent().is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_taken_lock_means_nothing_is_done() {
         let h = H::new();
@@ -2858,6 +2864,7 @@ mod tests {
         assert_eq!(state(&h.run(&Opts::default()).1, "bsr"), "ok");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_missing_session_is_created_typed_confirmed_and_recorded() {
         let h = H::new();
@@ -2908,6 +2915,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_pane_just_created_whose_shell_is_still_starting_is_waited_for() {
         // Ubuntu's login shell runs update-motd in front of the pane for a moment (found by the
@@ -2941,6 +2949,7 @@ mod tests {
         assert_eq!(h.clock.0.get() - h.now.get(), 15, "{said:?}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_pane_just_created_is_waited_for_by_every_reading_before_the_keys_not_only_the_first() {
         // Found by the end-to-end tests on a real server: a login zsh runs compinit
@@ -3017,6 +3026,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_missing_window_is_created_and_typed_into_not_the_sessions_first_window() {
         let h = H::new();
@@ -3064,6 +3074,7 @@ mod tests {
         assert_eq!(h.w.procs.borrow().procs[&1003].comm, "bash");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_session_that_runs_claude_is_left_alone_however_deep_and_where() {
         let h = H::new();
@@ -3109,6 +3120,7 @@ mod tests {
             .all(|c| !c.starts_with("start-session") && !c.starts_with("new-window")));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_healthy_row_is_ok_not_running_elsewhere() {
         let h = H::new();
@@ -3130,6 +3142,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn claude_in_the_same_directory_elsewhere_on_the_host_is_running_elsewhere() {
         let h = H::new();
@@ -3183,6 +3196,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn someone_using_the_session_a_pane_in_mode_or_dead_and_a_hold_all_mean_leave_it() {
         let h = H::new();
@@ -3233,6 +3247,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn attached_but_idle_for_more_than_15_minutes_is_still_filled() {
         let h = H::new();
@@ -3261,6 +3276,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn another_program_in_the_foreground_or_fish_is_busy_and_named() {
         let h = H::new();
@@ -3295,6 +3311,7 @@ mod tests {
         assert_eq!(h.w.sent().len(), 1);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_lost_default_socket_stops_the_whole_machine_and_a_named_one_is_no_loss() {
         let h = H::new();
@@ -3326,6 +3343,7 @@ mod tests {
         assert_eq!((h.run(&Opts::default()).0, h.w.sent().len()), (0, 1));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn dry_run_types_nothing_and_writes_nothing() {
         let h = H::new();
@@ -3367,6 +3385,7 @@ mod tests {
         assert_eq!((h.pushes.get(), h.reads.get()), (0, 1));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_target_is_judged_again_right_before_typing() {
         // a client starts typing in the session between the judgement and the keys
@@ -3404,6 +3423,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn keys_are_never_sent_a_third_time_after_two_failures_until_the_row_the_boot_or_retry_changes()
     {
@@ -3479,6 +3499,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn flapping_stops_the_restarts_until_an_hour_has_passed() {
         let h = H::new();
@@ -3515,6 +3536,7 @@ mod tests {
         assert_eq!((h.run(&Opts::default()).0, h.w.sent().len()), (0, 4));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_row_missing_its_claude_for_an_hour_becomes_an_error_whatever_keeps_it() {
         let h = H::new();
@@ -3543,6 +3565,7 @@ mod tests {
         assert_eq!(h.run(&Opts::default()).0, 0);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_untrusted_directory_is_not_typed() {
         let h = H::new();
@@ -3599,7 +3622,12 @@ mod tests {
                 "{unknown}"
             );
         }
-        // unreadable: typed all the same, and said so
+    }
+
+    /// The file of the test above, unreadable: typed all the same, and said so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_trust_that_cannot_be_read_is_typed_into_all_the_same_and_said() {
         let h = H::new();
         let paths = h.paths(&Opts::default());
         fs::create_dir_all(&paths.claude_json).unwrap();
@@ -3618,6 +3646,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_row_that_breaks_a_rule_or_leaves_the_allowlist_is_invalid_and_nothing_is_typed_for_it() {
         let h = H::new();
@@ -3671,6 +3700,7 @@ mod tests {
         assert_eq!(state(&said, "wrap"), "invalid");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_window_that_does_not_start_with_a_letter_or_that_is_duplicated_is_invalid() {
         let h = H::new();
@@ -3712,6 +3742,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn when_turso_cannot_be_read_the_copy_is_used_while_it_is_a_week_old_at_most() {
         let h = H::new();
@@ -3771,6 +3802,7 @@ mod tests {
         assert!(said[0].contains("cannot reach Turso"), "{said:?}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn boot_asks_turso_again_for_a_minute_and_keeps_even_an_empty_answer() {
         let h = H::new();
@@ -3823,6 +3855,7 @@ mod tests {
         assert!(h.marker().exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_ensure_without_boot_does_nothing_until_boot_is_done_or_a_quarter_of_an_hour_passed() {
         let h = H::new();
@@ -3865,6 +3898,7 @@ mod tests {
         assert!(boot_identity(&a.path().join("nowhere")).is_err());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn boot_starts_the_temporary_session_closes_it_last_and_marks_boot_done() {
         let h = H::new();
@@ -3908,6 +3942,7 @@ mod tests {
         // the marker is not written in a dry run
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn when_the_scope_cannot_start_the_server_nothing_is_started_and_the_exit_is_1() {
         let h = H::new();
@@ -3931,6 +3966,7 @@ mod tests {
         assert!(!h.marker().exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn boot_waits_for_tmpfiles_and_goes_on_after_a_minute() {
         let h = H::new();
@@ -3966,6 +4002,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn disabled_rows_are_left_alone_unless_included() {
         let h = H::new();
@@ -3991,6 +4028,7 @@ mod tests {
         assert_eq!(h.w.sent().len(), 2);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn hold_and_release_set_the_sessions_option_and_retry_lifts_a_stop() {
         let h = H::new();
@@ -4117,10 +4155,14 @@ mod tests {
         w.flag("held", |p| p.held = true);
         w.pane("fish", "0", "fish", None);
         let p = w.pane("other", "0", "zsh", None);
+        // a claude's directory is there, and named as the system names it (canonical, as /proc
+        // reads a cwd): which is not the text of a temporary directory on a Mac, `/var/…`
+        let elsewhere = h.tmp.path().join("home/else");
+        fs::create_dir(&elsewhere).unwrap();
         w.prog(
             p,
             "claude",
-            Some(&h.tmp.path().join("home/else").to_string_lossy()),
+            Some(&fs::canonicalize(&elsewhere).unwrap().to_string_lossy()),
         );
         w.pane("gone", "0", "zsh", None); // failed twice: the state says so
         let rows: Vec<Vec<Value>> = [
@@ -4268,6 +4310,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_keys_go_only_while_tmuxs_own_guard_holds_and_a_refusal_is_busy_or_attended_never_failed()
     {
@@ -4315,6 +4358,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_runtime_directory_is_the_users_own_under_the_root_and_already_there() {
         let straight = H::new();
@@ -4375,6 +4419,7 @@ mod tests {
         refusal(&h, code, &said, "a file");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_claudecat_directory_is_made_0700_as_it_is_made_and_tightened_when_it_is_loose() {
         let h = H::new();
@@ -4462,6 +4507,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_attempt_is_in_the_state_file_before_the_keys_and_without_that_file_nothing_is_typed() {
         let h = H::new();
@@ -4528,6 +4574,7 @@ mod tests {
         .collect()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_attempt_written_down_on_the_first_run_of_a_boot_is_found_by_the_next_run_after_a_crash() {
         // the state file's boot was written only at the end of a run, so an attempt that the
@@ -4567,6 +4614,7 @@ mod tests {
         assert_eq!(h.w.sent().len(), 1, "{said:?}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_tree_is_read_once_more_right_before_the_keys_after_the_attempt_is_written_down() {
         // tmux cannot see which process group is in the foreground of a pane, so a job whose
@@ -4655,6 +4703,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_claude_of_this_uid_whose_directory_cannot_be_read_makes_the_host_check_indeterminate() {
         // such a claude may be the row's own, in that directory, under another session: a
@@ -4703,6 +4752,7 @@ mod tests {
         assert_eq!((code, state(&said, "bsr")), (0, "ok"), "{said:?}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_attempt_found_in_progress_at_the_start_counts_as_a_failure() {
         let h = H::new();
@@ -4745,6 +4795,7 @@ mod tests {
         assert!(said.iter().any(|l| l.contains("twice")), "{said:?}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_dry_run_makes_no_directory_and_takes_no_lock_that_is_not_there() {
         let h = H::new();
@@ -4784,6 +4835,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_named_window_with_two_panes_is_one_window_and_its_active_pane_is_typed_into() {
         let h = H::new();
@@ -4808,6 +4860,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn where_systemd_is_booted_but_its_user_manager_does_not_answer_nothing_is_started() {
         let mut h = H::new();
@@ -4901,6 +4954,7 @@ mod tests {
         (code, state(&said, "bsr").to_owned(), reported[0].1.clone())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_claude_without_the_remote_control_its_row_asks_for_is_no_rc_and_exit_4() {
         let off = |v: Value| rc_round(rc_cells("bsr"), Some(json!({"bridgeSessionId": v})), None);
@@ -4987,7 +5041,13 @@ mod tests {
         };
         let rows = [row(NO_RC), row(OK), row("missing"), row(NO_RC)];
         assert_eq!((no_rc_count(&rows), miss_count(&rows)), (2, 1));
-        // a row that was missing and now runs without remote control has its Claude again
+    }
+
+    /// The report of the test above, in the state file of a run: a row that was missing and now
+    /// runs without remote control has its Claude again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_rc_is_not_counted_as_missing_for_long_in_the_state_file() {
         let h = H::new();
         let pane = h.w.pane("bsr", "0", "zsh", None);
         h.push(vec![rc_cells("bsr")]);

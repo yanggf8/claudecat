@@ -1099,9 +1099,17 @@ mod tests {
             "'cd -- '\\''/o'\\''\\'\\'''\\''brien'\\'' && { '\\''claude'\\'' '\\''-n'\\'' '\\''x; y #z {w} $v'\\'' || true; }'"
         );
         let condition = guard_condition(&guard);
+        // The last term is Linux's only: there tmux's name for the pane's process is the one the
+        // tree read, from /proc. Elsewhere it is not compared, as `guard_condition` says.
+        let compared = "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},42},#{&&:#{||:#{==:#{session_attached},0},#{&&:#{!=:#{session_activity},},#{<=:#{session_activity},1700000000}}},#{==:#{pane_current_command},bash}}}}}";
+        let not_compared = "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},42},#{||:#{==:#{session_attached},0},#{&&:#{!=:#{session_activity},},#{<=:#{session_activity},1700000000}}}}}}";
         assert_eq!(
             condition,
-            "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},42},#{&&:#{||:#{==:#{session_attached},0},#{&&:#{!=:#{session_activity},},#{<=:#{session_activity},1700000000}}},#{==:#{pane_current_command},bash}}}}}"
+            if cfg!(target_os = "linux") {
+                compared
+            } else {
+                not_compared
+            }
         );
         assert_eq!(
             recorded(&record),
@@ -1397,8 +1405,12 @@ mod tests {
         Some((server, tmux))
     }
 
-    fn wait_idle(pid: u32) -> bool {
-        wait_until(|| {
+    /// Whether the pane's process is in the foreground of the pane's terminal, as an idle
+    /// prompt is: its process group is the terminal's foreground one. Read from /proc on Linux
+    /// and from `ps` elsewhere, macOS having no /proc.
+    fn shell_in_front(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
             std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
                 let fields: Vec<&str> = stat
                     .rsplit_once(") ")
@@ -1411,7 +1423,48 @@ mod tests {
                     && !fields[5].is_empty()
                     && fields[5] != "-1"
             })
-        })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Command::new("ps")
+                .args(["-o", "pgid=,tpgid=", "-p", &pid.to_string()])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .is_some_and(|out| {
+                    let fields: Vec<&str> = out.split_whitespace().collect();
+                    fields.len() == 2
+                        && fields[0] == fields[1]
+                        && !fields[1].is_empty()
+                        && fields[1] != "-1"
+                })
+        }
+    }
+
+    /// The pane's process as the system names it (`comm`), which a `Guard` carries: /proc on
+    /// Linux, `ps` elsewhere.
+    fn pane_comm(pid: u32) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .ok()
+                .map(|comm| comm.trim().to_owned())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Command::new("ps")
+                .args(["-o", "ucomm=", "-p", &pid.to_string()])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|comm| !comm.is_empty())
+        }
+    }
+
+    fn wait_idle(pid: u32) -> bool {
+        wait_until(|| shell_in_front(pid))
     }
 
     fn wait_until(mut ok: impl FnMut() -> bool) -> bool {
@@ -1443,12 +1496,25 @@ mod tests {
             "{pane:?}"
         );
         assert!(!pane.in_mode && !pane.dead && !pane.held, "{pane:?}");
-        // the pane's process is a shell the line is written for, whatever argv[0] says
-        let comm = fs::read_to_string(format!("/proc/{}/comm", pane.pane_pid)).unwrap();
-        assert_eq!(comm.trim(), "sh", "{comm}");
-        assert!(fs::read(format!("/proc/{}/cmdline", pane.pane_pid))
-            .unwrap()
-            .starts_with(b"-"));
+        // the pane's process is a shell the line is written for, whatever argv[0] says, and its
+        // name as the system gives it is what a `Guard` carries. On Linux, where tmux's guard
+        // compares that name with the tree's: to /proc it is `sh`, while argv[0] says `-sh`. (A
+        // Mac names the same shell `bash`, argv[0] `-sh`; tmux there names it not at all.)
+        let comm = pane_comm(pane.pane_pid).expect("the pane's process is not named");
+        assert!(
+            crate::fleet_sessions::Shell::from_comm(&comm).is_supported(),
+            "{pane:?}: {comm}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(comm, "sh", "{pane:?}");
+            assert!(
+                fs::read(format!("/proc/{}/cmdline", pane.pane_pid))
+                    .unwrap()
+                    .starts_with(b"-"),
+                "argv[0] of the pane's shell"
+            );
+        }
         // the first window keeps its name
         let rename = tmux
             .checked(&[
@@ -1473,31 +1539,41 @@ mod tests {
                 &Guard {
                     pane_pid: pane.pane_pid,
                     idle_since: u64::MAX,
-                    comm: comm.trim().to_owned(),
+                    comm: comm.clone(),
                 }
             ),
             Ok(Sent::Typed)
         );
-        assert!(wait_until(|| out.exists()), "the line was not run");
-        assert_eq!(fs::read_to_string(&out).unwrap(), "typed");
-        // tmux's own word for the pane's process has to be the one the tree read, not any
-        // shell's name: a guard that names another shell is refused, and nothing is typed
-        let other = t.path().join("other");
-        let line = format!(
-            "printf 'typed' > {}",
-            crate::fleet_sessions::quote(other.to_str().unwrap())
-        );
-        let another = Guard {
-            pane_pid: pane.pane_pid,
-            idle_since: u64::MAX,
-            comm: "bash".to_owned(),
-        };
-        assert_eq!(tmux.send(&pane.pane_id, &line, &another), Ok(Sent::Refused));
-        std::thread::sleep(Duration::from_millis(200));
+        // by what the file holds, not by its being there: the shell makes the file before it
+        // writes to it, and under load this was read in between
         assert!(
-            !other.exists(),
-            "typed although the guard named another process"
+            wait_until(|| fs::read_to_string(&out).is_ok_and(|t| t == "typed")),
+            "the line was not run: {:?}",
+            fs::read_to_string(&out)
         );
+        // tmux's own word for the pane's process has to be the one the tree read, not any
+        // shell's name: a guard that names another shell is refused, and nothing is typed.
+        // Linux only, as the term that compares them is (`guard_condition`): only there does
+        // tmux read that name from /proc
+        #[cfg(target_os = "linux")]
+        {
+            let other = t.path().join("other");
+            let line = format!(
+                "printf 'typed' > {}",
+                crate::fleet_sessions::quote(other.to_str().unwrap())
+            );
+            let another = Guard {
+                pane_pid: pane.pane_pid,
+                idle_since: u64::MAX,
+                comm: "bash".to_owned(),
+            };
+            assert_eq!(tmux.send(&pane.pane_id, &line, &another), Ok(Sent::Refused));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(
+                !other.exists(),
+                "typed although the guard named another process"
+            );
+        }
         tmux.new_window(&pane.session_id, "w2", "/tmp").unwrap();
         let panes = tmux.panes().unwrap();
         assert_eq!(
@@ -1524,13 +1600,17 @@ mod tests {
                 .map(|(p, c)| (p.len(), c.len())),
             Ok((3, 0))
         );
-        // a window name with control characters cannot break the lines
+        // a window name with control characters cannot break the lines. (A newer tmux refuses
+        // such a name altogether -- 3.7 does, as a Mac gets from Homebrew --: then the listing
+        // is simply as it was, and the refusal says that and nothing else.)
         let w2 = panes.iter().find(|p| p.window == "w2").unwrap();
-        tmux.checked(&["rename-window", "-t", &w2.window_id, "a\nb\u{1f}c"])
-            .unwrap();
+        let renamed = tmux.checked(&["rename-window", "-t", &w2.window_id, "a\nb\u{1f}c"]);
         let panes = tmux.panes().unwrap();
         assert_eq!(panes.len(), 3, "{panes:?}");
-        assert!(panes.iter().any(|p| p.window.starts_with("a")), "{panes:?}");
+        match renamed {
+            Ok(_) => assert!(panes.iter().any(|p| p.window.starts_with("a")), "{panes:?}"),
+            Err(e) => assert!(e.contains("invalid window name"), "{e}"),
+        }
         tmux.kill_session("probe").unwrap();
         assert!(
             wait_until(|| !tmux.panes().unwrap().iter().any(|p| p.session == "probe")),
@@ -1572,10 +1652,13 @@ mod tests {
             comm: "sh".to_owned(),
         };
         assert_eq!(tmux.send(&pane.pane_id, &line, &guard), Ok(Sent::Typed));
-        assert!(wait_until(|| out.exists()), "the line was not run");
-        assert_eq!(
-            fs::read_to_string(&out).unwrap(),
-            "a';b\nc;d\n#e\n{f}\n$g\nh;#\n#{pane_id}\ni\\j\n"
+        // waited for by what the file holds, not by its being there: the shell makes the file
+        // before it writes to it
+        let expected = "a';b\nc;d\n#e\n{f}\n$g\nh;#\n#{pane_id}\ni\\j\n";
+        assert!(
+            wait_until(|| fs::read_to_string(&out).is_ok_and(|t| t == expected)),
+            "the line was not run whole: {:?}",
+            fs::read_to_string(&out)
         );
         // the guard as it was read is not the pane's any more: nothing is typed
         fs::remove_file(&out).unwrap();
@@ -1704,7 +1787,7 @@ mod tests {
             .find(|p| p.session == "bsr")
             .unwrap();
         assert!(wait_idle(pane.pane_pid));
-        let comm = fs::read_to_string(format!("/proc/{}/comm", pane.pane_pid)).unwrap();
+        let comm = pane_comm(pane.pane_pid).expect("the pane's process is not named");
         let activity: u64 = tmux
             .checked(&[
                 "display-message",
@@ -1720,7 +1803,7 @@ mod tests {
         let guard = |idle_since: u64| Guard {
             pane_pid: pane.pane_pid,
             idle_since,
-            comm: comm.trim().to_owned(),
+            comm: comm.clone(),
         };
         let real = ("#{session_attached}", "#{session_activity}");
         // nobody attached (the atoms as they are): typed into, whatever the session's activity

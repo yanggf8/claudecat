@@ -692,8 +692,10 @@ mod tests {
 
     /// A child the test started: killed by its pid and reaped when the guard is dropped, panic
     /// or not, so that nothing of the test is left behind.
+    #[cfg(target_os = "linux")]
     struct Reap(Option<std::process::Child>);
 
+    #[cfg(target_os = "linux")]
     impl Drop for Reap {
         fn drop(&mut self) {
             if let Some(child) = self.0.as_mut() {
@@ -758,6 +760,7 @@ mod tests {
         assert!(s.claudes_unreadable().is_empty());
     }
 
+    #[cfg(target_os = "linux")] // the real /proc: macOS has none
     #[test]
     fn a_claude_of_this_uid_that_exited_unreaped_is_not_listed_on_the_real_proc() {
         let t = tempfile::tempdir().unwrap();

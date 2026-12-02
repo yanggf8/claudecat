@@ -546,6 +546,26 @@ mod tests {
         }
         // compared by where the directory really is: a link into `~/a` is under `~/a`
         assert_eq!(allow.check(&row("claude", &[], "~/alias/x"), home), Ok(()));
+        // and a directory that is not made yet is under an allowed one by where that one really
+        // is: through the link that is allowed, or through the directory it leads to. (Refused
+        // on a Mac before, where the temporary home is `/var/…`, a link: one was compared by
+        // where it really is and the other by its text.)
+        let linked = parse_allow("launchers = [\"claude\"]\ndirs = [\"~/alias\"]\n").unwrap();
+        assert_eq!(
+            linked.check(&row("claude", &[], "~/alias/x/new"), home),
+            Ok(())
+        );
+        assert_eq!(
+            linked.check(&row("claude", &[], "~/a/new"), home),
+            Ok(()),
+            "by the name of the directory the link leads to"
+        );
+        assert_eq!(
+            linked
+                .check(&row("claude", &[], "~/ab/new"), home)
+                .unwrap_err(),
+            why
+        );
         // an empty list allows none; no list allows all
         assert_eq!(
             parse_allow("dirs = []\n")

@@ -566,10 +566,16 @@ fn sampler(
     let _ = thread::Builder::new().spawn(move || {
         let mut delay = Duration::from_millis(50).min(interval);
         loop {
-            if let (Ok(mut acc), Some(sample)) =
-                (acc.lock(), sample_tree(&root, leader, family_uid))
-            {
-                acc.note(&sample, family_uid.is_some());
+            // The processes are read before the lock is taken, and the lock is held for the
+            // noting alone. Taken first, it was held through the whole reading (37-52 ms on a
+            // loaded Mac, which reads every process through libproc): a run that ended in the
+            // middle of one waited out `JOIN_CAP` for nothing, and `run_measured`'s `try_lock`
+            // found the accumulator still held and wrote a row as if nothing had been sampled.
+            let sample = sample_tree(&root, leader, family_uid);
+            if let Some(sample) = sample {
+                if let Ok(mut acc) = acc.lock() {
+                    acc.note(&sample, family_uid.is_some());
+                }
             }
             // Early samples come quickly so short jobs still get a reading, then back off.
             if stop_rx.recv_timeout(delay) != Err(mpsc::RecvTimeoutError::Timeout) {
@@ -1002,6 +1008,42 @@ mod tests {
             None,
         )
         .finish();
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn the_sampler_holds_the_accumulator_for_the_noting_alone() {
+        // A reading that does not end: the `stat` of the one process is a FIFO nobody writes to.
+        // A run that ends while a reading is under way reads what was sampled before it, which
+        // takes the accumulator free. Found by the `gradle_runs_measure_the_family_cpu_…` test
+        // on a loaded Mac: the reading outlasted the end of a half-second run, and its samples
+        // were written down as none.
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("42")).unwrap();
+        let fifo = dir.path().join("42/stat");
+        let named = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `named` is a C string of a path that is not there, and 0600 is a mode.
+        assert_eq!(unsafe { libc::mkfifo(named.as_ptr(), 0o600) }, 0);
+        let acc = Arc::new(Mutex::new(Acc::default()));
+        let started = Instant::now();
+        let stop = sampler(
+            dir.path().to_path_buf(),
+            42,
+            Duration::from_secs(60),
+            Arc::clone(&acc),
+            None,
+        );
+        // The reading opens the FIFO and waits for a writer. This end returns once that opening
+        // is under way (or waits for it), and held, it keeps the reading under way.
+        let writer = fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+        assert!(
+            acc.try_lock().is_ok(),
+            "the accumulator is held while the processes are read"
+        );
+        drop(writer);
+        stop.finish();
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 
