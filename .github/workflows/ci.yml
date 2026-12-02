@@ -71,8 +71,9 @@ jobs:
           set -x
           tmux -V; zsh --version; echo "SHELL=$SHELL"
           H=$(mktemp -d)
-          for sh in /bin/sh /bin/bash /usr/bin/zsh; do
-            HOME=$H tmux -L dbg -f /dev/null new-session -d -s x -x 120 -y 30 "$sh" || true
+          for sh in default /bin/sh /bin/bash /usr/bin/zsh; do
+            if [ "$sh" = default ]; then HOME=$H tmux -L dbg -f /dev/null new-session -d -s x -x 120 -y 30 || true
+            else HOME=$H tmux -L dbg -f /dev/null new-session -d -s x -x 120 -y 30 "$sh" || true; fi
             sleep 2
             p=$(tmux -L dbg display -p -t x '#{pane_pid}')
             tmux -L dbg display -p -t x "cmd=[#{pane_current_command}] pid=#{pane_pid} att=#{session_attached} act=[#{session_activity}] mode=#{pane_in_mode} dead=#{pane_dead}"
