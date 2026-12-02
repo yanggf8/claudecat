@@ -2767,8 +2767,12 @@ impl Rig {
         .unwrap();
         std::fs::write(home.path().join("no-history"), "").unwrap();
         // zsh with no startup file runs zsh-newuser-install, a menu that eats the typed line
-        // (Ubuntu 26.04's zsh does; fleet_tmux's private server writes the same empty file)
+        // (Ubuntu 26.04's zsh does; fleet_tmux's private server writes the same empty file).
+        // Ubuntu's /etc/zsh/zshrc also runs compinit, which on a machine with a group-writable
+        // fpath directory (GitHub's runners) asks "Ignore insecure directories [y/n]?" and takes
+        // the first letter of the line; skip_global_compinit is that file's own switch.
         std::fs::write(home.path().join(".zshrc"), "").unwrap();
+        std::fs::write(home.path().join(".zshenv"), "skip_global_compinit=1\n").unwrap();
         // what the fake claude becomes: a process called `claude`, with `sleep` below it
         let real_claude = home.path().join("real/claude");
         write_claude_that_sleeps(&real_claude);
