@@ -778,6 +778,16 @@ pub struct Broker {
 #[derive(Serialize)]
 pub struct Snapshot {
     pub load_1m: f64,
+    /// macOS only (see `host_macos::metrics`): there `load_1m` is not the load average but the
+    /// busy cores, averaged over a minute, and this says which of the two it is:
+    /// `cpu_busy_ewma60`, or `loadavg_saturated` where nine CPUs in ten are busy and the load
+    /// average is the larger.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub load_source: Option<&'static str>,
+    /// macOS only, with `load_source`: the 1-minute load average itself, to compare the figure
+    /// by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loadavg_1m: Option<f64>,
     pub swap_used_mb: u64,
     pub mem_available_mb: u64,
     /// PSI `some avg10` from `pressure/memory`; None when the kernel has no PSI.
@@ -944,15 +954,7 @@ fn config() -> io::Result<Config> {
     let reserve_gradle_mb = positive_u64("CLAUDECAT_RESERVE_GRADLE_MB", DEFAULT_RESERVE_GRADLE_MB);
     let reserve_cargo_mb = positive_u64("CLAUDECAT_RESERVE_CARGO_MB", DEFAULT_RESERVE_CARGO_MB);
     let limits = limits(&proc_root);
-    let gate_dir = if let Some(dir) = env::var_os("CLAUDECAT_GATE_DIR") {
-        PathBuf::from(dir)
-    } else if let Some(dir) = env::var_os("XDG_RUNTIME_DIR") {
-        PathBuf::from(dir).join("claudecat/gate")
-    } else {
-        // Use the real proc mount, as snapshot() does: CLAUDECAT_PROC_ROOT may be a fixture.
-        let uid = own_uid()?;
-        PathBuf::from(format!("/tmp/claudecat-{uid}/gate"))
-    };
+    let gate_dir = gate_dir()?;
     let reserve_cargo_load = reserve_cargo_load(limits.cpus);
     Ok(Config {
         proc_root,
@@ -976,14 +978,61 @@ fn config() -> io::Result<Config> {
     })
 }
 
-pub(crate) fn metrics(root: &Path) -> io::Result<(f64, u64, u64)> {
-    read_metrics(root).map_err(|e| io::Error::other(format!("{UNREADABLE}: {e}")))
+/// The gate directory, where the gate keeps its state: `CLAUDECAT_GATE_DIR`, else
+/// `$XDG_RUNTIME_DIR/claudecat/gate`, else `/tmp/claudecat-<uid>/gate`.
+fn gate_dir() -> io::Result<PathBuf> {
+    if let Some(dir) = env::var_os("CLAUDECAT_GATE_DIR") {
+        Ok(PathBuf::from(dir))
+    } else if let Some(dir) = env::var_os("XDG_RUNTIME_DIR") {
+        Ok(PathBuf::from(dir).join("claudecat/gate"))
+    } else {
+        // Use the real proc mount, as snapshot() does: CLAUDECAT_PROC_ROOT may be a fixture.
+        let uid = own_uid()?;
+        Ok(PathBuf::from(format!("/tmp/claudecat-{uid}/gate")))
+    }
 }
 
-fn read_metrics(root: &Path) -> io::Result<(f64, u64, u64)> {
+/// What one reading of the machine gives. `load_1m` is the 1-minute load average, on Linux and
+/// wherever there is a proc tree to read. On macOS it is the busy cores, averaged over a minute,
+/// instead -- or, from nine CPUs in ten busy, the larger of those and the load average (see
+/// `host_macos::metrics`) -- and the two fields after it say so there: None everywhere else,
+/// and so in no other document.
+#[derive(Clone, Copy, Debug)]
+struct Reading {
+    load_1m: f64,
+    swap_used_mb: u64,
+    mem_available_mb: u64,
+    /// What `load_1m` is on macOS: `cpu_busy_ewma60` or `loadavg_saturated`.
+    load_source: Option<&'static str>,
+    /// On macOS, the 1-minute load average itself.
+    loadavg_1m: Option<f64>,
+}
+
+/// The error of a reading of the machine, marked `UNREADABLE`.
+fn as_unreadable(e: io::Error) -> io::Error {
+    io::Error::other(format!("{UNREADABLE}: {e}"))
+}
+
+pub(crate) fn metrics(root: &Path) -> io::Result<(f64, u64, u64)> {
+    read_metrics(root)
+        .map(|r| (r.load_1m, r.swap_used_mb, r.mem_available_mb))
+        .map_err(as_unreadable)
+}
+
+fn read_metrics(root: &Path) -> io::Result<Reading> {
     #[cfg(target_os = "macos")]
     if crate::host_macos::native(root) {
-        return crate::host_macos::metrics();
+        // The busy-cores figure keeps its state in the gate directory; with none to keep it in,
+        // the load is the load average.
+        let (load, swap_used_mb, mem_available_mb) =
+            crate::host_macos::metrics(gate_dir().ok().as_deref())?;
+        return Ok(Reading {
+            load_1m: load.figure,
+            swap_used_mb,
+            mem_available_mb,
+            load_source: load.source,
+            loadavg_1m: load.source.map(|_| load.loadavg_1m),
+        });
     }
     let load = fs::read_to_string(root.join("loadavg"))?
         .split_whitespace()
@@ -1001,7 +1050,13 @@ fn read_metrics(root: &Path) -> io::Result<(f64, u64, u64)> {
     };
     let swap = field("SwapTotal:")?.saturating_sub(field("SwapFree:")?) / 1024;
     let available = field("MemAvailable:")? / 1024;
-    Ok((load, swap, available))
+    Ok(Reading {
+        load_1m: load,
+        swap_used_mb: swap,
+        mem_available_mb: available,
+        load_source: None,
+        loadavg_1m: None,
+    })
 }
 
 /// PSI is optional: a kernel without CONFIG_PSI has no file, and one booted with psi=0 fails the
@@ -1712,11 +1767,13 @@ fn snapshot_with_processes(
     // read the real /proc/self; fall back to the directory owner only if it is unreadable.
     let uid = own_uid().or_else(|_| fs::metadata(&cfg.gate_dir).map(|m| m.uid()))?;
     let procs = processes(&cfg.proc_root, uid, read_environ)?;
-    let (load_1m, swap_used_mb, mem_available_mb) = metrics(&cfg.proc_root)?;
+    let reading = read_metrics(&cfg.proc_root).map_err(as_unreadable)?;
     let snap = Snapshot {
-        load_1m,
-        swap_used_mb,
-        mem_available_mb,
+        load_1m: reading.load_1m,
+        load_source: reading.load_source,
+        loadavg_1m: reading.loadavg_1m,
+        swap_used_mb: reading.swap_used_mb,
+        mem_available_mb: reading.mem_available_mb,
         mem_pressure_some_avg10: mem_pressure(&cfg.proc_root),
         holders: holders(&cfg.gate_dir, uid)?,
         limits: cfg.limits.clone(),
@@ -1945,6 +2002,13 @@ struct Capacity {
     /// (the owner: it cannot be). How far over the limit a machine is shows in `load_1m` and
     /// `blocked`.
     load_headroom: f64,
+    /// macOS only, as at the top of the document: which of two numbers `load_1m` is there
+    /// (`cpu_busy_ewma60` or `loadavg_saturated`), and the load average beside it. A coordinator
+    /// comparing machines reads it to know which kind of figure it is comparing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    load_source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loadavg_1m: Option<f64>,
     mem_available_mb: u64,
     /// All the memory reserved, the `other` row's included.
     reserved_mb: u64,
@@ -1977,6 +2041,8 @@ fn capacity(s: &Snapshot, cfg: &Config, table: Reservation) -> Capacity {
         load_1m: s.load_1m,
         reserved_load: two_decimals(reserved_load),
         load_headroom: at_least_zero(two_decimals(cfg.max_load - s.load_1m - reserved_load)),
+        load_source: s.load_source,
+        loadavg_1m: s.loadavg_1m,
         mem_available_mb: s.mem_available_mb,
         reserved_mb,
         mem_headroom_mb: s.mem_available_mb.saturating_sub(reserved_mb),
@@ -2753,13 +2819,13 @@ pub fn status(json: bool) -> i32 {
             l.max_load_basis
         );
         let total = |figure: Option<String>| figure.unwrap_or_else(|| "?".to_owned());
+        let load = load_shown(capacity.load_1m, capacity.load_source, capacity.loadavg_1m);
         let _ = writeln!(
             io::stdout(),
-            "capacity: cpus={} mem_total={} max_load={:.2} load_1m={:.2} reserved_load={:.2} load_headroom={:.2}",
+            "capacity: cpus={} mem_total={} max_load={:.2} load_1m={load} reserved_load={:.2} load_headroom={:.2}",
             total(capacity.cpus.map(|c| c.to_string())),
             total(capacity.mem_total_mb.map(|mb| format!("{mb}MB"))),
             capacity.max_load,
-            capacity.load_1m,
             capacity.reserved_load,
             capacity.load_headroom
         );
@@ -2886,6 +2952,8 @@ mod duplicate_tests {
         };
         let snap = Snapshot {
             load_1m: 0.0,
+            load_source: None,
+            loadavg_1m: None,
             swap_used_mb: 0,
             mem_available_mb: 0,
             mem_pressure_some_avg10: None,
@@ -2913,6 +2981,53 @@ mod duplicate_tests {
             environ_readable: true,
         };
         assert!(duplicate(&id, &snap, &[process], 5002).is_none());
+    }
+}
+
+/// What the text's `capacity:` line prints for `load_1m`. On macOS the figure is not always a
+/// load average, and the line says which of the two it is: the busy cores, with the load average
+/// beside them; or the load average itself, where nine CPUs in ten are busy. Anywhere else, and
+/// on every fake proc, the figure alone.
+fn load_shown(load_1m: f64, load_source: Option<&'static str>, loadavg_1m: Option<f64>) -> String {
+    use crate::gate_cpu_busy::{SATURATED_SHARE, SOURCE, SOURCE_SATURATED};
+    match load_source {
+        Some(SOURCE) => format!(
+            "{load_1m:.2} (cpu busy, 1-min avg; loadavg {:.2})",
+            loadavg_1m.unwrap_or(load_1m)
+        ),
+        Some(SOURCE_SATURATED) => format!(
+            "{load_1m:.2} (loadavg; cpu ≥ {:.0}% busy, 1-min avg)",
+            SATURATED_SHARE * 100.0
+        ),
+        _ => format!("{load_1m:.2}"),
+    }
+}
+
+#[cfg(test)]
+mod load_shown_tests {
+    use super::load_shown;
+    use crate::gate_cpu_busy::{SOURCE, SOURCE_SATURATED};
+
+    /// On macOS the capacity line says which of the two the figure is: the busy cores, the load
+    /// average beside them; or the load average itself, where the machine is saturated. The
+    /// share it names is the rule's.
+    #[test]
+    fn the_line_says_which_of_the_two_the_figure_is_on_macos() {
+        assert_eq!(
+            load_shown(1.234, Some(SOURCE), Some(3.396)),
+            "1.23 (cpu busy, 1-min avg; loadavg 3.40)"
+        );
+        assert_eq!(
+            load_shown(9.5678, Some(SOURCE_SATURATED), Some(9.5678)),
+            "9.57 (loadavg; cpu ≥ 90% busy, 1-min avg)"
+        );
+    }
+
+    /// Anywhere else, and on every fixture, the figure alone.
+    #[test]
+    fn the_line_is_the_figure_alone_anywhere_else() {
+        assert_eq!(load_shown(3.456, None, None), "3.46");
+        assert_eq!(load_shown(12.0, None, None), "12.00");
     }
 }
 
@@ -2950,6 +3065,8 @@ mod estimate_tests {
     fn snapshot() -> Snapshot {
         Snapshot {
             load_1m: 0.0,
+            load_source: None,
+            loadavg_1m: None,
             swap_used_mb: 0,
             mem_available_mb: 0,
             mem_pressure_some_avg10: None,

@@ -3894,3 +3894,132 @@ fn status_pair(f: &Fixture, env: &[(&str, &str)]) -> (String, serde_json::Value)
         serde_json::from_slice(&out.stdout).expect("json document"),
     )
 }
+
+/// `claudecat status` on this machine itself: no fake proc, so macOS reads the machine through
+/// its own calls. Nothing else of this machine's is touched: the gate state is in `dir`, and no
+/// fleet row is pushed.
+#[cfg(target_os = "macos")]
+fn native_status(dir: &std::path::Path, json: bool) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    cmd.arg("status")
+        .env("CLAUDECAT_GATE_DIR", dir.join("gate"))
+        .env("CLAUDECAT_GATE_LOG", dir.join("state/gate-denies.jsonl"))
+        .env("CLAUDECAT_FLEET_AUTOPUSH", "0")
+        .env_remove("CLAUDECAT_PROC_ROOT")
+        .env_remove("CLAUDECAT_MAX_LOAD")
+        .env_remove("CLAUDECAT_MAX_MEM_PRESSURE")
+        .env_remove("CLAUDECAT_MIN_AVAILABLE_MB")
+        .env_remove("CLAUDECAT_SLOTS")
+        .env_remove("CLAUDECAT_OTHER_SLOTS");
+    if json {
+        cmd.arg("--json");
+    }
+    cmd.output().expect("claudecat status")
+}
+
+/// The busy cores the last reading left in `dir`'s gate state: what its figure was made of.
+#[cfg(target_os = "macos")]
+fn busy_cores(dir: &std::path::Path) -> f64 {
+    let state = fs::read(dir.join("gate/cpu-busy.json")).expect("cpu-busy.json");
+    let state: serde_json::Value = serde_json::from_slice(&state).expect("the state file parses");
+    state["ewma"].as_f64().expect("ewma")
+}
+
+/// The rule the figure follows (`gate_cpu_busy::load_figure`), written out: the busy cores,
+/// unless nine CPUs in ten are busy and the load average is the larger, when it is the load
+/// average. `source` names which of the two it is.
+#[cfg(target_os = "macos")]
+fn follows_the_rule(source: Option<&str>, figure: f64, busy: f64, loadavg: f64, cpus: f64) {
+    let (expected, name) = if busy >= 0.9 * cpus && loadavg > busy {
+        (loadavg, "loadavg_saturated")
+    } else {
+        (busy, "cpu_busy_ewma60")
+    };
+    assert_eq!(
+        source,
+        Some(name),
+        "figure {figure}: {busy} of {cpus} cpus busy, load average {loadavg}"
+    );
+    assert_eq!(
+        figure, expected,
+        "{source:?}: {busy} of {cpus} cpus busy, load average {loadavg}"
+    );
+}
+
+/// macOS has no proc tree, so `status` reads the machine itself; and there the load it judges on
+/// is not the load average -- 3 to 4 on an 8-core machine that is 90% idle -- but the busy cores,
+/// averaged over a minute. Those never exceed the CPUs, so from nine in ten busy the figure is
+/// the larger of them and the load average. The document keeps the name `load_1m` for the figure,
+/// says which of the two it is and gives the load average beside it; the text says the same.
+/// What the next reading smooths from is left in the gate directory. (Linux and every fake proc
+/// report none of this: the tests above, on their exact keys, are that.)
+#[cfg(target_os = "macos")]
+#[test]
+fn status_on_the_machine_itself_reports_busy_cores_as_the_load() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let out = native_status(temp.path(), true);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json document");
+    let cpus = v["limits"]["cpus"].as_f64().expect("cpus");
+    let load = v["load_1m"].as_f64().expect("load_1m");
+    let loadavg = v["loadavg_1m"].as_f64().expect("loadavg_1m");
+    assert!(loadavg >= 0.0, "{v}");
+    // The capacity says the same as the top.
+    for key in ["load_1m", "load_source", "loadavg_1m"] {
+        assert_eq!(v["capacity"][key], v[key], "capacity.{key}");
+    }
+    follows_the_rule(
+        v["load_source"].as_str(),
+        load,
+        busy_cores(temp.path()),
+        loadavg,
+        cpus,
+    );
+
+    // The text names the figure. Its own figure follows the same rule on what that reading
+    // left: the busy cores in the gate directory, and the load average the line prints.
+    let text = String::from_utf8(native_status(temp.path(), false).stdout).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("capacity: cpus="))
+        .unwrap_or_else(|| panic!("{text}"));
+    let shown = line
+        .split_once(" load_1m=")
+        .expect("the capacity line shows the load")
+        .1;
+    let shown = shown
+        .split_once(" reserved_load=")
+        .expect("the capacity line goes on")
+        .0;
+    let (figure, note) = shown.split_once(" (").unwrap_or_else(|| panic!("{line}"));
+    let figure: f64 = figure.parse().expect("the figure of the text");
+    let is_load_average = note.starts_with("loadavg;");
+    // The text prints two decimals, so that is what there is to compare by.
+    let loadavg = if is_load_average {
+        figure
+    } else {
+        note.strip_prefix("cpu busy, 1-min avg; loadavg ")
+            .and_then(|rest| rest.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("{line}"))
+            .parse()
+            .expect("the load average of the text")
+    };
+    let busy = busy_cores(temp.path());
+    let saturated = busy >= 0.9 * cpus;
+    if is_load_average {
+        assert!(
+            saturated && figure + 0.005 >= busy,
+            "{line}: {busy} of {cpus} cpus busy"
+        );
+    } else {
+        assert!(
+            !saturated || loadavg <= busy + 0.005,
+            "{line}: {busy} of {cpus} cpus busy"
+        );
+        assert_eq!(format!("{figure:.2}"), format!("{busy:.2}"), "{line}");
+    }
+}
