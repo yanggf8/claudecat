@@ -78,5 +78,11 @@ jobs:
             tmux -L dbg display -p -t x "cmd=[#{pane_current_command}] pid=#{pane_pid} att=#{session_attached} act=[#{session_activity}] mode=#{pane_in_mode} dead=#{pane_dead}"
             echo "comm=[$(cat /proc/$p/comm)] cmdline=[$(tr '\0' ' ' < /proc/$p/cmdline)]"
             tmux -L dbg capture-pane -p -t x | head -15
+            c=$(cat /proc/$p/comm)
+            for cond in '#{==:#{pane_in_mode},0}' '#{==:#{pane_dead},0}' "#{==:#{pane_pid},$p}" '#{==:#{session_attached},0}' '#{!=:#{session_activity},}' '#{<=:#{session_activity},0}' "#{==:#{pane_current_command},$c}" \
+              "#{||:#{==:#{session_attached},0},#{&&:#{!=:#{session_activity},},#{<=:#{session_activity},0}}}" \
+              "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},$p},#{&&:#{||:#{==:#{session_attached},0},#{&&:#{!=:#{session_activity},},#{<=:#{session_activity},0}}},#{==:#{pane_current_command},$c}}}}}"; do
+              echo "COND $cond => $(tmux -L dbg if-shell -F -t x "$cond" 'display-message -p YES' 'display-message -p NO')"
+            done
             tmux -L dbg kill-server || true
           done
