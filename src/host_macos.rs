@@ -1,7 +1,10 @@
 //! macOS 的主機讀數：macOS 沒有 `/proc`，gate 原本讀 `loadavg`、`meminfo`、`/proc/<pid>/…` 的地方
 //! 在這裡改用系統呼叫（getloadavg、sysctl、libproc）。只在「真的沒有 proc 樹」時使用——
 //! 測試用 `CLAUDECAT_PROC_ROOT` 指到的假 proc 目錄照舊走檔案，所以 Linux 與 fixture 行為不變。
+//! fleet 的 session 掃描（`fleet::scan_sessions_native`）也從這裡讀程序，而且一律讀本機的程序，
+//! 不看 `CLAUDECAT_PROC_ROOT`——Linux 的 `fleet::collect` 掃的也是真的 `/proc`。
 
+use std::collections::BTreeMap;
 use std::ffi::{c_void, CStr};
 use std::io;
 use std::mem::{size_of, MaybeUninit};
@@ -125,6 +128,25 @@ pub fn all_pids() -> Vec<u32> {
     buf.into_iter()
         .filter_map(|p| u32::try_from(p).ok())
         .filter(|p| *p > 0)
+        .collect()
+}
+
+/// 程序的執行檔路徑（`proc_pidpath`：核心依 vnode 組出的真實路徑，符號連結已解析）；
+/// 已結束或權限不足 ⇒ None。
+pub fn exe_path(pid: u32) -> Option<String> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut buf = [0 as libc::c_char; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let bytes = libc::c_uint::try_from(size_of_val(&buf)).ok()?;
+    // SAFETY: 緩衝區有 PROC_PIDPATHINFO_MAXSIZE 大；回傳值是寫入的位元組數（含結尾 NUL），0 才是失敗。
+    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast::<c_void>(), bytes) };
+    (n > 0).then(|| c_chars(&buf)).filter(|s| !s.is_empty())
+}
+
+/// pid → 父 pid，全機的程序都有（同 Linux 逐欄讀 `/proc/<pid>/stat` 的 ppid）；已結束、讀不到的不列。
+pub fn ppid_map() -> BTreeMap<u32, u32> {
+    all_pids()
+        .into_iter()
+        .filter_map(|pid| Some((pid, proc_info(pid)?.ppid)))
         .collect()
 }
 
@@ -298,6 +320,22 @@ mod tests {
                 .as_deref()
         );
         assert!(cpu_sample(me).is_some());
+    }
+
+    #[test]
+    fn exe_path_is_the_file_this_process_ran() {
+        let expected = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(exe_path(std::process::id()), expected);
+    }
+
+    #[test]
+    fn ppid_map_tells_this_process_its_parent() {
+        // SAFETY: getppid 不會失敗、沒有參數。
+        let ppid = unsafe { libc::getppid() };
+        assert_eq!(ppid_map().get(&std::process::id()), Some(&(ppid as u32)));
     }
 
     // `task_sample` 與 `cpu_sample` 同源：自己的程序 RSS 大於 0，開始時間與 CPU tick 單位一致。

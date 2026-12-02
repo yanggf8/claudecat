@@ -333,6 +333,9 @@ fn push_upserts_this_host_with_a_bearer_token_and_prints_no_secret() {
         serde_json::from_str(upsert["args"][2]["value"].as_str().unwrap()).unwrap();
     assert_eq!(payload["host"], upsert["args"][0]["value"]);
     assert_eq!(payload["claudecat_version"], env!("CARGO_PKG_VERSION"));
+    // A machine with a process tree to read tells its Claude sessions, and does not say it cannot.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert!(payload.get("sessions_unsupported").is_none(), "{payload}");
     assert!(!text(&o.stdout).contains("TOPSECRET"));
     assert!(!text(&o.stderr).contains("TOPSECRET"));
 }
