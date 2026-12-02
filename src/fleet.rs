@@ -31,7 +31,7 @@ pub struct FleetSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_error: Option<String>,
     pub sessions: Vec<Session>,
-    /// True where session scanning is not implemented (anything but Linux).
+    /// True where session scanning is not implemented (anything but Linux and macOS).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sessions_unsupported: bool,
     /// Each desired session of this host and how it is (4.7): None where that could not be told,
@@ -95,11 +95,117 @@ fn cpu_ticks(fields: &[String]) -> Option<u64> {
     utime.checked_add(stime)
 }
 
-/// Whether a process is Claude Code: its `comm` is exactly `claude`. The one rule for the fleet
-/// session scan and for `fleet ensure` (4.2). Not the executable's name, which a native install
-/// numbers, and not argv[0].
+/// Whether a process is Claude Code: its `comm` is exactly `claude`. The one rule for `fleet
+/// ensure` (4.2) and for the fleet session scan, which on macOS adds `is_claude_executable`.
+/// Not the executable's name, which a native install numbers, and not argv[0].
 pub fn is_claude_comm(comm: &str) -> bool {
     comm == "claude"
+}
+
+/// Whether a process is Claude Code on macOS, from its kernel name and the path of the file it
+/// ran (empty when that could not be read). A native install is a file numbered by version
+/// (`2.1.334`) under `…/claude/versions/`, and macOS names a process after the file it ran, not
+/// after the `claude` symlink it was started through. So the name alone tells nothing -- any
+/// binary can be called `2.1.334` -- and only that folder does. A binary installed under the
+/// name itself is Claude Code wherever it is, as on Linux.
+pub fn is_claude_executable(name: &str, exe: &str) -> bool {
+    if is_claude_comm(name) {
+        return true;
+    }
+    // `…/claude/versions/<file>`: the file's folder is `versions`, and that folder's is `claude`.
+    let file = Path::new(exe);
+    file.file_name().is_some()
+        && file.parent().is_some_and(|dir| {
+            dir.file_name().is_some_and(|n| n == "versions")
+                && dir
+                    .parent()
+                    .is_some_and(|above| above.file_name().is_some_and(|n| n == "claude"))
+        })
+}
+
+/// Whole seconds a process has run, from its start to `now`, each in microseconds since the
+/// epoch (a macOS start is seconds times 1e6 plus microseconds). Never below 0: a clock that
+/// stepped back is not a process from the future.
+pub fn elapsed_secs(start: u64, now: u64) -> u64 {
+    now.saturating_sub(start) / 1_000_000
+}
+
+/// Now, in microseconds since the epoch.
+#[cfg(target_os = "macos")]
+fn unix_now_micros() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|since| u64::try_from(since.as_micros()).ok())
+        .unwrap_or(0)
+}
+
+/// Scan this machine's processes for this uid's Claude Code the way `scan_sessions` reads a
+/// /proc tree: macOS only, which has none. CPU is sampled over `sample_ms` milliseconds, and a
+/// process that left while it was, or whose pid was reused, reports 0%. Reads only each
+/// process's kernel name, the path of the file it ran, its cwd and its CPU time: never argv or
+/// environ.
+#[cfg(target_os = "macos")]
+pub fn scan_sessions_native(uid: u32, sample_ms: u64) -> Vec<Session> {
+    use crate::host_macos as mac;
+    let mut found: Vec<(u32, String, u64, u64)> = Vec::new(); // pid, cwd, ticks, start
+    for pid in mac::all_pids() {
+        // Another user's process is not read beyond this: neither the file it ran nor its cwd.
+        let Some(info) = mac::proc_info(pid).filter(|p| p.uid == uid) else {
+            continue;
+        };
+        let exe = mac::exe_path(pid).unwrap_or_default();
+        if !is_claude_executable(&info.name, &exe) {
+            continue;
+        }
+        let Some((ticks, start)) = mac::cpu_sample(pid) else {
+            continue;
+        };
+        let cwd = mac::cwd(pid).unwrap_or_else(|| "?".into());
+        found.push((pid, cwd, ticks, start));
+    }
+    let started = Instant::now();
+    if sample_ms > 0 && !found.is_empty() {
+        std::thread::sleep(Duration::from_millis(sample_ms));
+    }
+    let wall = started.elapsed().as_secs_f64();
+    let now = unix_now_micros();
+    found.sort_by_key(|f| f.0);
+    found
+        .into_iter()
+        .map(|(pid, cwd, ticks, start)| {
+            // A pid that exited or was reused during the sample reports 0%.
+            let cpu = mac::cpu_sample(pid)
+                .filter(|(_, later)| *later == start)
+                .map_or(0.0, |(later, _)| {
+                    cpu_percent(later.saturating_sub(ticks), wall)
+                });
+            Session {
+                pid,
+                cwd,
+                cpu_percent: (cpu * 10.0).round() / 10.0,
+                elapsed_secs: elapsed_secs(start, now),
+                tmux: None,
+            }
+        })
+        .collect()
+}
+
+/// This machine's Claude sessions, each told of its tmux session, as `collect` reads them on
+/// macOS: the same 300 ms sample as on Linux, the parent pids from the kernel.
+#[cfg(target_os = "macos")]
+pub fn native_sessions() -> Vec<Session> {
+    use crate::host_macos as mac;
+    let uid = crate::gate::own_uid().unwrap_or(u32::MAX);
+    let mut sessions = scan_sessions_native(uid, 300);
+    if !sessions.is_empty() {
+        let (ppids, panes) = (mac::ppid_map(), tmux_panes());
+        for s in &mut sessions {
+            s.tmux = tmux_session_for(s.pid, &ppids, &panes);
+        }
+    }
+    sessions
 }
 
 /// pid -> parent pid for every process under `root`.
@@ -254,6 +360,9 @@ fn tmux_panes() -> Vec<(u32, String)> {
 pub fn collect() -> FleetSnapshot {
     let host = crate::host::resolve_host().unwrap_or_else(|| "unknown".into());
     let status = crate::gate::status_value().map_err(|e| e.to_string());
+    #[cfg(target_os = "macos")]
+    let sessions = Some(native_sessions());
+    #[cfg(not(target_os = "macos"))]
     let sessions = if cfg!(target_os = "linux") {
         let root = Path::new("/proc");
         let uid = crate::gate::own_uid().unwrap_or(u32::MAX);
@@ -366,6 +475,50 @@ mod tests {
         ] {
             assert!(!is_claude_comm(other), "{other:?}");
         }
+    }
+
+    #[test]
+    fn claude_is_told_by_where_it_runs_or_by_its_name_and_by_nothing_else() {
+        // a native install: macOS names the process after the file it ran, which the install numbers
+        assert!(is_claude_executable(
+            "2.1.334",
+            "/Users/x/.local/share/claude/versions/2.1.334"
+        ));
+        // a binary installed under the name itself is Claude Code wherever it is, as on Linux
+        for exe in ["", "/usr/local/bin/claude", "/Users/x/bin/claude"] {
+            assert!(is_claude_executable("claude", exe), "{exe:?}");
+        }
+        for (name, exe) in [
+            // the name says nothing by itself
+            ("2.1.334", "/usr/bin/2.1.334"),
+            ("2.1.334", ""),
+            // nor does the folder: `versions` with no `claude` above it, and the other way round
+            ("2.1.334", "/Users/x/.local/share/versions/2.1.334"),
+            ("2.1.334", "/Users/x/.local/share/claude/2.1.334"),
+            // the folder itself is not a file in it
+            ("2.1.334", "/Users/x/.local/share/claude/versions"),
+            // a name with `claude` in it
+            ("cc_claude", "/usr/local/bin/cc_claude"),
+            // the desktop app
+            ("Claude", "/Applications/Claude.app/Contents/MacOS/Claude"),
+            (
+                "Claude Helper",
+                "/Applications/Claude.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper",
+            ),
+        ] {
+            assert!(!is_claude_executable(name, exe), "{name} {exe}");
+        }
+    }
+
+    #[test]
+    fn elapsed_is_whole_seconds_from_start_to_now() {
+        // a start is seconds times 1e6 plus microseconds, and now is told the same way
+        assert_eq!(
+            elapsed_secs(1_793_000_000_500_000, 1_793_000_005_999_999),
+            5
+        );
+        // a clock that stepped back is not a process from the future
+        assert_eq!(elapsed_secs(10_000_000, 4_000_000), 0);
     }
 
     #[test]

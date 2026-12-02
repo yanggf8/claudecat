@@ -216,7 +216,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 | `load_ratio`（`fleet pick --json`） | `load_headroom`（還能再加幾核；排序改依它）。要比值用 `load_1m` 除以 `max_load` |
 
 - **快照內容：**`status --json` 的同一份資料，加上本機執行中的 `claude` 程序（pid、cwd、CPU%、已執行秒數，抓得到時加 tmux session 名）。
-  不含環境變數、指令列參數、檔案內容。session 掃描目前只支援 Linux；其他系統回報 `sessions_unsupported: true` 與空清單。
+  不含環境變數、指令列參數、檔案內容。session 掃描支援 Linux 與 macOS（macOS 把原生安裝的程序命名成版號，所以認執行檔路徑 `…/claude/versions/`，或核心名稱正好是 `claude`）；其他系統回報 `sessions_unsupported: true` 與空清單。
 - **容量（`status --json` 的 `capacity`，也是 `fleet push` 上傳的內容）：**`cpus`、`mem_total_mb`、`max_load`、`load_1m`、
   `reserved_load`、`load_headroom`、`mem_available_mb`、`reserved_mb`、`mem_headroom_mb`、`mem_pressure`、`blocked`、`warming`、
   `warmup_secs`（這台機器生效中的暖機窗，即 `CLAUDECAT_RESERVE_WARMUP_SECS`，沒設或不是正數就是 60；預留只能相信這麼久）。
