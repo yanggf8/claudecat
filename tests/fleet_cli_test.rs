@@ -164,6 +164,23 @@ fn sqlited() -> Sqlited {
 /// `sqlited()`, with `hook` run on the same database after each pipeline was served, told the
 /// body it was asked: what another machine wrote between two calls of this one.
 fn store_with(hook: impl Fn(&rusqlite::Connection, &Value) + Send + 'static) -> Sqlited {
+    store_full(hook, |_, _| None)
+}
+
+/// `sqlited()` where `fault` may answer a statement in the database's place: given the
+/// database and the SQL, `Some(message)` is the error Turso sends for it (after whatever
+/// `fault` itself did to the database), `None` runs the statement as usual. What Turso refuses
+/// for reasons of its own, or what another machine did a moment before.
+fn faulty(
+    fault: impl Fn(&rusqlite::Connection, &str) -> Option<String> + Send + 'static,
+) -> Sqlited {
+    store_full(|_, _| {}, fault)
+}
+
+fn store_full(
+    hook: impl Fn(&rusqlite::Connection, &Value) + Send + 'static,
+    fault: impl Fn(&rusqlite::Connection, &str) -> Option<String> + Send + 'static,
+) -> Sqlited {
     let conn = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
     let ran = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&conn);
@@ -172,6 +189,9 @@ fn store_with(hook: impl Fn(&rusqlite::Connection, &Value) + Send + 'static) -> 
         let db = seen.lock().unwrap();
         let run_one = |stmt: &Value| {
             let sql = stmt["sql"].as_str().unwrap_or_default();
+            if let Some(message) = fault(&db, sql) {
+                return Err(message);
+            }
             log.lock().unwrap().push(sql.to_owned());
             sql_result(&db, sql, stmt["args"].as_array())
         };
@@ -445,7 +465,7 @@ fn fleet_json_lists_every_host_with_its_state() {
         ],
         200,
     );
-    let v = json_of(&s, &["fleet", "--json"])["hosts"].clone();
+    let v = json_of(&s, &["fleet", "--json"]);
     let states: Vec<(&str, &str)> = v
         .as_array()
         .unwrap()
@@ -480,7 +500,7 @@ fn fleet_json_reports_the_capacity_of_each_host_and_no_slot_count() {
         ],
         200,
     );
-    let v = json_of(&s, &["fleet", "--json"])["hosts"].clone();
+    let v = json_of(&s, &["fleet", "--json"]);
     let gpu = &v[0];
     assert_eq!(
         sorted_keys(gpu),
@@ -553,7 +573,7 @@ fn an_idle_machine_does_not_report_that_nothing_runs() {
     ]);
     quiet["compiling"] = json!([{"pid": 3, "name": "rustc", "cwd": "/x"}]);
     let s = stub(vec![db_row("quiet", 600, Ok(quiet))], 200);
-    let v = json_of(&s, &["fleet", "--json"])["hosts"].clone();
+    let v = json_of(&s, &["fleet", "--json"]);
     assert_eq!(v[0]["state"], "idle");
     assert_eq!(
         (v[0]["holders"].clone(), v[0]["compiling"].clone()),
@@ -590,7 +610,7 @@ fn a_row_keeps_its_reservations_for_the_reporting_machines_warm_up_window() {
         ],
         200,
     );
-    let v = json_of(&s, &["fleet", "--json"])["hosts"].clone();
+    let v = json_of(&s, &["fleet", "--json"]);
     let row = |host: &str| {
         v.as_array()
             .unwrap()
@@ -1149,7 +1169,7 @@ fn pick_skips_blocked_machines_and_reserved_memory_only_while_the_report_is_fres
         assert_eq!(hosts(&v), ["big", "small", "room"], "{kind}");
         assert_eq!(v[2]["mem_headroom_mb"], 4000);
     }
-    let v = json_of(&s, &["fleet", "--json"])["hosts"].clone();
+    let v = json_of(&s, &["fleet", "--json"]);
     let used_up = v
         .as_array()
         .unwrap()
@@ -1175,7 +1195,7 @@ fn pick_skips_blocked_machines_and_reserved_memory_only_while_the_report_is_fres
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(hosts(&v), ["used-up"]);
     assert_eq!(v[0]["mem_headroom_mb"], 4000);
-    let v = json_of(&s, &["fleet", "--json"])["hosts"].clone();
+    let v = json_of(&s, &["fleet", "--json"]);
     assert_eq!(v[0]["mem_headroom_mb"], 4000);
     assert_eq!(v[0]["load_headroom"], 5.5);
     assert_eq!(v[0]["warming"], 0);
@@ -7203,21 +7223,40 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
          ('nuc', 'bsrnuc', '/srv/bsrnuc', 'n', 'continue', 'claude', '[]', 1, '2026-11-28T00:00:00Z')",
     );
     assert!(!session_columns(&db).contains(&"squad".to_owned()));
-    // reading the list adds them, in the pipeline that makes the table
+    // reading the list adds them: the table made and its columns read, then one ALTER per
+    // missing column, then the index with the read itself
+    let first = db.stub.requests.lock().unwrap().len();
     let o = run(&db.stub, &["fleet", "sessions", "--json"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let columns = session_columns(&db);
     assert_eq!(&columns[columns.len() - 2..], ["squad", "flagship"]);
-    let last = db.stub.requests.lock().unwrap().len() - 1;
-    let sent = statements(&db.stub, last);
-    assert!(
-        sent[0]["stmt"]["sql"]
-            .as_str()
-            .unwrap()
-            .starts_with("CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2"),
-        "{sent:?}"
+    let sqls = |call: usize| -> Vec<String> {
+        statements(&db.stub, call)
+            .iter()
+            .filter_map(|r| r["stmt"]["sql"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let calls = db.stub.requests.lock().unwrap().len() - first;
+    assert_eq!(calls, 4);
+    assert_eq!(
+        sqls(first),
+        [
+            claudecat::fleet_sessions::CREATE_SESSIONS_SQL,
+            "SELECT name FROM pragma_table_info('claudecat_fleet_sessions_v2')"
+        ]
     );
-    assert_eq!(sent[1]["type"], "batch", "{sent:?}");
+    assert_eq!(
+        sqls(first + 1),
+        ["ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN squad TEXT"]
+    );
+    assert_eq!(
+        sqls(first + 2),
+        ["ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN flagship INTEGER NOT NULL DEFAULT 0"]
+    );
+    assert_eq!(
+        sqls(first + 3)[0],
+        "CREATE UNIQUE INDEX IF NOT EXISTS claudecat_fleet_sessions_v2_one_flagship ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1"
+    );
     // the old row: in no squad, not a flagship
     assert_eq!(
         squads_listed(&db, &[]),
@@ -7242,8 +7281,6 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
 
 #[test]
 fn the_old_versions_upsert_and_select_leave_the_squad_alone() {
-    assert!(!OLD_UPSERT_SESSION_SQL.contains("squad"));
-    assert!(!OLD_UPSERT_SESSION_SQL.contains("flagship"));
     let db = sqlited();
     let (code, _, err) = set_in(&db, "nuc", "bsrnuc", &["--squad", "bsr", "--flagship"]);
     assert_eq!(code, 0, "{err}");
@@ -7298,6 +7335,247 @@ fn the_old_versions_upsert_and_select_leave_the_squad_alone() {
     );
 }
 
+/// A row of squad `squad` put straight into the table, as another machine's `set` writes it.
+fn put_in_squad(db: &rusqlite::Connection, host: &str, session: &str, squad: &str, flagship: i64) {
+    db.execute(
+        "INSERT INTO claudecat_fleet_sessions_v2 (host, session, dir, name, start, launcher, args, enabled, updated_at, squad, flagship) \
+         VALUES (?, ?, ?, 'n', 'continue', 'claude', '[]', 1, '2026-12-05T00:00:00Z', ?, ?)",
+        rusqlite::params![host, session, format!("/srv/{session}"), squad, flagship],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_flagship_set_elsewhere_between_the_check_and_the_write_is_refused_by_the_index() {
+    // another machine makes Thinkpade15/bsrthink bsr's flagship right after this one looked
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let once = Arc::clone(&fired);
+    let db = store_with(move |db, body| {
+        if body.to_string().contains("AND flagship = 1 AND NOT")
+            && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            put_in_squad(db, "Thinkpade15", "bsrthink", "bsr", 1);
+        }
+    });
+    let (code, out, err) = set_in(&db, "NUC11i5", "bsrnuc", &["--squad", "bsr", "--flagship"]);
+    assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        err.contains("squad bsr already has a flagship: Thinkpade15/bsrthink"),
+        "{err}"
+    );
+    assert!(err.contains("set Thinkpade15 bsrthink"), "{err}");
+    // the one flagship there is, and nothing written for this row
+    assert_eq!(
+        squads_listed(&db, &[]),
+        [(
+            "Thinkpade15".into(),
+            "bsrthink".into(),
+            json!("bsr"),
+            json!(true)
+        )]
+    );
+}
+
+#[test]
+fn a_unique_refusal_of_the_write_is_answered_with_the_flagship_there_is() {
+    // Turso refuses the write: the flagship another machine set a moment before is there
+    let db = faulty(|db, sql| {
+        sql.starts_with("INSERT INTO claudecat_fleet_sessions_v2")
+            .then(|| {
+                put_in_squad(db, "gpu", "bsrgpu", "bsr", 1);
+                "SQLite error: UNIQUE constraint failed: claudecat_fleet_sessions_v2.squad"
+                    .to_owned()
+            })
+    });
+    let (code, out, err) = set_in(&db, "NUC11i5", "bsrnuc", &["--squad", "bsr", "--flagship"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        err.contains("squad bsr already has a flagship: gpu/bsrgpu"),
+        "{err}"
+    );
+    assert!(err.contains("set gpu bsrgpu"), "{err}");
+    assert!(!err.contains("UNIQUE"), "said as the check says it: {err}");
+
+    // refused so, with no flagship to be found after: the refusal as Turso gave it
+    let db = faulty(|_, sql| {
+        sql.starts_with("INSERT INTO claudecat_fleet_sessions_v2")
+            .then(|| {
+                "SQLite error: UNIQUE constraint failed: claudecat_fleet_sessions_v2.squad"
+                    .to_owned()
+            })
+    });
+    let (code, out, err) = set_in(&db, "NUC11i5", "bsrnuc", &["--squad", "bsr", "--flagship"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        err.contains("UNIQUE constraint failed: claudecat_fleet_sessions_v2.squad"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_index_holds_one_flagship_per_squad_on_the_database() {
+    // a table of the old version, migrated by a listing: the index comes with the columns
+    let db = sqlited();
+    exec(&db, OLD_CREATE_SESSIONS_SQL);
+    let o = run(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let conn = db.conn.lock().unwrap();
+    put_in_squad(&conn, "nuc", "a", "bsr", 1);
+    put_in_squad(&conn, "nuc", "b", "bsr", 0);
+    put_in_squad(&conn, "gpu", "c", "bsr", 0);
+    put_in_squad(&conn, "mac", "d", "saleslead", 1);
+    let second = conn.execute(
+        "INSERT INTO claudecat_fleet_sessions_v2 (host, session, dir, name, updated_at, squad, flagship) VALUES ('gpu', 'e', '/srv/e', 'n', 'x', 'bsr', 1)",
+        [],
+    );
+    assert!(
+        second
+            .as_ref()
+            .is_err_and(|e| e.to_string().contains("UNIQUE constraint failed")),
+        "{second:?}"
+    );
+    let made_one = conn.execute(
+        "UPDATE claudecat_fleet_sessions_v2 SET flagship = 1 WHERE session = 'b'",
+        [],
+    );
+    assert!(made_one.is_err(), "{made_one:?}");
+}
+
+#[test]
+fn a_failing_read_of_the_columns_fails_the_command_and_alters_nothing() {
+    let db = faulty(|_, sql| {
+        sql.contains("pragma_table_info")
+            .then(|| "SQLite error: database is locked".to_owned())
+    });
+    exec(&db, OLD_CREATE_SESSIONS_SQL);
+    for args in [
+        &["fleet", "sessions", "--json"][..],
+        &[
+            "fleet", "sessions", "set", "nuc", "a", "--dir", "/srv/a", "--name", "n", "--squad",
+            "bsr",
+        ][..],
+    ] {
+        let o = run(&db.stub, args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {}", text(&o.stdout));
+        assert!(
+            text(&o.stderr).contains("database is locked"),
+            "{args:?}: {}",
+            text(&o.stderr)
+        );
+    }
+    let ran = db.ran.lock().unwrap().clone();
+    assert!(!ran.iter().any(|s| s.starts_with("ALTER")), "{ran:?}");
+    assert!(!session_columns(&db).contains(&"squad".to_owned()));
+}
+
+#[test]
+fn a_column_another_machine_added_meanwhile_is_no_error() {
+    // between this machine's look at the columns and its ALTER, another machine added them
+    let db = faulty(|db, sql| {
+        let column = sql.strip_prefix("ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN ")?;
+        db.execute_batch(sql).unwrap();
+        let name = column.split(' ').next().unwrap_or_default();
+        Some(format!("SQLite error: duplicate column name: {name}"))
+    });
+    exec(&db, OLD_CREATE_SESSIONS_SQL);
+    let (code, _, err) = set_in(&db, "nuc", "bsrnuc", &["--squad", "bsr", "--flagship"]);
+    assert_eq!(code, 0, "{err}");
+    let columns = session_columns(&db);
+    assert_eq!(&columns[columns.len() - 2..], ["squad", "flagship"]);
+    assert_eq!(
+        squads_listed(&db, &[]),
+        [("nuc".into(), "bsrnuc".into(), json!("bsr"), json!(true))]
+    );
+}
+
+#[test]
+fn an_alter_that_fails_otherwise_fails_the_command_and_writes_nothing() {
+    let db = faulty(|_, sql| {
+        sql.starts_with("ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN flagship")
+            .then(|| "SQLite error: disk I/O error".to_owned())
+    });
+    exec(&db, OLD_CREATE_SESSIONS_SQL);
+    let (code, out, err) = set_in(&db, "nuc", "bsrnuc", &["--squad", "bsr"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(err.contains("disk I/O error"), "{err}");
+    let n: i64 = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM claudecat_fleet_sessions_v2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0);
+    let o = run(&db.stub, &["fleet", "sessions"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    assert!(
+        text(&o.stderr).contains("disk I/O error"),
+        "{}",
+        text(&o.stderr)
+    );
+}
+
+/// The sessions `fleet ensure --dry-run` would start on the rig, by name.
+#[cfg(target_os = "linux")]
+fn would_start(rig: &Rig) -> std::collections::BTreeSet<String> {
+    let (code, said, err) = rig.ensure(&["--dry-run"]);
+    assert_eq!(code, 0, "{said:?} {err}");
+    said.iter()
+        .filter(|l| state_of(l) == "would-start")
+        .filter_map(|l| l.split_once(": ").map(|(who, _)| who.to_owned()))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ensure_would_start_the_same_sessions_whatever_their_squad() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    // squads and none, flagships and members, enabled and not
+    for (session, enabled, squad, flagship) in [
+        ("fa", 1, Some("bsr"), 1),
+        ("ma", 1, Some("bsr"), 0),
+        ("mb", 0, Some("bsr"), 0),
+        ("fb", 0, Some("saleslead"), 1),
+        ("mc", 1, Some("saleslead"), 0),
+        ("na", 1, None, 0),
+        ("nb", 0, None, 0),
+    ] {
+        let dir = rig.path_of(session);
+        std::fs::create_dir_all(&dir).unwrap();
+        rig.db
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO claudecat_fleet_sessions_v2 (host, session, dir, name, start, launcher, args, enabled, updated_at, squad, flagship) \
+                 VALUES (?, ?, ?, 'n', 'continue', 'claude', '[]', ?, '2026-12-05T00:00:00Z', ?, ?)",
+                rusqlite::params![this_host(), session, dir.to_string_lossy(), enabled, squad, flagship],
+            )
+            .unwrap();
+    }
+    let with_squads = would_start(&rig);
+    // the same rows in no squad: what `enabled` alone decides
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_sessions_v2 SET squad = NULL, flagship = 0",
+    );
+    let without = would_start(&rig);
+    assert_eq!(with_squads, without);
+    assert_eq!(
+        without.into_iter().collect::<Vec<_>>(),
+        ["fa", "ma", "mc", "na"]
+    );
+}
+
 /// A `claudecat_fleet` row for `host`, fresh: what `fleet` lists.
 fn put_snapshot(db: &Sqlited, host: &str) {
     let row = db_row(host, 5, Ok(status(5000, 0.5, 0)));
@@ -7313,7 +7591,7 @@ fn put_snapshot(db: &Sqlited, host: &str) {
 }
 
 #[test]
-fn fleet_puts_a_line_per_squad_above_its_table_and_squads_in_its_json() {
+fn fleet_puts_a_line_per_squad_above_its_table_and_leaves_its_json_alone() {
     let db = sqlited();
     exec(&db, claudecat::fleet_store::CREATE_SQL);
     put_snapshot(&db, "NUC11i5");
@@ -7323,9 +7601,7 @@ fn fleet_puts_a_line_per_squad_above_its_table_and_squads_in_its_json() {
     let o = run(&db.stub, &["fleet"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert!(text(&o.stdout).starts_with("HOST"), "{}", text(&o.stdout));
-    let v: Value = serde_json::from_slice(&run(&db.stub, &["fleet", "--json"]).stdout).unwrap();
-    assert_eq!(v["squads"], json!([]));
-    assert_eq!(v["hosts"][0]["host"], "NUC11i5");
+    let before = fleet_json(&db);
 
     for (host, session, extra) in [
         ("NUC11i5", "bsrnuc", &["--squad", "bsr", "--flagship"][..]),
@@ -7359,20 +7635,37 @@ fn fleet_puts_a_line_per_squad_above_its_table_and_squads_in_its_json() {
         "{out}"
     );
     assert!(lines[3].starts_with("HOST"), "{out}");
-    let v: Value = serde_json::from_slice(&run(&db.stub, &["fleet", "--json"]).stdout).unwrap();
-    assert_eq!(
-        v["squads"][0],
-        json!({
-            "squad": "bsr",
-            "flagship": {"host": "NUC11i5", "session": "bsrnuc", "enabled": true},
-            "members": [
-                {"host": "Thinkpade15", "session": "bsrthink", "enabled": false},
-                {"host": "gpu", "session": "bsrgpu", "enabled": true},
-            ],
-        })
-    );
-    assert_eq!(v["squads"][1]["flagship"], Value::Null);
-    assert_eq!(v["squads"].as_array().unwrap().len(), 3);
+    // the JSON is what it was before squads: the array of hosts, squads or no squads; a squad
+    // is in each row of `fleet sessions --json`, not here
+    assert_eq!(fleet_json(&db), before);
+}
+
+/// `fleet --json`, its one changing number (how old the host's snapshot is) taken out: it must
+/// be the array of hosts, one object each, as it was before squads.
+fn fleet_json(db: &Sqlited) -> Value {
+    let o = run(&db.stub, &["fleet", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let mut v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let hosts = v.as_array_mut().expect("fleet --json is an array");
+    assert_eq!(hosts.len(), 1, "{hosts:?}");
+    assert_eq!(hosts[0]["host"], "NUC11i5");
+    hosts[0].as_object_mut().unwrap().remove("age_secs");
+    v
+}
+
+#[test]
+fn fleet_json_is_the_array_of_hosts_it_was_before_squads() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_snapshot(&db, "NUC11i5");
+    let (code, _, err) = set_in(&db, "NUC11i5", "bsrnuc", &["--squad", "bsr", "--flagship"]);
+    assert_eq!(code, 0, "{err}");
+    let o = run(&db.stub, &["fleet", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(v.is_array(), "the top level is the array of hosts: {v}");
+    assert_eq!(v[0]["host"], "NUC11i5");
+    assert!(!text(&o.stdout).contains("squad"), "{}", text(&o.stdout));
 }
 
 #[test]

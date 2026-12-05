@@ -2,8 +2,8 @@
 use crate::fleet_allow::{allow_path, load_allow, Allow};
 use crate::fleet_sessions::{
     check_key, check_row, check_ssh, printable, render_hosts_json, render_hosts_table,
-    render_sessions_json, render_sessions_table, shown_value, squad_lines, squads, HostRow,
-    Membership, SessionRow, Start, OLD_SESSIONS_TABLE,
+    render_sessions_json, render_sessions_table, squad_lines, squads, HostRow, Membership,
+    SessionRow, Start, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
 };
 use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
 use crate::fleet_view::{pick, render_table, summarize, Need, Pool, Summary};
@@ -58,34 +58,29 @@ fn summaries() -> Result<Vec<Summary>, String> {
     Ok(rows.iter().map(|r| summarize(r, now)).collect())
 }
 
-/// The squads of the sessions table. A table that cannot be read is said on stderr and is no
-/// reason to hide the hosts: `None` then.
-fn fleet_squads() -> Option<Vec<crate::fleet_sessions::Squad>> {
+/// The squads of the sessions table, for the lines above the `fleet` table. A table that cannot
+/// be read is said on stderr and is no reason to hide the hosts: no squads then.
+fn fleet_squads() -> Vec<crate::fleet_sessions::Squad> {
     match with_store("squads", |s| s.squad_rows()) {
-        Ok(rows) => Some(squads(&rows)),
+        Ok(rows) => squads(&rows),
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "fleet: the squads cannot be read: {e}");
-            None
+            Vec::new()
         }
     }
 }
 
-/// Every machine's latest snapshot: a table, or JSON (`hosts`, and `squads`: `null` when the
-/// sessions table cannot be read).
+/// Every machine's latest snapshot: a table, or JSON. The JSON is the array of hosts it always
+/// was; the squads are in the table's lines only, and in `fleet sessions --json`.
 pub fn show(json: bool) -> i32 {
     let rows = match summaries() {
         Ok(r) => r,
         Err(e) => return fail(&e),
     };
     if json {
-        let squads = fleet_squads();
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "hosts": rows,
-                "squads": squads.map(|s| shown_value(&s)),
-            }))
-            .unwrap_or_else(|_| "{}".into())
+            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
         );
     } else if rows.is_empty() {
         return fail(
@@ -109,7 +104,7 @@ pub fn show(json: bool) -> i32 {
             }
         }
         // one line per squad, after the patrol's; nothing while no row is in a squad
-        for line in squad_lines(&fleet_squads().unwrap_or_default()) {
+        for line in squad_lines(&fleet_squads()) {
             println!("{line}");
         }
         print!("{}", render_table(&rows));
@@ -349,19 +344,26 @@ pub fn sessions_set(given: SessionSet) -> i32 {
         }
         Err(e) => return fail(&e),
     }
-    if let (Some(squad), true) = (&membership.squad, membership.flagship) {
-        match with_store(what, |s| s.flagship_of(squad, &row.host, &row.session)) {
-            Ok(None) => {}
-            Ok(Some((host, session))) => {
-                let (host, session) = (printable(&host), printable(&session));
-                return fail(&format!(
-                    "fleet {what}: squad {squad} already has a flagship: {host}/{session}; make that row a member first (`claudecat fleet sessions set {host} {session} … --squad {squad}` without --flagship), then set this one"
-                ));
-            }
-            Err(e) => return fail(&e),
-        }
+    // The check before the write is for the message; the index holds the rule. When another
+    // machine made a flagship between the two, the write is refused and the check run again.
+    let flagship_there = || match &membership.squad {
+        Some(squad) if membership.flagship => with_store(what, |s| {
+            s.flagship_of(squad, &row.host, &row.session)
+        })
+        .map(|found| found.map(|(host, session)| flagship_taken(what, squad, &host, &session))),
+        _ => Ok(None),
+    };
+    match flagship_there() {
+        Ok(None) => {}
+        Ok(Some(taken)) => return fail(&taken),
+        Err(e) => return fail(&e),
     }
     if let Err(e) = with_store(what, |s| s.upsert_session(&row, &membership)) {
+        if e.contains(UNIQUE_FAILED) {
+            if let Ok(Some(taken)) = flagship_there() {
+                return fail(&taken);
+            }
+        }
         return fail(&e);
     }
     // 3.1: a host no machine has pushed under is probably a misspelt name. The row is saved:
@@ -397,6 +399,14 @@ pub fn sessions_set(given: SessionSet) -> i32 {
         u8::from(row.enabled)
     );
     0
+}
+
+/// Why `set` refuses a second flagship of `squad`: the one it has, and what to do first.
+fn flagship_taken(what: &str, squad: &str, host: &str, session: &str) -> String {
+    let (host, session) = (printable(host), printable(session));
+    format!(
+        "fleet {what}: squad {squad} already has a flagship: {host}/{session}; make that row a member first (`claudecat fleet sessions set {host} {session} … --squad {squad}` without --flagship), then set this one"
+    )
 }
 
 /// Delete one desired session. That stops future automatic starts only: a tmux session that is

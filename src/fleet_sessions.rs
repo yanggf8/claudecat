@@ -21,7 +21,7 @@ pub const OLD_SESSIONS_TABLE: &str = "claudecat_fleet_sessions";
 /// expanded, canonicalized directory, which SQL cannot see; `dir_in_use` and `revalidate` hold it.
 ///
 /// `squad` and `flagship` came later: a table made before them gets them from
-/// `sessions_schema()`, which adds each one only where it is missing.
+/// `Store::sessions_ready`, which adds each one only where it is missing.
 pub const CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, squad TEXT, flagship INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(host, session))";
 /// The columns added after the table was first made, each with what `ADD COLUMN` adds: in the
 /// order `CREATE_SESSIONS_SQL` has them, so a table migrated and a table made new are alike.
@@ -29,6 +29,15 @@ const ADDED_COLUMNS: [(&str, &str); 2] = [
     ("squad", "squad TEXT"),
     ("flagship", "flagship INTEGER NOT NULL DEFAULT 0"),
 ];
+/// The columns the sessions table has, by name: what `sessions_ready` adds to.
+pub const SESSION_COLUMNS_SQL: &str =
+    "SELECT name FROM pragma_table_info('claudecat_fleet_sessions_v2')";
+/// One flagship per squad, held by the database: two machines that make two rows of a squad its
+/// flagship at once cannot both succeed, whatever each one checked before. A row of no squad
+/// (NULL) is never in conflict, and members (flagship 0) are not in the index.
+pub const CREATE_ONE_FLAGSHIP_INDEX_SQL: &str = "CREATE UNIQUE INDEX IF NOT EXISTS claudecat_fleet_sessions_v2_one_flagship ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1";
+/// What Turso says of a write the index refused.
+pub const UNIQUE_FAILED: &str = "UNIQUE constraint failed";
 /// Writes the squad too. A binary from before squads lists its own columns and sets only those
 /// on a conflict, so its `set` of a row leaves the squad the row has.
 pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship";
@@ -213,31 +222,6 @@ impl Listed {
     }
 }
 
-/// The sessions table as this build reads and writes it: made when it is not there, and given
-/// each column of `ADDED_COLUMNS` it lacks (a table made by a build from before squads). One
-/// Hrana batch per column: a probe that selects the column, which fails exactly when the
-/// column is missing, then the `ALTER TABLE` on the condition that the probe failed. So a table
-/// that has the column is never altered, and the statements run in the pipeline that makes the
-/// table. Two machines adding a column at once: the second `ALTER` fails as a step of its batch
-/// (a duplicate column), which is no error of the pipeline, and the column is there.
-pub fn sessions_schema() -> Vec<Value> {
-    let mut steps: Vec<Value> = Vec::new();
-    for (column, definition) in ADDED_COLUMNS {
-        let probe = steps.len();
-        steps.push(json!({"stmt": {
-            "sql": format!("SELECT {column} FROM {SESSIONS_TABLE} LIMIT 0"),
-        }}));
-        steps.push(json!({
-            "stmt": {"sql": format!("ALTER TABLE {SESSIONS_TABLE} ADD COLUMN {definition}")},
-            "condition": {"type": "error", "step": probe},
-        }));
-    }
-    vec![
-        execute(CREATE_SESSIONS_SQL),
-        json!({"type": "batch", "batch": {"steps": steps}}),
-    ]
-}
-
 /// What a squad name may be.
 pub const SQUAD_RULE: &str = "a squad name must be 1-32 of a-z 0-9 -";
 
@@ -278,20 +262,19 @@ fn squad_key(r: &Listed) -> (bool, Option<&str>, bool, &str, &str) {
 }
 
 /// One row of a squad, as `fleet` shows it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     pub host: String,
     pub session: String,
     /// `None` when the row's `enabled` cannot be read.
     pub enabled: Option<bool>,
-    /// On a member: it says it is a flagship too, which only a table written to by hand or two
-    /// `set`s at once can have; shown so, never hidden.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// On a member: it says it is a flagship too, which the one-flagship index refuses; only a
+    /// table that had two before the index was made could show it. Shown so, never hidden.
     pub flagship: bool,
 }
 
 /// A squad: its flagship, when one row says it is, and the rest of its rows.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Squad {
     pub squad: String,
     pub flagship: Option<Member>,
@@ -650,6 +633,48 @@ fn affected_rows(result: &Value) -> Result<u64, String> {
 }
 
 impl<H: Http> Store<'_, H> {
+    /// The sessions table as this build reads and writes it: made when it is not there, and
+    /// given each column of `ADDED_COLUMNS` it lacks (a table made by a build from before
+    /// squads). Two trips, because a Hrana batch's condition cannot tell one error from
+    /// another: the table is made and its columns read; then each missing column is added in a
+    /// call of its own. An ALTER refused as a duplicate column is another machine having added
+    /// it a moment before, and the column is there; any other refusal, of the read or of an
+    /// ALTER, is the command's failure, in Turso's words. A table that has its columns is never
+    /// altered.
+    pub fn sessions_ready(&self) -> Result<(), String> {
+        let results = self.pipeline(vec![
+            execute(CREATE_SESSIONS_SQL),
+            execute(SESSION_COLUMNS_SQL),
+        ])?;
+        let present: Vec<&str> = rows_of(&results[1])
+            .iter()
+            .filter_map(|row| row.get(0)?["value"].as_str())
+            .collect();
+        for (column, definition) in ADDED_COLUMNS {
+            if present.contains(&column) {
+                continue;
+            }
+            let alter = format!("ALTER TABLE {SESSIONS_TABLE} ADD COLUMN {definition}");
+            match self.pipeline(vec![execute(&alter)]) {
+                Ok(_) => {}
+                Err(e) if e.contains("duplicate column name") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// `statements` on the sessions table with its squads: after `sessions_ready`, in a
+    /// pipeline that makes the one-flagship index first. Their results, the index's left out.
+    fn on_squads(&self, statements: Vec<Value>) -> Result<Vec<Value>, String> {
+        self.sessions_ready()?;
+        let mut requests = vec![execute(CREATE_ONE_FLAGSHIP_INDEX_SQL)];
+        requests.extend(statements);
+        let mut results = self.pipeline(requests)?;
+        results.remove(0);
+        Ok(results)
+    }
+
     /// Every desired session, or only host `host`'s, ordered by host then session, each checked
     /// again against the rules (3.1), the allowlist of the machine that reads (4.6), and by who
     /// holds a directory (`revalidate`); and whether the retired table
@@ -668,21 +693,17 @@ impl<H: Http> Store<'_, H> {
             }}),
             None => execute(LIST_SESSIONS_SQL),
         };
-        let mut statements = sessions_schema();
-        statements.extend([select, execute(OLD_SESSIONS_TABLE_EXISTS_SQL)]);
-        let results = self.pipeline(statements)?;
-        let mut rows = read_cells(rows_of(&results[2]), allow, home, self_host);
+        let results = self.on_squads(vec![select, execute(OLD_SESSIONS_TABLE_EXISTS_SQL)])?;
+        let mut rows = read_cells(rows_of(&results[0]), allow, home, self_host);
         squad_order(&mut rows);
-        Ok((rows, !rows_of(&results[3]).is_empty()))
+        Ok((rows, !rows_of(&results[1]).is_empty()))
     }
 
     /// Every row as Turso sent it, for its squad: not held to the rules or to any allowlist,
     /// which say whether a row may be started and nothing of who sails with whom.
     pub fn squad_rows(&self) -> Result<Vec<Listed>, String> {
-        let mut statements = sessions_schema();
-        statements.push(execute(LIST_SESSIONS_SQL));
-        let results = self.pipeline(statements)?;
-        Ok(rows_of(&results[2]).iter().map(read_session_row).collect())
+        let results = self.on_squads(vec![execute(LIST_SESSIONS_SQL)])?;
+        Ok(rows_of(&results[0]).iter().map(read_session_row).collect())
     }
 
     /// (host, session) of the flagship squad `squad` has, other than the row (host, session).
@@ -692,13 +713,11 @@ impl<H: Http> Store<'_, H> {
         host: &str,
         session: &str,
     ) -> Result<Option<(String, String)>, String> {
-        let mut statements = sessions_schema();
-        statements.push(json!({"type": "execute", "stmt": {
+        let results = self.on_squads(vec![json!({"type": "execute", "stmt": {
             "sql": FLAGSHIP_OF_SQUAD_SQL,
             "args": [text_arg(squad), text_arg(host), text_arg(session)],
-        }}));
-        let results = self.pipeline(statements)?;
-        Ok(rows_of(&results[2]).iter().find_map(|row| {
+        }})])?;
+        Ok(rows_of(&results[0]).iter().find_map(|row| {
             Some((
                 cell(row, 0).text()?.to_owned(),
                 cell(row, 1).text()?.to_owned(),
@@ -744,11 +763,11 @@ impl<H: Http> Store<'_, H> {
     }
 
     /// Create or replace one desired session, its squad included; the row's `updated_at` is
-    /// stored as given.
+    /// stored as given. A second flagship of a squad is refused by the database (`UNIQUE_FAILED`
+    /// in the error), however the check before the write came out.
     pub fn upsert_session(&self, row: &SessionRow, membership: &Membership) -> Result<(), String> {
-        let mut statements = sessions_schema();
-        statements.push(upsert_session_request(row, membership));
-        self.pipeline(statements).map(|_| ())
+        self.on_squads(vec![upsert_session_request(row, membership)])
+            .map(|_| ())
     }
 
     /// Delete one desired session; `Ok(false)` when there was no such row.
@@ -1712,21 +1731,57 @@ mod tests {
             read[1].row().is_none(),
             "an invalid row never yields a row to act on"
         );
-        // the same rows through the listing give the same verdicts: its reply has the table,
-        // the migration's batch, the rows and the look for the old table
-        let listing = Reply(
+        // the same rows through the listing give the same verdicts: its first call makes the
+        // table and reads its columns (all there: nothing to add), its second makes the index,
+        // reads the rows and looks for the old table
+        struct Replies(std::cell::RefCell<Vec<String>>);
+        impl Http for Replies {
+            fn post(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: std::time::Duration,
+            ) -> Result<String, String> {
+                Ok(self.0.borrow_mut().remove(0))
+            }
+        }
+        let names: Vec<Value> = [
+            "host",
+            "session",
+            "window",
+            "dir",
+            "name",
+            "start",
+            "launcher",
+            "args",
+            "enabled",
+            "updated_at",
+            "squad",
+            "flagship",
+        ]
+        .into_iter()
+        .map(|c| json!([text(c)]))
+        .collect();
+        let listing = Replies(std::cell::RefCell::new(vec![
             json!({"results": [
                 {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
-                {"type":"ok","response":{"type":"batch","result":{"step_results":[],"step_errors":[]}}},
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":names}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string(),
+            json!({"results": [
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
                 {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[good, bad]}}},
                 {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
                 {"type":"ok","response":{"type":"close"}}
             ]})
             .to_string(),
-        );
+        ]));
         let store = Store {
+            config: store.config,
             http: &listing,
-            ..store
+            timeout: store.timeout,
         };
         let (listed, _) = store
             .list_sessions(None, &Allow::default(), "/home/u", Some("me"))
@@ -2849,8 +2904,8 @@ mod tests {
             ]
         );
         assert!(squad_lines(&squads(&[in_squad("gpu", "free", None, false)])).is_empty());
-        // two flagships in one squad -- written straight to the table, or by two `set`s at once
-        // -- are both shown, never one hidden as if it were a member
+        // two flagships in one squad -- in a table that had them before the index was made --
+        // are both shown, never one hidden as if it were a member
         let two = squads(&[
             in_squad("a", "x", Some("bsr"), true),
             in_squad("b", "y", Some("bsr"), true),
@@ -2858,20 +2913,6 @@ mod tests {
         assert_eq!(
             squad_lines(&two),
             ["squad bsr: flagship a/x (enabled); members: b/y (enabled, also flagship)"]
-        );
-        let v = serde_json::to_value(&two).unwrap();
-        assert_eq!(v[0]["members"][0]["flagship"], json!(true));
-        let v = serde_json::to_value(squads(&rows)).unwrap();
-        assert_eq!(
-            v[0],
-            json!({
-                "squad": "bsr",
-                "flagship": {"host": "NUC11i5", "session": "bsrnuc", "enabled": true},
-                "members": [
-                    {"host": "Thinkpade15", "session": "bsrthink", "enabled": false},
-                    {"host": "odd", "session": "x", "enabled": null},
-                ],
-            })
         );
         // a name from the table is shown, never acted on by the terminal
         let lines = squad_lines(&squads(&[in_squad("h\u{1b}", "s", Some("q\u{7}"), true)]));
@@ -2882,61 +2923,30 @@ mod tests {
     }
 
     #[test]
-    fn the_columns_are_added_where_the_table_is_made_and_only_when_missing() {
-        assert!(CREATE_SESSIONS_SQL.contains(", squad TEXT, flagship INTEGER NOT NULL DEFAULT 0,"));
-        let schema = sessions_schema();
-        assert_eq!(schema[0], execute(CREATE_SESSIONS_SQL));
-        assert_eq!(schema[1]["type"], "batch");
-        let steps = schema[1]["batch"]["steps"].as_array().unwrap();
-        // each column: a probe, then the ALTER only when the probe failed
-        for (i, column) in [(0, "squad"), (2, "flagship")] {
-            let probe = steps[i]["stmt"]["sql"].as_str().unwrap();
-            assert!(
-                probe.contains(column) && probe.starts_with("SELECT"),
-                "{probe}"
-            );
-            assert!(steps[i].get("condition").is_none());
-            let alter = steps[i + 1]["stmt"]["sql"].as_str().unwrap();
-            assert!(
-                alter.starts_with(&format!(
-                    "ALTER TABLE {SESSIONS_TABLE} ADD COLUMN {column} "
-                )),
-                "{alter}"
-            );
-            assert_eq!(
-                steps[i + 1]["condition"],
-                json!({"type": "error", "step": i})
-            );
-        }
-        // on SQLite: the probes fail on the old table and pass on the new one
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, PRIMARY KEY(host, session))").unwrap();
-        let run = |db: &rusqlite::Connection| -> Vec<bool> {
-            let mut ok: Vec<bool> = Vec::new();
-            for step in steps {
-                let go = match step.get("condition") {
-                    None => true,
-                    Some(c) => !ok[c["step"].as_u64().unwrap() as usize],
-                };
-                ok.push(
-                    go && db
-                        .execute_batch(step["stmt"]["sql"].as_str().unwrap())
-                        .is_ok(),
-                );
-            }
-            ok
+    fn a_table_migrated_and_a_table_made_new_are_alike() {
+        let columns = |db: &rusqlite::Connection| -> Vec<(String, String, i64, Option<String>)> {
+            let mut stmt = db
+                .prepare("SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info('claudecat_fleet_sessions_v2') ORDER BY cid")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
         };
-        assert_eq!(run(&db), [false, true, false, true]);
-        assert_eq!(run(&db), [true, false, true, false]);
+        let old = rusqlite::Connection::open_in_memory().unwrap();
+        old.execute_batch("CREATE TABLE claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, PRIMARY KEY(host, session))").unwrap();
+        for (_, definition) in ADDED_COLUMNS {
+            old.execute_batch(&format!(
+                "ALTER TABLE {SESSIONS_TABLE} ADD COLUMN {definition}"
+            ))
+            .unwrap();
+        }
         let fresh = rusqlite::Connection::open_in_memory().unwrap();
         fresh.execute_batch(CREATE_SESSIONS_SQL).unwrap();
-        assert_eq!(run(&fresh), [true, false, true, false]);
-    }
-
-    #[test]
-    fn ensure_reads_its_rows_as_before_without_the_squad() {
-        // what `fleet ensure` asks for and keeps is unchanged: the squad decides nothing there
-        assert!(!SELECT_SESSIONS_OF_HOST_SQL.contains("squad"));
-        assert!(!SELECT_SESSIONS_SQL.contains("squad"));
+        assert_eq!(columns(&old), columns(&fresh));
+        // and the index takes on either
+        for db in [&old, &fresh] {
+            db.execute_batch(CREATE_ONE_FLAGSHIP_INDEX_SQL).unwrap();
+        }
     }
 }

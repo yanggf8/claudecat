@@ -1,0 +1,54 @@
+# Red run of the rework's tests (review of 66a9390), before the fix: claudecat gate run --kind test -- cargo test --locked --no-fail-fast, on 66a9390 plus the new tests.
+# a_column_another_machine_added_meanwhile_is_no_error and ensure_would_start_the_same_sessions_whatever_their_squad pass here by design: the old batch swallowed every step error (a duplicate column among them), and ensure never read the squad; both are guards, checked by mutation.
+# fleet_puts_a_line_per_squad_above_its_table_and_squads_in_its_json was renamed ..._and_leaves_its_json_alone after this run.
+test fleet_store::tests::a_failed_step_of_a_batch_fails_the_pipeline ... FAILED
+test result: FAILED. 240 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s
+error: test failed, to rerun pass `--lib`
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test a_failing_read_of_the_columns_fails_the_command_and_alters_nothing ... FAILED
+test a_flagship_set_elsewhere_between_the_check_and_the_write_is_refused_by_the_index ... FAILED
+test a_unique_refusal_of_the_write_is_answered_with_the_flagship_there_is ... FAILED
+test an_alter_that_fails_otherwise_fails_the_command_and_writes_nothing ... FAILED
+test fleet_json_is_the_array_of_hosts_it_was_before_squads ... FAILED
+test fleet_puts_a_line_per_squad_above_its_table_and_squads_in_its_json ... FAILED
+test the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept ... FAILED
+test the_index_holds_one_flagship_per_squad_on_the_database ... FAILED
+test result: FAILED. 100 passed; 8 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.98s
+error: test failed, to rerun pass `--test fleet_cli_test`
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 111 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.06s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+error: 2 targets failed:
+
+---- fleet_store::tests::a_failed_step_of_a_batch_fails_the_pipeline stdout ----
+thread 'fleet_store::tests::a_failed_step_of_a_batch_fails_the_pipeline' (1713294) panicked at src/fleet_store.rs:359:58:
+called `Result::unwrap_err()` on an `Ok` value: [Object {"response": Object {"result": Object {"step_errors": Array [Null, Object {"message": String("SQLite error: disk I/O error")}], "step_results": Array [Object {"cols": Array [], "rows": Array []}, Null]}, "type": String("batch")}, "type": String("ok")}]
+---- a_failing_read_of_the_columns_fails_the_command_and_alters_nothing stdout ----
+thread 'a_failing_read_of_the_columns_fails_the_command_and_alters_nothing' (1713895) panicked at tests/fleet_cli_test.rs:7447:9:
+assertion `left == right` failed: ["fleet", "sessions", "--json"]: []
+---- a_flagship_set_elsewhere_between_the_check_and_the_write_is_refused_by_the_index stdout ----
+thread 'a_flagship_set_elsewhere_between_the_check_and_the_write_is_refused_by_the_index' (1713897) panicked at tests/fleet_cli_test.rs:7349:5:
+assertion `left == right` failed: saved: NUC11i5 bsrnuc start=continue dir='/srv/bsrnuc' name='n' launcher=claude args=[] enabled=1 squad=bsr flagship=1
+---- a_unique_refusal_of_the_write_is_answered_with_the_flagship_there_is stdout ----
+thread 'a_unique_refusal_of_the_write_is_answered_with_the_flagship_there_is' (1714202) panicked at tests/fleet_cli_test.rs:7380:5:
+fleet sessions set: Turso statement failed: SQLite error: UNIQUE constraint failed: claudecat_fleet_sessions_v2.squad
+---- an_alter_that_fails_otherwise_fails_the_command_and_writes_nothing stdout ----
+thread 'an_alter_that_fails_otherwise_fails_the_command_and_writes_nothing' (1714233) panicked at tests/fleet_cli_test.rs:7488:5:
+fleet sessions set: Turso statement failed: table claudecat_fleet_sessions_v2 has no column named flagship
+---- fleet_json_is_the_array_of_hosts_it_was_before_squads stdout ----
+thread 'fleet_json_is_the_array_of_hosts_it_was_before_squads' (1715500) panicked at tests/fleet_cli_test.rs:7653:5:
+the top level is the array of hosts: {"hosts":[{"age_secs":5,"blocked":[],"compiling":0,"cpus":6,"holders":null,"host":"NUC11i5","load_1m":0.5,"load_headroom":5.5,"max_load":6.0,"mem_available_mb":5000,"mem_headroom_mb":5000,"mem_total_mb":8000,"os":"linux","sessions_busy":0,"sessions_total":0,"sessions_unsupported":false,"state":"ok","updated_at":"2026-12-05T02:36:39Z","warming":null}],"squads":[{"flagship":{"enabled":true,"host":"NUC11i5","session":"bsrnuc"},"members":[],"squad":"bsr"}]}
+---- fleet_puts_a_line_per_squad_above_its_table_and_squads_in_its_json stdout ----
+thread 'fleet_puts_a_line_per_squad_above_its_table_and_squads_in_its_json' (1715514) panicked at tests/fleet_cli_test.rs:7636:34:
+fleet --json is an array
+---- the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept stdout ----
+thread 'the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept' (1716004) panicked at tests/fleet_cli_test.rs:7243:14:
+called `Option::unwrap()` on a `None` value
+---- the_index_holds_one_flagship_per_squad_on_the_database stdout ----
+thread 'the_index_holds_one_flagship_per_squad_on_the_database' (1716030) panicked at tests/fleet_cli_test.rs:7419:5:
+Ok(1)

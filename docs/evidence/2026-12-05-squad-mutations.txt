@@ -9,3 +9,14 @@ M6 squad cell read makes the row invalid: exit=101 failed=['fleet_sessions::test
 M7 squad name rule allows upper case: exit=101 failed=['flagship_without_squad_and_a_squad_that_breaks_the_name_rule_are_argument_errors', 'fleet_sessions::tests::a_squad_name_is_1_to_32_of_a_z_0_9_and_dash']
 # re-run after tightening:
 M1 upsert no longer sets squad/flagship on conflict: exit=101 failed=['set_writes_the_squad_and_the_flagship_and_the_listing_shows_them']
+
+# Rework, 2026-12-05 (review of 66a9390, 4 points; code at 1f041b8): each fix broken on purpose in one place, its tests run (claudecat gate run --kind test -- cargo test --locked --no-fail-fast <filter>), then restored with git checkout. compiled=yes: the run's output had 'Compiling claudecat', so the mutant was what ran.
+R1a item 1: the one-flagship index is not made: exit=101 compiled=yes passed=9 failed=['the_index_holds_one_flagship_per_squad_on_the_database', 'a_flagship_set_elsewhere_between_the_check_and_the_write_is_refused_by_the_index']
+R1b item 1: the UNIQUE refusal of the write is not answered with the flagship there is: exit=101 compiled=yes passed=9 failed=['a_unique_refusal_of_the_write_is_answered_with_the_flagship_there_is', 'a_flagship_set_elsewhere_between_the_check_and_the_write_is_refused_by_the_index']
+R2a item 2: a failed read of the columns is taken as no columns (ALTER runs anyway): exit=101 compiled=yes passed=5 failed=['a_failing_read_of_the_columns_fails_the_command_and_alters_nothing']
+R2b item 2: an ALTER refused as a duplicate column fails the command: exit=101 compiled=yes passed=5 failed=['a_column_another_machine_added_meanwhile_is_no_error']
+R2c item 2: an ALTER refused for any other reason is swallowed: exit=101 compiled=yes passed=2 failed=['an_alter_that_fails_otherwise_fails_the_command_and_writes_nothing']
+R2d item 2: the pipeline ignores a batch's step_errors again: exit=101 compiled=yes passed=0 failed=['fleet_store::tests::a_failed_step_of_a_batch_fails_the_pipeline']
+R3 item 3: fleet --json wraps the hosts in an object again: exit=101 compiled=yes passed=9 failed=['fleet_json_lists_every_host_with_its_state', 'fleet_json_reports_the_capacity_of_each_host_and_no_slot_count', 'fleet_json_is_the_array_of_hosts_it_was_before_squads', 'fleet_puts_a_line_per_squad_above_its_table_and_leaves_its_json_alone']
+R4a item 4: ensure reads only flagships and squadless rows: exit=101 compiled=yes passed=0 failed=['ensure_would_start_the_same_sessions_whatever_their_squad']
+R4b item 4: the old version's UPSERT (the fixture) clears the squad: exit=101 compiled=yes passed=0 failed=['the_old_versions_upsert_and_select_leave_the_squad_alone']
