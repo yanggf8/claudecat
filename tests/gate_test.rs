@@ -4257,3 +4257,40 @@ fn timed_work_waits_where_gradle_starts() {
     assert_eq!(v["limits"]["timed_load_factor"], 0.5, "{v}");
     assert_eq!(v["limits"]["timed_max_load"], 8.0, "{v}");
 }
+
+/// The hook judges the command it is given on the timed limit when any segment of it runs a timed
+/// runner: at 12.1 on 16, `cargo test && npx vitest run` waits on 0.7 x 16 = 11.2, where
+/// `cargo test` alone starts.
+#[test]
+fn the_hook_judges_a_mixed_command_on_the_timed_limit() {
+    let f = Fixture::new("12.1", 0);
+    let hook16 = |command: &str| {
+        let payload = serde_json::json!({"cwd":f.temp.path(),"tool_input":{"command":command}});
+        let mut child = f
+            .cmd(&["gate", "hook"])
+            .env("CLAUDECAT_MAX_LOAD", "16")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("hook");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for command in [
+        "cargo test && npx vitest run",
+        "cargo test; pnpm --dir web exec playwright test",
+    ] {
+        let line = deny_line(&hook16(command));
+        assert!(
+            line.contains("timed limit 11.20 (0.7 × 16)"),
+            "{command}: {line}"
+        );
+    }
+    assert_eq!(code(&hook16("cargo test")), 0);
+}

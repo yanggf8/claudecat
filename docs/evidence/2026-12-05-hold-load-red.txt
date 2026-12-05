@@ -142,3 +142,141 @@ test the_hook_waits_for_the_holder_not_a_warm_up ... FAILED
 test timed_work_waits_where_gradle_starts ... FAILED
 test result: FAILED. 112 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.45s
 exit 101
+
+## 4. Review rework (codex review, 4 points): red before each fix, then one mutation per point
+
+### 4.1 New tests red against the old behaviour (old-behaviour stubs so they compile)
+claudecat gate run --kind test -- cargo test --locked --no-fail-fast
+test fleet_view::tests::an_idle_row_inside_its_warm_up_is_read_without_its_holds ... FAILED
+test gate::estimate_tests::a_hook_script_is_timed_by_any_segment ... FAILED
+test gate::estimate_tests::an_exemption_names_its_holder_by_pid_and_start ... FAILED
+test gate::estimate_tests::launcher_options_are_skipped_with_their_values ... FAILED
+thread 'fleet_view::tests::an_idle_row_inside_its_warm_up_is_read_without_its_holds' (1645126) panicked at src/fleet_view.rs:1268:9:
+  left: (Some(5.8), ["load"])
+ right: (Some(5.5), [])
+thread 'gate::estimate_tests::a_hook_script_is_timed_by_any_segment' (1645193) panicked at src/gate.rs:3867:9:
+thread 'gate::estimate_tests::an_exemption_names_its_holder_by_pid_and_start' (1645211) panicked at src/gate.rs:3721:9:
+  left: {(1234, 0), (5678, 0)}
+ right: {(1234, 100), (5678, 200)}
+thread 'gate::estimate_tests::launcher_options_are_skipped_with_their_values' (1645219) panicked at src/gate.rs:3852:13:
+  left: Some("web")
+ right: Some("playwright")
+test result: FAILED. 242 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+test ensure_reports_a_held_session_as_held_and_starts_it_once_released ... FAILED
+thread 'ensure_reports_a_held_session_as_held_and_starts_it_once_released' (1646452) panicked at tests/fleet_cli_test.rs:3550:5:
+  left: (3, "indeterminate")
+ right: (0, "held")
+test result: FAILED. 91 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.98s
+test the_hook_judges_a_mixed_command_on_the_timed_limit ... FAILED
+thread 'the_hook_judges_a_mixed_command_on_the_timed_limit' (1648666) panicked at tests/gate_test.rs:1505:5:
+  left: 0
+ right: 75
+test result: FAILED. 115 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.65s
+(ensure_reports_a_held_session_as_held_and_starts_it_once_released in fleet_cli_test failed in this run only -- "indeterminate: pid ... runs claude in a directory that cannot be read" -- and passed in every run after; it touches none of the code changed here.)
+
+### 4.2 One mutation at a time: break only that spot -> its test goes red -> restore
+(Each mutated file is written 1.5 s apart from the previous build, and the cargo output shows "Compiling claudecat" for each run: a first attempt without the pause reused a stale build for three of them, so its passes proved nothing and were discarded.)
+
+### Mutation 1 hook: pass empty argv to is_timed again
+--- src/gate.rs
+- let timed = script_is_timed(kind, &command);
++ let timed = is_timed(kind, &[]);
+$ cargo test --locked --test gate_test the_hook_judges_a_mixed_command_on_the_timed_limit   (exit 101)
+test the_hook_judges_a_mixed_command_on_the_timed_limit ... FAILED
+thread 'the_hook_judges_a_mixed_command_on_the_timed_limit' (1656695) panicked at tests/gate_test.rs:1505:5:
+assertion `left == right` failed: 
+  left: 0
+ right: 75
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 115 filtered out; finished in 0.00s
+   Compiling claudecat v2.1.0 (/home/yanggf/a/claudecat-hold)
+
+### Mutation 2 launched(): skip only the option, not its value
+--- src/gate.rs
+- at += if takes_value(name, word) { 2 } else { 1 };
++ at += 1;
+$ cargo test --locked --lib launcher_options_are_skipped_with_their_values   (exit 101)
+test gate::estimate_tests::launcher_options_are_skipped_with_their_values ... FAILED
+thread 'gate::estimate_tests::launcher_options_are_skipped_with_their_values' (1657000) panicked at src/gate.rs:3901:13:
+assertion `left == right` failed: ["pnpm", "--dir", "web", "exec", "playwright", "test"]
+  left: Some("web")
+ right: Some("playwright")
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 245 filtered out; finished in 0.00s
+   Compiling claudecat v2.1.0 (/home/yanggf/a/claudecat-hold)
+
+### Mutation 3a fleet_view: IDLE headroom not recomputed (reported headroom + held, old formula)
+--- src/fleet_view.rs
+- load_headroom: idle_headroom
+            .or_else(|| {
+                fresh("load_headroom")
+                    .and_then(serde_json::Value::as_f64)
+                    .map(crate::gate::at_least_zero)
+            })
++ load_headroom: fresh("load_headroom")
+            .and_then(serde_json::Value::as_f64)
+            .map(|headroom| crate::gate::at_least_zero(headroom + held - held_now))
+$ cargo test --locked --lib fleet_view::tests::an_idle_row_inside_its_warm_up_is_read_without_its_holds   (exit 101)
+test fleet_view::tests::an_idle_row_inside_its_warm_up_is_read_without_its_holds ... FAILED
+thread 'fleet_view::tests::an_idle_row_inside_its_warm_up_is_read_without_its_holds' (1657304) panicked at src/fleet_view.rs:1287:9:
+assertion `left == right` failed
+  left: (Some(5.8), [])
+ right: (Some(5.5), [])
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 245 filtered out; finished in 0.00s
+   Compiling claudecat v2.1.0 (/home/yanggf/a/claudecat-hold)
+
+### Mutation 3b fleet_view: hold-only load block dropped for stale rows only
+--- src/fleet_view.rs
+- if (stale || idle)
++ if stale
+$ cargo test --locked --lib fleet_view::tests::an_idle_row_inside_its_warm_up_is_read_without_its_holds   (exit 101)
+test fleet_view::tests::an_idle_row_inside_its_warm_up_is_read_without_its_holds ... FAILED
+thread 'fleet_view::tests::an_idle_row_inside_its_warm_up_is_read_without_its_holds' (1657612) panicked at src/fleet_view.rs:1290:9:
+assertion `left == right` failed
+  left: (Some(5.5), ["load"])
+ right: (Some(5.5), [])
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 245 filtered out; finished in 0.00s
+   Compiling claudecat v2.1.0 (/home/yanggf/a/claudecat-hold)
+
+### Mutation 4a exempting(): match the pid alone
+--- src/gate.rs
+- .retain(|h| !holders.contains(&(h.pid, h.started_at)));
++ .retain(|h| !holders.iter().any(|(pid, _)| *pid == h.pid));
+$ cargo test --locked --lib an_exemption_names_its_holder_by_pid_and_start   (exit 101)
+test gate::estimate_tests::an_exemption_names_its_holder_by_pid_and_start ... FAILED
+thread 'gate::estimate_tests::an_exemption_names_its_holder_by_pid_and_start' (1657914) panicked at src/gate.rs:3787:89:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 245 filtered out; finished in 0.00s
+   Compiling claudecat v2.1.0 (/home/yanggf/a/claudecat-hold)
+
+### Mutation 4b parse_exempt(): take a bare pid (old format) as exempting
+--- src/gate.rs
+- let (pid, started_at) = entry.split_once('@')?;
++ let (pid, started_at) = entry.split_once('@').unwrap_or((entry, "200"));
+$ cargo test --locked --lib an_exemption_names_its_holder_by_pid_and_start   (exit 101)
+test gate::estimate_tests::an_exemption_names_its_holder_by_pid_and_start ... FAILED
+thread 'gate::estimate_tests::an_exemption_names_its_holder_by_pid_and_start' (1658211) panicked at src/gate.rs:3774:9:
+assertion `left == right` failed
+  left: {(1234, 200)}
+ right: {}
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 245 filtered out; finished in 0.00s
+   Compiling claudecat v2.1.0 (/home/yanggf/a/claudecat-hold)
+
+After restoring every mutation, `git diff --stat` shows only the fix itself:
+ src/fleet_view.rs  |  69 +++++++++++++--
+ src/gate.rs        | 250 ++++++++++++++++++++++++++++++++++++++++++-----------
+ tests/gate_test.rs |  34 ++++++++
+ 3 files changed, 295 insertions(+), 58 deletions(-)
+
+### 4.3 After the fix
+cargo fmt --check: ok
+claudecat gate run --kind build -- cargo clippy --all-targets -- -D warnings: exit 0
+claudecat gate run --kind test -- cargo test --locked --no-fail-fast: exit 0
+test result: ok. 246 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 92 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.97s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 116 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.33s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

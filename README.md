@@ -65,8 +65,10 @@ agent 把重工跑得不擾民。
     500 ms 重新起算（那一次多花 0.5 秒）。讀取只在 gate 被呼叫時發生，隔很久的兩次讀取之間的平均不代表此刻，
     所以不把它平均進來。CPU tick 讀不到就退回 load average，跟沒有這項功能時一樣。
 - **有時限的工作用較低的負載上限**：kind 為 `e2e`，或指令（略過 `env`、`nice`、`timeout` 等包裝，再看穿 `npx`／`bunx`、
-  `pnpm`／`yarn` [`exec`／`dlx`]、`npm exec`／`npm x`、`bun x`，以及 `sh -c` 裡的各段）實際執行的是 vitest、playwright、jest，
-  load 判斷改用 `max_load × CLAUDECAT_TIMED_LOAD_FACTOR`（預設 0.7，有效範圍 (0, 1]，不合法時用預設）。
+  `pnpm`／`yarn` [`exec`／`dlx`]、`npm exec`／`npm x`、`bun x`，以及 `sh -c` 裡的各段）實際執行的是 vitest、playwright、jest
+  （啟動器帶值的選項連同值一起略過：`--dir`／`-C`、`--filter`／`-F`、`--prefix`、`--package`／`-p`、`--workspace`／`-w`、
+  `--cwd`，`--opt=value` 算一個字；pnpm 的 `-w` 是 `--workspace-root`，不帶值；hook 收到的整串指令只要任一段是這些 runner，
+  例如 `cargo test && npx vitest run`，整串就算有時限），load 判斷改用 `max_load × CLAUDECAT_TIMED_LOAD_FACTOR`（預設 0.7，有效範圍 (0, 1]，不合法時用預設）。
   原因：16 核的 mgpu 上 load 14–19 照樣放行，vitest（jsdom 5 秒逾時）與 Playwright E2E 在這區間會出假紅燈；
   Gradle、cargo 編譯與測試不受逾時影響，維持 `max_load`（AI-Board claude-code #7189）。`npm test` 這類只寫 package.json
   腳本名的指令看不出實際跑什麼，不算有時限。`status` 的 `limits:` 一行印出 `timed_max_load=11.20 [0.7 × max_load]`，
@@ -76,8 +78,9 @@ agent 把重工跑得不擾民。
   N 寫進持有者鎖檔的 `hold_load`（舊鎖檔沒有這欄，當沒保留）；只要持有者還活著就計入 `held_load`，不受暖機窗限制、
   不隨時間遞減，暖機窗內原有的預留另計。build／test／e2e 與 `other` 都算 `held_load`，hook 走同一條判斷。
   持有者結束、被訊號殺掉（kernel 放掉 flock，殘檔由下一個列舉者清掉）就自動釋放，不另做清理。
-  持有者自己，以及在它底下執行的 gate（`gate run` 經環境變數 `CLAUDECAT_HOLDER_PIDS` 把自己的 pid 傳給子程序）
-  不把這份保留算進去，免得自己等自己；`status` 與 fleet 回報的容量照樣扣掉每一份保留。被保留擋下時，hook 的等待提示是
+  在持有者底下執行的 gate（`gate run` 經環境變數 `CLAUDECAT_HOLDER_PIDS` 把自己的 `pid@started_at` 傳給子程序，
+  與鎖檔的 pid、`started_at` 都相符才豁免；只有 pid 的舊格式當作不豁免，免得 pid 被另一個持有者重用時，
+  留在背景的子程序誤豁免新工作的保留）不把這份保留算進去，免得自己等自己；`status` 與 fleet 回報的容量照樣扣掉每一份保留。被保留擋下時，hook 的等待提示是
   「等該持有者結束」，不是等暖機。
 - **`duplicate`**：hook 在負載判斷前找同目錄、同 target、同參數的執行中 Cargo 指令，找到就擋，即使機器閒置（詳見下面「`gate hook`」）。
 - **沒有名額、沒有編譯鎖**：`gate run` 要開幾個就開幾個，只受上面的規則約束；不同專案的 cargo 可以同時編，同一個 target 目錄由
@@ -269,7 +272,9 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
   `blocked` 裡只因預留而起的 `load`（`load_1m ≤ max_load`）一併去掉，其他原因照舊。暖機窗內的列照機器回報的數字（已扣預留），
   所以一台暖機窗設成 600 秒的機器，它的列到 600 秒前都還是扣過預留的。
   `held_load` 不受暖機窗限制：列不是 `IDLE`（180 秒內有回報）就從負載餘裕扣掉，它造成的 `load` 也留在 `blocked`；
-  `IDLE` 的列不扣（機器沒在回報，持有者可能已結束）。沒有這個欄位的舊列當 0。
+  `IDLE` 的列不扣（機器沒在回報，持有者可能已結束）：負載餘裕重算為 `max(0, max_load − load_1m − 暖機預留)`
+  （暖機窗 > 180 秒的機器可能 `IDLE` 了還在暖機窗內，預留照扣；過了暖機窗就是 0），只由保留造成的 `load` 也從 `blocked` 去掉。
+  沒有這個欄位的舊列當 0。
 - **儲存：**Turso HTTP pipeline API，表 `claudecat_fleet (host PRIMARY KEY, updated_at, payload)`，一台一列；值一律以參數帶入。
   連線設定讀 `cort memory configure` 存的檔（`$CORT_MEMORY_DIR` 或 `$XDG_DATA_HOME/cortexyoung/memory` 或 `$HOME/.local/share/cortexyoung/memory` 下的 `turso-memory.json`），
   也可用 `CLAUDECAT_FLEET_URL` ＋ `CLAUDECAT_FLEET_TOKEN` 覆蓋（兩個要一起設）。token 不會出現在任何輸出或錯誤訊息。

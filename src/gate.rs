@@ -586,25 +586,54 @@ fn launched(words: &[String]) -> Option<&str> {
     let i = command_index(words);
     let name = basename(words.get(i)?);
     let rest = &words[i + 1..];
-    // Its first word that is no option (`--yes`, `--`).
-    fn first(words: &[String]) -> Option<(usize, &str)> {
-        words
-            .iter()
-            .position(|w| !w.starts_with('-'))
-            .map(|at| (at, words[at].as_str()))
-    }
+    // Its first word that is neither an option (`--yes`, `--`) nor the value of one that takes a
+    // value (`--dir web`; `--dir=web` is one word).
+    let first = |words: &'_ [String]| -> Option<usize> {
+        let mut at = 0;
+        while let Some(word) = words.get(at) {
+            if !word.starts_with('-') {
+                return Some(at);
+            }
+            at += if takes_value(name, word) { 2 } else { 1 };
+        }
+        None
+    };
+    let after = |at: usize| first(&rest[at + 1..]).map(|next| basename(&rest[at + 1 + next]));
     match name {
-        "npx" | "bunx" => first(rest).map(|(_, w)| basename(w)),
+        "npx" | "bunx" => first(rest).map(|at| basename(&rest[at])),
         "pnpm" | "yarn" => match first(rest)? {
-            (at, "exec" | "dlx") => first(&rest[at + 1..]).map(|(_, w)| basename(w)),
-            (_, w) => Some(basename(w)),
+            at if matches!(rest[at].as_str(), "exec" | "dlx") => after(at),
+            at => Some(basename(&rest[at])),
         },
         "npm" | "bun" => match first(rest)? {
-            (at, "exec" | "x") => first(&rest[at + 1..]).map(|(_, w)| basename(w)),
+            at if matches!(rest[at].as_str(), "exec" | "x") => after(at),
             _ => None,
         },
         other => Some(other),
     }
+}
+
+/// The options of the JavaScript launchers that take the next word as their value: the
+/// directory (`pnpm --dir`/`-C`, `npm --prefix`, `yarn`/`bun --cwd`), the workspace package
+/// (`pnpm --filter`/`-F`, `npm --workspace`/`-w`) or the package to install (`npx`/`bunx`
+/// `--package`/`-p`).
+const VALUE_OPTIONS: [&str; 10] = [
+    "--dir",
+    "-C",
+    "--filter",
+    "-F",
+    "--prefix",
+    "--package",
+    "-p",
+    "--workspace",
+    "-w",
+    "--cwd",
+];
+
+/// Whether `option`, given to `launcher` as a word of its own, takes the next word as its value.
+/// pnpm's `-w` is `--workspace-root`, which takes none.
+fn takes_value(launcher: &str, option: &str) -> bool {
+    VALUE_OPTIONS.contains(&option) && !(launcher == "pnpm" && option == "-w")
 }
 
 /// The script of `sh -c "..."` (or bash, zsh) when that is what an argv runs.
@@ -626,11 +655,14 @@ fn shell_script(argv: &[String]) -> Option<&str> {
 /// Whether an argv runs vitest, playwright or jest: itself, through a launcher, or in any segment
 /// of the script of `sh -c`.
 fn runs_timed_runner(argv: &[String]) -> bool {
-    let timed = |words: &[String]| launched(words).is_some_and(|w| TIMED_RUNNERS.contains(&w));
-    if timed(argv) {
-        return true;
-    }
-    let Some(tokens) = shell_script(argv).and_then(lex) else {
+    launched(argv).is_some_and(|w| TIMED_RUNNERS.contains(&w))
+        || shell_script(argv).is_some_and(script_runs_timed_runner)
+}
+
+/// Whether any segment of a shell script runs vitest, playwright or jest (a segment that is
+/// itself `sh -c "..."` is looked into in turn).
+fn script_runs_timed_runner(script: &str) -> bool {
+    let Some(tokens) = lex(script) else {
         return false;
     };
     let mut segment = Vec::new();
@@ -638,7 +670,7 @@ fn runs_timed_runner(argv: &[String]) -> bool {
         match token {
             ShellToken::Word(word) => segment.push(word.clone()),
             ShellToken::Separator => {
-                if timed(&segment) {
+                if runs_timed_runner(&segment) {
                     return true;
                 }
                 segment.clear();
@@ -652,6 +684,20 @@ fn runs_timed_runner(argv: &[String]) -> bool {
 /// runs vitest, playwright or jest.
 fn is_timed(kind: Kind, argv: &[String]) -> bool {
     kind == Kind::E2e || runs_timed_runner(argv)
+}
+
+/// The same for the shell command the hook is given: timed when any of its segments is.
+fn script_is_timed(kind: Kind, script: &str) -> bool {
+    kind == Kind::E2e || script_runs_timed_runner(script)
+}
+
+/// The load limit a run is judged on: the timed one for a timed run.
+fn load_limit(cfg: &Config, timed: bool) -> f64 {
+    if timed {
+        cfg.max_load * cfg.limits.timed_load_factor
+    } else {
+        cfg.max_load
+    }
 }
 
 fn normalized(path: &Path) -> PathBuf {
@@ -883,11 +929,11 @@ pub struct Snapshot {
     uid: u32,
     #[serde(skip)]
     gate_dir: PathBuf,
-    /// Holders whose `--hold-load` this process's decisions leave out: its own, and those of the
-    /// `gate run` it runs under (`CLAUDECAT_HOLDER_PIDS`). Only decisions: the capacity reported
-    /// counts every hold.
+    /// Holders whose `--hold-load` this process's decisions leave out, by (pid, started_at): those
+    /// of the `gate run` it runs under (`CLAUDECAT_HOLDER_PIDS`). Only decisions: the capacity
+    /// reported counts every hold.
     #[serde(skip)]
-    exempt: BTreeSet<u32>,
+    exempt: BTreeSet<(u32, u64)>,
 }
 
 /// The machine's resources and the limits derived from them, with where each limit came from.
@@ -1199,6 +1245,8 @@ struct Reservation {
 #[derive(Debug, Clone)]
 struct Hold {
     pid: u32,
+    /// Its lock file's `started_at`: with the pid, what an exemption names it by.
+    started_at: u64,
     /// The first 60 characters of its command, to name it by.
     command: String,
     load: f64,
@@ -1212,9 +1260,11 @@ impl Reservation {
             .fold(self.other_mb, |sum, mb| sum.saturating_add(*mb))
     }
 
-    /// The same without the holds of `pids`: a holder's own gate does not wait for itself.
-    fn exempting(mut self, pids: &BTreeSet<u32>) -> Self {
-        self.holds.retain(|h| !pids.contains(&h.pid));
+    /// The same without the holds of `holders` (pid, started_at): a holder's own gate does not
+    /// wait for itself.
+    fn exempting(mut self, holders: &BTreeSet<(u32, u64)>) -> Self {
+        self.holds
+            .retain(|h| !holders.contains(&(h.pid, h.started_at)));
         self.held_load = self.holds.iter().map(|h| h.load).sum();
         self
     }
@@ -1270,6 +1320,7 @@ fn reserved(s: &Snapshot, cfg: &Config, now: u64) -> Reservation {
             out.held_load += load;
             out.holds.push(Hold {
                 pid: holder.pid,
+                started_at: holder.started_at,
                 command: holder.command.join(" ").chars().take(60).collect(),
                 load,
             });
@@ -1933,15 +1984,33 @@ fn snapshot_with_processes(
     Ok((snap, procs))
 }
 
-/// Our own pid and those of the `gate run` holders we run under.
-fn exempt_holders() -> BTreeSet<u32> {
-    let mut pids: BTreeSet<u32> = env::var(HOLDER_PIDS_ENV)
-        .unwrap_or_default()
+/// The `gate run` holders we run under, each by its pid and the start time in its lock file: a
+/// pid alone could, once that holder has ended, be another holder's, whose hold a child left
+/// behind must still count. A gate's own process is never a holder at the time it decides.
+fn exempt_holders() -> BTreeSet<(u32, u64)> {
+    parse_exempt(&env::var(HOLDER_PIDS_ENV).unwrap_or_default())
+}
+
+/// `CLAUDECAT_HOLDER_PIDS`: `pid@started_at` entries joined by `:`. An entry in any other form --
+/// the bare pid a build before this one wrote, say -- exempts nothing.
+fn parse_exempt(value: &str) -> BTreeSet<(u32, u64)> {
+    value
         .split(':')
-        .filter_map(|pid| pid.parse().ok())
-        .collect();
-    pids.insert(std::process::id());
-    pids
+        .filter_map(|entry| {
+            let (pid, started_at) = entry.split_once('@')?;
+            Some((pid.parse().ok()?, started_at.parse().ok()?))
+        })
+        .collect()
+}
+
+/// `CLAUDECAT_HOLDER_PIDS` for the child of a holder: the holders it runs under, and itself.
+fn exempt_value(outer: &BTreeSet<(u32, u64)>, pid: u32, started_at: u64) -> String {
+    outer
+        .iter()
+        .chain(std::iter::once(&(pid, started_at)))
+        .map(|(pid, started_at)| format!("{pid}@{started_at}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 fn duplicate(wanted: &Identity, snap: &Snapshot, procs: &[ProcEntry], uid: u32) -> Option<String> {
@@ -2077,11 +2146,7 @@ fn deny_on(
     } else {
         (wanted.total_mb(cfg), wanted.load(cfg), table.load)
     };
-    let limit = if timed {
-        cfg.max_load * cfg.limits.timed_load_factor
-    } else {
-        cfg.max_load
-    };
+    let limit = load_limit(cfg, timed);
     let held = table.held_load;
     let reasons = [
         (s.load_1m + reserved_load + held + need_load > limit, "load"),
@@ -2662,6 +2727,8 @@ pub fn hook() -> i32 {
     // After `config`: a Gradle test run that states no fork count takes the build's default,
     // which depends on this machine's memory and CPUs.
     let wanted = command_estimate(&command, &cfg);
+    // Any segment that runs a timed runner (`cargo test && npx vitest run`) makes it timed.
+    let timed = script_is_timed(kind, &command);
     let uid = own_uid().unwrap_or(u32::MAX);
     let duplicate_reason = identity
         .as_ref()
@@ -2682,7 +2749,7 @@ pub fn hook() -> i32 {
     let mut loads = None;
     let (decision, keys) = if let Some(reason) = duplicate_reason {
         (Some(reason), vec!["duplicate"])
-    } else if let Some(denial) = deny_reason(&snap, &cfg, kind, &wanted, is_timed(kind, &[])) {
+    } else if let Some(denial) = deny_reason(&snap, &cfg, kind, &wanted, timed) {
         // A denial the reservations cause is over once they are, at most when the longest warm-up
         // left has passed; one the holds cause, when their holders end. Otherwise -- load or
         // memory pressure alone, or a need that MemAvailable alone cannot meet -- the wait is for
@@ -2690,14 +2757,15 @@ pub fn hook() -> i32 {
         let table = &denial.table;
         let load = denial.reasons.contains(&"load");
         let base = snap.load_1m + wanted.load(&cfg);
+        let limit = load_limit(&cfg, timed);
         let by_reservation = (denial.reasons.contains(&"reserved") && table.mb() > 0)
-            || (load && table.load > 0.0 && base + table.held_load <= cfg.max_load);
-        let by_hold = load && table.held_load > 0.0 && base + table.load <= cfg.max_load;
+            || (load && table.load > 0.0 && base + table.held_load <= limit);
+        let by_hold = load && table.held_load > 0.0 && base + table.load <= limit;
         let wait = if by_reservation {
             format!("the warm-up passes (at most {}s)", table.warmup_left)
         } else if by_hold {
             table.holders_end().to_owned()
-        } else if load && table.held_load > 0.0 && base <= cfg.max_load {
+        } else if load && table.held_load > 0.0 && base <= limit {
             format!(
                 "the warm-up passes (at most {}s) and {}",
                 table.warmup_left,
@@ -2829,8 +2897,8 @@ pub fn install(install: bool) -> i32 {
 enum Start {
     /// Denied: the message for stderr, with its reasons and figures.
     Denied(Denial),
-    /// Registered: the lock file is held until this is dropped.
-    Registered(Registration),
+    /// Registered: the lock file is held until this is dropped; and the `started_at` written in it.
+    Registered(Registration, u64),
     /// Nothing could be written to the registry: warn and run without a registration.
     Unregistered(io::Error),
 }
@@ -2916,7 +2984,7 @@ pub fn run(kind: Kind, hold_load: Option<f64>, command: &[String]) -> i32 {
             hold_load,
         };
         match register(&cfg, &holder) {
-            Ok(registration) => Start::Registered(registration),
+            Ok(registration) => Start::Registered(registration, holder.started_at),
             Err(e) => Start::Unregistered(e),
         }
     });
@@ -2936,15 +3004,13 @@ pub fn run(kind: Kind, hold_load: Option<f64>, command: &[String]) -> i32 {
             warning(&e);
             execute(command)
         }
-        Start::Registered(registration) => {
+        Start::Registered(registration, started_at) => {
             // The child and every gate under it leave this run's hold out of their decisions:
             // the hold is for this work, not against it. Set before the child starts, while this
             // process runs no other thread.
-            let pid = std::process::id().to_string();
-            let pids = match env::var(HOLDER_PIDS_ENV) {
-                Ok(outer) if !outer.is_empty() => format!("{outer}:{pid}"),
-                _ => pid,
-            };
+            // Named by pid and start time, as in the lock file: once this run has ended its pid
+            // may be another holder's, and a child left behind must not exempt that one.
+            let pids = exempt_value(&exempt_holders(), std::process::id(), started_at);
             env::set_var(HOLDER_PIDS_ENV, pids);
             let exit = crate::gate_stats::run_measured(kind.as_str(), command, &cfg.proc_root);
             drop(registration);
@@ -3684,7 +3750,7 @@ mod estimate_tests {
         snap.load_1m = 1.0;
         snap.mem_available_mb = 20_000;
         snap.holders.push(holding(1234, &["sit-ready"], 5.5));
-        snap.exempt.insert(1234);
+        snap.exempt.insert((1234, 1));
         assert!(deny_reason(&snap, &cfg, Kind::Build, &Estimate::default(), false).is_none());
         snap.holders.push(holding(4321, &["other-job"], 5.5));
         let denial = deny_reason(&snap, &cfg, Kind::Build, &Estimate::default(), false).unwrap();
@@ -3694,6 +3760,41 @@ mod estimate_tests {
         let cap = capacity(&snap, &cfg, reserved(&snap, &cfg, 100_000));
         assert_eq!(cap.held_load, 11.0);
         assert_eq!(cap.load_headroom, 0.0);
+    }
+
+    /// The exemption names a holder by pid and start time: a pid reused by another holder after
+    /// the one a child was started under has ended exempts nothing, and neither does the
+    /// pid-only form of a build before this one.
+    #[test]
+    fn an_exemption_names_its_holder_by_pid_and_start() {
+        assert_eq!(
+            parse_exempt("1234@100:5678@200"),
+            BTreeSet::from([(1234, 100), (5678, 200)])
+        );
+        assert_eq!(parse_exempt("1234:junk:@5:7@:1@x"), BTreeSet::new());
+        assert_eq!(parse_exempt(""), BTreeSet::new());
+        assert_eq!(
+            exempt_value(&BTreeSet::from([(1234, 100)]), 77, 300),
+            "1234@100:77@300"
+        );
+        assert_eq!(exempt_value(&BTreeSet::new(), 77, 300), "77@300");
+        let cfg = config(16, 32_000);
+        let mut snap = snapshot();
+        snap.load_1m = 1.0;
+        snap.mem_available_mb = 20_000;
+        let mut reused = holding(1234, &["new-job"], 15.5);
+        reused.started_at = 200;
+        snap.holders.push(reused);
+        // Exempted for the holder that started at 100; this one started at 200.
+        snap.exempt = parse_exempt("1234@100");
+        let denial = deny_reason(&snap, &cfg, Kind::Build, &Estimate::default(), false).unwrap();
+        assert!(denial.message.contains("pid 1234"), "{}", denial.message);
+        // The pid alone, as a build before this one wrote it, exempts nothing either.
+        snap.exempt = parse_exempt("1234");
+        assert!(deny_reason(&snap, &cfg, Kind::Build, &Estimate::default(), false).is_some());
+        // Pid and start both: exempt.
+        snap.exempt = parse_exempt("1234@200");
+        assert!(deny_reason(&snap, &cfg, Kind::Build, &Estimate::default(), false).is_none());
     }
 
     /// `capacity` reports the holds and takes them out of the headroom.
@@ -3771,6 +3872,67 @@ mod estimate_tests {
         assert!(runs_no_compiler(&words(&["npx", "vitest"])));
         assert!(runs_no_compiler(&words(&["playwright", "test"])));
         assert!(!runs_no_compiler(&words(&["cargo", "test"])));
+    }
+
+    /// A launcher's options that take a value (`--dir web`, `-p vitest`, `--filter=web`) are
+    /// skipped with their value: the value is not what the launcher runs.
+    #[test]
+    fn launcher_options_are_skipped_with_their_values() {
+        let launched = |argv: &[&str]| launched(&words(argv)).map(str::to_owned);
+        for (argv, runs) in [
+            (
+                &["pnpm", "--dir", "web", "exec", "playwright", "test"][..],
+                "playwright",
+            ),
+            (
+                &["pnpm", "--dir=web", "exec", "playwright", "test"],
+                "playwright",
+            ),
+            (&["pnpm", "-C", "web", "exec", "vitest"], "vitest"),
+            (&["pnpm", "--filter", "web", "exec", "vitest"], "vitest"),
+            (&["pnpm", "--filter=web", "exec", "vitest"], "vitest"),
+            (&["pnpm", "-F", "web", "exec", "vitest"], "vitest"),
+            (&["pnpm", "--filter", "web", "vitest"], "vitest"),
+            // pnpm's -w is --workspace-root, which takes no value.
+            (&["pnpm", "-w", "vitest"], "vitest"),
+            (&["npx", "--package", "vitest", "vitest", "run"], "vitest"),
+            (&["npx", "--package=vitest", "vitest", "run"], "vitest"),
+            (&["npx", "-p", "vitest", "vitest"], "vitest"),
+            (&["npm", "--prefix", "web", "exec", "vitest"], "vitest"),
+            (&["npm", "--prefix=web", "exec", "vitest"], "vitest"),
+            (&["npm", "--workspace", "web", "exec", "vitest"], "vitest"),
+            (&["npm", "-w", "web", "exec", "vitest"], "vitest"),
+            (&["yarn", "--cwd", "web", "jest"], "jest"),
+            (&["yarn", "--cwd", "web", "exec", "jest"], "jest"),
+            (&["bun", "--cwd", "web", "x", "vitest"], "vitest"),
+            (&["bunx", "-p", "@vitest/browser", "vitest"], "vitest"),
+        ] {
+            assert_eq!(launched(argv).as_deref(), Some(runs), "{argv:?}");
+            assert!(runs_timed_runner(&words(argv)), "{argv:?}");
+        }
+        // A value that names a runner is still only a value.
+        assert_eq!(
+            launched(&["npm", "--prefix", "vitest", "exec", "eslint"]).as_deref(),
+            Some("eslint")
+        );
+        assert!(!runs_timed_runner(&words(&[
+            "pnpm", "--filter", "vitest", "build"
+        ])));
+    }
+
+    /// The hook judges the script it is given, every segment of it: one that runs vitest makes the
+    /// whole command timed.
+    #[test]
+    fn a_hook_script_is_timed_by_any_segment() {
+        assert!(script_is_timed(Kind::Test, "cargo test && npx vitest run"));
+        assert!(script_is_timed(
+            Kind::Test,
+            "cd web; pnpm --dir web exec playwright test"
+        ));
+        assert!(script_is_timed(Kind::Test, "sh -c 'npx vitest run' | tail"));
+        assert!(script_is_timed(Kind::E2e, "./run-e2e.sh"));
+        assert!(!script_is_timed(Kind::Test, "cargo test && echo vitest"));
+        assert!(!script_is_timed(Kind::Test, "./gradlew test"));
     }
 
     /// At one load, 12.1 on 16, an e2e run is denied on the timed limit, 0.7 x 16 = 11.2, and a
