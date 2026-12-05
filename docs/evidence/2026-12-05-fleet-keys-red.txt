@@ -257,3 +257,44 @@ error: 2 targets failed:
     `--lib`
     `--test fleet_cli_test`
 exit=101
+
+# Mutation check, 2026-12-05 (code at d07f822): each new behaviour broken on purpose in one place, its tests run
+# (claudecat gate run --kind test -- cargo test --locked --no-fail-fast -- <filters>), then restored with git checkout.
+# compiled=yes: the run's output had 'Compiling claudecat', so the mutant was what ran.
+# M02 was not applied (its text is in the file twice); M02b is it, anchored. M19 and M28 survived because each guards
+# twice (O_NOFOLLOW behind the plain-file check; sync()'s own early return behind cmd_sync's): M19b and M28b take off both.
+M01 fingerprint keeps base64 padding: exit=101 compiled=yes passed=10 failed=['fleet_keys::tests::a_fingerprint_is_the_one_ssh_keygen_prints', 'fleet_keys::tests::a_row_is_valid_only_when_its_fingerprint_is_its_keys_own', 'keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line', 'keys_lists_every_key_with_how_it_stands_on_this_machine', 'keys_publish_registers_this_machines_public_key_as_its_one_key', 'keys_sync_appends_after_every_line_there_and_changes_none_of_them', 'keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+M02 options before the key are skipped instead of refused: MUTATION NOT APPLIED (old text found 2 times)
+M03 ssh-rsa of 2048 bits accepted: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken']
+M04 the key blob's own type is not checked: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken']
+M05 private-key text not refused: exit=101 compiled=yes passed=1 failed=['fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken']
+M06 a row's fingerprint column is believed (not computed from the key): exit=101 compiled=yes passed=1 failed=['fleet_keys::tests::a_row_is_valid_only_when_its_fingerprint_is_its_keys_own', 'fleet_keys::tests::each_row_has_one_state_here', 'keys_lists_every_key_with_how_it_stands_on_this_machine', 'keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+M07 trust takes any key of the host whatever the fingerprint: exit=101 compiled=yes passed=0 failed=['keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+M08 trust is not bound to the host: exit=101 compiled=yes passed=1 failed=['fleet_keys::tests::each_row_has_one_state_here']
+M09 trust is not bound to the key body: exit=101 compiled=yes passed=1 failed=['fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else']
+M10 status/sync ignore what authorized_keys holds: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::each_row_has_one_state_here', 'fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else', 'keys_lists_every_key_with_how_it_stands_on_this_machine']
+M11 this machine's own key counted as another's: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::each_row_has_one_state_here', 'fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else', 'keys_lists_every_key_with_how_it_stands_on_this_machine']
+M12 one body on two hosts appended twice: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else']
+M13 a replaced key is not reported: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::a_replaced_key_does_not_inherit_the_trust_of_the_old_one', 'keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line']
+M14 authorized_keys created 0644: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there', 'keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+M15 ~/.ssh created 0755: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there', 'keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+M16 an existing authorized_keys is truncated, not appended to: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode', 'keys_sync_appends_after_every_line_there_and_changes_none_of_them']
+M17 no newline put after a last line that lacks one: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode', 'keys_sync_appends_after_every_line_there_and_changes_none_of_them']
+M18 a key already in the file is appended again: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode', 'fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there']
+M19 an authorized_keys that is a link is followed: exit=0 compiled=yes passed=1 failed=[]
+M20 a restricted copy (options) of a key is not seen as there: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::a_key_in_authorized_keys_is_known_by_its_body_whatever_its_options_and_comment', 'keys_lists_every_key_with_how_it_stands_on_this_machine', 'keys_sync_appends_after_every_line_there_and_changes_none_of_them']
+M21 trust file written 0644: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused', 'keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line', 'keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+M22 a trust file others could write is read: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused']
+M23 untrust does not print the line to delete: exit=101 compiled=yes passed=0 failed=['keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line']
+M24 untrust keeps the trust: exit=101 compiled=yes passed=0 failed=['keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line']
+M25 publish leaves the host's old key on the table: exit=101 compiled=yes passed=0 failed=['keys_publish_registers_this_machines_public_key_as_its_one_key']
+M26 a file whose name does not end in .pub is read: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::the_key_published_is_a_pub_file_ed25519_first', 'keys_publish_registers_this_machines_public_key_as_its_one_key']
+M27 id_rsa.pub looked for before id_ed25519.pub: exit=101 compiled=yes passed=1 failed=['fleet_keys::tests::the_key_published_is_a_pub_file_ed25519_first']
+M28 sync with nothing trusted still asks Turso: exit=0 compiled=yes passed=1 failed=[]
+M29 ensure does not run the keys step: exit=101 compiled=yes passed=0 failed=['ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning', 'fleet_ensure::tests::the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac']
+M30 ensure runs the keys step first, dry run and Mac included: exit=101 compiled=yes passed=0 failed=['fleet_ensure::tests::the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac']
+M31 ensure's keys step does not sync: exit=101 compiled=yes passed=0 failed=['ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning']
+M32 ensure's keys failure is one line per failure on stdout: exit=101 compiled=yes passed=0 failed=['ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning']
+M02b options before the key are skipped instead of refused: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken']
+M19b an authorized_keys that is a link is followed (both guards off): exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_refuses_an_authorized_keys_that_is_not_a_plain_file']
+M28b sync with nothing trusted still asks Turso (both guards off): exit=101 compiled=yes passed=0 failed=['keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
