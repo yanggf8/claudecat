@@ -440,8 +440,8 @@ rm -f "$STATE.lines"
 | 指令 | 做什麼 |
 |---|---|
 | `claudecat fleet keys publish [--key PATH]` | 把本機 public key 登記為本機**唯一**的一把（表 `claudecat_fleet_keys`，主鍵 `host, fingerprint`）：預設 `~/.ssh/id_ed25519.pub`，沒有就依序 `id_ecdsa.pub`、`id_rsa.pub`。host 是本機名（同其他 fleet 指令）。寫入新的一列之後，刪掉本機在表上其他指紋的列（換 key 就是換掉） |
-| `claudecat fleet keys [--json]` | 表上每把 key：`HOST`、`FINGERPRINT`（`SHA256:…`，與 `ssh-keygen -lf` 同格式）、`COMMENT`、`STATE`。STATE 是**本機**看到的：`self`（本機自己的）、`installed`（key 本體已在 authorized_keys，不論 options 與 comment）、`trusted`（已信任、還沒裝）、`untrusted`、`invalid`（指紋與 key 本身算出的不符、不是接受的型別、讀不出來；附原因，絕不使用）。`--json` 每列有 `host`、`fingerprint`、`key`、`comment`、`updated_at`、`state`，`invalid` 另有 `reason` |
-| `claudecat fleet keys trust <host> <fingerprint>` | 在本機信任那台的那把 key。指紋必須等於表上那把 key **實際算出**的指紋（只比對表上的指紋欄不算），否則拒絕（exit 1）。信任清單存在本機資料目錄的 `fleet-trusted-keys`（`~/.local/share/claudecat/`，0600，整檔原子寫入），**不放 Turso**；每筆記 host、指紋與 key 本體 |
+| `claudecat fleet keys [--json]` | 表上每把 key：`HOST`、`FINGERPRINT`（`SHA256:…`，與 `ssh-keygen -lf` 同格式）、`COMMENT`、`STATE`。STATE 是**本機**看到的：`self`（本機自己的）、`installed`（key 本體已在 authorized_keys，不論 options 與 comment）、`trusted`（已信任、還沒裝）、`untrusted`、`invalid`（指紋與 key 本身算出的不符、不是接受的型別、讀不出來；附原因，絕不使用）。`--json` 每列有 `host`、`fingerprint`、`key`、`comment`、`updated_at`、`state`；`invalid` 的列**只有** `host`、`fingerprint`、`state`、`reason`，不印 key 原文。任一欄含 `PRIVATE KEY` 字樣的列，表格與 JSON 都只說 `looks like a private key; hidden`，comment 也不印 |
+| `claudecat fleet keys trust <host> <fingerprint>` | 在本機信任那台的那把 key。指紋必須等於表上那把 key **實際算出**的指紋（只比對表上的指紋欄不算），否則拒絕（exit 1）。信任清單存在本機資料目錄的 `fleet-trusted-keys`（`~/.local/share/claudecat/`，0600，整檔原子寫入），**不放 Turso**；每筆記 host、指紋與 key 本體。trust、untrust 與 sync 對同目錄的 `fleet-trusted-keys.lock` 取 `flock` 排他鎖：trust／untrust 在鎖內讀—改—rename，sync 在鎖內讀信任清單並寫完 authorized_keys，所以 untrust 一返回，之後不會再有 sync 把那把 key 寫進去 |
 | `claudecat fleet keys untrust <host> <fingerprint>` | 從信任清單移除；之後的 sync 不再加它。**不刪** authorized_keys 裡任何一行，而是印出要人手動刪的那一行。不連 Turso |
 | `claudecat fleet keys sync [--dry-run]` | 把「表上有、本機已 trust（同 host、同指紋、同 key 本體）、authorized_keys 還沒有」的 key append 進 `~/.ssh/authorized_keys`，每把一行 `<type> <base64> claudecat-fleet:<host>`，並印出加了哪幾把。比對看 key 本體（type + base64），不看 comment 與 options。`--dry-run` 只說會加哪幾把，不寫。信任清單是空的時候不連 Turso |
 
@@ -454,8 +454,9 @@ rm -f "$STATE.lines"
 **安全原則**：
 
 - **表只負責分發，不自動授權。** 能寫 Turso 表的人改不了任何一台的 authorized_keys：沒有在那台本機以指紋 trust 過的 key，sync 不會加。trust 綁的是 host + 指紋 + key 本體；表上的 key 被換掉（同 host 新指紋），舊的 trust **不轉移**，sync 不加新的，並提示去比對新指紋再 trust。有人把表上的 key 換掉卻留著舊指紋，那列算出的指紋對不上，列為 `invalid`，trust 與 sync 都不用它。
-- **sync 只新增，永不刪除或改寫**任何既有的行（包括不是 claudecat 加的）。檔案不存在時以 0600 新建（`create_new` 帶 mode，不先建再 chmod）；`~/.ssh` 不存在時以 0700 建；存在時以 append 開啟（`O_NOFOLLOW`），寫入前先在記憶體裡比對避免重複，原檔沒有結尾換行時先補一個；mode 不動。authorized_keys 是 symlink 或不是一般檔案時拒絕、什麼都不寫。同一把 key 已經在檔裡（例如帶 `command=` 限制的那行），不會再加一行不受限的。
-- **只接受 public key**：`ssh-ed25519`、`ecdsa-sha2-nistp256/384/521`、`ssh-rsa`（至少 3072 bits）；key 內部的型別、曲線、長度都檢查。帶 options 前綴（`command=`、`from=`、`no-pty`…）的行、憑證、`sk-` key、多行、含控制字元的都拒絕。`publish` 只開檔名以 `.pub` 結尾的檔、最多讀 16 KiB，內容有 `PRIVATE KEY` 就拒絕；錯誤訊息不引用檔案內容。**不讀取、不上傳、不印出 private key。**
+- **信任清單的檔案**以 `O_NOFOLLOW` 開一次，對**同一個 fd** `fstat`：本人的、一般檔、mode 不給 group/other 任何權限（0600），再從該 fd 讀；它所在的目錄、往上直到 `$HOME`，都必須是本人的且 group/other 不可寫（資料目錄不在 `$HOME` 底下時只查它自己的目錄），否則拒絕。claudecat 建的目錄一律 0700。
+- **sync 只新增，永不刪除或改寫**任何既有的行（包括不是 claudecat 加的）。`~/.ssh` 不存在時以 0700 建；它是 symlink、不是本人的、或 group/other 可寫時拒絕。authorized_keys 以 `O_RDWR|O_APPEND|O_NOFOLLOW` 開**一次**（不存在時 `O_CREAT|O_EXCL` 0600，不先建再 chmod），`fstat` 確認是本人的一般檔，**從同一個 fd 讀**內容做去重與結尾換行判斷，再**用同一個 fd append**：開檔之後檔案被換掉，寫入的仍是當初開啟的那個檔；mode 不動。authorized_keys 是 symlink 或不是一般檔案時拒絕、什麼都不寫。同一把 key 已經在檔裡（例如帶 `command=` 限制的那行），不會再加一行不受限的。
+- **只接受 public key**：`ssh-ed25519`、`ecdsa-sha2-nistp256/384/521`、`ssh-rsa`（至少 3072 bits）；key 內部的型別、曲線、長度都檢查。帶 options 前綴（`command=`、`from=`、`no-pty`…）的行、憑證、`sk-` key、多行、含控制字元的都拒絕。`publish` 只開檔名以 `.pub` 結尾的檔，`O_NOFOLLOW`（symlink 拒絕）、`fstat` 須是一般檔，**只讀第一行**（逐位元組讀到換行為止，最多 16 KiB），第一行不是合法 public key（例如 `-----BEGIN … PRIVATE KEY-----`）就拒絕、不再往下讀；錯誤訊息不引用檔案內容。**不讀取、不上傳、不印出 private key。**
 - **`fleet ensure` 的這一步**：在 push 之後做 `publish` 與 `sync`（dry run 與 Mac 不做）。任一步失敗只在 stderr 印一行 `fleet ensure: warning: fleet keys: …`，**不改變 ensure 的結束碼**；加了哪幾把印在 stdout。
 
 ## 不再提供的東西

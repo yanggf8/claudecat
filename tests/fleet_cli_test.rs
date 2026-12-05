@@ -8175,6 +8175,86 @@ fn keys_lists_every_key_with_how_it_stands_on_this_machine() {
     );
 }
 
+/// A row put straight on the keys table, every column as given.
+fn put_raw_key(db: &Sqlited, host: &str, fingerprint: &str, key: &str, comment: &str) {
+    exec(db, claudecat::fleet_keys::CREATE_KEYS_SQL);
+    exec(
+        db,
+        &format!(
+            "INSERT INTO claudecat_fleet_keys (host, fingerprint, key, comment, updated_at) VALUES ({}, {}, {}, {}, '2026-12-05T00:00:00Z')",
+            sql_text(host),
+            sql_text(fingerprint),
+            sql_text(key),
+            sql_text(comment)
+        ),
+    );
+}
+
+#[test]
+fn keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_be_hidden() {
+    let db = sqlited();
+    let home = keys_home("list-hide");
+    put_key(&db, "good", K_B_FP, K_B);
+    // a row whose fingerprint is not its key's: its key text is not printed
+    put_key(&db, "forged", K_A_FP, K_EC);
+    // a private key put on the table by mistake, and one with its words in the comment
+    let private = format!(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n{PRIVATE_SENTINEL}\n-----END OPENSSH PRIVATE KEY-----"
+    );
+    put_raw_key(&db, "leaky", K_C_FP, &private, "mine");
+    put_raw_key(
+        &db,
+        "leaky2",
+        K_C_FP,
+        &key_body(K_C),
+        &format!("BEGIN PRIVATE KEY {PRIVATE_SENTINEL}"),
+    );
+    let out = run_home(home.path(), &db.stub, &["fleet", "keys", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = v.as_array().unwrap();
+    let of = |host: &str| rows.iter().find(|r| r["host"] == host).unwrap();
+    // a valid row: all of it
+    assert_eq!(of("good")["key"], key_body(K_B));
+    for host in ["forged", "leaky", "leaky2"] {
+        let row = of(host);
+        assert_eq!(row["state"], "invalid", "{row}");
+        assert_eq!(
+            sorted_keys(row),
+            vec!["fingerprint", "host", "reason", "state"],
+            "{row}"
+        );
+    }
+    for host in ["leaky", "leaky2"] {
+        assert_eq!(
+            of(host)["reason"],
+            "looks like a private key; hidden",
+            "{v}"
+        );
+    }
+    assert!(!said.contains(&key_body(K_EC)), "{said}");
+    assert!(
+        !said.contains(PRIVATE_SENTINEL) && !said.contains("BEGIN"),
+        "{said}"
+    );
+    let out = run_home(home.path(), &db.stub, &["fleet", "keys"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let table = text(&out.stdout);
+    for host in ["leaky ", "leaky2 "] {
+        let line = table.lines().find(|l| l.starts_with(host)).unwrap();
+        assert!(
+            line.ends_with("invalid (looks like a private key; hidden)"),
+            "{table}"
+        );
+    }
+    assert!(
+        !table.contains(PRIVATE_SENTINEL) && !table.contains("BEGIN"),
+        "{table}"
+    );
+    nothing_private(&db, &[]);
+}
+
 #[test]
 fn keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted() {
     let db = sqlited();
@@ -8327,7 +8407,7 @@ fn keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line() {
 #[test]
 fn ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning() {
     let Some(tmux) = real_tmux() else {
-        eprintln!("SKIP: tmux is not installed");
+        skip("tmux is not installed: ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning did not run");
         return;
     };
     let rig = Rig::named(&tmux, "ensure-keys");
@@ -8357,6 +8437,57 @@ fn ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_i
     std::fs::remove_file(ssh.join("id_ed25519.pub")).unwrap();
     let (code, said, err) = rig.ensure(&[]);
     assert_eq!(code, 0, "{said:?} {err}");
+    let warnings: Vec<&str> = err.lines().filter(|l| l.contains("warning")).collect();
+    assert_eq!(warnings.len(), 1, "{err}");
+    assert!(warnings[0].contains("keys"), "{err}");
+}
+
+/// Says a test was skipped, on the real stderr: what the harness catches of a passing test is
+/// never shown, and a skip must not pass in silence.
+fn skip(why: &str) {
+    let _ = writeln!(std::io::stderr(), "SKIP: {why}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ensure_keeps_its_exit_code_of_3_whether_the_keys_step_succeeds_or_fails() {
+    let Some(tmux) = real_tmux() else {
+        skip("tmux is not installed: ensure_keeps_its_exit_code_of_3_whether_the_keys_step_succeeds_or_fails did not run");
+        return;
+    };
+    let rig = Rig::named(&tmux, "ensure-keys-exit3");
+    let _server = Server::start(&rig, "/bin/sh");
+    let real = rig.path_of("real");
+    std::fs::create_dir_all(&real).unwrap();
+    // a claude in the row's directory in another session: running-elsewhere, exit 3
+    rig.claude_in("other", &real, "claude");
+    rig.row("mine", &real.to_string_lossy(), "claude");
+    let ssh = rig.home.path().join(".ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    std::fs::write(ssh.join("id_ed25519.pub"), format!("{K_A}\n")).unwrap();
+    put_key(&rig.db, "peer", K_B_FP, K_B);
+    let out = rig.binary(&["fleet", "keys", "trust", "peer", K_B_FP]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    // the keys step succeeds: published, synced, and the exit is still 3
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(code, 3, "{said:?} {err}");
+    assert_eq!(state_of(&line_of(&said, "mine")), "running-elsewhere");
+    assert!(!err.contains("warning"), "{err}");
+    assert!(
+        key_table(&rig.db)
+            .iter()
+            .any(|(h, fp, _, _)| *h == this_host() && fp == K_A_FP),
+        "{:?}",
+        key_table(&rig.db)
+    );
+    assert_eq!(
+        std::fs::read_to_string(ssh.join("authorized_keys")).unwrap(),
+        format!("{} claudecat-fleet:peer\n", key_body(K_B))
+    );
+    // the keys step fails (no public key): one warning, and the exit is still 3
+    std::fs::remove_file(ssh.join("id_ed25519.pub")).unwrap();
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(code, 3, "{said:?} {err}");
     let warnings: Vec<&str> = err.lines().filter(|l| l.contains("warning")).collect();
     assert_eq!(warnings.len(), 1, "{err}");
     assert!(warnings[0].contains("keys"), "{err}");

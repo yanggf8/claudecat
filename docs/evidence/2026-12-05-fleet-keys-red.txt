@@ -298,3 +298,65 @@ M32 ensure's keys failure is one line per failure on stdout: exit=101 compiled=y
 M02b options before the key are skipped instead of refused: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken']
 M19b an authorized_keys that is a link is followed (both guards off): exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_refuses_an_authorized_keys_that_is_not_a_plain_file']
 M28b sync with nothing trusted still asks Turso (both guards off): exit=101 compiled=yes passed=0 failed=['keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+
+# ==== Rework after the security review of 89d522c, 2026-12-05 ====
+# 1) The new tests on the code before the fixes (only seams added: hooks, the home passed in), through the gate:
+# Rework of 89d522c (security review), 2026-12-05: the new tests on the code before the fixes (seams only: hooks, the home passed in).
+# claudecat gate run --kind test -- cargo test --locked --no-fail-fast -- keys
+test fleet_keys::tests::a_public_key_file_that_is_a_link_is_refused ... FAILED
+test fleet_keys::tests::a_trust_file_in_a_directory_others_could_write_is_refused_up_to_the_home ... FAILED
+test fleet_keys::tests::only_the_first_line_of_a_public_key_file_is_read ... FAILED
+test fleet_keys::tests::appending_refuses_an_ssh_directory_that_is_a_link_or_that_others_could_write ... FAILED
+test fleet_keys::tests::appending_writes_to_the_file_it_read_even_when_it_is_swapped_after_the_read ... FAILED
+test fleet_keys::tests::a_trust_file_that_is_a_link_or_that_others_could_read_is_refused ... FAILED
+test fleet_keys::tests::an_untrust_while_a_trust_is_between_its_read_and_its_write_is_not_undone ... FAILED
+test fleet_keys::tests::an_untrust_that_returns_while_a_sync_is_under_way_comes_after_its_write ... FAILED
+test result: FAILED. 19 passed; 8 failed; 0 ignored; 0 measured; 247 filtered out; finished in 0.62s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_be_hidden ... FAILED
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 116 filtered out; finished in 1.21s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 116 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=101
+# (No 'Compiling claudecat' in this run: the test targets had been built from this same source just before, by cargo build --tests.)
+# ensure_keeps_its_exit_code_of_3_whether_the_keys_step_succeeds_or_fails passed here: it fills a test gap (point 6), the code was right; R6a/R6b below show it guards it.
+# appending_writes_to_the_file_it_read_even_when_it_is_swapped_after_the_read became appending_reads_and_writes_the_file_it_opened_even_when_it_is_swapped_after_the_open_or_the_read (an 'opened' stage added); R3c/R3d below.
+# 2) After the fixes: claudecat gate run --kind test -- cargo test --locked --no-fail-fast -- keys
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 247 filtered out; finished in 0.64s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 116 filtered out; finished in 1.21s
+exit=0
+# 3) Mutation check: each fix broken in one place (text replaced in the file, the file written back after), the tests run with
+#    claudecat gate run --kind test -- cargo test --locked --no-fail-fast -- keys ; compiled=yes: the output had 'Compiling claudecat'.
+R1a trust file opened following a link (no O_NOFOLLOW): exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::a_trust_file_that_is_a_link_or_that_others_could_read_is_refused']
+R1b trust file group/other read allowed (0o077 -> 0o022): exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::a_trust_file_that_is_a_link_or_that_others_could_read_is_refused']
+R1c trust file's directories not checked: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::a_trust_file_in_a_directory_others_could_write_is_refused_up_to_the_home']
+R1d only the trust file's own directory checked, not up to the home: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::a_trust_file_in_a_directory_others_could_write_is_refused_up_to_the_home']
+R2a trust/untrust read-modify-write without the lock: exit=101 compiled=yes passed=32 failed=['fleet_keys::tests::an_untrust_that_returns_while_a_sync_is_under_way_comes_after_its_write', 'fleet_keys::tests::an_untrust_while_a_trust_is_between_its_read_and_its_write_is_not_undone']
+R2b sync reads the trust and writes authorized_keys without the lock: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::an_untrust_that_returns_while_a_sync_is_under_way_comes_after_its_write']
+R3a ~/.ssh judged by following a link (metadata, not symlink_metadata): exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::appending_refuses_an_ssh_directory_that_is_a_link_or_that_others_could_write']
+R3b ~/.ssh others could write is taken: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::appending_refuses_an_ssh_directory_that_is_a_link_or_that_others_could_write']
+R3c authorized_keys read for the dedupe by its path, not from the opened fd: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::appending_reads_and_writes_the_file_it_opened_even_when_it_is_swapped_after_the_open_or_the_read']
+R3d authorized_keys appended to by reopening its path, not through the opened fd: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::appending_reads_and_writes_the_file_it_opened_even_when_it_is_swapped_after_the_open_or_the_read']
+R4a a .pub opened following a link (no O_NOFOLLOW): exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::a_public_key_file_that_is_a_link_is_refused']
+R4b a .pub read whole (16 KiB) before its first line is taken: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::only_the_first_line_of_a_public_key_file_is_read']
+R5a --json prints an invalid row whole, key included: exit=101 compiled=yes passed=33 failed=['keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_be_hidden']
+R5b a private key's words looked for in the key column only: exit=101 compiled=yes passed=33 failed=['keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_be_hidden']
+R5c a private-looking row's comment shown: exit=101 compiled=yes passed=33 failed=['keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_be_hidden']
+R6a a failed keys step makes ensure exit 1: exit=101 compiled=yes passed=33 failed=['ensure_keeps_its_exit_code_of_3_whether_the_keys_step_succeeds_or_fails']
+R6b a keys step that succeeds makes ensure exit 0: exit=101 compiled=yes passed=33 failed=['ensure_keeps_its_exit_code_of_3_whether_the_keys_step_succeeds_or_fails']
+# R6a: the filter 'keys' does not take ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning (its name has 'key_'),
+#      so it was not in that run. Run alone under R6a (cargo test --locked --test fleet_cli_test -- ensure_publishes), with 'Compiling claudecat':
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 122 filtered out; finished in 0.79s
+thread 'ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning' (1940738) panicked at tests/fleet_cli_test.rs:8439:5:
+  left: 1
+ right: 0
+# 4) Without tmux (PATH holding only sh), the two ensure tests say SKIP on the real stderr, not captured:
+SKIP: tmux is not installed: ensure_keeps_its_exit_code_of_3_whether_the_keys_step_succeeds_or_fails did not run
+SKIP: tmux is not installed: ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning did not run
+# 5) Checks: cargo fmt --check exit 0; cargo clippy --all-targets -- -D warnings exit 0; cargo test --locked --no-fail-fast exit 0 (274+3+123+116+8+2+7+10 passed, none skipped: tmux is installed).

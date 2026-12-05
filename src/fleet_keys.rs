@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 pub const CREATE_KEYS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_keys (host TEXT NOT NULL, fingerprint TEXT NOT NULL, key TEXT NOT NULL, comment TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(host, fingerprint))";
@@ -22,6 +23,8 @@ pub const SELECT_KEYS_SQL: &str = "SELECT host, fingerprint, key, comment, updat
 
 /// The file of this machine's trusted keys, in its data directory (never in Turso).
 pub const TRUSTED_FILE: &str = "fleet-trusted-keys";
+/// What a row that looks like a private key says instead of anything of it.
+pub const PRIVATE_HIDDEN: &str = "looks like a private key; hidden";
 /// What `sync` writes after the key in an `authorized_keys` line: `claudecat-fleet:<host>`.
 pub const LINE_COMMENT_PREFIX: &str = "claudecat-fleet:";
 /// The public key files `publish` looks for, in order.
@@ -291,6 +294,13 @@ pub fn key_row(
     updated_at: Option<&str>,
 ) -> KeyRow {
     let checked = (|| -> Result<PublicKey, String> {
+        if [Some(host), Some(fingerprint), key, comment]
+            .into_iter()
+            .flatten()
+            .any(looks_private)
+        {
+            return Err(PRIVATE_HIDDEN.into());
+        }
         check_key("host", host)?;
         let parsed = parse_public_key(key.ok_or("the key is missing")?)?;
         let own = parsed.fingerprint();
@@ -320,6 +330,11 @@ pub fn key_row(
     }
 }
 
+/// Whether a text has a private key's words in it: nothing of it is shown.
+fn looks_private(text: &str) -> bool {
+    text.contains("PRIVATE KEY")
+}
+
 /// One row as Turso sent it.
 fn read_key_cells(row: &Value) -> KeyRow {
     const COLUMNS: [(usize, &str, bool); 5] = [
@@ -338,6 +353,9 @@ fn read_key_cells(row: &Value) -> KeyRow {
         text(3),
         text(4),
     );
+    if read.invalid.as_deref() == Some(PRIVATE_HIDDEN) {
+        return read;
+    }
     if let Some(clauses) = unreadable(&cells, &COLUMNS) {
         read.invalid = Some(format!("cannot be read: {clauses}"));
         read.parsed = None;
@@ -353,29 +371,102 @@ pub struct Trusted {
     pub body: String,
 }
 
-/// The trusted keys in `path`: none when there is no file. A file that others could write, or
-/// that is not this user's, is an error.
-pub fn load_trusted(path: &Path) -> Result<Vec<Trusted>, String> {
+fn euid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+fn is_link_error(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ELOOP)
+}
+
+/// `path`'s directory, `.` for a bare name.
+fn dir_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Make `dir` and what is missing above it, each 0700 from its making.
+fn make_dir(dir: &Path) -> Result<(), String> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| format!("{} cannot be made: {e}", dir.display()))
+}
+
+/// `dir` and each directory above it up to `home` (both included) is this user's and none
+/// could be written by anyone else; when `dir` is not under `home`, `dir` alone is held to it.
+fn check_dirs(dir: &Path, home: &Path) -> Result<(), String> {
+    let dir = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let home = fs::canonicalize(home).ok();
+    let under = home.as_deref().is_some_and(|h| dir.starts_with(h));
+    let mut at: &Path = &dir;
+    loop {
+        let shown = at.display();
+        let meta = fs::symlink_metadata(at).map_err(|e| format!("{shown}: {e}"))?;
+        if !meta.is_dir() {
+            return Err(format!("{shown} is not a directory"));
+        }
+        if meta.uid() != euid() {
+            return Err(format!(
+                "{shown} is not this user's: nothing in it is trusted"
+            ));
+        }
+        if meta.mode() & 0o022 != 0 {
+            return Err(format!(
+                "others could write {shown} (mode {:04o}): nothing in it is trusted; `chmod go-w {shown}`",
+                meta.mode() & 0o7777
+            ));
+        }
+        match at.parent() {
+            Some(up) if under && Some(at) != home.as_deref() => at = up,
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// The trusted keys in `path`: none when there is no file. The file is opened once, not
+/// following a link, and held to the rules through that one descriptor: this user's, a plain
+/// file, 0600; its directories up to `home` this user's and written by no one else.
+pub fn load_trusted(path: &Path, home: &Path) -> Result<Vec<Trusted>, String> {
     let shown = path.display();
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+    let dir = dir_of(path);
+    match fs::symlink_metadata(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        _ => check_dirs(dir, home)?,
+    }
+    let f = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if is_link_error(&e) => {
+            return Err(format!("{shown} is a link: only a plain file is read"))
+        }
         Err(e) => return Err(format!("{shown} cannot be read: {e}")),
     };
-    if !meta.file_type().is_file() {
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("{shown} cannot be read: {e}"))?;
+    if !meta.is_file() {
         return Err(format!("{shown} is not a plain file"));
     }
-    // SAFETY: `geteuid` has no preconditions.
-    if meta.uid() != unsafe { libc::geteuid() } {
+    if meta.uid() != euid() {
         return Err(format!("{shown} is not this user's"));
     }
-    if meta.mode() & 0o022 != 0 {
+    if meta.mode() & 0o077 != 0 {
         return Err(format!(
-            "others could write {shown} (mode {:04o}); make it 0600",
+            "others could read or write {shown} (mode {:04o}); make it 0600",
             meta.mode() & 0o7777
         ));
     }
-    let text = fs::read_to_string(path).map_err(|e| format!("{shown} cannot be read: {e}"))?;
+    let mut text = String::new();
+    (&f).read_to_string(&mut text)
+        .map_err(|e| format!("{shown} cannot be read: {e}"))?;
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -404,12 +495,66 @@ pub fn load_trusted(path: &Path) -> Result<Vec<Trusted>, String> {
     Ok(out)
 }
 
+/// The trust file's lock, held until it is dropped: `<file>.lock` beside it, `flock`ed
+/// exclusively. Whoever reads the trusted keys to change them, or to write authorized_keys from
+/// them, holds it from the reading to the end of the writing.
+pub struct TrustLock {
+    _file: fs::File,
+}
+
+pub fn lock_trusted(path: &Path, home: &Path) -> Result<TrustLock, String> {
+    let dir = dir_of(path);
+    make_dir(dir)?;
+    check_dirs(dir, home)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let lock = dir.join(format!("{name}.lock"));
+    let shown = lock.display();
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock)
+        .map_err(|e| format!("{shown} cannot be opened: {e}"))?;
+    loop {
+        // SAFETY: the descriptor is open for as long as `f` is.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(TrustLock { _file: f });
+        }
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("{shown} cannot be locked: {e}"));
+        }
+    }
+}
+
+/// Read the trusted keys, change them with `f`, and write them back when they changed, all of
+/// it under the trust file's lock. `after_read` is a seam of the tests: it runs between the
+/// reading and the writing.
+pub fn update_trusted<T>(
+    path: &Path,
+    home: &Path,
+    after_read: &dyn Fn(),
+    f: impl FnOnce(&mut Vec<Trusted>) -> Result<T, String>,
+) -> Result<T, String> {
+    let _lock = lock_trusted(path, home)?;
+    let mut list = load_trusted(path, home)?;
+    let before = list.clone();
+    after_read();
+    let out = f(&mut list)?;
+    if list != before {
+        save_trusted(path, &list)?;
+    }
+    Ok(out)
+}
+
 /// Write the trusted keys to `path` whole: 0600 from its making, by a rename.
 pub fn save_trusted(path: &Path, trusted: &[Trusted]) -> Result<(), String> {
     let shown = path.display();
     let fail = |e: std::io::Error| format!("{shown} cannot be written: {e}");
-    let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir).map_err(fail)?;
+    let dir = dir_of(path);
+    make_dir(dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -520,7 +665,7 @@ pub fn replaced(rows: &[KeyRow], trusted: &[Trusted]) -> Vec<(Trusted, Vec<Strin
     out
 }
 
-/// `path`'s text, or none when there is no such file.
+/// `path`'s text, or none when there is no such file (to read only: never to write by).
 fn read_or_empty(path: &Path) -> Result<String, String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(text),
@@ -533,34 +678,59 @@ fn read_or_empty(path: &Path) -> Result<String, String> {
 /// the file made 0600 when it is not there and opened to append when it is. A line whose key is
 /// there already is skipped. Nothing that is there is changed. Returns the lines appended.
 pub fn append_authorized(ssh_dir: &Path, lines: &[String]) -> Result<Vec<String>, String> {
-    match fs::metadata(ssh_dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Err(format!("{} is not a directory", ssh_dir.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(ssh_dir)
-                .map_err(|e| format!("{} cannot be made: {e}", ssh_dir.display()))?;
-        }
-        Err(e) => return Err(format!("{}: {e}", ssh_dir.display())),
+    append_authorized_with(ssh_dir, lines, &|_| {})
+}
+
+/// `append_authorized`, with `after` (a seam of the tests) run with `"opened"` once the file is
+/// open and checked, and with `"read"` once it was read.
+pub fn append_authorized_with(
+    ssh_dir: &Path,
+    lines: &[String],
+    after: &dyn Fn(&str),
+) -> Result<Vec<String>, String> {
+    if lines.is_empty() {
+        return Ok(Vec::new());
     }
+    check_ssh_dir(ssh_dir)?;
     let file = ssh_dir.join("authorized_keys");
     let shown = file.display();
-    let exists = match fs::symlink_metadata(&file) {
-        Ok(meta) if meta.file_type().is_file() => true,
-        Ok(_) => {
-            return Err(format!(
-                "{shown} is not a plain file (a link or something else): nothing is written"
-            ))
+    // opened once, never through a link: read and appended to through this one descriptor
+    let open = |create: bool| {
+        let mut o = fs::OpenOptions::new();
+        o.read(true)
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        if create {
+            o.create_new(true).mode(0o600);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(format!("{shown}: {e}")),
+        o.open(&file)
     };
-    let before = if exists {
-        read_or_empty(&file)?
-    } else {
-        String::new()
+    let opened = match open(false) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match open(true) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => open(false),
+            made => made,
+        },
+        opened => opened,
     };
+    let f = match opened {
+        Ok(f) => f,
+        Err(e) if is_link_error(&e) => {
+            return Err(format!("{shown} is a link: nothing is written through it"))
+        }
+        Err(e) => return Err(format!("{shown} cannot be opened: {e}")),
+    };
+    let meta = f.metadata().map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a plain file: nothing is written"));
+    }
+    if meta.uid() != euid() {
+        return Err(format!("{shown} is not this user's: nothing is written"));
+    }
+    after("opened");
+    let mut before = String::new();
+    (&f).read_to_string(&mut before)
+        .map_err(|e| format!("{shown} cannot be read: {e}"))?;
+    after("read");
     let mut have = installed_bodies(&before);
     let added: Vec<String> = lines
         .iter()
@@ -583,23 +753,47 @@ pub fn append_authorized(ssh_dir: &Path, lines: &[String]) -> Result<Vec<String>
         text.push_str(line);
         text.push('\n');
     }
-    let mut open = fs::OpenOptions::new();
-    open.custom_flags(libc::O_NOFOLLOW);
-    if exists {
-        open.append(true);
-    } else {
-        open.write(true).create_new(true).mode(0o600);
-    }
-    let mut f = open
-        .open(&file)
-        .map_err(|e| format!("{shown} cannot be opened: {e}"))?;
-    f.write_all(text.as_bytes())
+    (&f).write_all(text.as_bytes())
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("{shown} cannot be written: {e}"))?;
     Ok(added)
 }
 
-/// A public key file: opened only when its name ends in `.pub`, and read up to 16 KiB.
+/// `~/.ssh`, made 0700 when it is not there; refused when it is a link, not this user's, or
+/// others could write it.
+fn check_ssh_dir(ssh_dir: &Path) -> Result<(), String> {
+    let shown = ssh_dir.display();
+    let meta = match fs::symlink_metadata(ssh_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(ssh_dir)
+                .map_err(|e| format!("{shown} cannot be made: {e}"))?;
+            fs::symlink_metadata(ssh_dir)
+        }
+        meta => meta,
+    }
+    .map_err(|e| format!("{shown}: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("{shown} is a link: nothing is written through it"));
+    }
+    if !meta.is_dir() {
+        return Err(format!("{shown} is not a directory"));
+    }
+    if meta.uid() != euid() {
+        return Err(format!("{shown} is not this user's: nothing is written"));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(format!(
+            "others could write {shown} (mode {:04o}): nothing is written; `chmod go-w {shown}`",
+            meta.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+/// A public key file: opened only when its name ends in `.pub`, never through a link, and
+/// only its first line read (up to 16 KiB).
 fn read_pub(path: &Path) -> Result<PublicKey, String> {
     let shown = path.display();
     if path.extension().is_none_or(|e| e != "pub") {
@@ -607,11 +801,45 @@ fn read_pub(path: &Path) -> Result<PublicKey, String> {
             "{shown}: only a public key file, whose name ends in .pub, is read"
         ));
     }
-    let mut text = String::new();
-    fs::File::open(path)
-        .and_then(|f| f.take(MAX_PUB_BYTES).read_to_string(&mut text))
+    let mut f = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if is_link_error(&e) => {
+            return Err(format!("{shown} is a link: only a plain file is read"))
+        }
+        Err(e) => return Err(format!("{shown} cannot be read: {e}")),
+    };
+    let meta = f
+        .metadata()
         .map_err(|e| format!("{shown} cannot be read: {e}"))?;
-    parse_public_key(&text).map_err(|e| format!("{shown}: {e}"))
+    if !meta.is_file() {
+        return Err(format!("{shown} is not a plain file"));
+    }
+    pub_from(&mut f).map_err(|e| format!("{shown}: {e}"))
+}
+
+/// The public key on the first line of `r`: read a byte at a time up to its newline, so not a
+/// byte after it is taken; a first line that is not a public key ends the reading.
+pub fn pub_from(r: &mut impl Read) -> Result<PublicKey, String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match r.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) if line.len() as u64 >= MAX_PUB_BYTES => {
+                return Err("its first line is longer than 16 KiB: not a public key".into())
+            }
+            Ok(_) => line.push(byte[0]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("cannot be read: {e}")),
+        }
+    }
+    let line = String::from_utf8(line).map_err(|_| "its first line is not text")?;
+    parse_public_key(&line)
 }
 
 /// The public key to publish: `explicit` (a `.pub` file), or the first of `DEFAULT_KEY_FILES`
@@ -642,17 +870,20 @@ pub struct Ctx {
     pub trusted: PathBuf,
     pub me: Option<String>,
     pub now: String,
+    /// The home: the trust file's directories are checked up to it.
+    pub home: PathBuf,
 }
 
 impl Ctx {
     /// This machine's: `$HOME/.ssh`, the data directory's trust file, its host name.
     pub fn here() -> Result<Ctx, String> {
-        let home = crate::fleet_cmd::home()?;
+        let home = PathBuf::from(crate::fleet_cmd::home()?);
         Ok(Ctx {
-            ssh_dir: PathBuf::from(home).join(".ssh"),
+            ssh_dir: home.join(".ssh"),
             trusted: crate::data_dir::data_dir().join(TRUSTED_FILE),
             me: crate::host::resolve_host(),
             now: crate::fleet::rfc3339_utc(crate::gate::unix_now()),
+            home,
         })
     }
 
@@ -730,20 +961,38 @@ pub fn publish<H: Http>(
     ))
 }
 
+/// A row's fingerprint as it may be shown.
+fn shown_fingerprint(row: &KeyRow) -> String {
+    if looks_private(&row.fingerprint) {
+        "(hidden)".into()
+    } else {
+        row.fingerprint.clone()
+    }
+}
+
 pub fn list<H: Http>(store: &Store<'_, H>, ctx: &Ctx) -> Result<Vec<ListedKey>, String> {
-    let trusted = load_trusted(&ctx.trusted)?;
+    let trusted = load_trusted(&ctx.trusted, &ctx.home)?;
     let installed = installed_bodies(&read_or_empty(&ctx.authorized())?);
     let rows = store.list_keys()?;
     Ok(rows
         .into_iter()
-        .map(|row| ListedKey {
-            state: status(&row, ctx.me.as_deref(), &trusted, &installed),
-            host: row.host,
-            fingerprint: row.fingerprint,
-            key: row.key,
-            comment: row.comment,
-            updated_at: row.updated_at,
-            reason: row.invalid,
+        .map(|row| {
+            let state = status(&row, ctx.me.as_deref(), &trusted, &installed);
+            let private = row.invalid.as_deref() == Some(PRIVATE_HIDDEN);
+            ListedKey {
+                state,
+                fingerprint: shown_fingerprint(&row),
+                host: if looks_private(&row.host) {
+                    "(hidden)".into()
+                } else {
+                    row.host
+                },
+                // an invalid row's key is never shown; a private-looking row's comment neither
+                key: row.parsed.is_some().then_some(row.key).flatten(),
+                comment: if private { None } else { row.comment },
+                updated_at: row.updated_at,
+                reason: row.invalid,
+            }
         })
         .collect())
 }
@@ -776,7 +1025,7 @@ pub fn trust<H: Http>(
             .iter()
             .map(|r| match &r.invalid {
                 None => printable(&r.fingerprint),
-                Some(why) => format!("{} (invalid: {why})", printable(&r.fingerprint)),
+                Some(why) => format!("{} (invalid: {why})", printable(&shown_fingerprint(r))),
             })
             .collect();
         return Err(format!(
@@ -784,16 +1033,12 @@ pub fn trust<H: Http>(
             there.join(", ")
         ));
     };
-    let mut trusted = load_trusted(&ctx.trusted)?;
     let entry = Trusted {
         host: host.clone(),
         fingerprint: key.fingerprint(),
         body: key.body(),
     };
-    if !trusted.contains(&entry) {
-        trusted.push(entry);
-        save_trusted(&ctx.trusted, &trusted)?;
-    }
+    trust_entry(ctx, entry, &|| {})?;
     Ok(format!(
         "trusted: {host} {shown} ({}); `claudecat fleet keys sync` appends it to {}",
         key.kind,
@@ -801,16 +1046,29 @@ pub fn trust<H: Http>(
     ))
 }
 
+/// Add `entry` to the trusted keys (once). `after_read` is a seam of the tests.
+pub fn trust_entry(ctx: &Ctx, entry: Trusted, after_read: &dyn Fn()) -> Result<(), String> {
+    update_trusted(&ctx.trusted, &ctx.home, after_read, |trusted| {
+        if !trusted.contains(&entry) {
+            trusted.push(entry);
+        }
+        Ok(())
+    })
+}
+
 pub fn untrust(ctx: &Ctx, host: &str, fingerprint: &str) -> Result<Vec<String>, String> {
     let host = crate::fleet_cmd::host_arg(host)?;
     let shown = printable(fingerprint);
-    let (gone, kept): (Vec<Trusted>, Vec<Trusted>) = load_trusted(&ctx.trusted)?
-        .into_iter()
-        .partition(|t| t.host == host && t.fingerprint == fingerprint);
-    if gone.is_empty() {
-        return Err(format!("{host} {shown} is not trusted here"));
-    }
-    save_trusted(&ctx.trusted, &kept)?;
+    let gone = update_trusted(&ctx.trusted, &ctx.home, &|| {}, |trusted| {
+        let (gone, kept): (Vec<Trusted>, Vec<Trusted>) = std::mem::take(trusted)
+            .into_iter()
+            .partition(|t| t.host == host && t.fingerprint == fingerprint);
+        *trusted = kept;
+        if gone.is_empty() {
+            return Err(format!("{host} {shown} is not trusted here"));
+        }
+        Ok(gone)
+    })?;
     let mut out = vec![
         format!("untrusted: {host} {shown}; later syncs leave it out"),
         format!(
@@ -823,8 +1081,7 @@ pub fn untrust(ctx: &Ctx, host: &str, fingerprint: &str) -> Result<Vec<String>, 
 }
 
 pub fn sync<H: Http>(store: &Store<'_, H>, ctx: &Ctx, dry_run: bool) -> Result<SyncReport, String> {
-    let trusted = load_trusted(&ctx.trusted)?;
-    if trusted.is_empty() {
+    if load_trusted(&ctx.trusted, &ctx.home)?.is_empty() {
         // nothing can be added: Turso is not asked
         return Ok(SyncReport {
             added: Vec::new(),
@@ -832,9 +1089,29 @@ pub fn sync<H: Http>(store: &Store<'_, H>, ctx: &Ctx, dry_run: bool) -> Result<S
         });
     }
     let rows = store.list_keys()?;
+    apply_sync(ctx, &rows, dry_run, &|| {})
+}
+
+/// `sync` once the table was read: the trusted keys read, and what is to be added appended.
+/// `after_read` is a seam of the tests: it runs once the trusted keys were read.
+pub fn apply_sync(
+    ctx: &Ctx,
+    rows: &[KeyRow],
+    dry_run: bool,
+    after_read: &dyn Fn(),
+) -> Result<SyncReport, String> {
+    // a real sync holds the lock from reading the trust to the end of its writing: an untrust
+    // that has returned is seen by every sync that writes after it
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(lock_trusted(&ctx.trusted, &ctx.home)?)
+    };
+    let trusted = load_trusted(&ctx.trusted, &ctx.home)?;
+    after_read();
     let installed = installed_bodies(&read_or_empty(&ctx.authorized())?);
-    let plan = plan_sync(&rows, ctx.me.as_deref(), &trusted, &installed);
-    let notes = replaced(&rows, &trusted)
+    let plan = plan_sync(rows, ctx.me.as_deref(), &trusted, &installed);
+    let notes = replaced(rows, &trusted)
         .into_iter()
         .map(|(t, now)| {
             format!(
@@ -944,6 +1221,27 @@ pub fn render_keys_table(rows: &[ListedKey]) -> String {
     out
 }
 
+/// The listing as `--json` prints it: an invalid row has its host, fingerprint, state and
+/// why, and nothing of its key.
+pub fn listed_json(rows: &[ListedKey]) -> Value {
+    Value::Array(
+        rows.iter()
+            .map(|r| {
+                if r.state == "invalid" {
+                    json!({
+                        "host": r.host,
+                        "fingerprint": r.fingerprint,
+                        "state": r.state,
+                        "reason": r.reason,
+                    })
+                } else {
+                    serde_json::to_value(r).unwrap_or(Value::Null)
+                }
+            })
+            .collect(),
+    )
+}
+
 pub fn cmd_list(json: bool) -> i32 {
     let rows = match with_keys("keys", |store, ctx| list(store, ctx)) {
         Ok(rows) => rows,
@@ -952,7 +1250,7 @@ pub fn cmd_list(json: bool) -> i32 {
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+            serde_json::to_string_pretty(&listed_json(&rows)).unwrap_or_else(|_| "[]".into())
         );
     } else if rows.is_empty() {
         eprintln!("fleet keys: none published yet; each machine puts its own there with `claudecat fleet keys publish`");
@@ -1005,7 +1303,7 @@ pub fn cmd_sync(dry_run: bool) -> i32 {
         Ok(ctx) => ctx,
         Err(e) => return crate::fleet_cmd::fail(&format!("fleet keys sync: {e}")),
     };
-    let report = match load_trusted(&ctx.trusted) {
+    let report = match load_trusted(&ctx.trusted, &ctx.home) {
         Ok(t) if t.is_empty() => Ok(SyncReport {
             added: Vec::new(),
             notes: Vec::new(),
@@ -1308,13 +1606,13 @@ mod tests {
     fn the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused() {
         let dir = tmp("trusted-file");
         let path = dir.path().join("data/fleet-trusted-keys");
-        assert_eq!(load_trusted(&path).unwrap(), vec![]);
+        assert_eq!(load_trusted(&path, dir.path()).unwrap(), vec![]);
         let list = vec![trusted("a", ED_A), trusted("b", RSA3072)];
         save_trusted(&path, &list).unwrap();
         assert_eq!(mode(&path), 0o600);
-        assert_eq!(load_trusted(&path).unwrap(), list);
+        assert_eq!(load_trusted(&path, dir.path()).unwrap(), list);
         save_trusted(&path, &list[..1]).unwrap();
-        assert_eq!(load_trusted(&path).unwrap(), list[..1].to_vec());
+        assert_eq!(load_trusted(&path, dir.path()).unwrap(), list[..1].to_vec());
         assert_eq!(mode(&path), 0o600);
         // nothing left of the writing
         let names: Vec<_> = fs::read_dir(path.parent().unwrap())
@@ -1323,12 +1621,12 @@ mod tests {
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("fleet-trusted-keys")]);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o620)).unwrap();
-        let err = load_trusted(&path).unwrap_err();
+        let err = load_trusted(&path, dir.path()).unwrap_err();
         assert!(err.contains("others"), "{err}");
         // a line that is not `host fingerprint type base64`
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(&path, "a SHA256:x\n").unwrap();
-        assert!(load_trusted(&path).is_err());
+        assert!(load_trusted(&path, dir.path()).is_err());
     }
 
     #[test]
@@ -1435,5 +1733,262 @@ mod tests {
         // a broken default is an error, not a skip to the next file
         fs::write(ssh.join("id_ed25519.pub"), "garbage\n").unwrap();
         assert!(find_public_key(&ssh, None).is_err());
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn ctx_in(home: &Path) -> Ctx {
+        Ctx {
+            ssh_dir: home.join(".ssh"),
+            trusted: home.join("data").join(TRUSTED_FILE),
+            me: Some("me".into()),
+            now: "2026-12-05T00:00:00Z".into(),
+            home: home.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_trust_file_that_is_a_link_or_that_others_could_read_is_refused() {
+        let dir = tmp("trusted-link");
+        let home = dir.path();
+        let data = home.join("data");
+        fs::create_dir(&data).unwrap();
+        set_mode(&data, 0o700);
+        let path = data.join(TRUSTED_FILE);
+        // a link to a file that would pass every check
+        let elsewhere = home.join("elsewhere");
+        save_trusted(&elsewhere, &[trusted("a", ED_A)]).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        let err = load_trusted(&path, home).unwrap_err();
+        assert!(err.contains("link"), "{err}");
+        fs::remove_file(&path).unwrap();
+        // 0600 only: a file others could read is refused as well
+        save_trusted(&path, &[trusted("a", ED_A)]).unwrap();
+        set_mode(&path, 0o640);
+        let err = load_trusted(&path, home).unwrap_err();
+        assert!(err.contains("0600"), "{err}");
+        set_mode(&path, 0o600);
+        assert_eq!(load_trusted(&path, home).unwrap(), vec![trusted("a", ED_A)]);
+    }
+
+    #[test]
+    fn a_trust_file_in_a_directory_others_could_write_is_refused_up_to_the_home() {
+        let dir = tmp("trusted-dirs");
+        let home = dir.path();
+        let data = home.join("share/data");
+        fs::create_dir_all(&data).unwrap();
+        set_mode(&home.join("share"), 0o755);
+        set_mode(&data, 0o700);
+        let path = data.join(TRUSTED_FILE);
+        save_trusted(&path, &[trusted("a", ED_A)]).unwrap();
+        assert_eq!(load_trusted(&path, home).unwrap().len(), 1);
+        // its own directory
+        set_mode(&data, 0o770);
+        let err = load_trusted(&path, home).unwrap_err();
+        assert!(err.contains("data"), "{err}");
+        set_mode(&data, 0o700);
+        // a directory between it and the home
+        set_mode(&home.join("share"), 0o757);
+        let err = load_trusted(&path, home).unwrap_err();
+        assert!(err.contains("share"), "{err}");
+        set_mode(&home.join("share"), 0o755);
+        // the home itself
+        set_mode(home, 0o777);
+        let err = load_trusted(&path, home).unwrap_err();
+        set_mode(home, 0o700);
+        assert!(err.contains("others could write"), "{err}");
+        assert_eq!(load_trusted(&path, home).unwrap().len(), 1);
+        // and what trust and untrust would write is refused the same way, nothing written
+        set_mode(&data, 0o777);
+        let ctx = Ctx {
+            trusted: path.clone(),
+            ..ctx_in(home)
+        };
+        assert!(trust_entry(&ctx, trusted("c", ED_C), &|| {}).is_err());
+        set_mode(&data, 0o700);
+        assert_eq!(load_trusted(&path, home).unwrap(), vec![trusted("a", ED_A)]);
+    }
+
+    #[test]
+    fn an_untrust_while_a_trust_is_between_its_read_and_its_write_is_not_undone() {
+        let dir = tmp("trust-race");
+        let ctx = ctx_in(dir.path());
+        save_trusted(&ctx.trusted, &[trusted("a", ED_A)]).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let trusting = s.spawn(|| {
+                trust_entry(&ctx, trusted("c", ED_C), &|| {
+                    tx.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                })
+            });
+            rx.recv().unwrap();
+            untrust(&ctx, "a", ED_A_FP).unwrap();
+            trusting.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            load_trusted(&ctx.trusted, &ctx.home).unwrap(),
+            vec![trusted("c", ED_C)]
+        );
+    }
+
+    #[test]
+    fn an_untrust_that_returns_while_a_sync_is_under_way_comes_after_its_write() {
+        let dir = tmp("sync-race");
+        let ctx = ctx_in(dir.path());
+        save_trusted(&ctx.trusted, &[trusted("a", ED_A)]).unwrap();
+        let rows = vec![row("a", ED_A)];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let file = ctx.ssh_dir.join("authorized_keys");
+        let seen = std::thread::scope(|s| {
+            let syncing = s.spawn(|| {
+                apply_sync(&ctx, &rows, false, &|| {
+                    tx.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                })
+            });
+            rx.recv().unwrap();
+            untrust(&ctx, "a", ED_A_FP).unwrap();
+            // what authorized_keys holds once untrust has returned: nothing is added after it
+            let seen = fs::read_to_string(&file).unwrap_or_default();
+            syncing.join().unwrap().unwrap();
+            seen
+        });
+        assert_eq!(fs::read_to_string(&file).unwrap_or_default(), seen);
+        // and a sync begun after the untrust has nothing to add
+        assert!(apply_sync(&ctx, &rows, false, &|| {})
+            .unwrap()
+            .added
+            .is_empty());
+    }
+
+    #[test]
+    fn appending_refuses_an_ssh_directory_that_is_a_link_or_that_others_could_write() {
+        let dir = tmp("append-ssh-link");
+        let real = dir.path().join("real-ssh");
+        fs::create_dir(&real).unwrap();
+        set_mode(&real, 0o700);
+        fs::write(real.join("authorized_keys"), "").unwrap();
+        set_mode(&real.join("authorized_keys"), 0o600);
+        let ssh = dir.path().join(".ssh");
+        std::os::unix::fs::symlink(&real, &ssh).unwrap();
+        let line = authorized_line("a", &body(ED_A));
+        let err = append_authorized(&ssh, std::slice::from_ref(&line)).unwrap_err();
+        assert!(err.contains("link"), "{err}");
+        assert_eq!(
+            fs::read_to_string(real.join("authorized_keys")).unwrap(),
+            ""
+        );
+        // a directory others could write
+        let open = dir.path().join("open-ssh");
+        fs::create_dir(&open).unwrap();
+        set_mode(&open, 0o777);
+        let err = append_authorized(&open, std::slice::from_ref(&line)).unwrap_err();
+        assert!(err.contains("others could write"), "{err}");
+        assert!(!open.join("authorized_keys").exists());
+    }
+
+    #[test]
+    fn appending_reads_and_writes_the_file_it_opened_even_when_it_is_swapped_after_the_open_or_the_read(
+    ) {
+        for stage in ["opened", "read"] {
+            let dir = tmp(&format!("append-swap-{stage}"));
+            let ssh = dir.path().join(".ssh");
+            fs::create_dir(&ssh).unwrap();
+            set_mode(&ssh, 0o700);
+            let file = ssh.join("authorized_keys");
+            let moved = ssh.join("authorized_keys.moved");
+            // the file opened: C, and no newline at its end
+            fs::write(&file, ED_C).unwrap();
+            set_mode(&file, 0o600);
+            let a = authorized_line("a", &body(ED_A));
+            let c = authorized_line("c", &body(ED_C));
+            // what is put in its place: A already, with its newline
+            let swapped = format!("{ED_A}\n");
+            let added = append_authorized_with(&ssh, &[a.clone(), c], &|at| {
+                if at == stage {
+                    fs::rename(&file, &moved).unwrap();
+                    fs::write(&file, &swapped).unwrap();
+                }
+            })
+            .unwrap();
+            // judged by what the opened file held (A not there, C there, no newline), and
+            // written to it; the file put in its place is not touched
+            assert_eq!(added, vec![a.clone()], "{stage}");
+            assert_eq!(
+                fs::read_to_string(&moved).unwrap(),
+                format!("{ED_C}\n{a}\n"),
+                "{stage}"
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), swapped, "{stage}");
+        }
+    }
+
+    #[test]
+    fn a_public_key_file_that_is_a_link_is_refused() {
+        let dir = tmp("pub-link");
+        let ssh = dir.path().join(".ssh");
+        fs::create_dir(&ssh).unwrap();
+        let real = dir.path().join("real.pub");
+        fs::write(&real, format!("{ED_A}\n")).unwrap();
+        std::os::unix::fs::symlink(&real, ssh.join("id_ed25519.pub")).unwrap();
+        let err = find_public_key(&ssh, None).unwrap_err();
+        assert!(err.contains("link"), "{err}");
+        let err = find_public_key(&ssh, Some(&ssh.join("id_ed25519.pub"))).unwrap_err();
+        assert!(err.contains("link"), "{err}");
+        // the file itself is read
+        assert_eq!(
+            find_public_key(&ssh, Some(&real)).unwrap().1.fingerprint(),
+            ED_A_FP
+        );
+    }
+
+    /// A reader that counts the bytes taken from it.
+    struct Counting<'a> {
+        inner: &'a [u8],
+        taken: usize,
+    }
+
+    impl Read for Counting<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.taken += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn only_the_first_line_of_a_public_key_file_is_read() {
+        let private = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA-SECRET\n-----END OPENSSH PRIVATE KEY-----\n";
+        let first = private.find('\n').unwrap() + 1;
+        let mut r = Counting {
+            inner: private.as_bytes(),
+            taken: 0,
+        };
+        let err = pub_from(&mut r).unwrap_err();
+        assert!(err.contains("private") && !err.contains("SECRET"), "{err}");
+        assert!(
+            r.taken <= first,
+            "{} bytes read, the first line is {first}",
+            r.taken
+        );
+        // a public key and more lines after it: the key, and nothing after its line read
+        let text = format!("{ED_A}\nsomething else\n");
+        let mut r = Counting {
+            inner: text.as_bytes(),
+            taken: 0,
+        };
+        assert_eq!(pub_from(&mut r).unwrap().fingerprint(), ED_A_FP);
+        assert_eq!(r.taken, ED_A.len() + 1);
+        // a first line longer than 16 KiB: refused, and no more than that read
+        let long = "x".repeat(40 * 1024);
+        let mut r = Counting {
+            inner: long.as_bytes(),
+            taken: 0,
+        };
+        assert!(pub_from(&mut r).is_err());
+        assert!(r.taken <= MAX_PUB_BYTES as usize + 1, "{}", r.taken);
     }
 }
