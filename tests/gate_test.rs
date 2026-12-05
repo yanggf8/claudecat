@@ -71,6 +71,8 @@ impl Fixture {
             .env_remove("CLAUDECAT_RESERVE_GRADLE_LOAD")
             .env_remove("CLAUDECAT_RESERVE_OTHER_MB")
             .env_remove("CLAUDECAT_GRADLE_SAMPLE_MS")
+            .env_remove("CLAUDECAT_TIMED_LOAD_FACTOR")
+            .env_remove("CLAUDECAT_HOLDER_PIDS")
             .env_remove("CARGO_TARGET_DIR");
         cmd
     }
@@ -3411,9 +3413,9 @@ fn status_capacity_reports_every_figure() {
         *cap,
         serde_json::json!({
             "cpus": 8, "mem_total_mb": 16000, "max_load": 8.0, "load_1m": 1.2,
-            "reserved_load": 3.0, "load_headroom": 3.8, "mem_available_mb": 10000,
-            "reserved_mb": 10240, "mem_headroom_mb": 0, "mem_pressure": 0.5,
-            "blocked": [], "warming": 5, "warmup_secs": 6000,
+            "reserved_load": 3.0, "held_load": 0.0, "load_headroom": 3.8,
+            "mem_available_mb": 10000, "reserved_mb": 10240, "mem_headroom_mb": 0,
+            "mem_pressure": 0.5, "blocked": [], "warming": 5, "warmup_secs": 6000,
         }),
         "{v}"
     );
@@ -3429,6 +3431,7 @@ fn status_capacity_reports_every_figure() {
         [
             "blocked",
             "cpus",
+            "held_load",
             "load_1m",
             "load_headroom",
             "max_load",
@@ -3480,7 +3483,7 @@ fn capacity_is_null_where_the_machine_tells_nothing() {
         v["capacity"],
         serde_json::json!({
             "cpus": null, "mem_total_mb": null, "max_load": 6.0, "load_1m": 0.5,
-            "reserved_load": 0.0, "load_headroom": 5.5, "mem_available_mb": 4000,
+            "reserved_load": 0.0, "held_load": 0.0, "load_headroom": 5.5, "mem_available_mb": 4000,
             "reserved_mb": 1024, "mem_headroom_mb": 2976, "mem_pressure": null,
             "blocked": [], "warming": 1, "warmup_secs": 60,
         }),
@@ -4022,4 +4025,272 @@ fn status_on_the_machine_itself_reports_busy_cores_as_the_load() {
         );
         assert_eq!(format!("{figure:.2}"), format!("{busy:.2}"), "{line}");
     }
+}
+
+/// The pid a `gate run` child wrote to `file`, once it has.
+fn wait_for_file(path: &std::path::Path) -> String {
+    let start = Instant::now();
+    loop {
+        if let Ok(text) = fs::read_to_string(path) {
+            if text.ends_with('\n') {
+                return text.trim().to_owned();
+            }
+        }
+        assert!(
+            start.elapsed().as_secs() < 30,
+            "{} never written",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// `--hold-load` takes a positive number no larger than the machine's max_load; anything else is a
+/// usage error, exit 2, and the command does not run.
+#[test]
+fn hold_load_must_be_positive_and_within_max_load() {
+    let f = Fixture::new("0.5", 0);
+    let marker = f.temp.path().join("ran");
+    let marker = marker.to_str().unwrap();
+    for bad in ["0", "-1", "6.5", "nan", "inf"] {
+        let o = f.run(&["gate", "run", "--hold-load", bad, "--", "touch", marker]);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(code(&o), 2, "{bad}: {stderr}");
+        assert!(stderr.contains("--hold-load"), "{bad}: {stderr}");
+        assert!(
+            stderr.contains("6"),
+            "{bad}: the range names max_load: {stderr}"
+        );
+        assert!(
+            !std::path::Path::new(marker).exists(),
+            "{bad} ran the command"
+        );
+    }
+    let o = f.run(&["gate", "run", "--hold-load", "6", "--", "touch", marker]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(std::path::Path::new(marker).exists());
+}
+
+/// A `gate run --hold-load` holds its cores for as long as it lives, past the warm-up window: new
+/// build and `other` work waits, named after it; `status` reports the hold and subtracts it; the
+/// work under the holder itself is not held back by it; and once the holder is killed the hold is
+/// gone.
+#[test]
+fn a_hold_lasts_as_long_as_its_holder() {
+    let f = Fixture::new("0.5", 0);
+    let nested = f.temp.path().join("nested");
+    let pidfile = f.temp.path().join("pid");
+    let script = format!(
+        "echo $$ > {pid}; \"$BIN\" gate check --kind build > /dev/null 2>&1; echo $? > {nested}; exec sleep 60",
+        pid = pidfile.display(),
+        nested = nested.display()
+    );
+    let mut holder = f
+        .cmd(&[
+            "gate",
+            "run",
+            "--hold-load",
+            "5.8",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ])
+        .env("BIN", env!("CARGO_BIN_EXE_claudecat"))
+        // A warm-up of 1s: whatever holds the load after it is the hold.
+        .env("CLAUDECAT_RESERVE_WARMUP_SECS", "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("holder");
+    let child_pid = wait_for_file(&pidfile);
+    // The holder's own work is not held back by its hold.
+    assert_eq!(wait_for_file(&nested), "0");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let check = |kind: &str| {
+        f.cmd(&["gate", "check", "--kind", kind])
+            .env("CLAUDECAT_RESERVE_WARMUP_SECS", "1")
+            .output()
+            .unwrap()
+    };
+    for kind in ["build", "test", "e2e", "other"] {
+        let o = check(kind);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(code(&o), 75, "{kind}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "load: 0.5 measured + 5.8 held by gate run pid {} (sh -c echo $$ > ",
+                holder.id()
+            )),
+            "{kind}: {stderr}"
+        );
+        assert!(
+            stderr.contains("until that holder ends"),
+            "{kind}: {stderr}"
+        );
+    }
+    let v: serde_json::Value = serde_json::from_slice(
+        &f.cmd(&["status", "--json"])
+            .env("CLAUDECAT_RESERVE_WARMUP_SECS", "1")
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(v["capacity"]["held_load"], 5.8, "{v}");
+    assert_eq!(v["capacity"]["load_headroom"], 0.0, "{v}");
+    assert_eq!(v["capacity"]["blocked"], serde_json::json!(["load"]), "{v}");
+    assert_eq!(v["holders"][0]["hold_load"], 5.8, "{v}");
+    let text = String::from_utf8(f.run(&["status"]).stdout).unwrap();
+    assert!(text.contains("held_load=5.80"), "{text}");
+    // Killed by a signal, the holder runs no cleanup: the kernel drops its lock and the hold goes
+    // with it.
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    unsafe {
+        libc::kill(child_pid.parse().unwrap(), libc::SIGKILL);
+    }
+    for kind in ["build", "other"] {
+        let o = check(kind);
+        assert_eq!(
+            code(&o),
+            0,
+            "{kind}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
+/// The hook judges by the same rule, and a denial a hold causes is waited out with its holder,
+/// not with a warm-up.
+#[test]
+fn the_hook_waits_for_the_holder_not_a_warm_up() {
+    let f = Fixture::new("0.5", 0);
+    let name = "run-1234-00000000000000aa.lock";
+    let file = hold(&f, name);
+    fs::write(
+        f.gate().join(name),
+        serde_json::json!({"pid": 1234, "kind": "other", "command": ["sit-ready"],
+            "started_at": 1, "hold_load": 4.0})
+        .to_string(),
+    )
+    .unwrap();
+    // cargo test needs 2.0: 0.5 + 4.0 + 2.0 > 6.
+    let line = deny_line(&hook_command(&f, "cargo test", f.temp.path()));
+    assert!(line.starts_with("gate denied (load) "), "{line}");
+    assert!(
+        line.contains("held by gate run pid 1234 (sit-ready)"),
+        "{line}"
+    );
+    assert!(line.contains("Retry it after that holder ends"), "{line}");
+    assert!(!line.contains("warm-up"), "{line}");
+    drop(file);
+    fs::remove_file(f.gate().join(name)).ok();
+    assert_eq!(code(&hook_command(&f, "cargo test", f.temp.path())), 0);
+}
+
+/// At one load point, 12.1 on 16: e2e and vitest/playwright are judged on 0.7 x 16 = 11.2 and wait;
+/// a Gradle test run is judged on 16 and starts. An invalid factor is the default; a valid one is
+/// used; `status` prints the timed limit and its factor.
+#[test]
+fn timed_work_waits_where_gradle_starts() {
+    let f = Fixture::new("12.1", 0);
+    let bin = f.temp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let gradlew = bin.join("gradlew");
+    fs::write(&gradlew, "#!/bin/sh\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&gradlew, fs::Permissions::from_mode(0o755)).unwrap();
+    let gradlew = gradlew.to_str().unwrap();
+    let with = |factor: Option<&str>, args: &[&str]| {
+        let mut cmd = f.cmd(args);
+        cmd.env("CLAUDECAT_MAX_LOAD", "16");
+        if let Some(factor) = factor {
+            cmd.env("CLAUDECAT_TIMED_LOAD_FACTOR", factor);
+        }
+        cmd.output().unwrap()
+    };
+    for factor in [None, Some("0"), Some("1.5"), Some("abc")] {
+        let o = with(factor, &["gate", "check", "--kind", "e2e"]);
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(code(&o), 75, "{factor:?}: {stderr}");
+        assert!(
+            stderr.contains("load: 12.1 > timed limit 11.20 (0.7 × 16)"),
+            "{factor:?}: {stderr}"
+        );
+        for runner in [
+            &["npx", "vitest", "run"][..],
+            &["pnpm", "exec", "playwright", "test"],
+        ] {
+            let mut args = vec!["gate", "run", "--kind", "test", "--"];
+            args.extend_from_slice(runner);
+            let o = with(factor, &args);
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(code(&o), 75, "{runner:?}: {stderr}");
+            assert!(stderr.contains("timed limit 11.20"), "{runner:?}: {stderr}");
+        }
+        let o = with(factor, &["gate", "check", "--kind", "test"]);
+        assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+        let o = with(
+            factor,
+            &["gate", "run", "--kind", "test", "--", gradlew, "test"],
+        );
+        assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    // A factor of 1 is no lower limit at all.
+    assert_eq!(
+        code(&with(Some("1"), &["gate", "check", "--kind", "e2e"])),
+        0
+    );
+    // 0.8 x 16 = 12.8.
+    assert_eq!(
+        code(&with(Some("0.8"), &["gate", "check", "--kind", "e2e"])),
+        0
+    );
+    let text = String::from_utf8(with(None, &["status"]).stdout).unwrap();
+    assert!(
+        text.contains("timed_max_load=11.20 [0.7 × max_load]"),
+        "{text}"
+    );
+    let v: serde_json::Value =
+        serde_json::from_slice(&with(Some("0.5"), &["status", "--json"]).stdout).unwrap();
+    assert_eq!(v["limits"]["timed_load_factor"], 0.5, "{v}");
+    assert_eq!(v["limits"]["timed_max_load"], 8.0, "{v}");
+}
+
+/// The hook judges the command it is given on the timed limit when any segment of it runs a timed
+/// runner: at 12.1 on 16, `cargo test && npx vitest run` waits on 0.7 x 16 = 11.2, where
+/// `cargo test` alone starts.
+#[test]
+fn the_hook_judges_a_mixed_command_on_the_timed_limit() {
+    let f = Fixture::new("12.1", 0);
+    let hook16 = |command: &str| {
+        let payload = serde_json::json!({"cwd":f.temp.path(),"tool_input":{"command":command}});
+        let mut child = f
+            .cmd(&["gate", "hook"])
+            .env("CLAUDECAT_MAX_LOAD", "16")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("hook");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for command in [
+        "cargo test && npx vitest run",
+        "cargo test; pnpm --dir web exec playwright test",
+    ] {
+        let line = deny_line(&hook16(command));
+        assert!(
+            line.contains("timed limit 11.20 (0.7 × 16)"),
+            "{command}: {line}"
+        );
+    }
+    assert_eq!(code(&hook16("cargo test")), 0);
 }

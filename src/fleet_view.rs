@@ -228,11 +228,41 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
     let stale = age_secs > warmup_secs;
     // A figure of the capacity, in a row young enough for its reservations to count.
     let fresh = |figure: &str| capacity.filter(|_| !stale).and_then(|c| c.get(figure));
+    // `gate run --hold-load`: held for as long as its holder lives, so past the warm-up window as
+    // well -- but not once the row is IDLE: a machine that stopped reporting may have no holder
+    // left. A build that reports no holds holds none.
+    let held = capacity
+        .and_then(|c| c["held_load"].as_f64())
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(0.0);
+    let held_now = if idle { 0.0 } else { held };
+    // What is still warming up: nothing once the row is past its window. A row can be IDLE and
+    // still inside it when its window is longer than IDLE_SECS. None where a fresh row reports no
+    // figure.
+    let warming_load = if stale {
+        Some(0.0)
+    } else {
+        fresh("reserved_load").and_then(serde_json::Value::as_f64)
+    };
     let measured = load_1m
         .zip(max_load)
-        .map(|(load, max)| crate::gate::at_least_zero(max - load));
+        .map(|(load, max)| crate::gate::at_least_zero(max - load - held_now));
+    // An IDLE row: the limit less the measured load and what is still warming up -- worked out
+    // afresh, the reported headroom having been floored at 0 with the holds taken out.
+    let idle_headroom = load_1m
+        .zip(max_load)
+        .zip(warming_load)
+        .filter(|_| idle)
+        .map(|((load, max), warming)| crate::gate::at_least_zero(max - load - warming));
     let mut blocked = blocked(st, load_1m, max_load);
-    if stale && load_1m.zip(max_load).is_some_and(|(load, max)| load <= max) {
+    // A `load` block that what is left out of the row -- its reservations once stale, its holds
+    // once IDLE -- alone caused is dropped with them.
+    if (stale || idle)
+        && load_1m
+            .zip(max_load)
+            .zip(warming_load)
+            .is_some_and(|((load, max), warming)| load + warming + held_now <= max)
+    {
         blocked.retain(|why| why != "load");
     }
     // Two figures, not their sum: a `gate run` is one job, however many compilers it has running.
@@ -249,10 +279,15 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
         mem_total_mb: st["limits"]["mem_total_mb"].as_u64(),
         load_1m,
         max_load,
-        // Never negative, whatever a build before the floor reported.
-        load_headroom: fresh("load_headroom")
-            .and_then(serde_json::Value::as_f64)
-            .map(crate::gate::at_least_zero)
+        // Never negative, whatever a build before the floor reported. A fresh row reported its
+        // holds subtracted; an IDLE one is worked out without them. A row of a build before the
+        // holds that reports no `reserved_load` reports its headroom as it is.
+        load_headroom: idle_headroom
+            .or_else(|| {
+                fresh("load_headroom")
+                    .and_then(serde_json::Value::as_f64)
+                    .map(crate::gate::at_least_zero)
+            })
             .or(measured),
         mem_available_mb,
         mem_headroom_mb: fresh("mem_headroom_mb")
@@ -1198,5 +1233,80 @@ mod tests {
         assert_eq!(rows[0].blocked, ["load"]);
         assert_eq!(rows[1].blocked, Vec::<String>::new());
         assert_eq!(rows[5].blocked, ["load"]);
+    }
+
+    /// `--hold-load` lasts as long as its holder, not a warm-up window: a row past its window
+    /// still has the holds taken out of its headroom, and keeps the `load` block they cause, until
+    /// it is IDLE -- a machine that stopped reporting may have no holder left. A row of a build
+    /// without the field holds nothing.
+    #[test]
+    fn held_load_counts_past_the_warm_up_until_the_row_is_idle() {
+        // 0.5 measured, 4.0 held, on a limit of 6.
+        let mut held = capacity(0.5, 4000, 0.0, 0, json!([]));
+        held["held_load"] = json!(4.0);
+        held["load_headroom"] = json!(1.5);
+        // Fresh: as reported.
+        assert_eq!(reported("fresh", 5, held.clone()).load_headroom, Some(1.5));
+        // Past the warm-up, still reporting: the measured load and the hold.
+        assert_eq!(
+            reported("stale", 100, held.clone()).load_headroom,
+            Some(1.5)
+        );
+        // IDLE: the measured load alone.
+        assert_eq!(reported("idle", 200, held.clone()).load_headroom, Some(5.5));
+        // A build that reports no hold.
+        let old = capacity(0.5, 4000, 0.0, 0, json!([]));
+        assert_eq!(reported("old", 100, old).load_headroom, Some(5.5));
+        // A hold that puts the machine over its limit keeps it blocked past the warm-up, and no
+        // longer once the row is IDLE.
+        let mut over = capacity(0.5, 4000, 0.0, 0, json!(["load"]));
+        over["held_load"] = json!(5.8);
+        over["load_headroom"] = json!(0.0);
+        let stale = reported("stale", 100, over.clone());
+        assert_eq!(
+            (stale.load_headroom, stale.blocked.clone()),
+            (Some(0.0), vec!["load".to_owned()])
+        );
+        let idle = reported("idle", 200, over);
+        assert_eq!(
+            (idle.load_headroom, idle.blocked),
+            (Some(5.5), Vec::<String>::new())
+        );
+    }
+
+    /// A machine whose warm-up window is longer than the IDLE threshold can be IDLE and not past
+    /// its window: its headroom is the limit less the measured load and the warm-up reservation --
+    /// recomputed, not the reported headroom (floored at 0) with the hold added back -- and a
+    /// `load` block only the hold caused is dropped with the hold.
+    #[test]
+    fn an_idle_row_inside_its_warm_up_is_read_without_its_holds() {
+        // 0.5 measured, 5.8 held, nothing warming up, on a limit of 6, with a 600s window.
+        let mut over = capacity(0.5, 4000, 0.0, 0, json!(["load"]));
+        over["held_load"] = json!(5.8);
+        over["load_headroom"] = json!(0.0);
+        over["warmup_secs"] = json!(600);
+        let idle = reported("idle", 200, over.clone());
+        assert_eq!(idle.state, State::Idle);
+        assert_eq!(
+            (idle.load_headroom, idle.blocked),
+            (Some(5.5), Vec::<String>::new())
+        );
+        // Not IDLE yet: as reported.
+        let ok = reported("ok", 100, over.clone());
+        assert_eq!(
+            (ok.load_headroom, ok.blocked),
+            (Some(0.0), vec!["load".to_owned()])
+        );
+        // 1.0 still warming up counts in the window: 6 - 0.5 - 1.0.
+        let mut warming = over.clone();
+        warming["reserved_load"] = json!(1.0);
+        assert_eq!(reported("w", 200, warming).load_headroom, Some(4.5));
+        // A block the warm-up reservation causes stays while the window lasts.
+        let mut reserved = over;
+        reserved["reserved_load"] = json!(5.8);
+        assert_eq!(
+            reported("r", 200, reserved).blocked,
+            vec!["load".to_owned()]
+        );
     }
 }
