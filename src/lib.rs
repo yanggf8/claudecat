@@ -4,6 +4,7 @@ pub mod fleet;
 pub mod fleet_allow;
 pub mod fleet_cmd;
 pub mod fleet_ensure;
+pub mod fleet_keys;
 pub mod fleet_patrol;
 pub mod fleet_proc;
 pub mod fleet_sessions;

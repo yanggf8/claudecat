@@ -2806,9 +2806,17 @@ struct Rig {
 
 impl Rig {
     fn new(tmux: &std::path::Path) -> Rig {
+        Rig::named(tmux, "rig")
+    }
+
+    /// A rig whose home's name carries `tag`, the test's own mark.
+    fn named(tmux: &std::path::Path, tag: &str) -> Rig {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         use std::path::Path;
-        let home = tempfile::tempdir().unwrap();
+        let home = tempfile::Builder::new()
+            .prefix(&format!("claudecat-{tag}-"))
+            .tempdir()
+            .unwrap();
         for dir in [
             "bin",
             "real",
@@ -7935,4 +7943,421 @@ fn fleet_puts_the_squad_lines_after_the_patrol_lines() {
         "{out}"
     );
     assert!(lines[2].starts_with("HOST"), "{out}");
+}
+
+// ---- `fleet keys`: publish, list, trust, untrust, sync -------------------------------------------
+// Every home is a temporary directory named for its test: nothing here reads or writes the
+// ~/.ssh of the user running the tests. The keys were made with ssh-keygen for these tests only,
+// their private halves thrown away; the fingerprints are what `ssh-keygen -lf` printed.
+
+const K_A: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAsNPMKYFaMYd/sPGKXNZL3pYyEErkiDrBPFQg403SAa vec-a";
+const K_A_FP: &str = "SHA256:J98BBD6j2J5csoVIg7atNWdmSrJIHbyhLxKcgnZ3XDA";
+const K_B: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEpK/reKCiKQRed2V21kZXbRzCZImVqoIDXJXeaIBotK vec-b";
+const K_B_FP: &str = "SHA256:ENb+AHPgDImQmIBlD+zO5z31ubk+rG8quWzLvZC4Ha4";
+const K_C: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK1NdY+Pj/m2OWJ7UYk6K/wAKvdz5SF2zqB8iXzfGFa2 vec-c";
+const K_C_FP: &str = "SHA256:fvo1rhDKWM69lWGLlTDxUtD6i4XaZl9wJT6mb1IEDjI";
+const K_EC: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBJbcsO0zx5EoYPr+OP4UXw70TDWuhFC0KS7nSJEjppQbecGqVkl/l/yJeHhN6kcSEIqV0W8Gfdg0BNtD4Wlmpm4= vec-ec";
+const K_EC_FP: &str = "SHA256:0v5sz7qAJiBNtallwwuPO423Dr6rB7x+3N3Tr25XZyI";
+const PRIVATE_SENTINEL: &str = "PRIVATE-SENTINEL-NEVER-READ";
+
+fn keys_home(tag: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("claudecat-fleetkeys-{tag}-"))
+        .tempdir()
+        .unwrap()
+}
+
+fn key_body(line: &str) -> String {
+    line.split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn file_mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// A row put straight on the keys table, its fingerprint as given.
+fn put_key(db: &Sqlited, host: &str, fingerprint: &str, key: &str) {
+    exec(db, claudecat::fleet_keys::CREATE_KEYS_SQL);
+    exec(
+        db,
+        &format!(
+            "INSERT INTO claudecat_fleet_keys (host, fingerprint, key, comment, updated_at) VALUES ({}, {}, {}, 'c', '2026-12-05T00:00:00Z')",
+            sql_text(host),
+            sql_text(fingerprint),
+            sql_text(&key_body(key))
+        ),
+    );
+}
+
+/// The keys table: (host, fingerprint, key, comment), in order.
+fn key_table(db: &Sqlited) -> Vec<(String, String, String, Option<String>)> {
+    let conn = db.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT host, fingerprint, key, comment FROM claudecat_fleet_keys ORDER BY host, fingerprint")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A home with `.ssh/<name>` holding `content`, and a private key beside it that must never be read.
+fn home_with_pub(tag: &str, name: &str, content: &str) -> tempfile::TempDir {
+    let home = keys_home(tag);
+    let ssh = home.path().join(".ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    std::fs::write(ssh.join(name), format!("{content}\n")).unwrap();
+    std::fs::write(
+        ssh.join("id_ed25519"),
+        format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{PRIVATE_SENTINEL}\n-----END OPENSSH PRIVATE KEY-----\n"),
+    )
+    .unwrap();
+    home
+}
+
+fn nothing_private(db: &Sqlited, outs: &[&Output]) {
+    for (_, body) in db.stub.requests.lock().unwrap().iter() {
+        assert!(!body.to_string().contains(PRIVATE_SENTINEL), "{body}");
+    }
+    for out in outs {
+        assert!(!text(&out.stdout).contains(PRIVATE_SENTINEL));
+        assert!(!text(&out.stderr).contains(PRIVATE_SENTINEL));
+    }
+}
+
+#[test]
+fn keys_publish_registers_this_machines_public_key_as_its_one_key() {
+    let db = sqlited();
+    let me = this_host();
+    let home = home_with_pub("publish", "id_ed25519.pub", K_A);
+    let out = run_home(home.path(), &db.stub, &["fleet", "keys", "publish"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains(K_A_FP), "{}", text(&out.stdout));
+    assert_eq!(
+        key_table(&db),
+        vec![(
+            me.clone(),
+            K_A_FP.into(),
+            key_body(K_A),
+            Some("vec-a".into())
+        )]
+    );
+    // a new key replaces this host's old one; another host's row is not touched
+    put_key(&db, "zz-other", K_C_FP, K_C);
+    std::fs::write(home.path().join(".ssh/id_ed25519.pub"), K_B).unwrap();
+    let out2 = run_home(home.path(), &db.stub, &["fleet", "keys", "publish"]);
+    assert_eq!(out2.status.code(), Some(0), "{}", text(&out2.stderr));
+    assert_eq!(
+        key_table(&db),
+        vec![
+            (
+                me.clone(),
+                K_B_FP.into(),
+                key_body(K_B),
+                Some("vec-b".into())
+            ),
+            (
+                "zz-other".into(),
+                K_C_FP.into(),
+                key_body(K_C),
+                Some("c".into())
+            ),
+        ]
+    );
+    // no ed25519 key: the ecdsa one
+    std::fs::remove_file(home.path().join(".ssh/id_ed25519.pub")).unwrap();
+    std::fs::write(home.path().join(".ssh/id_ecdsa.pub"), K_EC).unwrap();
+    let out3 = run_home(home.path(), &db.stub, &["fleet", "keys", "publish"]);
+    assert_eq!(out3.status.code(), Some(0), "{}", text(&out3.stderr));
+    assert_eq!(key_table(&db)[0].1, K_EC_FP);
+    // a file that is not a .pub is refused before it is read, the private key above all
+    let before = key_table(&db);
+    let private = home.path().join(".ssh/id_ed25519");
+    let out4 = run_home(
+        home.path(),
+        &db.stub,
+        &[
+            "fleet",
+            "keys",
+            "publish",
+            "--key",
+            private.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out4.status.code(), Some(1));
+    assert!(
+        text(&out4.stderr).contains(".pub"),
+        "{}",
+        text(&out4.stderr)
+    );
+    // no public key at all
+    std::fs::remove_file(home.path().join(".ssh/id_ecdsa.pub")).unwrap();
+    let out5 = run_home(home.path(), &db.stub, &["fleet", "keys", "publish"]);
+    assert_eq!(out5.status.code(), Some(1));
+    assert_eq!(key_table(&db), before);
+    nothing_private(&db, &[&out, &out2, &out3, &out4, &out5]);
+}
+
+#[test]
+fn keys_lists_every_key_with_how_it_stands_on_this_machine() {
+    let db = sqlited();
+    let me = this_host();
+    let home = keys_home("list");
+    put_key(&db, &me, K_A_FP, K_A);
+    put_key(&db, "inst", K_C_FP, K_C);
+    put_key(&db, "stranger", K_EC_FP, K_EC);
+    put_key(&db, "trusty", K_B_FP, K_B);
+    // a row whose fingerprint is not its key's
+    put_key(&db, "forged", K_A_FP, K_EC);
+    let out = run_home(
+        home.path(),
+        &db.stub,
+        &["fleet", "keys", "trust", "trusty", K_B_FP],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let ssh = home.path().join(".ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    let authorized = format!("from=\"10.0.0.0/8\" {} someone's copy\n", key_body(K_C));
+    std::fs::write(ssh.join("authorized_keys"), &authorized).unwrap();
+    let out = run_home(home.path(), &db.stub, &["fleet", "keys"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let listing = text(&out.stdout);
+    let lines: Vec<String> = listing.lines().map(squeeze).collect();
+    assert!(
+        lines[0].starts_with("HOST FINGERPRINT COMMENT STATE"),
+        "{listing}"
+    );
+    for (host, fp, state) in [
+        (me.as_str(), K_A_FP, "self"),
+        ("inst", K_C_FP, "installed"),
+        ("stranger", K_EC_FP, "untrusted"),
+        ("trusty", K_B_FP, "trusted"),
+        ("forged", K_A_FP, "invalid"),
+    ] {
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(&format!("{host} {fp} ")) && l.contains(state)),
+            "{host} {state}: {listing}"
+        );
+    }
+    let out = run_home(home.path(), &db.stub, &["fleet", "keys", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let rows = v.as_array().unwrap();
+    assert_eq!(rows.len(), 5, "{v}");
+    let of = |host: &str| rows.iter().find(|r| r["host"] == host).unwrap();
+    assert_eq!(of("trusty")["state"], "trusted");
+    assert_eq!(of("trusty")["fingerprint"], K_B_FP);
+    assert_eq!(of("trusty")["comment"], "c");
+    assert_eq!(of("inst")["state"], "installed");
+    assert_eq!(of(&me)["state"], "self");
+    assert_eq!(of("forged")["state"], "invalid");
+    assert!(
+        of("forged")["reason"].as_str().unwrap().contains(K_EC_FP),
+        "{v}"
+    );
+    // listing writes nothing
+    assert_eq!(
+        std::fs::read_to_string(ssh.join("authorized_keys")).unwrap(),
+        authorized
+    );
+}
+
+#[test]
+fn keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted() {
+    let db = sqlited();
+    let home = keys_home("trust-sync");
+    let ssh = home.path().join(".ssh");
+    let trusted = home.path().join("data/fleet-trusted-keys");
+    put_key(&db, "a", K_A_FP, K_A);
+    put_key(&db, "b", K_B_FP, K_B);
+    put_key(&db, "forged", K_C_FP, K_EC);
+    // nothing trusted: sync asks Turso nothing and writes nothing
+    let out = run_home(home.path(), &db.stub, &["fleet", "keys", "sync"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(db.stub.requests.lock().unwrap().is_empty());
+    assert!(!ssh.exists());
+    // refused: another host's fingerprint, a forged row (by its column or by its key's own
+    // fingerprint), a host not on the table
+    for (host, fp) in [
+        ("a", K_B_FP),
+        ("forged", K_C_FP),
+        ("forged", K_EC_FP),
+        ("nosuch", K_A_FP),
+        ("a", "SHA256:nonsense"),
+    ] {
+        let out = run_home(home.path(), &db.stub, &["fleet", "keys", "trust", host, fp]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{host} {fp}: {}",
+            text(&out.stdout)
+        );
+        assert!(!trusted.exists(), "{host} {fp}");
+    }
+    let out = run_home(
+        home.path(),
+        &db.stub,
+        &["fleet", "keys", "trust", "a", K_A_FP],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(file_mode(&trusted), 0o600);
+    // a dry run says what it would add and writes nothing
+    let out = run_home(
+        home.path(),
+        &db.stub,
+        &["fleet", "keys", "sync", "--dry-run"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let said = text(&out.stdout);
+    assert!(said.contains(K_A_FP) && !said.contains(K_B_FP), "{said}");
+    assert!(!ssh.exists());
+    // sync: ~/.ssh 0700, authorized_keys 0600, a's key only
+    let out = run_home(home.path(), &db.stub, &["fleet", "keys", "sync"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains(K_A_FP), "{}", text(&out.stdout));
+    let file = ssh.join("authorized_keys");
+    assert_eq!((file_mode(&ssh), file_mode(&file)), (0o700, 0o600));
+    let line = format!("{} claudecat-fleet:a\n", key_body(K_A));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), line);
+    // again: nothing more
+    let out = run_home(home.path(), &db.stub, &["fleet", "keys", "sync"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), line);
+}
+
+#[test]
+fn keys_sync_appends_after_every_line_there_and_changes_none_of_them() {
+    let db = sqlited();
+    let home = keys_home("sync-keep");
+    let ssh = home.path().join(".ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    let file = ssh.join("authorized_keys");
+    // someone's own key, a restricted copy of b's key, and no newline at the end
+    let before = format!(
+        "# hand-made\n{K_C}\ncommand=\"/usr/bin/rsync --server\" {} backup only",
+        key_body(K_B)
+    );
+    std::fs::write(&file, &before).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    put_key(&db, "a", K_A_FP, K_A);
+    put_key(&db, "b", K_B_FP, K_B);
+    for (host, fp) in [("a", K_A_FP), ("b", K_B_FP)] {
+        let out = run_home(home.path(), &db.stub, &["fleet", "keys", "trust", host, fp]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    }
+    let out = run_home(home.path(), &db.stub, &["fleet", "keys", "sync"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    // b's key is there already (restricted): an unrestricted copy is not added beside it
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("{before}\n{} claudecat-fleet:a\n", key_body(K_A))
+    );
+    assert_eq!(file_mode(&file), 0o644);
+}
+
+#[test]
+fn keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line() {
+    let db = sqlited();
+    let home = keys_home("replace-untrust");
+    let file = home.path().join(".ssh/authorized_keys");
+    let trusted = home.path().join("data/fleet-trusted-keys");
+    put_key(&db, "a", K_A_FP, K_A);
+    let out = run_home(
+        home.path(),
+        &db.stub,
+        &["fleet", "keys", "trust", "a", K_A_FP],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let out = run_home(home.path(), &db.stub, &["fleet", "keys", "sync"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let installed = std::fs::read_to_string(&file).unwrap();
+    // a publishes a new key: the trust of the old one does not carry over
+    exec(&db, "DELETE FROM claudecat_fleet_keys WHERE host = 'a'");
+    put_key(&db, "a", K_B_FP, K_B);
+    let out = run_home(home.path(), &db.stub, &["fleet", "keys", "sync"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(said.contains(K_B_FP) && said.contains("trust"), "{said}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), installed);
+    let out = run_home(home.path(), &db.stub, &["fleet", "keys", "--json"]);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["state"], "untrusted", "{v}");
+    // untrust: no Turso, no line removed, the line to remove by hand printed
+    let asked = db.stub.requests.lock().unwrap().len();
+    let out = run_home(
+        home.path(),
+        &db.stub,
+        &["fleet", "keys", "untrust", "a", K_A_FP],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains(&format!("{} claudecat-fleet:a", key_body(K_A))),
+        "{}",
+        text(&out.stdout)
+    );
+    assert_eq!(db.stub.requests.lock().unwrap().len(), asked);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), installed);
+    assert!(!std::fs::read_to_string(&trusted).unwrap().contains(K_A_FP));
+    assert_eq!(file_mode(&trusted), 0o600);
+    let out = run_home(
+        home.path(),
+        &db.stub,
+        &["fleet", "keys", "untrust", "a", K_A_FP],
+    );
+    assert_eq!(out.status.code(), Some(1));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::named(&tmux, "ensure-keys");
+    let _server = Server::guard(&rig);
+    let ssh = rig.home.path().join(".ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    std::fs::write(ssh.join("id_ed25519.pub"), format!("{K_A}\n")).unwrap();
+    put_key(&rig.db, "peer", K_B_FP, K_B);
+    let out = rig.binary(&["fleet", "keys", "trust", "peer", K_B_FP]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(code, 0, "{said:?} {err}");
+    assert!(!err.contains("warning"), "{err}");
+    assert!(
+        key_table(&rig.db)
+            .iter()
+            .any(|(h, fp, _, _)| *h == this_host() && fp == K_A_FP),
+        "{:?}",
+        key_table(&rig.db)
+    );
+    assert_eq!(
+        std::fs::read_to_string(ssh.join("authorized_keys")).unwrap(),
+        format!("{} claudecat-fleet:peer\n", key_body(K_B))
+    );
+    assert!(said.iter().any(|l| l.contains(K_B_FP)), "{said:?}");
+    // no public key: one line of warning, and the exit code is what it was
+    std::fs::remove_file(ssh.join("id_ed25519.pub")).unwrap();
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(code, 0, "{said:?} {err}");
+    let warnings: Vec<&str> = err.lines().filter(|l| l.contains("warning")).collect();
+    assert_eq!(warnings.len(), 1, "{err}");
+    assert!(warnings[0].contains("keys"), "{err}");
 }

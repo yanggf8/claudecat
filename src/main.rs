@@ -114,6 +114,14 @@ enum FleetAction {
         #[command(subcommand)]
         action: Option<PatrolAction>,
     },
+    /// The fleet's ssh public keys: each machine publishes its own, and lets one in only after
+    /// trusting it here by its fingerprint (`trust`, then `sync`)
+    Keys {
+        #[command(subcommand)]
+        action: Option<KeysAction>,
+        #[arg(long)]
+        json: bool,
+    },
     /// How each host is reached, for commands run on it from another machine
     Hosts {
         #[command(subcommand)]
@@ -164,6 +172,26 @@ enum SessionsAction {
         /// Host the session runs on (`.` is this machine)
         host: String,
         session: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeysAction {
+    /// Register this machine's public key (~/.ssh/id_ed25519.pub, else id_ecdsa.pub, else id_rsa.pub) as its one key
+    Publish {
+        /// A public key file of another name (it must end in .pub)
+        #[arg(long)]
+        key: Option<PathBuf>,
+    },
+    /// Trust a host's key on this machine, by the fingerprint `ssh-keygen -lf` shows on that host
+    Trust { host: String, fingerprint: String },
+    /// Stop trusting a key: later syncs leave it out; a line already added stays and is printed
+    Untrust { host: String, fingerprint: String },
+    /// Append the trusted keys not yet in ~/.ssh/authorized_keys; nothing there is changed or removed
+    Sync {
+        /// Say what would be appended; write nothing
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -397,6 +425,17 @@ fn main() {
                     skip_check,
                 }),
                 Some(PatrolAction::Check { host }) => claudecat::fleet_patrol::cmd_check(host),
+            },
+            Some(FleetAction::Keys { action, json }) => match action {
+                None => claudecat::fleet_keys::cmd_list(json),
+                Some(KeysAction::Publish { key }) => claudecat::fleet_keys::cmd_publish(key),
+                Some(KeysAction::Trust { host, fingerprint }) => {
+                    claudecat::fleet_keys::cmd_trust(&host, &fingerprint)
+                }
+                Some(KeysAction::Untrust { host, fingerprint }) => {
+                    claudecat::fleet_keys::cmd_untrust(&host, &fingerprint)
+                }
+                Some(KeysAction::Sync { dry_run }) => claudecat::fleet_keys::cmd_sync(dry_run),
             },
             Some(FleetAction::Hosts { action, json }) => match action {
                 None => claudecat::fleet_cmd::hosts_cmd(json),

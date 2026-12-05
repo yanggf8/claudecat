@@ -464,7 +464,7 @@ pub fn upsert_host_request(row: &HostRow) -> Value {
 /// One cell as Turso sent it. Only a text cell reads as text: an integer sent as its decimal
 /// digits is not the text of those digits, and only SQL NULL is no value.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Cell {
+pub(crate) enum Cell {
     /// The row has no cell here.
     Missing,
     /// SQL NULL.
@@ -477,7 +477,7 @@ enum Cell {
 }
 
 impl Cell {
-    fn text(&self) -> Option<&str> {
+    pub(crate) fn text(&self) -> Option<&str> {
         match self {
             Cell::Text(text) => Some(text),
             _ => None,
@@ -494,7 +494,7 @@ impl Cell {
     }
 }
 
-fn cell(row: &Value, i: usize) -> Cell {
+pub(crate) fn cell(row: &Value, i: usize) -> Cell {
     let c = &row[i];
     let Some(kind) = c["type"].as_str() else {
         return Cell::Missing;
@@ -528,7 +528,7 @@ fn not_read(columns: &[&str], what: &str) -> Option<String> {
 /// What keeps the columns from being read: the clauses of a `cannot be read: …` for every
 /// column that is not a text cell, or `None` when every one is. A column may allow SQL NULL
 /// (`nullable`); a cell that is not there is not a NULL.
-fn unreadable(cells: &[Cell], columns: &[(usize, &str, bool)]) -> Option<String> {
+pub(crate) fn unreadable(cells: &[Cell], columns: &[(usize, &str, bool)]) -> Option<String> {
     let mut missing: Vec<&str> = Vec::new();
     let mut null: Vec<&str> = Vec::new();
     let mut not_text: Vec<String> = Vec::new();
@@ -549,7 +549,7 @@ fn unreadable(cells: &[Cell], columns: &[(usize, &str, bool)]) -> Option<String>
 }
 
 /// The rows in one statement's result; a reply without rows reads as none.
-fn rows_of(result: &Value) -> &[Value] {
+pub(crate) fn rows_of(result: &Value) -> &[Value] {
     match result["response"]["result"]["rows"].as_array() {
         Some(rows) => rows,
         None => &[],

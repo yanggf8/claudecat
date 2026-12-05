@@ -1,0 +1,259 @@
+# Red run before implementation, 2026-12-05, branch feat/fleet-keys (tests written, production code only stubbed with todo!(); fleet_ensure's new Env::keys field not yet called)
+# claudecat gate run --kind test -- cargo test --locked --no-fail-fast
+# Result: the 19 new tests fail (lib: 12 fleet_keys + 1 fleet_ensure; fleet_cli_test: 6); every other test passes.
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 21.10s
+     Running unittests src/lib.rs (target/debug/deps/claudecat-21dcc61e48a0fd54)
+
+running 266 tests
+test fleet_ensure::tests::the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac ... FAILED
+test fleet_keys::tests::a_fingerprint_is_the_one_ssh_keygen_prints ... FAILED
+test fleet_keys::tests::a_key_in_authorized_keys_is_known_by_its_body_whatever_its_options_and_comment ... FAILED
+test fleet_keys::tests::a_replaced_key_does_not_inherit_the_trust_of_the_old_one ... FAILED
+test fleet_keys::tests::a_row_is_valid_only_when_its_fingerprint_is_its_keys_own ... FAILED
+test fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode ... FAILED
+test fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there ... FAILED
+test fleet_keys::tests::each_row_has_one_state_here ... FAILED
+test fleet_keys::tests::appending_refuses_an_authorized_keys_that_is_not_a_plain_file ... FAILED
+test fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken ... FAILED
+test fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else ... FAILED
+test fleet_keys::tests::the_key_published_is_a_pub_file_ed25519_first ... FAILED
+test fleet_keys::tests::the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused ... FAILED
+
+failures:
+
+---- fleet_ensure::tests::the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac stdout ----
+
+thread 'fleet_ensure::tests::the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac' (1828579) panicked at src/fleet_ensure.rs:2883:9:
+assertion `left == right` failed: after the one push: ["bsr: started — typed into %1; claude is pid 1002"]
+  left: []
+ right: [1]
+
+---- fleet_keys::tests::a_fingerprint_is_the_one_ssh_keygen_prints stdout ----
+
+thread 'fleet_keys::tests::a_fingerprint_is_the_one_ssh_keygen_prints' (1828591) panicked at src/fleet_keys.rs:51:5:
+not yet implemented
+
+---- fleet_keys::tests::a_key_in_authorized_keys_is_known_by_its_body_whatever_its_options_and_comment stdout ----
+
+thread 'fleet_keys::tests::a_key_in_authorized_keys_is_known_by_its_body_whatever_its_options_and_comment' (1828592) panicked at src/fleet_keys.rs:56:5:
+not yet implemented
+
+---- fleet_keys::tests::a_replaced_key_does_not_inherit_the_trust_of_the_old_one stdout ----
+
+thread 'fleet_keys::tests::a_replaced_key_does_not_inherit_the_trust_of_the_old_one' (1828593) panicked at src/fleet_keys.rs:51:5:
+not yet implemented
+
+---- fleet_keys::tests::a_row_is_valid_only_when_its_fingerprint_is_its_keys_own stdout ----
+
+thread 'fleet_keys::tests::a_row_is_valid_only_when_its_fingerprint_is_its_keys_own' (1828594) panicked at src/fleet_keys.rs:51:5:
+not yet implemented
+
+---- fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode stdout ----
+
+thread 'fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode' (1828595) panicked at src/fleet_keys.rs:105:5:
+not yet implemented
+
+---- fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there stdout ----
+
+thread 'fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there' (1828596) panicked at src/fleet_keys.rs:105:5:
+not yet implemented
+
+---- fleet_keys::tests::each_row_has_one_state_here stdout ----
+
+thread 'fleet_keys::tests::each_row_has_one_state_here' (1828598) panicked at src/fleet_keys.rs:51:5:
+not yet implemented
+
+---- fleet_keys::tests::appending_refuses_an_authorized_keys_that_is_not_a_plain_file stdout ----
+
+thread 'fleet_keys::tests::appending_refuses_an_authorized_keys_that_is_not_a_plain_file' (1828597) panicked at src/fleet_keys.rs:105:5:
+not yet implemented
+
+---- fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken stdout ----
+
+thread 'fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken' (1828599) panicked at src/fleet_keys.rs:51:5:
+not yet implemented
+
+---- fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else stdout ----
+
+thread 'fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else' (1828600) panicked at src/fleet_keys.rs:51:5:
+not yet implemented
+
+---- fleet_keys::tests::the_key_published_is_a_pub_file_ed25519_first stdout ----
+
+thread 'fleet_keys::tests::the_key_published_is_a_pub_file_ed25519_first' (1828601) panicked at src/fleet_keys.rs:156:5:
+not yet implemented
+
+---- fleet_keys::tests::the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused stdout ----
+
+thread 'fleet_keys::tests::the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused' (1828602) panicked at src/fleet_keys.rs:95:5:
+not yet implemented
+
+
+failures:
+    fleet_ensure::tests::the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac
+    fleet_keys::tests::a_fingerprint_is_the_one_ssh_keygen_prints
+    fleet_keys::tests::a_key_in_authorized_keys_is_known_by_its_body_whatever_its_options_and_comment
+    fleet_keys::tests::a_replaced_key_does_not_inherit_the_trust_of_the_old_one
+    fleet_keys::tests::a_row_is_valid_only_when_its_fingerprint_is_its_keys_own
+    fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode
+    fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there
+    fleet_keys::tests::appending_refuses_an_authorized_keys_that_is_not_a_plain_file
+    fleet_keys::tests::each_row_has_one_state_here
+    fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken
+    fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else
+    fleet_keys::tests::the_key_published_is_a_pub_file_ed25519_first
+    fleet_keys::tests::the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused
+
+test result: FAILED. 253 passed; 13 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+
+error: test failed, to rerun pass `--lib`
+     Running unittests src/main.rs (target/debug/deps/claudecat-7a3f7fce14fdc6eb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/claudecat.rs (target/debug/deps/claudecat-124c67d3611501db)
+
+running 3 tests
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/fleet_cli_test.rs (target/debug/deps/fleet_cli_test-466f32343b219d41)
+
+running 121 tests
+test ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning ... FAILED
+test keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line ... FAILED
+test keys_lists_every_key_with_how_it_stands_on_this_machine ... FAILED
+test keys_publish_registers_this_machines_public_key_as_its_one_key ... FAILED
+test keys_sync_appends_after_every_line_there_and_changes_none_of_them ... FAILED
+test keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted ... FAILED
+
+failures:
+
+---- ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning stdout ----
+
+thread 'ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning' (1830237) panicked at tests/fleet_cli_test.rs:8267:5:
+assertion `left == right` failed: 
+thread 'main' (1830264) panicked at src/fleet_keys.rs:246:5:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  left: Some(101)
+ right: Some(0)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line stdout ----
+
+thread 'keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line' (1831117) panicked at tests/fleet_cli_test.rs:8221:5:
+assertion `left == right` failed: 
+thread 'main' (1831119) panicked at src/fleet_keys.rs:246:5:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  left: Some(101)
+ right: Some(0)
+
+---- keys_lists_every_key_with_how_it_stands_on_this_machine stdout ----
+
+thread 'keys_lists_every_key_with_how_it_stands_on_this_machine' (1831121) panicked at tests/fleet_cli_test.rs:8089:5:
+assertion `left == right` failed: 
+thread 'main' (1831123) panicked at src/fleet_keys.rs:246:5:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  left: Some(101)
+ right: Some(0)
+
+---- keys_publish_registers_this_machines_public_key_as_its_one_key stdout ----
+
+thread 'keys_publish_registers_this_machines_public_key_as_its_one_key' (1831124) panicked at tests/fleet_cli_test.rs:8035:5:
+assertion `left == right` failed: 
+thread 'main' (1831126) panicked at src/fleet_keys.rs:242:5:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  left: Some(101)
+ right: Some(0)
+
+---- keys_sync_appends_after_every_line_there_and_changes_none_of_them stdout ----
+
+thread 'keys_sync_appends_after_every_line_there_and_changes_none_of_them' (1831127) panicked at tests/fleet_cli_test.rs:8201:9:
+assertion `left == right` failed: 
+thread 'main' (1831129) panicked at src/fleet_keys.rs:246:5:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  left: Some(101)
+ right: Some(0)
+
+---- keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted stdout ----
+
+thread 'keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted' (1831130) panicked at tests/fleet_cli_test.rs:8141:5:
+assertion `left == right` failed: 
+thread 'main' (1831132) panicked at src/fleet_keys.rs:254:5:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  left: Some(101)
+ right: Some(0)
+
+
+failures:
+    ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning
+    keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line
+    keys_lists_every_key_with_how_it_stands_on_this_machine
+    keys_publish_registers_this_machines_public_key_as_its_one_key
+    keys_sync_appends_after_every_line_there_and_changes_none_of_them
+    keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted
+
+test result: FAILED. 115 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.10s
+
+error: test failed, to rerun pass `--test fleet_cli_test`
+     Running tests/fleet_macos_test.rs (target/debug/deps/fleet_macos_test-26e292fc989ab13c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/gate_test.rs (target/debug/deps/gate_test-472997bbac88f4bf)
+
+running 116 tests
+
+test result: ok. 116 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.08s
+
+     Running tests/gate_usage_test.rs (target/debug/deps/gate_usage_test-7a5f6fc7331c7d45)
+
+running 8 tests
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running tests/memory_eval_test.rs (target/debug/deps/memory_eval_test-0ef7928caa74ea5e)
+
+running 2 tests
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/memory_test.rs (target/debug/deps/memory_test-6c20c8d9ec609106)
+
+running 7 tests
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/v3_cli_test.rs (target/debug/deps/v3_cli_test-2becee8617dcb3e7)
+
+running 10 tests
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+   Doc-tests claudecat
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 2 targets failed:
+    `--lib`
+    `--test fleet_cli_test`
+exit=101
