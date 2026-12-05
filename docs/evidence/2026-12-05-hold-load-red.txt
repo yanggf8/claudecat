@@ -1,0 +1,144 @@
+# 2026-12-05 hold-load / timed-limit: red run before the implementation (HEAD 88c73c1 + tests only)
+
+## 1. claudecat gate run --kind test -- cargo test --locked --no-fail-fast  (lib unit tests do not compile: the new API does not exist yet)
+error[E0609]: no field `hold_load` on type `gate::Holder`
+    --> src/gate.rs:3343:11
+error[E0609]: no field `held_load` on type `Reservation`
+    --> src/gate.rs:3356:26
+error[E0609]: no field `hold_load` on type `gate::Holder`
+    --> src/gate.rs:3361:15
+error[E0609]: no field `held_load` on type `Reservation`
+    --> src/gate.rs:3365:26
+error[E0609]: no field `hold_load` on type `gate::Holder`
+    --> src/gate.rs:3372:24
+error[E0609]: no field `held_load` on type `Reservation`
+    --> src/gate.rs:3375:55
+error[E0061]: this function takes 4 arguments but 5 arguments were supplied
+    --> src/gate.rs:3389:26
+    --> src/gate.rs:1895:4
+error[E0609]: no field `hold_load` on type `gate::Holder`
+    --> src/gate.rs:3402:25
+error[E0061]: this function takes 4 arguments but 5 arguments were supplied
+    --> src/gate.rs:3404:21
+    --> src/gate.rs:1895:4
+error[E0609]: no field `exempt` on type `gate::Snapshot`
+    --> src/gate.rs:3417:14
+error[E0061]: this function takes 4 arguments but 5 arguments were supplied
+    --> src/gate.rs:3418:17
+    --> src/gate.rs:1895:4
+error[E0061]: this function takes 4 arguments but 5 arguments were supplied
+    --> src/gate.rs:3420:22
+    --> src/gate.rs:1895:4
+error[E0609]: no field `held_load` on type `Capacity`
+    --> src/gate.rs:3425:24
+error[E0609]: no field `held_load` on type `Capacity`
+    --> src/gate.rs:3438:24
+error[E0609]: no field `hold_load` on type `gate::Holder`
+    --> src/gate.rs:3441:25
+error[E0425]: cannot find function `runs_timed_runner` in this scope
+    --> src/gate.rs:3450:37
+error[E0425]: cannot find function `is_timed` in this scope
+    --> src/gate.rs:3487:17
+error[E0425]: cannot find function `is_timed` in this scope
+    --> src/gate.rs:3488:17
+error[E0425]: cannot find function `is_timed` in this scope
+    --> src/gate.rs:3489:18
+error[E0425]: cannot find function `is_timed` in this scope
+    --> src/gate.rs:3512:13
+error[E0061]: this function takes 4 arguments but 5 arguments were supplied
+    --> src/gate.rs:3507:22
+    --> src/gate.rs:1895:4
+error[E0425]: cannot find function `is_timed` in this scope
+    --> src/gate.rs:3530:13
+error[E0061]: this function takes 4 arguments but 5 arguments were supplied
+    --> src/gate.rs:3525:17
+    --> src/gate.rs:1895:4
+error[E0425]: cannot find function `is_timed` in this scope
+    --> src/gate.rs:3540:13
+error[E0061]: this function takes 4 arguments but 5 arguments were supplied
+    --> src/gate.rs:3535:17
+    --> src/gate.rs:1895:4
+error[E0425]: cannot find function `timed_factor` in this scope
+    --> src/gate.rs:3548:20
+error[E0425]: cannot find function `timed_factor` in this scope
+    --> src/gate.rs:3549:20
+error[E0425]: cannot find function `timed_factor` in this scope
+    --> src/gate.rs:3550:20
+error[E0425]: cannot find function `timed_factor` in this scope
+    --> src/gate.rs:3552:24
+error: could not compile `claudecat` (lib test) due to 29 previous errors
+For more information about an error, try `rustc --explain E0061`.
+error: could not compile `claudecat` (lib test) due to 29 previous errors
+warning: build failed, waiting for other jobs to finish...
+exit 101
+
+## 2. claudecat gate run --kind test -- cargo test --locked --no-fail-fast --test gate_test -- hold_load_must a_hold_lasts the_hook_waits timed_work_waits
+running 4 tests
+test hold_load_must_be_positive_and_within_max_load ... FAILED
+test timed_work_waits_where_gradle_starts ... FAILED
+test the_hook_waits_for_the_holder_not_a_warm_up ... FAILED
+test a_hold_lasts_as_long_as_its_holder ... FAILED
+
+failures:
+
+---- hold_load_must_be_positive_and_within_max_load stdout ----
+
+thread 'hold_load_must_be_positive_and_within_max_load' (1599907) panicked at tests/gate_test.rs:4056:9:
+0: the range names max_load: error: unexpected argument '--hold-load' found
+
+  tip: to pass '--hold-load' as a value, use '-- --hold-load'
+
+Usage: claudecat gate run [OPTIONS] -- <COMMAND>...
+
+For more information, try '--help'.
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- timed_work_waits_where_gradle_starts stdout ----
+
+thread 'timed_work_waits_where_gradle_starts' (1599909) panicked at tests/gate_test.rs:4189:9:
+assertion `left == right` failed: None: 
+  left: 0
+ right: 75
+
+---- the_hook_waits_for_the_holder_not_a_warm_up stdout ----
+
+thread 'the_hook_waits_for_the_holder_not_a_warm_up' (1599908) panicked at tests/gate_test.rs:1505:5:
+assertion `left == right` failed: 
+  left: 0
+ right: 75
+
+---- a_hold_lasts_as_long_as_its_holder stdout ----
+
+thread 'a_hold_lasts_as_long_as_its_holder' (1599906) panicked at tests/gate_test.rs:4039:9:
+/tmp/.tmp02f4cH/pid never written
+
+
+failures:
+    a_hold_lasts_as_long_as_its_holder
+    hold_load_must_be_positive_and_within_max_load
+    the_hook_waits_for_the_holder_not_a_warm_up
+    timed_work_waits_where_gradle_starts
+
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 111 filtered out; finished in 30.01s
+
+error: test failed, to rerun pass `--test gate_test`
+error: 1 target failed:
+    `--test gate_test`
+exit 101
+
+## 3. Mutation check after green (each new behaviour broken on purpose, all at once; files restored afterwards)
+M1 other row ignores held_load; M2 a holder's own gate counts its hold; M3 timed limit = max_load; M4 IDLE fleet rows still subtract held_load; M5 hold only during warm-up
+claudecat gate run --kind test -- cargo test --locked --no-fail-fast --lib --test gate_test
+test fleet_view::tests::held_load_counts_past_the_warm_up_until_the_row_is_idle ... FAILED
+test gate::estimate_tests::a_holders_own_gate_does_not_count_its_hold ... FAILED
+test gate::estimate_tests::a_hold_denies_build_and_other_and_names_its_holder ... FAILED
+test gate::estimate_tests::a_live_holders_hold_counts_whatever_its_age ... FAILED
+test gate::estimate_tests::capacity_reports_held_load_and_subtracts_it ... FAILED
+test gate::estimate_tests::timed_runs_are_judged_on_the_lower_limit ... FAILED
+test result: FAILED. 236 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s
+test a_hold_lasts_as_long_as_its_holder ... FAILED
+test the_hook_waits_for_the_holder_not_a_warm_up ... FAILED
+test timed_work_waits_where_gradle_starts ... FAILED
+test result: FAILED. 112 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.45s
+exit 101

@@ -206,6 +206,9 @@ enum GateAction {
     Run {
         #[arg(long, value_enum, default_value = "other")]
         kind: Kind,
+        /// Hold this many cores of load headroom for the whole life of the command (0 < N <= max_load)
+        #[arg(long, allow_negative_numbers = true)]
+        hold_load: Option<f64>,
         #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<String>,
     },
@@ -291,7 +294,11 @@ fn main() {
     match cli.command {
         Commands::Gate { action } => std::process::exit(match action {
             GateAction::Check { kind } => gate::check(kind),
-            GateAction::Run { kind, command } => gate::run(kind, &command),
+            GateAction::Run {
+                kind,
+                hold_load,
+                command,
+            } => gate::run(kind, hold_load, &command),
             GateAction::Hook => gate::hook(),
             GateAction::Log { json, days } => gate::log(json, days),
             GateAction::Usage { json, days } => claudecat::gate_stats::usage(json, days),

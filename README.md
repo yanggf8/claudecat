@@ -37,11 +37,15 @@ agent 把重工跑得不擾民。
 
   | kind | `load` | `memory` | `reserved` |
   |---|---|---|---|
-  | build／test／e2e（cargo、Gradle、認不出的建置） | `load_1m + reserved_load + need_load > max_load` | PSI `some avg10` > 10，或 MemAvailable < 1536 MB | `MemAvailable − reserved_mb < need_mb` |
-  | other（含 JS／Python 測試執行器；`gate check`／`gate run` 的預設） | `load_1m > max_load`，不吃別人的預留負載 | 同上 | `MemAvailable − reserved_mb < 1024` |
+  | build／test／e2e（cargo、Gradle、認不出的建置） | `load_1m + reserved_load + held_load + need_load > 上限` | PSI `some avg10` > 10，或 MemAvailable < 1536 MB | `MemAvailable − reserved_mb < need_mb` |
+  | other（含 JS／Python 測試執行器；`gate check`／`gate run` 的預設） | `load_1m + held_load > 上限`，不吃別人的暖機預留負載 | 同上 | `MemAvailable − reserved_mb < 1024` |
 
   `need_mb`、`need_load` 是這個指令自己的估計值（由指令內容推得，kind 只決定走哪一列）；`reserved_load`、`reserved_mb`
-  是暖機窗內其他工作的預留（見下）。`load` 拒絕會印 `load=`、`reserved_load=`、`need_load=`。
+  是暖機窗內其他工作的預留，`held_load` 是 `gate run --hold-load` 持有者整段存活期間保留的負載（見下）。
+  「上限」一般是 `max_load`，有時限的工作是較低的 timed 上限（見下）。`load` 拒絕會印 `load=`（「目前／上限」）、
+  `reserved_load=`、`need_load=`、`held_load=`，並在前面用一句話說明加總與上限，例如
+  `load: 3.2 measured + 8.0 held by gate run pid 1234 (<指令前 60 字>) > limit 16.00, wait until that holder ends`、
+  `load: 12.1 > timed limit 11.20 (0.7 × 16)`。
 - **門檻**：負載上限 `max_load` = CPU 數 × 1.0（NUC 的 WSL 是 6 顆，即 6）。記憶體看 PSI `some avg10` > 10 或
   MemAvailable < 1536 MB，任一成立就擋；`nice` 只讓得出 CPU、讓不出記憶體，所以負載不高時也可能卡，記憶體要分開擋。
   可用 `CLAUDECAT_MAX_LOAD`、`CLAUDECAT_MAX_MEM_PRESSURE`、`CLAUDECAT_MIN_AVAILABLE_MB` 調整（不是正數就用預設）。
@@ -60,6 +64,21 @@ agent 把重工跑得不擾民。
     上次讀取的 tick 與平滑值存在 gate 目錄的 `cpu-busy.json`：沒有狀態、狀態超過 120 秒或計數對不上時，現場取樣
     500 ms 重新起算（那一次多花 0.5 秒）。讀取只在 gate 被呼叫時發生，隔很久的兩次讀取之間的平均不代表此刻，
     所以不把它平均進來。CPU tick 讀不到就退回 load average，跟沒有這項功能時一樣。
+- **有時限的工作用較低的負載上限**：kind 為 `e2e`，或指令（略過 `env`、`nice`、`timeout` 等包裝，再看穿 `npx`／`bunx`、
+  `pnpm`／`yarn` [`exec`／`dlx`]、`npm exec`／`npm x`、`bun x`，以及 `sh -c` 裡的各段）實際執行的是 vitest、playwright、jest，
+  load 判斷改用 `max_load × CLAUDECAT_TIMED_LOAD_FACTOR`（預設 0.7，有效範圍 (0, 1]，不合法時用預設）。
+  原因：16 核的 mgpu 上 load 14–19 照樣放行，vitest（jsdom 5 秒逾時）與 Playwright E2E 在這區間會出假紅燈；
+  Gradle、cargo 編譯與測試不受逾時影響，維持 `max_load`（AI-Board claude-code #7189）。`npm test` 這類只寫 package.json
+  腳本名的指令看不出實際跑什麼，不算有時限。`status` 的 `limits:` 一行印出 `timed_max_load=11.20 [0.7 × max_load]`，
+  `--json` 的 `limits` 帶 `timed_load_factor`、`timed_max_load`。
+- **整段預留（`gate run --hold-load N`）**：長工作（例如 10 分鐘的 sit-ready）在**整段存活期間**替自己保留 N 核，
+  讓新的重工等它（AI-Board claude-code #7122）。N 要是正數、不超過本機 `max_load`，否則參數錯誤（exit 2，不執行指令）。
+  N 寫進持有者鎖檔的 `hold_load`（舊鎖檔沒有這欄，當沒保留）；只要持有者還活著就計入 `held_load`，不受暖機窗限制、
+  不隨時間遞減，暖機窗內原有的預留另計。build／test／e2e 與 `other` 都算 `held_load`，hook 走同一條判斷。
+  持有者結束、被訊號殺掉（kernel 放掉 flock，殘檔由下一個列舉者清掉）就自動釋放，不另做清理。
+  持有者自己，以及在它底下執行的 gate（`gate run` 經環境變數 `CLAUDECAT_HOLDER_PIDS` 把自己的 pid 傳給子程序）
+  不把這份保留算進去，免得自己等自己；`status` 與 fleet 回報的容量照樣扣掉每一份保留。被保留擋下時，hook 的等待提示是
+  「等該持有者結束」，不是等暖機。
 - **`duplicate`**：hook 在負載判斷前找同目錄、同 target、同參數的執行中 Cargo 指令，找到就擋，即使機器閒置（詳見下面「`gate hook`」）。
 - **沒有名額、沒有編譯鎖**：`gate run` 要開幾個就開幾個，只受上面的規則約束；不同專案的 cargo 可以同時編，同一個 target 目錄由
   cargo 自己的檔案鎖排隊。已經有人在跑 `rustc`，或有 Gradle worker 正在吃 CPU，都不再是拒絕的理由：`status` 的 `compiling`
@@ -111,7 +130,7 @@ agent 把重工跑得不擾民。
 | 指令 | 用途 | 回答 |
 |---|---|---|
 | `claudecat gate check [--kind build\|test\|e2e\|other]` | 腳本與 shell 問「現在能不能開工」 | exit 0 可以；**exit 75**（EX_TEMPFAIL）＝排隊，原因印在 stderr |
-| `claudecat gate run [--kind …] -- <cmd>` | 登記、判斷，以 `nice` 執行，結束時註銷 | 指令本身的 exit code；被擋回 75 |
+| `claudecat gate run [--kind …] [--hold-load N] -- <cmd>` | 登記、判斷，以 `nice` 執行，結束時註銷；`--hold-load` 在整段存活期間保留 N 核 | 指令本身的 exit code；被擋回 75；`--hold-load` 不合法回 2 |
 | `claudecat status [--json]` | 整台現況：負載、記憶體壓力（PSI、MemAvailable）、swap、容量（`capacity`）、`gate run` 持有者、編譯程序、孤兒 Codex broker | 只回報 |
 | `claudecat gate usage [--json] [--days N]` | 彙總 `gate run` 的實測用量，供校準預留記憶體與門檻 | 無記錄時輸出空表、exit 0 |
 | `claudecat fleet [--json]`、`claudecat fleet pick …` | 各機器的容量一張表；列出放得下一件工作的機器（見下面「Fleet」） | 沒有機器合適時 exit 1 |
@@ -123,7 +142,8 @@ agent 把重工跑得不擾民。
 （NUC 的 WSL 是 6 顆，即舊值 6），讀不到 cpuinfo 時退回 6。門檻用 `CLAUDECAT_MAX_LOAD`、
 `CLAUDECAT_MAX_MEM_PRESSURE`、`CLAUDECAT_MIN_AVAILABLE_MB` 覆寫（不是正數就用推得值或預設）；預留用
 `CLAUDECAT_RESERVE_WARMUP_SECS`、`CLAUDECAT_RESERVE_GRADLE_MB`、`CLAUDECAT_RESERVE_CARGO_MB`、
-`CLAUDECAT_RESERVE_OTHER_MB`、`CLAUDECAT_RESERVE_CARGO_LOAD`、`CLAUDECAT_RESERVE_GRADLE_LOAD` 覆寫。
+`CLAUDECAT_RESERVE_OTHER_MB`、`CLAUDECAT_RESERVE_CARGO_LOAD`、`CLAUDECAT_RESERVE_GRADLE_LOAD` 覆寫；有時限工作的上限比例用
+`CLAUDECAT_TIMED_LOAD_FACTOR`（(0, 1]，預設 0.7）。
 `CLAUDECAT_SLOTS`、`CLAUDECAT_OTHER_SLOTS` 不再有作用。gate 目錄是 `CLAUDECAT_GATE_DIR`，否則
 `$XDG_RUNTIME_DIR/claudecat/gate`，再否則 `/tmp/claudecat-<uid>/gate`。`gate check` 只回答「現在能不能開工」，
 不登記；要讓 `status` 與 fleet 看得到這件工作，重工本身要經 `gate run` 執行（hook 放行的建置／測試
@@ -231,10 +251,11 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 - **快照內容：**`status --json` 的同一份資料，加上本機執行中的 `claude` 程序（pid、cwd、CPU%、已執行秒數，抓得到時加 tmux session 名）。
   不含環境變數、指令列參數、檔案內容。session 掃描支援 Linux 與 macOS（macOS 把原生安裝的程序命名成版號，所以認執行檔路徑 `…/claude/versions/`，或核心名稱正好是 `claude`）；其他系統回報 `sessions_unsupported: true` 與空清單。
 - **容量（`status --json` 的 `capacity`，也是 `fleet push` 上傳的內容）：**`cpus`、`mem_total_mb`、`max_load`、`load_1m`、
-  `reserved_load`、`load_headroom`、`mem_available_mb`、`reserved_mb`、`mem_headroom_mb`、`mem_pressure`、`blocked`、`warming`、
+  `reserved_load`、`held_load`、`load_headroom`、`mem_available_mb`、`reserved_mb`、`mem_headroom_mb`、`mem_pressure`、`blocked`、`warming`、
   `warmup_secs`（這台機器生效中的暖機窗，即 `CLAUDECAT_RESERVE_WARMUP_SECS`，沒設或不是正數就是 60；預留只能相信這麼久）；
   macOS 另帶 `load_source` 與 `loadavg_1m`（`load_1m` 在那裡是哪一種數字，見「管理」的門檻）。
-  `load_headroom` = `max(0, max_load − load_1m − reserved_load)`，**不為負**：餘裕是還能再承受多少，最少是 0，超載多少看
+  `held_load` 是 `gate run --hold-load` 持有者保留的負載合計。
+  `load_headroom` = `max(0, max_load − load_1m − reserved_load − held_load)`，**不為負**：餘裕是還能再承受多少，最少是 0，超載多少看
   `load_1m` 與 `blocked`。`blocked` 是此刻會擋下一件 build／test 的原因，讓總管不被「看起來有餘裕」誤導。頂層的 `load_1m`、
   `mem_available_mb`、`swap_used_mb`、`mem_pressure_some_avg10`、`limits.max_load`、`limits.cpus`、`limits.mem_total_mb` 保留，
   舊版總管讀得到；名額與編譯鎖欄位（`slots`、`other_slots`、`compiler_lock`、`compiler_locks`、`limits.slots*`）已移除。
@@ -247,6 +268,8 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
   `reserved_load`／`reserved_mb`：顯示與挑選用的餘裕是 `max(0, max_load − load_1m)` 與 `mem_available_mb`，WARM 當 0；
   `blocked` 裡只因預留而起的 `load`（`load_1m ≤ max_load`）一併去掉，其他原因照舊。暖機窗內的列照機器回報的數字（已扣預留），
   所以一台暖機窗設成 600 秒的機器，它的列到 600 秒前都還是扣過預留的。
+  `held_load` 不受暖機窗限制：列不是 `IDLE`（180 秒內有回報）就從負載餘裕扣掉，它造成的 `load` 也留在 `blocked`；
+  `IDLE` 的列不扣（機器沒在回報，持有者可能已結束）。沒有這個欄位的舊列當 0。
 - **儲存：**Turso HTTP pipeline API，表 `claudecat_fleet (host PRIMARY KEY, updated_at, payload)`，一台一列；值一律以參數帶入。
   連線設定讀 `cort memory configure` 存的檔（`$CORT_MEMORY_DIR` 或 `$XDG_DATA_HOME/cortexyoung/memory` 或 `$HOME/.local/share/cortexyoung/memory` 下的 `turso-memory.json`），
   也可用 `CLAUDECAT_FLEET_URL` ＋ `CLAUDECAT_FLEET_TOKEN` 覆蓋（兩個要一起設）。token 不會出現在任何輸出或錯誤訊息。
