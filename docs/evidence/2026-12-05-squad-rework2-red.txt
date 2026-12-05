@@ -1,0 +1,57 @@
+# Red run of round 2's tests (review of a72e3ae), before the fix: claudecat gate run --kind test -- cargo test --locked --test fleet_cli_test -- flagship index_that_fails unique_refusal_of_the_index, on a72e3ae plus the new tests.
+# an_index_that_fails_for_another_reason...: the old code reported the failure and had written the row (left = the table after, right = before).
+   Compiling claudecat v2.1.0 (/home/yanggf/a/claudecat-squad)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.62s
+     Running tests/fleet_cli_test.rs (target/debug/deps/fleet_cli_test-466f32343b219d41)
+
+running 13 tests
+test a_unique_refusal_of_the_index_reads_and_mends_and_nothing_else_is_sent_after_it ... FAILED
+test an_index_that_fails_for_another_reason_fails_the_command_and_writes_nothing ... FAILED
+test two_flagships_of_a_squad_are_listed_with_a_warning_and_the_way_to_mend_them ... FAILED
+test the_index_holds_one_flagship_per_squad_on_the_database ... ok
+test making_one_of_two_flagships_a_member_mends_the_squad_and_the_index_is_made ... FAILED
+test with_three_flagships_one_mend_saves_the_row_and_still_warns ... FAILED
+test a_flagship_set_elsewhere_between_the_check_and_the_write_is_refused_by_the_index ... ok
+test with_two_flagships_there_no_row_is_made_a_flagship_and_nothing_is_written ... FAILED
+test a_unique_refusal_of_the_write_is_answered_with_the_flagship_there_is ... ok
+test flagship_without_squad_and_a_squad_that_breaks_the_name_rule_are_argument_errors ... ok
+test set_writes_the_squad_and_the_flagship_and_the_listing_shows_them ... ok
+test a_squad_has_one_flagship_and_set_names_the_one_it_has ... ok
+test the_listing_orders_by_squad_flagship_first_then_host_and_session_and_squadless_last ... ok
+
+failures:
+
+---- a_unique_refusal_of_the_index_reads_and_mends_and_nothing_else_is_sent_after_it stdout ----
+thread 'a_unique_refusal_of_the_index_reads_and_mends_and_nothing_else_is_sent_after_it' (1751328) panicked at tests/fleet_cli_test.rs:7611:5:
+assertion `left == right` failed: fleet sessions: Turso statement failed: SQLite error: UNIQUE constraint failed: claudecat_fleet_sessions_v2.squad
+
+  left: Some(1)
+ right: Some(0)
+thread 'an_index_that_fails_for_another_reason_fails_the_command_and_writes_nothing' (1751330) panicked at tests/fleet_cli_test.rs:7636:9:
+assertion `left == right` failed: ["--squad", "bsr"]
+  left: ["'gpu'|'b'|NULL|'/srv/b'|'n'|'continue'|'claude'|'[]'|1|'2026-12-05T02:43:22Z'|'bsr'|0", "'nuc'|'a'|NULL|'/srv/a'|'n'|'continue'|'claude'|'[]'|1|'2026-12-05T00:00:00Z'|'bsr'|1"]
+ right: ["'nuc'|'a'|NULL|'/srv/a'|'n'|'continue'|'claude'|'[]'|1|'2026-12-05T00:00:00Z'|'bsr'|1"]
+
+thread 'two_flagships_of_a_squad_are_listed_with_a_warning_and_the_way_to_mend_them' (1751336) panicked at tests/fleet_cli_test.rs:7509:5:
+assertion `left == right` failed: fleet sessions: Turso statement failed: UNIQUE constraint failed: claudecat_fleet_sessions_v2.squad
+
+  left: Some(1)
+ right: Some(0)
+thread 'making_one_of_two_flagships_a_member_mends_the_squad_and_the_index_is_made' (1751332) panicked at tests/fleet_cli_test.rs:7558:5:
+assertion `left == right` failed: fleet sessions set: Turso statement failed: UNIQUE constraint failed: claudecat_fleet_sessions_v2.squad
+
+  left: 1
+ right: 0
+thread 'with_three_flagships_one_mend_saves_the_row_and_still_warns' (1751337) panicked at tests/fleet_cli_test.rs:7592:5:
+assertion `left == right` failed: fleet sessions set: Turso statement failed: UNIQUE constraint failed: claudecat_fleet_sessions_v2.squad
+
+  left: 1
+ right: 0
+thread 'with_two_flagships_there_no_row_is_made_a_flagship_and_nothing_is_written' (1751367) panicked at tests/fleet_cli_test.rs:7490:5:
+fleet sessions set: Turso statement failed: UNIQUE constraint failed: claudecat_fleet_sessions_v2.squad
+
+
+
+test result: FAILED. 7 passed; 6 failed; 0 ignored; 0 measured; 101 filtered out; finished in 0.40s
+
+error: test failed, to rerun pass `--test fleet_cli_test`

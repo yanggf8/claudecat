@@ -19,8 +19,38 @@ pub const OLD_SESSIONS_TABLE: &str = "claudecat_fleet_sessions";
 
 /// One row per (host, session). "(host, dir) unique" is not a constraint here: it is on the
 /// expanded, canonicalized directory, which SQL cannot see; `dir_in_use` and `revalidate` hold it.
-pub const CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, PRIMARY KEY(host, session))";
-pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at";
+///
+/// `squad` and `flagship` came later: a table made before them gets them from
+/// `Store::sessions_ready`, which adds each one only where it is missing.
+pub const CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, squad TEXT, flagship INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(host, session))";
+/// The columns added after the table was first made, each with what `ADD COLUMN` adds: in the
+/// order `CREATE_SESSIONS_SQL` has them, so a table migrated and a table made new are alike.
+const ADDED_COLUMNS: [(&str, &str); 2] = [
+    ("squad", "squad TEXT"),
+    ("flagship", "flagship INTEGER NOT NULL DEFAULT 0"),
+];
+/// The columns the sessions table has, by name: what `sessions_ready` adds to.
+pub const SESSION_COLUMNS_SQL: &str =
+    "SELECT name FROM pragma_table_info('claudecat_fleet_sessions_v2')";
+/// One flagship per squad, held by the database: two machines that make two rows of a squad its
+/// flagship at once cannot both succeed, whatever each one checked before. A row of no squad
+/// (NULL) is never in conflict, and members (flagship 0) are not in the index.
+pub const CREATE_ONE_FLAGSHIP_INDEX_SQL: &str = "CREATE UNIQUE INDEX IF NOT EXISTS claudecat_fleet_sessions_v2_one_flagship ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1";
+/// What Turso says of a write the index refused, and of the index itself when the table already
+/// has two flagships of a squad.
+pub const UNIQUE_FAILED: &str = "UNIQUE constraint failed";
+/// The flagships of every squad that has more than one, by squad then host and session: why
+/// the one-flagship index cannot be made.
+pub const DOUBLE_FLAGSHIPS_SQL: &str = "SELECT squad, host, session FROM claudecat_fleet_sessions_v2 WHERE flagship = 1 AND squad IN (SELECT squad FROM claudecat_fleet_sessions_v2 WHERE flagship = 1 GROUP BY squad HAVING count(*) > 1) ORDER BY squad, host, session";
+/// Writes the squad too. A binary from before squads lists its own columns and sets only those
+/// on a conflict, so its `set` of a row leaves the squad the row has.
+pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship";
+/// What `fleet sessions` and `fleet` read: the rows with their squad. `fleet ensure` keeps
+/// reading `SELECT_SESSIONS_OF_HOST_SQL`, without it: a squad decides nothing there.
+pub const LIST_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
+pub const LIST_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
+/// The flagship of a squad other than the row (host, session) itself.
+pub const FLAGSHIP_OF_SQUAD_SQL: &str = "SELECT host, session FROM claudecat_fleet_sessions_v2 WHERE squad = ? AND flagship = 1 AND NOT (host = ? AND session = ?) ORDER BY host, session LIMIT 1";
 pub const SELECT_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
 pub const SELECT_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 pub const DELETE_SESSION_SQL: &str =
@@ -137,6 +167,11 @@ pub struct Listed {
     pub enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
+    /// The squad, `None` for none: always in the JSON, as `null` there. Only who sails with
+    /// whom: it never makes a row invalid, and `fleet ensure` does not read it.
+    pub squad: Option<String>,
+    /// Whether the row is its squad's flagship.
+    pub flagship: bool,
     /// `ok`, or `invalid`: never used, and reported.
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,6 +192,8 @@ impl Listed {
             args: Some(row.args.clone()),
             enabled: Some(row.enabled),
             updated_at: Some(row.updated_at.clone()),
+            squad: None,
+            flagship: false,
             state: "invalid",
             reason: None,
         }
@@ -187,6 +224,170 @@ impl Listed {
             updated_at: self.updated_at.clone()?,
         })
     }
+}
+
+/// What a squad name may be.
+pub const SQUAD_RULE: &str = "a squad name must be 1-32 of a-z 0-9 -";
+
+/// A squad name: 1 to 32 of `a-z 0-9 -`. A value parser of the command line.
+pub fn parse_squad(s: &str) -> Result<String, String> {
+    let ok = (1..=32).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if ok {
+        Ok(s.to_owned())
+    } else {
+        Err(SQUAD_RULE.to_owned())
+    }
+}
+
+/// The squad a row is written with: none, or a squad and whether the row is its flagship.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Membership {
+    pub squad: Option<String>,
+    pub flagship: bool,
+}
+
+/// The order of a listing: the rows of a squad by squad name, its flagship first and then by
+/// host and session; the rows of no squad last, by host and session. Bytewise, as SQL's
+/// `ORDER BY` is.
+pub fn squad_order(rows: &mut [Listed]) {
+    rows.sort_by(|a, b| squad_key(a).cmp(&squad_key(b)));
+}
+
+fn squad_key(r: &Listed) -> (bool, Option<&str>, bool, &str, &str) {
+    (
+        r.squad.is_none(),
+        r.squad.as_deref(),
+        !r.flagship,
+        &r.host,
+        &r.session,
+    )
+}
+
+/// One row of a squad, as `fleet` shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub host: String,
+    pub session: String,
+    /// `None` when the row's `enabled` cannot be read.
+    pub enabled: Option<bool>,
+    /// On a member: it says it is a flagship too, which the one-flagship index refuses; only a
+    /// table that had two before the index was made could show it. Shown so, never hidden.
+    pub flagship: bool,
+}
+
+/// A squad: its flagship, when one row says it is, and the rest of its rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Squad {
+    pub squad: String,
+    pub flagship: Option<Member>,
+    pub members: Vec<Member>,
+}
+
+/// The squads of `rows`, by name; each squad's rows in `squad_order`. Rows of no squad are none
+/// of them.
+pub fn squads(rows: &[Listed]) -> Vec<Squad> {
+    let mut sorted: Vec<&Listed> = rows.iter().filter(|r| r.squad.is_some()).collect();
+    sorted.sort_by(|a, b| squad_key(a).cmp(&squad_key(b)));
+    let mut out: Vec<Squad> = Vec::new();
+    for r in sorted {
+        let name = r.squad.clone().unwrap_or_default();
+        if out.last().is_none_or(|s| s.squad != name) {
+            out.push(Squad {
+                squad: name,
+                flagship: None,
+                members: Vec::new(),
+            });
+        }
+        let Some(squad) = out.last_mut() else {
+            continue;
+        };
+        let member = Member {
+            host: r.host.clone(),
+            session: r.session.clone(),
+            enabled: r.enabled,
+            flagship: false,
+        };
+        if r.flagship && squad.flagship.is_none() {
+            squad.flagship = Some(member);
+        } else {
+            squad.members.push(Member {
+                flagship: r.flagship,
+                ..member
+            });
+        }
+    }
+    out
+}
+
+/// A squad with more than one flagship, and those rows (host, session): only a table edited by
+/// hand, or written by two machines before the one-flagship index was made, has one. While any
+/// squad has, the index cannot be made and the database holds no squad to one flagship.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Doubled {
+    pub squad: String,
+    pub flagships: Vec<(String, String)>,
+}
+
+/// What is wrong and how to mend it, in one line: `squad bsr has 2 flagships: gpu/b, nuc/a`,
+/// for each squad, and the `set` that makes a row a member.
+pub fn doubled_flagships(doubled: &[Doubled]) -> String {
+    let squads: Vec<String> = doubled
+        .iter()
+        .map(|d| {
+            let rows: Vec<String> = d
+                .flagships
+                .iter()
+                .map(|(h, s)| format!("{}/{}", printable(h), printable(s)))
+                .collect();
+            format!(
+                "squad {} has {} flagships: {}; make all but one members with `claudecat fleet sessions set <host> <session> … --squad {}` (without --flagship)",
+                printable(&d.squad),
+                d.flagships.len(),
+                rows.join(", "),
+                printable(&d.squad)
+            )
+        })
+        .collect();
+    format!(
+        "{}; until then no row is made a flagship",
+        squads.join("; ")
+    )
+}
+
+/// One line per squad, for above the `fleet` table:
+/// `squad bsr: flagship NUC11i5/bsrnuc (enabled); members: Thinkpade15/bsrthink (disabled)`.
+pub fn squad_lines(squads: &[Squad]) -> Vec<String> {
+    let who = |m: &Member| {
+        let state = match m.enabled {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown",
+        };
+        let also = if m.flagship { ", also flagship" } else { "" };
+        format!(
+            "{}/{} ({state}{also})",
+            printable(&m.host),
+            printable(&m.session)
+        )
+    };
+    squads
+        .iter()
+        .map(|s| {
+            let members: Vec<String> = s.members.iter().map(who).collect();
+            format!(
+                "squad {}: flagship {}; members: {}",
+                printable(&s.squad),
+                s.flagship.as_ref().map_or_else(|| "-".to_owned(), who),
+                if members.is_empty() {
+                    "-".to_owned()
+                } else {
+                    members.join(", ")
+                }
+            )
+        })
+        .collect()
 }
 
 /// One row of `claudecat_fleet_hosts` as it is meant to be written.
@@ -226,7 +427,7 @@ impl ListedHost {
     }
 }
 
-pub fn upsert_session_request(row: &SessionRow) -> Value {
+pub fn upsert_session_request(row: &SessionRow, membership: &Membership) -> Value {
     json!({"type": "execute", "stmt": {
         "sql": UPSERT_SESSION_SQL,
         "args": [
@@ -243,6 +444,12 @@ pub fn upsert_session_request(row: &SessionRow) -> Value {
             text_arg(&serde_json::to_string(&row.args).unwrap_or_else(|_| "[]".into())),
             int_arg(i64::from(u8::from(row.enabled))),
             text_arg(&row.updated_at),
+            membership
+                .squad
+                .as_deref()
+                .map(text_arg)
+                .unwrap_or_else(|| json!({"type": "null"})),
+            int_arg(i64::from(u8::from(membership.flagship))),
         ],
     }})
 }
@@ -351,7 +558,10 @@ fn rows_of(result: &Value) -> &[Value] {
 
 /// One row as Turso sent it. Whatever is wrong with it, it comes back: with `state` `invalid`
 /// and `reason` saying what could not be read. Every text column must be a text cell, except
-/// that `window` may be SQL NULL (no window); `enabled` must be an integer 0 or 1.
+/// that `window` may be SQL NULL (no window); `enabled` must be an integer 0 or 1. `squad` and
+/// `flagship` (cells 10 and 11) are read when they are there and never make a row invalid: a
+/// squad that is not text is no squad, and a flagship that is not the integer 1 is none. The
+/// local copy of `fleet ensure` has ten cells: no squad.
 fn read_session_row(row: &Value) -> Listed {
     const TEXT: [(usize, &str, bool); 9] = [
         (0, "host", false),
@@ -364,7 +574,7 @@ fn read_session_row(row: &Value) -> Listed {
         (7, "args", false),
         (9, "updated_at", false),
     ];
-    let cells: Vec<Cell> = (0..10).map(|i| cell(row, i)).collect();
+    let cells: Vec<Cell> = (0..12).map(|i| cell(row, i)).collect();
     let text = |i: usize| cells[i].text().map(str::to_owned);
     let start = text(5).and_then(|s| Start::parse(&s));
     let args = text(7).and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok());
@@ -403,6 +613,8 @@ fn read_session_row(row: &Value) -> Listed {
         args,
         enabled,
         updated_at: text(9),
+        squad: text(10),
+        flagship: cells[11] == Cell::Integer(1),
         state: "invalid",
         reason: (!clauses.is_empty()).then(|| format!("cannot be read: {}", clauses.join("; "))),
     }
@@ -460,6 +672,82 @@ fn affected_rows(result: &Value) -> Result<u64, String> {
 }
 
 impl<H: Http> Store<'_, H> {
+    /// The sessions table as this build reads and writes it: made when it is not there, and
+    /// given each column of `ADDED_COLUMNS` it lacks (a table made by a build from before
+    /// squads). Two trips, because a Hrana batch's condition cannot tell one error from
+    /// another: the table is made and its columns read; then each missing column is added in a
+    /// call of its own. An ALTER refused as a duplicate column is another machine having added
+    /// it a moment before, and the column is there; any other refusal, of the read or of an
+    /// ALTER, is the command's failure, in Turso's words. A table that has its columns is never
+    /// altered.
+    ///
+    /// Then the one-flagship index is made, in a trip of its own, before anything is read or
+    /// written: when it cannot be, nothing is sent after it. Refused because a squad already
+    /// has two flagships (`UNIQUE_FAILED`), it is no failure: those squads come back, to be
+    /// warned of and mended, and no row may be made a flagship meanwhile. Any other refusal is
+    /// the command's failure.
+    pub fn sessions_ready(&self) -> Result<Vec<Doubled>, String> {
+        let results = self.pipeline(vec![
+            execute(CREATE_SESSIONS_SQL),
+            execute(SESSION_COLUMNS_SQL),
+        ])?;
+        let present: Vec<&str> = rows_of(&results[1])
+            .iter()
+            .filter_map(|row| row.get(0)?["value"].as_str())
+            .collect();
+        for (column, definition) in ADDED_COLUMNS {
+            if present.contains(&column) {
+                continue;
+            }
+            let alter = format!("ALTER TABLE {SESSIONS_TABLE} ADD COLUMN {definition}");
+            match self.pipeline(vec![execute(&alter)]) {
+                Ok(_) => {}
+                Err(e) if e.contains("duplicate column name") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.one_flagship_index()
+    }
+
+    /// The one-flagship index made, alone: no squad doubled then. Refused as a duplicate, the
+    /// squads with two flagships or more; with none to be found (mended a moment before by
+    /// another machine), the refusal as Turso gave it.
+    fn one_flagship_index(&self) -> Result<Vec<Doubled>, String> {
+        let refusal = match self.pipeline(vec![execute(CREATE_ONE_FLAGSHIP_INDEX_SQL)]) {
+            Ok(_) => return Ok(Vec::new()),
+            Err(e) if e.contains(UNIQUE_FAILED) => e,
+            Err(e) => return Err(e),
+        };
+        let results = self.pipeline(vec![execute(DOUBLE_FLAGSHIPS_SQL)])?;
+        let mut doubled: Vec<Doubled> = Vec::new();
+        for row in rows_of(&results[0]) {
+            let owned = |i| cell(row, i).text().map(str::to_owned);
+            let (Some(squad), Some(host), Some(session)) = (owned(0), owned(1), owned(2)) else {
+                continue;
+            };
+            if doubled.last().is_none_or(|d| d.squad != squad) {
+                doubled.push(Doubled {
+                    squad,
+                    flagships: Vec::new(),
+                });
+            }
+            if let Some(d) = doubled.last_mut() {
+                d.flagships.push((host, session));
+            }
+        }
+        if doubled.is_empty() {
+            return Err(refusal);
+        }
+        Ok(doubled)
+    }
+
+    /// `statements` on the sessions table with its squads, after `sessions_ready`: their
+    /// results, and the squads with two flagships or more.
+    fn on_squads(&self, statements: Vec<Value>) -> Result<(Vec<Value>, Vec<Doubled>), String> {
+        let doubled = self.sessions_ready()?;
+        Ok((self.pipeline(statements)?, doubled))
+    }
+
     /// Every desired session, or only host `host`'s, ordered by host then session, each checked
     /// again against the rules (3.1), the allowlist of the machine that reads (4.6), and by who
     /// holds a directory (`revalidate`); and whether the retired table
@@ -471,22 +759,51 @@ impl<H: Http> Store<'_, H> {
         allow: &Allow,
         home: &str,
         self_host: Option<&str>,
-    ) -> Result<(Vec<Listed>, bool), String> {
+    ) -> Result<(Vec<Listed>, bool, Vec<Doubled>), String> {
         let select = match host {
             Some(h) => json!({"type": "execute", "stmt": {
-                "sql": SELECT_SESSIONS_OF_HOST_SQL, "args": [text_arg(h)],
+                "sql": LIST_SESSIONS_OF_HOST_SQL, "args": [text_arg(h)],
             }}),
-            None => execute(SELECT_SESSIONS_SQL),
+            None => execute(LIST_SESSIONS_SQL),
         };
-        let results = self.pipeline(vec![
-            execute(CREATE_SESSIONS_SQL),
-            select,
-            execute(OLD_SESSIONS_TABLE_EXISTS_SQL),
-        ])?;
+        let (results, doubled) =
+            self.on_squads(vec![select, execute(OLD_SESSIONS_TABLE_EXISTS_SQL)])?;
+        let mut rows = read_cells(rows_of(&results[0]), allow, home, self_host);
+        squad_order(&mut rows);
+        Ok((rows, !rows_of(&results[1]).is_empty(), doubled))
+    }
+
+    /// Every row as Turso sent it, for its squad: not held to the rules or to any allowlist,
+    /// which say whether a row may be started and nothing of who sails with whom. With them, the
+    /// squads that have two flagships or more.
+    pub fn squad_rows(&self) -> Result<(Vec<Listed>, Vec<Doubled>), String> {
+        let (results, doubled) = self.on_squads(vec![execute(LIST_SESSIONS_SQL)])?;
         Ok((
-            read_cells(rows_of(&results[1]), allow, home, self_host),
-            !rows_of(&results[2]).is_empty(),
+            rows_of(&results[0]).iter().map(read_session_row).collect(),
+            doubled,
         ))
+    }
+
+    /// (host, session) of the flagship squad `squad` has, other than the row (host, session); and
+    /// the squads that have two flagships or more.
+    #[allow(clippy::type_complexity)]
+    pub fn flagship_of(
+        &self,
+        squad: &str,
+        host: &str,
+        session: &str,
+    ) -> Result<(Option<(String, String)>, Vec<Doubled>), String> {
+        let (results, doubled) = self.on_squads(vec![json!({"type": "execute", "stmt": {
+            "sql": FLAGSHIP_OF_SQUAD_SQL,
+            "args": [text_arg(squad), text_arg(host), text_arg(session)],
+        }})])?;
+        let found = rows_of(&results[0]).iter().find_map(|row| {
+            Some((
+                cell(row, 0).text()?.to_owned(),
+                cell(row, 1).text()?.to_owned(),
+            ))
+        });
+        Ok((found, doubled))
     }
 
     /// Host `host`'s rows as Turso sent them, cells and all: what `fleet ensure` keeps as its
@@ -526,13 +843,29 @@ impl<H: Http> Store<'_, H> {
             .map(|(_, session, _)| session))
     }
 
-    /// Create or replace one desired session; the row's `updated_at` is stored as given.
-    pub fn upsert_session(&self, row: &SessionRow) -> Result<(), String> {
-        self.pipeline(vec![
-            execute(CREATE_SESSIONS_SQL),
-            upsert_session_request(row),
-        ])
-        .map(|_| ())
+    /// Create or replace one desired session, its squad included; the row's `updated_at` is
+    /// stored as given. A second flagship of a squad is refused by the database (`UNIQUE_FAILED`
+    /// in the error), however the check before the write came out.
+    ///
+    /// While a squad has two flagships the index is not there to refuse one, so no row is made a
+    /// flagship then: refused here, nothing written. A row made a member, or put in no squad, is
+    /// written: that is how a squad is mended; the index is tried again after, and the squads
+    /// still doubled come back. That second try failing is not the write's failure (it is
+    /// done): the squads come back as they were, and the next command tries again.
+    pub fn upsert_session(
+        &self,
+        row: &SessionRow,
+        membership: &Membership,
+    ) -> Result<Vec<Doubled>, String> {
+        let doubled = self.sessions_ready()?;
+        if !doubled.is_empty() && membership.flagship {
+            return Err(doubled_flagships(&doubled));
+        }
+        self.pipeline(vec![upsert_session_request(row, membership)])?;
+        if doubled.is_empty() {
+            return Ok(doubled);
+        }
+        Ok(self.one_flagship_index().unwrap_or(doubled))
     }
 
     /// Delete one desired session; `Ok(false)` when there was no such row.
@@ -1047,18 +1380,25 @@ pub fn pane_command(shell: Shell, row: &SessionRow, home: &str) -> Result<String
     Ok(line)
 }
 
-/// The sessions table: HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS EN STATE REASON. Every
+/// The sessions table: SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS EN STATE REASON.
+/// SQUAD is the squad's name, with `*` on its flagship, or `-`. Every
 /// cell goes through `printable`, `args` as JSON included: JSON escapes C0 itself, and would
 /// let DEL and C1 through as they are.
 pub fn render_sessions_table(rows: &[Listed]) -> String {
-    const HEADER: [&str; 11] = [
-        "HOST", "SESSION", "WINDOW", "START", "NAME", "DIR", "LAUNCHER", "ARGS", "EN", "STATE",
-        "REASON",
+    const HEADER: [&str; 12] = [
+        "SQUAD", "HOST", "SESSION", "WINDOW", "START", "NAME", "DIR", "LAUNCHER", "ARGS", "EN",
+        "STATE", "REASON",
     ];
     let cell = |v: &Option<String>| printable(v.as_deref().unwrap_or("-"));
     let mut cells: Vec<Vec<String>> = vec![HEADER.map(str::to_owned).to_vec()];
     for r in rows {
+        let squad = match &r.squad {
+            Some(squad) if r.flagship => format!("{}*", printable(squad)),
+            Some(squad) => printable(squad),
+            None => "-".to_owned(),
+        };
         cells.push(vec![
+            squad,
             printable(&r.host),
             printable(&r.session),
             cell(&r.window),
@@ -1110,6 +1450,11 @@ pub fn render_hosts_json(rows: &[ListedHost]) -> String {
 }
 
 pub(crate) fn shown_json<T: Serialize>(rows: &[T]) -> String {
+    serde_json::to_string_pretty(&shown_value(rows)).unwrap_or_else(|_| "[]".into())
+}
+
+/// `value` as JSON with every control character inside a string shown as `\u{…}`.
+pub(crate) fn shown_value<T: Serialize + ?Sized>(value: &T) -> Value {
     fn show(value: &mut Value) {
         match value {
             Value::String(text) => *text = printable(text),
@@ -1118,9 +1463,9 @@ pub(crate) fn shown_json<T: Serialize>(rows: &[T]) -> String {
             _ => {}
         }
     }
-    let mut value = serde_json::to_value(rows).unwrap_or(Value::Null);
+    let mut value = serde_json::to_value(value).unwrap_or(Value::Null);
     show(&mut value);
-    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "[]".into())
+    value
 }
 
 #[cfg(test)]
@@ -1441,7 +1786,7 @@ mod tests {
         let reply = Reply(
             json!({"results": [
                 {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
-                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[good, bad]}}},
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[good.clone(), bad.clone()]}}},
                 {"type":"ok","response":{"type":"close"}}
             ]})
             .to_string(),
@@ -1484,8 +1829,64 @@ mod tests {
             read[1].row().is_none(),
             "an invalid row never yields a row to act on"
         );
-        // the same reply through the listing gives the same verdicts
-        let (listed, _) = store
+        // the same rows through the listing give the same verdicts: its first call makes the
+        // table and reads its columns (all there: nothing to add), its second makes the index,
+        // reads the rows and looks for the old table
+        struct Replies(std::cell::RefCell<Vec<String>>);
+        impl Http for Replies {
+            fn post(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: std::time::Duration,
+            ) -> Result<String, String> {
+                Ok(self.0.borrow_mut().remove(0))
+            }
+        }
+        let names: Vec<Value> = [
+            "host",
+            "session",
+            "window",
+            "dir",
+            "name",
+            "start",
+            "launcher",
+            "args",
+            "enabled",
+            "updated_at",
+            "squad",
+            "flagship",
+        ]
+        .into_iter()
+        .map(|c| json!([text(c)]))
+        .collect();
+        let listing = Replies(std::cell::RefCell::new(vec![
+            json!({"results": [
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":names}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string(),
+            // the one-flagship index, in a trip of its own
+            json!({"results": [
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string(),
+            json!({"results": [
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[good, bad]}}},
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string(),
+        ]));
+        let store = Store {
+            config: store.config,
+            http: &listing,
+            timeout: store.timeout,
+        };
+        let (listed, _, _) = store
             .list_sessions(None, &Allow::default(), "/home/u", Some("me"))
             .unwrap();
         assert_eq!(listed.len(), 2);
@@ -1967,6 +2368,8 @@ mod tests {
             args: Some(vec![]),
             enabled: Some(false),
             updated_at: Some("2026-11-28T00:00:00Z".into()),
+            squad: None,
+            flagship: false,
             state: "invalid",
             reason: Some("launcher must be a bare name of A-Z a-z 0-9 _ -".into()),
         };
@@ -1981,6 +2384,8 @@ mod tests {
             args: None,
             enabled: None,
             updated_at: None,
+            squad: None,
+            flagship: false,
             state: "invalid",
             reason: Some(
                 "cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing"
@@ -1989,16 +2394,25 @@ mod tests {
         };
         // written out by hand: two spaces between columns, none after the last
         let lines = [
-            "HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  EN  STATE    REASON",
-            "nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    1   ok",
-            "gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -",
-            "nuc   odd      -       -         -        -                     -         -     -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing",
+            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  EN  STATE    REASON",
+            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    1   ok",
+            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -",
+            "-      nuc   odd      -       -         -        -                     -         -     -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing",
         ];
+        let ok = Listed {
+            squad: Some("bsr".into()),
+            flagship: true,
+            ..ok
+        };
+        let invalid = Listed {
+            squad: Some("bsr".into()),
+            ..invalid
+        };
         let table = render_sessions_table(&[ok, invalid, unreadable]);
         assert_eq!(table, lines.join("\n") + "\n");
         assert_eq!(
             render_sessions_table(&[]),
-            "HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  EN  STATE  REASON\n"
+            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  EN  STATE  REASON\n"
         );
         assert_eq!(render_hosts_table(&[]), "HOST  SSH  STATE  REASON\n");
     }
@@ -2032,6 +2446,7 @@ mod tests {
                 "host": "nuc", "session": "bsrnuc",
                 "dir": "~/c/agent-portal-tpm", "name": "Bsr nuc", "start": "continue",
                 "launcher": "claude", "args": ["--remote-control", "finance-engineering"],
+                "squad": null, "flagship": false,
                 "enabled": true, "updated_at": "2026-11-20T00:00:00Z", "state": "invalid",
             })
         );
@@ -2382,7 +2797,7 @@ mod tests {
         assert!(render_sessions_table(&out)
             .lines()
             .map(squeeze)
-            .any(|l| l == "nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] 1 ok"));
+            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] 1 ok"));
     }
 
     #[test]
@@ -2432,6 +2847,209 @@ mod tests {
             "2024-02-29T00:00:00.000Z",
         ] {
             assert_eq!(at(good), ("ok", None), "{good:?}");
+        }
+    }
+
+    /// `base()` read back as `ok`, in squad `squad` (flagship or not), on `host`/`session`.
+    fn in_squad(host: &str, session: &str, squad: Option<&str>, flagship: bool) -> Listed {
+        Listed {
+            state: "ok",
+            squad: squad.map(str::to_owned),
+            flagship,
+            ..Listed::from_row(&SessionRow {
+                host: host.into(),
+                session: session.into(),
+                ..base()
+            })
+        }
+    }
+
+    #[test]
+    fn a_squad_name_is_1_to_32_of_a_z_0_9_and_dash() {
+        for good in [
+            "bsr",
+            "saleslead",
+            "a",
+            "0",
+            "-",
+            "web-function-2",
+            &"x".repeat(32),
+        ] {
+            assert_eq!(parse_squad(good), Ok(good.to_owned()), "{good:?}");
+        }
+        for bad in [
+            "",
+            "BSR",
+            "Bsr",
+            "bsr_1",
+            "bsr 1",
+            "bsr.x",
+            "bsr/x",
+            "蝦",
+            "bsr\n",
+            &"x".repeat(33),
+        ] {
+            let err = parse_squad(bad).unwrap_err();
+            assert_eq!(err, "a squad name must be 1-32 of a-z 0-9 -", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn squads_come_first_by_name_with_the_flagship_first_then_by_host_and_session() {
+        let mut rows = vec![
+            in_squad("aaa", "free", None, false),
+            in_squad("zzz", "s1", Some("saleslead"), false),
+            in_squad("bbb", "s2", Some("saleslead"), true),
+            in_squad("mmm", "b2", Some("bsr"), false),
+            in_squad("mmm", "b1", Some("bsr"), false),
+            in_squad("zzz", "b0", Some("bsr"), true),
+            in_squad("Thinkpade15", "b3", Some("bsr"), false),
+            in_squad("Aaa", "free", None, false),
+        ];
+        squad_order(&mut rows);
+        let order: Vec<String> = rows
+            .iter()
+            .map(|r| format!("{}/{}", r.host, r.session))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "zzz/b0",
+                "Thinkpade15/b3",
+                "mmm/b1",
+                "mmm/b2",
+                "bbb/s2",
+                "zzz/s1",
+                "Aaa/free",
+                "aaa/free"
+            ]
+        );
+    }
+
+    #[test]
+    fn squad_and_flagship_are_read_from_the_two_cells_after_updated_at() {
+        let with = |squad: Value, flagship: Value| {
+            read("bsrnuc", move |c| {
+                c.push(squad);
+                c.push(flagship);
+            })
+        };
+        let one = json!({"type":"integer","value":"1"});
+        let zero = json!({"type":"integer","value":"0"});
+        let r = with(text("bsr"), one.clone());
+        assert_eq!((r.squad.as_deref(), r.flagship), (Some("bsr"), true));
+        let r = with(text("bsr"), zero.clone());
+        assert_eq!((r.squad.as_deref(), r.flagship), (Some("bsr"), false));
+        let r = with(json!({"type":"null"}), zero);
+        assert_eq!((r.squad.as_deref(), r.flagship), (None, false));
+        // the local copy `fleet ensure` keeps has ten cells: no squad, and the row as it was
+        let r = read("bsrnuc", |_| {});
+        assert_eq!(
+            (r.squad.as_deref(), r.flagship, r.reason.as_deref()),
+            (None, false, None)
+        );
+        // the squad is only who sails with whom: a squad cell this build cannot read never
+        // makes a row invalid, so what `ensure` starts is decided as it was
+        for (squad, flagship) in [
+            (json!({"type":"integer","value":"7"}), one.clone()),
+            (text("BAD NAME"), text("yes")),
+        ] {
+            let r = with(squad, flagship);
+            assert_eq!(r.reason, None);
+            let out = revalidate(vec![r], &Allow::default(), "/home/u", Some("nuc"));
+            assert_eq!(out[0].state, "ok", "{:?}", out[0].reason);
+            assert!(out[0].row().is_some());
+        }
+        // what cannot be read is shown as no squad, and as no flagship
+        let r = with(json!({"type":"integer","value":"7"}), text("1"));
+        assert_eq!((r.squad.as_deref(), r.flagship), (None, false));
+    }
+
+    #[test]
+    fn the_sessions_json_has_squad_null_or_a_name_and_flagship_a_bool() {
+        let v: Value = serde_json::from_str(&render_sessions_json(&[
+            in_squad("nuc", "bsrnuc", Some("bsr"), true),
+            in_squad("gpu", "lone", None, false),
+        ]))
+        .unwrap();
+        assert_eq!(
+            (v[0]["squad"].clone(), v[0]["flagship"].clone()),
+            (json!("bsr"), json!(true))
+        );
+        assert_eq!(
+            (v[1]["squad"].clone(), v[1]["flagship"].clone()),
+            (Value::Null, json!(false))
+        );
+        assert!(v[1].as_object().unwrap().contains_key("squad"));
+    }
+
+    #[test]
+    fn a_squad_line_names_its_flagship_then_its_members() {
+        let mut off = in_squad("Thinkpade15", "bsrthink", Some("bsr"), false);
+        off.enabled = Some(false);
+        let mut unread = in_squad("odd", "x", Some("bsr"), false);
+        unread.enabled = None;
+        let rows = vec![
+            in_squad("NUC11i5", "bsrnuc", Some("bsr"), true),
+            off,
+            unread,
+            in_squad("MacBook-Pro.local", "wfmac", Some("saleslead"), true),
+            in_squad("lone", "a", Some("nolead"), false),
+            in_squad("gpu", "free", None, true),
+        ];
+        let grouped = squads(&rows);
+        assert_eq!(
+            squad_lines(&grouped),
+            [
+                "squad bsr: flagship NUC11i5/bsrnuc (enabled); members: Thinkpade15/bsrthink (disabled), odd/x (unknown)",
+                "squad nolead: flagship -; members: lone/a (enabled)",
+                "squad saleslead: flagship MacBook-Pro.local/wfmac (enabled); members: -",
+            ]
+        );
+        assert!(squad_lines(&squads(&[in_squad("gpu", "free", None, false)])).is_empty());
+        // two flagships in one squad -- in a table that had them before the index was made --
+        // are both shown, never one hidden as if it were a member
+        let two = squads(&[
+            in_squad("a", "x", Some("bsr"), true),
+            in_squad("b", "y", Some("bsr"), true),
+        ]);
+        assert_eq!(
+            squad_lines(&two),
+            ["squad bsr: flagship a/x (enabled); members: b/y (enabled, also flagship)"]
+        );
+        // a name from the table is shown, never acted on by the terminal
+        let lines = squad_lines(&squads(&[in_squad("h\u{1b}", "s", Some("q\u{7}"), true)]));
+        assert_eq!(
+            lines,
+            ["squad q\\u{7}: flagship h\\u{1b}/s (enabled); members: -"]
+        );
+    }
+
+    #[test]
+    fn a_table_migrated_and_a_table_made_new_are_alike() {
+        let columns = |db: &rusqlite::Connection| -> Vec<(String, String, i64, Option<String>)> {
+            let mut stmt = db
+                .prepare("SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info('claudecat_fleet_sessions_v2') ORDER BY cid")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let old = rusqlite::Connection::open_in_memory().unwrap();
+        old.execute_batch("CREATE TABLE claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, PRIMARY KEY(host, session))").unwrap();
+        for (_, definition) in ADDED_COLUMNS {
+            old.execute_batch(&format!(
+                "ALTER TABLE {SESSIONS_TABLE} ADD COLUMN {definition}"
+            ))
+            .unwrap();
+        }
+        let fresh = rusqlite::Connection::open_in_memory().unwrap();
+        fresh.execute_batch(CREATE_SESSIONS_SQL).unwrap();
+        assert_eq!(columns(&old), columns(&fresh));
+        // and the index takes on either
+        for db in [&old, &fresh] {
+            db.execute_batch(CREATE_ONE_FLAGSHIP_INDEX_SQL).unwrap();
         }
     }
 }

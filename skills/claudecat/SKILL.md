@@ -31,7 +31,7 @@ claudecat fleet pick --need-mb 3072 --need-load 1    # machines with that much m
 **Fleet sessions and patrol** (design: `docs/2026-11-28-fleet-sessions-design.md`). Each machine except a Mac starts its missing Claude sessions at boot; a primary patrol machine then asks every machine to do the same every 10 minutes, and a backup takes over when the primary stalls.
 
 ```sh
-claudecat fleet sessions [--host H] [--json]          # which tmux sessions each host should keep; `sessions set H S --dir D --name N` writes one (`.` is this machine)
+claudecat fleet sessions [--host H] [--squad Q] [--json]  # which tmux sessions each host should keep, squads first; `sessions set H S --dir D --name N [--squad Q [--flagship]]` writes one (`.` is this machine; one flagship per squad; squads are grouping only, ensure ignores them)
 claudecat fleet hosts [--json]                        # how each host is reached, `user@addr[:port]`; `hosts set H user@addr[:port]` (`local` is not accepted)
 claudecat fleet ensure [--dry-run]                    # on THIS machine: start the sessions it is missing; exits 0, 3 (a person is needed: busy, attended) or 1 (an error)
 claudecat fleet patrol show [--json]                  # primary and backup, and how long ago each last patrolled; WARNING past 30 minutes

@@ -186,6 +186,15 @@ impl<H: Http> Store<'_, H> {
                     .unwrap_or("unknown error");
                 return Err(format!("{STATEMENT_FAILED}: {msg}"));
             }
+            // A batch is `ok` whatever its steps came to: a step that failed says so in
+            // `step_errors` only, and is as much a failure as a statement that failed.
+            if let Some(failed) = result["response"]["result"]["step_errors"]
+                .as_array()
+                .and_then(|errors| errors.iter().find(|e| !e.is_null()))
+            {
+                let msg = failed["message"].as_str().unwrap_or("unknown error");
+                return Err(format!("{STATEMENT_FAILED}: {msg}"));
+            }
             out.push(result);
         }
         if out.len() < n {
@@ -342,6 +351,26 @@ mod tests {
         let err = store(&m).push(&snap("nuc")).unwrap_err();
         assert!(err.contains("no such table"), "{err}");
         assert!(!err.contains("SECRET-TOKEN"), "{err}");
+    }
+
+    #[test]
+    fn a_failed_step_of_a_batch_fails_the_pipeline() {
+        let batch = |errors: Value| {
+            mock(json!({"results":[
+                {"type":"ok","response":{"type":"batch","result":{
+                    "step_results":[{"cols":[],"rows":[]}, null], "step_errors": errors}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]}))
+        };
+        let step = json!({"type":"batch","batch":{"steps":[]}});
+        // a step that failed is the pipeline's failure, with the database's own words
+        let m = batch(json!([null, {"message":"SQLite error: disk I/O error"}]));
+        let err = store(&m).pipeline(vec![step.clone()]).unwrap_err();
+        assert!(err.starts_with(STATEMENT_FAILED), "{err}");
+        assert!(err.contains("disk I/O error"), "{err}");
+        // no step failed: the batch's result is the pipeline's
+        let m = batch(json!([null, null]));
+        assert_eq!(store(&m).pipeline(vec![step]).unwrap().len(), 1);
     }
 
     #[test]

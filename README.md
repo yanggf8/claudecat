@@ -292,13 +292,24 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 | 指令 | 做什麼 |
 |---|---|
-| `claudecat fleet sessions [set … \| rm …] [--host H] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--disable]` 寫一列（`.` 是本機）。launcher 與旗標只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
+| `claudecat fleet sessions [set … \| rm …] [--host H] [--squad NAME] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--disable] [--squad NAME [--flagship]]` 寫一列（`.` 是本機）。分隊見下。launcher 與旗標只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
 | `claudecat fleet hosts [set <host> <user@addr[:port]> \| rm <host>] [--json]` | 各台怎麼連（`claudecat_fleet_hosts`），給另一台機器跑指令用。只接受 `user@host[:port]`，不接受 `local` |
 | `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`4` 有列是 `no-rc`（Claude 在跑但列上要求的 remote control 沒開；不打字補開）；`1` 有錯誤（failed、flapping、invalid、讀不到清單）。macOS 直接結束 |
 | `claudecat fleet patrol` | 跑一輪巡檢（只有主巡檢機與備援巡檢機會做事，見下）。結束碼 `0` 沒有錯誤、`1` 有錯誤（busy 不算）或這一輪是備援接手 |
 | `claudecat fleet patrol show [--json]` | 主巡檢／備援是誰、`heartbeat_at` 與 `effective_at` 各多久以前；超過 30 分鐘標 WARNING（primary 兩個都看；備援的 `heartbeat_at` 一律看，`effective_at` 只在 primary 停擺或沒有 primary 時才看——待命時它本來就不會動）。`claudecat fleet` 的表格上方也各有一行 |
 | `claudecat fleet patrol assign --primary <host> --backup <host> [--skip-check]` | 指定主備兩台（`assigned_by` 記本機名）。拒絕：同一台、不在 hosts 表、是 macOS、或 `patrol check` 不過（兩台**各自**都要能通知）。`--skip-check` 留給「下指令的機器 ssh 不到那兩台」的情形：檢查是從**本機**測的，不是從主巡檢機測的 |
 | `claudecat fleet patrol check [--host H]` | 對 hosts 表每台（或只對 `--host` 那台）以 BatchMode ssh 執行一個固定常數指令，只看結束碼（`0` 通了且能通知、`10` 那台沒有通知 unit、`11` 那台沒有 `AI_BOARD_KEY`、`255` ssh 不到）。查的是**那一台**上的 `~/.config/systemd/user/claudecat-fleet-patrol-notify.service` 與 `~/.secrets` 裡的 `AI_BOARD_KEY`；本機不 ssh，改在 Rust 裡查同樣兩樣。值不會印出、遠端的輸出一律丟棄，只回報在不在 |
+
+### 分隊（squad）
+
+期望清單的每一列可以屬於一個隊（例如 bsr 隊、saleslead 隊），每隊最多一個旗艦。隊**只是編組資訊**：`fleet ensure` 與巡檢照舊只看 `enabled`，隊與旗艦不影響誰被補起、怎麼補。
+
+- **寫入**：`fleet sessions set … --squad bsr [--flagship]`。隊名 1–32 個 `a-z 0-9 -`；`--flagship` 一定要搭配 `--squad`，不合規則都是參數錯誤（exit 2），什麼都不送。`set` 整列取代，所以**不給 `--squad` 就是不屬任何隊**（原本的隊會被清掉）。
+- **一隊一旗艦**：把一列設成某隊旗艦時，若同隊已有**另一列**是旗艦，拒絕（exit 1、不寫入），訊息指出現有旗艦（`host/session`），先把那列以不帶 `--flagship` 的 `set` 改成隊員再設。同一列重設不算衝突。規則由資料庫的 partial unique index `claudecat_fleet_sessions_v2_one_flagship`（`ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1`）守住；寫入前的檢查只是為了給友善訊息。兩台同時 `set` 同隊旗艦時，後寫的那台被索引擋下（UNIQUE constraint），再查一次現有旗艦，用同樣的訊息拒絕。
+- **列表**：`fleet sessions` 表格第一欄是 `SQUAD`（旗艦 `bsr*`、隊員 `bsr`、無隊 `-`）；排序是有隊的依隊名、同隊旗艦在前、再依 host、session，無隊的排最後（都是逐位元組比，大寫排在小寫前）。`--squad NAME` 只列那一隊（可與 `--host` 併用）。`--json` 每列都有 `squad`（無隊為 `null`）與 `flagship`（bool）。
+- **總表**：`claudecat fleet` 表格上方、巡檢那幾行之後，每隊一行：`squad bsr: flagship NUC11i5/bsrnuc (enabled); members: Thinkpade15/bsrthink (disabled), …`（沒有旗艦寫 `flagship -`，沒有隊員寫 `members: -`，`enabled` 讀不出來寫 `unknown`）；沒有任何隊就不印。期望清單讀不到時表格照印，stderr 說一行。`fleet --json` 不變（仍是主機陣列），隊的資訊只在 `fleet sessions --json` 每列的 `squad`／`flagship`。
+- **儲存與遷移**：表多兩欄 `squad TEXT`（可 NULL）、`flagship INTEGER NOT NULL DEFAULT 0`，以及上述一隊一旗艦的索引。新建的表直接就有兩欄；舊表在 `fleet sessions`、`fleet sessions set` 或 `fleet` 時補上，分兩趟：先在同一個 pipeline 裡 `CREATE TABLE IF NOT EXISTS` 並讀 `pragma_table_info`，缺哪欄才各送一次 `ALTER TABLE … ADD COLUMN`（Hrana batch 的 condition 分不出錯誤種類，所以不用它）。ALTER 回 `duplicate column name` 視為成功（另一台剛好同時補上）；讀欄位或 ALTER 的其他任何錯誤都讓指令失敗並印出 Turso 的原話。欄位齊了才在下一個 pipeline 開頭 `CREATE UNIQUE INDEX IF NOT EXISTS` 索引。重跑不會再 ALTER。`fleet ensure` 與巡檢不讀這兩欄、也不做遷移。
+- **與舊版共存**：舊版 binary 的 UPSERT 只 `SET` 它列出的欄位，在舊版機器上 `set` 一列**不會清掉**該列的隊；它新增的列是無隊、非旗艦。舊版 SELECT 列欄位名，加欄位不影響它。反過來，要改隊只能用新版。
 
 ### 巡檢怎麼運作（設計 §5）
 
