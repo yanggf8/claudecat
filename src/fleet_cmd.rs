@@ -1,9 +1,9 @@
 //! The `claudecat fleet` subcommands.
 use crate::fleet_allow::{allow_path, load_allow, Allow};
 use crate::fleet_sessions::{
-    check_key, check_row, check_ssh, printable, render_hosts_json, render_hosts_table,
-    render_sessions_json, render_sessions_table, squad_lines, squads, HostRow, Membership,
-    SessionRow, Start, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
+    check_key, check_row, check_ssh, doubled_flagships, printable, render_hosts_json,
+    render_hosts_table, render_sessions_json, render_sessions_table, squad_lines, squads, Doubled,
+    HostRow, Membership, SessionRow, Start, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
 };
 use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
 use crate::fleet_view::{pick, render_table, summarize, Need, Pool, Summary};
@@ -58,11 +58,26 @@ fn summaries() -> Result<Vec<Summary>, String> {
     Ok(rows.iter().map(|r| summarize(r, now)).collect())
 }
 
+/// On stderr, after `prefix` (`fleet sessions`): the squads with two flagships or more and how
+/// to mend them. Nothing when there is none.
+fn warn_doubled(prefix: &str, doubled: &[Doubled]) {
+    if !doubled.is_empty() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "{prefix}: warning: {}",
+            doubled_flagships(doubled)
+        );
+    }
+}
+
 /// The squads of the sessions table, for the lines above the `fleet` table. A table that cannot
 /// be read is said on stderr and is no reason to hide the hosts: no squads then.
 fn fleet_squads() -> Vec<crate::fleet_sessions::Squad> {
     match with_store("squads", |s| s.squad_rows()) {
-        Ok(rows) => squads(&rows),
+        Ok((rows, doubled)) => {
+            warn_doubled("fleet", &doubled);
+            squads(&rows)
+        }
         Err(e) => {
             let _ = writeln!(std::io::stderr(), "fleet: the squads cannot be read: {e}");
             Vec::new()
@@ -242,12 +257,13 @@ pub fn sessions_cmd(host: Option<String>, squad: Option<String>, json: bool) -> 
         Err(e) => return fail(&format!("fleet {what}: {e}")),
     };
     let me = crate::host::resolve_host();
-    let (mut rows, old_table) = match with_store(what, |s| {
+    let (mut rows, old_table, doubled) = match with_store(what, |s| {
         s.list_sessions(host.as_deref(), &allow, &home, me.as_deref())
     }) {
         Ok(r) => r,
         Err(e) => return fail(&e),
     };
+    warn_doubled(&format!("fleet {what}"), &doubled);
     if let Some(squad) = &squad {
         rows.retain(|r| r.squad.as_ref() == Some(squad));
     }
@@ -346,11 +362,18 @@ pub fn sessions_set(given: SessionSet) -> i32 {
     }
     // The check before the write is for the message; the index holds the rule. When another
     // machine made a flagship between the two, the write is refused and the check run again.
+    // While a squad has two flagships there is no index: no row is made a flagship then.
     let flagship_there = || match &membership.squad {
-        Some(squad) if membership.flagship => with_store(what, |s| {
-            s.flagship_of(squad, &row.host, &row.session)
-        })
-        .map(|found| found.map(|(host, session)| flagship_taken(what, squad, &host, &session))),
+        Some(squad) if membership.flagship => {
+            with_store(what, |s| s.flagship_of(squad, &row.host, &row.session)).map(
+                |(found, doubled)| {
+                    if !doubled.is_empty() {
+                        return Some(format!("fleet {what}: {}", doubled_flagships(&doubled)));
+                    }
+                    found.map(|(host, session)| flagship_taken(what, squad, &host, &session))
+                },
+            )
+        }
         _ => Ok(None),
     };
     match flagship_there() {
@@ -358,13 +381,16 @@ pub fn sessions_set(given: SessionSet) -> i32 {
         Ok(Some(taken)) => return fail(&taken),
         Err(e) => return fail(&e),
     }
-    if let Err(e) = with_store(what, |s| s.upsert_session(&row, &membership)) {
-        if e.contains(UNIQUE_FAILED) {
-            if let Ok(Some(taken)) = flagship_there() {
-                return fail(&taken);
+    match with_store(what, |s| s.upsert_session(&row, &membership)) {
+        Ok(doubled) => warn_doubled(&format!("fleet {what}"), &doubled),
+        Err(e) => {
+            if e.contains(UNIQUE_FAILED) {
+                if let Ok(Some(taken)) = flagship_there() {
+                    return fail(&taken);
+                }
             }
+            return fail(&e);
         }
-        return fail(&e);
     }
     // 3.1: a host no machine has pushed under is probably a misspelt name. The row is saved:
     // the machine may simply not be up yet.

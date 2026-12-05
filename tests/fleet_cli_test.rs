@@ -7237,7 +7237,7 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
             .collect()
     };
     let calls = db.stub.requests.lock().unwrap().len() - first;
-    assert_eq!(calls, 4);
+    assert_eq!(calls, 5);
     assert_eq!(
         sqls(first),
         [
@@ -7253,9 +7253,10 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
         sqls(first + 2),
         ["ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN flagship INTEGER NOT NULL DEFAULT 0"]
     );
+    // the index alone, before the read
     assert_eq!(
-        sqls(first + 3)[0],
-        "CREATE UNIQUE INDEX IF NOT EXISTS claudecat_fleet_sessions_v2_one_flagship ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1"
+        sqls(first + 3),
+        ["CREATE UNIQUE INDEX IF NOT EXISTS claudecat_fleet_sessions_v2_one_flagship ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1"]
     );
     // the old row: in no squad, not a flagship
     assert_eq!(
@@ -7440,6 +7441,251 @@ fn the_index_holds_one_flagship_per_squad_on_the_database() {
         [],
     );
     assert!(made_one.is_err(), "{made_one:?}");
+}
+
+// ---- two flagships of a squad already in the table: the index cannot be made ------------------
+
+/// A table of this version with two flagships of `bsr` (nuc/a and gpu/b) and a member (mac/m),
+/// put there before any index: what a hand edit, or two writes of builds without the index,
+/// leave behind.
+fn two_flagships(db: &Sqlited) {
+    exec(db, claudecat::fleet_sessions::CREATE_SESSIONS_SQL);
+    let conn = db.conn.lock().unwrap();
+    put_in_squad(&conn, "nuc", "a", "bsr", 1);
+    put_in_squad(&conn, "gpu", "b", "bsr", 1);
+    put_in_squad(&conn, "mac", "m", "bsr", 0);
+}
+
+/// Every row of the sessions table, every column, in key order: to see that nothing was written.
+fn table_dump(db: &Sqlited) -> Vec<String> {
+    let conn = db.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT quote(host), quote(session), quote(window), quote(dir), quote(name), quote(start), quote(launcher), quote(args), quote(enabled), quote(updated_at), quote(squad), quote(flagship) FROM claudecat_fleet_sessions_v2 ORDER BY host, session")
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok((0..12)
+            .map(|i| r.get::<_, String>(i).unwrap())
+            .collect::<Vec<_>>()
+            .join("|"))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+fn one_flagship_index_made(db: &Sqlited) -> bool {
+    db.conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'claudecat_fleet_sessions_v2_one_flagship'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+        == 1
+}
+
+/// The warning (or the refusal) names the squad, its flagships, and the way out.
+fn says_two_flagships(err: &str) {
+    assert!(
+        err.contains("squad bsr has 2 flagships: gpu/b, nuc/a"),
+        "{err}"
+    );
+    assert!(
+        err.contains("claudecat fleet sessions set <host> <session> … --squad bsr"),
+        "{err}"
+    );
+    assert!(err.contains("without --flagship"), "{err}");
+}
+
+#[test]
+fn two_flagships_of_a_squad_are_listed_with_a_warning_and_the_way_to_mend_them() {
+    let db = sqlited();
+    two_flagships(&db);
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_snapshot(&db, "nuc");
+    let first = db.stub.requests.lock().unwrap().len();
+    let o = run(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let err = text(&o.stderr);
+    assert!(err.contains("fleet sessions: warning:"), "{err}");
+    says_two_flagships(&err);
+    let rows: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rows.len(), 3);
+    // the index is a trip of its own, before the read: its failure sends nothing after it
+    let calls = db.stub.requests.lock().unwrap().len();
+    let alone = (first..calls)
+        .map(|call| statements(&db.stub, call))
+        .find(|s| {
+            s.iter()
+                .any(|r| r.to_string().contains("CREATE UNIQUE INDEX"))
+        })
+        .unwrap();
+    let executed = alone.iter().filter(|r| r["type"] == "execute").count();
+    assert_eq!(executed, 1, "{alone:?}");
+    // the table and its squad lines too
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let err = text(&o.stderr);
+    assert!(err.contains("fleet: warning:"), "{err}");
+    says_two_flagships(&err);
+    assert!(text(&o.stdout).contains("bsr"), "{}", text(&o.stdout));
+    assert!(!one_flagship_index_made(&db));
+}
+
+#[test]
+fn with_two_flagships_there_no_row_is_made_a_flagship_and_nothing_is_written() {
+    let db = sqlited();
+    two_flagships(&db);
+    let before = table_dump(&db);
+    for (host, session, squad) in [
+        ("mac", "m", "bsr"),
+        ("mac", "c", "bsr"),
+        ("mac", "d", "other"),
+    ] {
+        let (code, out, err) = set_in(&db, host, session, &["--squad", squad, "--flagship"]);
+        assert_eq!(code, 1, "{host}/{session}: {out}");
+        assert!(err.contains("fleet sessions set:"), "{err}");
+        says_two_flagships(&err);
+        assert_eq!(table_dump(&db), before, "{host}/{session}");
+    }
+    assert!(!db
+        .ran
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.starts_with("INSERT")));
+}
+
+#[test]
+fn making_one_of_two_flagships_a_member_mends_the_squad_and_the_index_is_made() {
+    let db = sqlited();
+    two_flagships(&db);
+    let (code, out, err) = set_in(&db, "gpu", "b", &["--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("saved: gpu b"), "{out}");
+    assert!(!err.contains("flagships"), "{err}");
+    assert!(one_flagship_index_made(&db));
+    assert_eq!(
+        squads_listed(&db, &[]),
+        [
+            ("nuc".into(), "a".into(), json!("bsr"), json!(true)),
+            ("gpu".into(), "b".into(), json!("bsr"), json!(false)),
+            ("mac".into(), "m".into(), json!("bsr"), json!(false)),
+        ]
+    );
+    let o = run(&db.stub, &["fleet", "sessions"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(!text(&o.stderr).contains("warning"), "{}", text(&o.stderr));
+    // and the index holds the rule again
+    let (code, _, err) = set_in(&db, "mac", "m", &["--squad", "bsr", "--flagship"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("squad bsr already has a flagship: nuc/a"),
+        "{err}"
+    );
+
+    // taking a row out of every squad mends it too
+    let db = sqlited();
+    two_flagships(&db);
+    let (code, _, err) = set_in(&db, "nuc", "a", &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(one_flagship_index_made(&db));
+}
+
+#[test]
+fn with_three_flagships_one_mend_saves_the_row_and_still_warns() {
+    let db = sqlited();
+    two_flagships(&db);
+    put_in_squad(&db.conn.lock().unwrap(), "mac", "z", "bsr", 1);
+    let (code, out, err) = set_in(&db, "gpu", "b", &["--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("saved: gpu b"), "{out}");
+    assert!(
+        err.contains("squad bsr has 2 flagships: mac/z, nuc/a"),
+        "{err}"
+    );
+    assert!(!one_flagship_index_made(&db));
+}
+
+#[test]
+fn two_flagships_made_between_the_check_and_the_write_still_keep_a_flagship_out() {
+    // after this machine looked for bsr's flagship, the table gets two flagships of saleslead
+    // (the index dropped and rows put there by hand)
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let once = Arc::clone(&fired);
+    let db = store_with(move |db, body| {
+        if body.to_string().contains("AND flagship = 1 AND NOT")
+            && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            db.execute_batch("DROP INDEX claudecat_fleet_sessions_v2_one_flagship")
+                .unwrap();
+            put_in_squad(db, "nuc", "s1", "saleslead", 1);
+            put_in_squad(db, "gpu", "s2", "saleslead", 1);
+        }
+    });
+    let (code, out, err) = set_in(&db, "mac", "c", &["--squad", "bsr", "--flagship"]);
+    assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        err.contains("squad saleslead has 2 flagships: gpu/s2, nuc/s1"),
+        "{err}"
+    );
+    assert!(!table_dump(&db).iter().any(|r| r.starts_with("'mac'")));
+}
+
+#[test]
+fn a_unique_refusal_of_the_index_reads_and_mends_and_nothing_else_is_sent_after_it() {
+    // the stand-in refuses the index as Turso would with two flagships there
+    let db = faulty(|_, sql| {
+        sql.starts_with("CREATE UNIQUE INDEX").then(|| {
+            "SQLite error: UNIQUE constraint failed: claudecat_fleet_sessions_v2.squad".to_owned()
+        })
+    });
+    two_flagships(&db);
+    let o = run(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    says_two_flagships(&text(&o.stderr));
+    let before = table_dump(&db);
+    let (code, _, err) = set_in(&db, "mac", "c", &["--squad", "bsr", "--flagship"]);
+    assert_eq!(code, 1);
+    says_two_flagships(&err);
+    assert_eq!(table_dump(&db), before);
+    let (code, _, err) = set_in(&db, "gpu", "b", &["--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(table_dump(&db).len(), 3);
+}
+
+#[test]
+fn an_index_that_fails_for_another_reason_fails_the_command_and_writes_nothing() {
+    let db = faulty(|_, sql| {
+        sql.starts_with("CREATE UNIQUE INDEX")
+            .then(|| "SQLite error: database is locked".to_owned())
+    });
+    exec(&db, claudecat::fleet_sessions::CREATE_SESSIONS_SQL);
+    put_in_squad(&db.conn.lock().unwrap(), "nuc", "a", "bsr", 1);
+    let before = table_dump(&db);
+    for extra in [
+        &["--squad", "bsr"][..],
+        &[][..],
+        &["--squad", "x", "--flagship"][..],
+    ] {
+        let (code, out, err) = set_in(&db, "gpu", "b", extra);
+        assert_eq!(code, 1, "{extra:?}: {out}");
+        assert!(err.contains("database is locked"), "{err}");
+        assert_eq!(table_dump(&db), before, "{extra:?}");
+    }
+    let o = run(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    assert!(text(&o.stderr).contains("database is locked"));
+    let ran = db.ran.lock().unwrap().clone();
+    assert!(!ran.iter().any(|s| s.starts_with("INSERT")), "{ran:?}");
+    // nothing of the squads is read after the index failed
+    assert!(
+        !ran.iter().any(|s| s.contains("squad, flagship FROM")),
+        "{ran:?}"
+    );
 }
 
 #[test]

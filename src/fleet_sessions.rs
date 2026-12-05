@@ -36,8 +36,12 @@ pub const SESSION_COLUMNS_SQL: &str =
 /// flagship at once cannot both succeed, whatever each one checked before. A row of no squad
 /// (NULL) is never in conflict, and members (flagship 0) are not in the index.
 pub const CREATE_ONE_FLAGSHIP_INDEX_SQL: &str = "CREATE UNIQUE INDEX IF NOT EXISTS claudecat_fleet_sessions_v2_one_flagship ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1";
-/// What Turso says of a write the index refused.
+/// What Turso says of a write the index refused, and of the index itself when the table already
+/// has two flagships of a squad.
 pub const UNIQUE_FAILED: &str = "UNIQUE constraint failed";
+/// The flagships of every squad that has more than one, by squad then host and session: why
+/// the one-flagship index cannot be made.
+pub const DOUBLE_FLAGSHIPS_SQL: &str = "SELECT squad, host, session FROM claudecat_fleet_sessions_v2 WHERE flagship = 1 AND squad IN (SELECT squad FROM claudecat_fleet_sessions_v2 WHERE flagship = 1 GROUP BY squad HAVING count(*) > 1) ORDER BY squad, host, session";
 /// Writes the squad too. A binary from before squads lists its own columns and sets only those
 /// on a conflict, so its `set` of a row leaves the squad the row has.
 pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship";
@@ -315,6 +319,41 @@ pub fn squads(rows: &[Listed]) -> Vec<Squad> {
         }
     }
     out
+}
+
+/// A squad with more than one flagship, and those rows (host, session): only a table edited by
+/// hand, or written by two machines before the one-flagship index was made, has one. While any
+/// squad has, the index cannot be made and the database holds no squad to one flagship.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Doubled {
+    pub squad: String,
+    pub flagships: Vec<(String, String)>,
+}
+
+/// What is wrong and how to mend it, in one line: `squad bsr has 2 flagships: gpu/b, nuc/a`,
+/// for each squad, and the `set` that makes a row a member.
+pub fn doubled_flagships(doubled: &[Doubled]) -> String {
+    let squads: Vec<String> = doubled
+        .iter()
+        .map(|d| {
+            let rows: Vec<String> = d
+                .flagships
+                .iter()
+                .map(|(h, s)| format!("{}/{}", printable(h), printable(s)))
+                .collect();
+            format!(
+                "squad {} has {} flagships: {}; make all but one members with `claudecat fleet sessions set <host> <session> … --squad {}` (without --flagship)",
+                printable(&d.squad),
+                d.flagships.len(),
+                rows.join(", "),
+                printable(&d.squad)
+            )
+        })
+        .collect();
+    format!(
+        "{}; until then no row is made a flagship",
+        squads.join("; ")
+    )
 }
 
 /// One line per squad, for above the `fleet` table:
@@ -641,7 +680,13 @@ impl<H: Http> Store<'_, H> {
     /// it a moment before, and the column is there; any other refusal, of the read or of an
     /// ALTER, is the command's failure, in Turso's words. A table that has its columns is never
     /// altered.
-    pub fn sessions_ready(&self) -> Result<(), String> {
+    ///
+    /// Then the one-flagship index is made, in a trip of its own, before anything is read or
+    /// written: when it cannot be, nothing is sent after it. Refused because a squad already
+    /// has two flagships (`UNIQUE_FAILED`), it is no failure: those squads come back, to be
+    /// warned of and mended, and no row may be made a flagship meanwhile. Any other refusal is
+    /// the command's failure.
+    pub fn sessions_ready(&self) -> Result<Vec<Doubled>, String> {
         let results = self.pipeline(vec![
             execute(CREATE_SESSIONS_SQL),
             execute(SESSION_COLUMNS_SQL),
@@ -661,18 +706,46 @@ impl<H: Http> Store<'_, H> {
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        self.one_flagship_index()
     }
 
-    /// `statements` on the sessions table with its squads: after `sessions_ready`, in a
-    /// pipeline that makes the one-flagship index first. Their results, the index's left out.
-    fn on_squads(&self, statements: Vec<Value>) -> Result<Vec<Value>, String> {
-        self.sessions_ready()?;
-        let mut requests = vec![execute(CREATE_ONE_FLAGSHIP_INDEX_SQL)];
-        requests.extend(statements);
-        let mut results = self.pipeline(requests)?;
-        results.remove(0);
-        Ok(results)
+    /// The one-flagship index made, alone: no squad doubled then. Refused as a duplicate, the
+    /// squads with two flagships or more; with none to be found (mended a moment before by
+    /// another machine), the refusal as Turso gave it.
+    fn one_flagship_index(&self) -> Result<Vec<Doubled>, String> {
+        let refusal = match self.pipeline(vec![execute(CREATE_ONE_FLAGSHIP_INDEX_SQL)]) {
+            Ok(_) => return Ok(Vec::new()),
+            Err(e) if e.contains(UNIQUE_FAILED) => e,
+            Err(e) => return Err(e),
+        };
+        let results = self.pipeline(vec![execute(DOUBLE_FLAGSHIPS_SQL)])?;
+        let mut doubled: Vec<Doubled> = Vec::new();
+        for row in rows_of(&results[0]) {
+            let owned = |i| cell(row, i).text().map(str::to_owned);
+            let (Some(squad), Some(host), Some(session)) = (owned(0), owned(1), owned(2)) else {
+                continue;
+            };
+            if doubled.last().is_none_or(|d| d.squad != squad) {
+                doubled.push(Doubled {
+                    squad,
+                    flagships: Vec::new(),
+                });
+            }
+            if let Some(d) = doubled.last_mut() {
+                d.flagships.push((host, session));
+            }
+        }
+        if doubled.is_empty() {
+            return Err(refusal);
+        }
+        Ok(doubled)
+    }
+
+    /// `statements` on the sessions table with its squads, after `sessions_ready`: their
+    /// results, and the squads with two flagships or more.
+    fn on_squads(&self, statements: Vec<Value>) -> Result<(Vec<Value>, Vec<Doubled>), String> {
+        let doubled = self.sessions_ready()?;
+        Ok((self.pipeline(statements)?, doubled))
     }
 
     /// Every desired session, or only host `host`'s, ordered by host then session, each checked
@@ -686,43 +759,51 @@ impl<H: Http> Store<'_, H> {
         allow: &Allow,
         home: &str,
         self_host: Option<&str>,
-    ) -> Result<(Vec<Listed>, bool), String> {
+    ) -> Result<(Vec<Listed>, bool, Vec<Doubled>), String> {
         let select = match host {
             Some(h) => json!({"type": "execute", "stmt": {
                 "sql": LIST_SESSIONS_OF_HOST_SQL, "args": [text_arg(h)],
             }}),
             None => execute(LIST_SESSIONS_SQL),
         };
-        let results = self.on_squads(vec![select, execute(OLD_SESSIONS_TABLE_EXISTS_SQL)])?;
+        let (results, doubled) =
+            self.on_squads(vec![select, execute(OLD_SESSIONS_TABLE_EXISTS_SQL)])?;
         let mut rows = read_cells(rows_of(&results[0]), allow, home, self_host);
         squad_order(&mut rows);
-        Ok((rows, !rows_of(&results[1]).is_empty()))
+        Ok((rows, !rows_of(&results[1]).is_empty(), doubled))
     }
 
     /// Every row as Turso sent it, for its squad: not held to the rules or to any allowlist,
-    /// which say whether a row may be started and nothing of who sails with whom.
-    pub fn squad_rows(&self) -> Result<Vec<Listed>, String> {
-        let results = self.on_squads(vec![execute(LIST_SESSIONS_SQL)])?;
-        Ok(rows_of(&results[0]).iter().map(read_session_row).collect())
+    /// which say whether a row may be started and nothing of who sails with whom. With them, the
+    /// squads that have two flagships or more.
+    pub fn squad_rows(&self) -> Result<(Vec<Listed>, Vec<Doubled>), String> {
+        let (results, doubled) = self.on_squads(vec![execute(LIST_SESSIONS_SQL)])?;
+        Ok((
+            rows_of(&results[0]).iter().map(read_session_row).collect(),
+            doubled,
+        ))
     }
 
-    /// (host, session) of the flagship squad `squad` has, other than the row (host, session).
+    /// (host, session) of the flagship squad `squad` has, other than the row (host, session); and
+    /// the squads that have two flagships or more.
+    #[allow(clippy::type_complexity)]
     pub fn flagship_of(
         &self,
         squad: &str,
         host: &str,
         session: &str,
-    ) -> Result<Option<(String, String)>, String> {
-        let results = self.on_squads(vec![json!({"type": "execute", "stmt": {
+    ) -> Result<(Option<(String, String)>, Vec<Doubled>), String> {
+        let (results, doubled) = self.on_squads(vec![json!({"type": "execute", "stmt": {
             "sql": FLAGSHIP_OF_SQUAD_SQL,
             "args": [text_arg(squad), text_arg(host), text_arg(session)],
         }})])?;
-        Ok(rows_of(&results[0]).iter().find_map(|row| {
+        let found = rows_of(&results[0]).iter().find_map(|row| {
             Some((
                 cell(row, 0).text()?.to_owned(),
                 cell(row, 1).text()?.to_owned(),
             ))
-        }))
+        });
+        Ok((found, doubled))
     }
 
     /// Host `host`'s rows as Turso sent them, cells and all: what `fleet ensure` keeps as its
@@ -765,9 +846,26 @@ impl<H: Http> Store<'_, H> {
     /// Create or replace one desired session, its squad included; the row's `updated_at` is
     /// stored as given. A second flagship of a squad is refused by the database (`UNIQUE_FAILED`
     /// in the error), however the check before the write came out.
-    pub fn upsert_session(&self, row: &SessionRow, membership: &Membership) -> Result<(), String> {
-        self.on_squads(vec![upsert_session_request(row, membership)])
-            .map(|_| ())
+    ///
+    /// While a squad has two flagships the index is not there to refuse one, so no row is made a
+    /// flagship then: refused here, nothing written. A row made a member, or put in no squad, is
+    /// written: that is how a squad is mended; the index is tried again after, and the squads
+    /// still doubled come back. That second try failing is not the write's failure (it is
+    /// done): the squads come back as they were, and the next command tries again.
+    pub fn upsert_session(
+        &self,
+        row: &SessionRow,
+        membership: &Membership,
+    ) -> Result<Vec<Doubled>, String> {
+        let doubled = self.sessions_ready()?;
+        if !doubled.is_empty() && membership.flagship {
+            return Err(doubled_flagships(&doubled));
+        }
+        self.pipeline(vec![upsert_session_request(row, membership)])?;
+        if doubled.is_empty() {
+            return Ok(doubled);
+        }
+        Ok(self.one_flagship_index().unwrap_or(doubled))
     }
 
     /// Delete one desired session; `Ok(false)` when there was no such row.
@@ -1770,8 +1868,13 @@ mod tests {
                 {"type":"ok","response":{"type":"close"}}
             ]})
             .to_string(),
+            // the one-flagship index, in a trip of its own
             json!({"results": [
                 {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string(),
+            json!({"results": [
                 {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[good, bad]}}},
                 {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
                 {"type":"ok","response":{"type":"close"}}
@@ -1783,7 +1886,7 @@ mod tests {
             http: &listing,
             timeout: store.timeout,
         };
-        let (listed, _) = store
+        let (listed, _, _) = store
             .list_sessions(None, &Allow::default(), "/home/u", Some("me"))
             .unwrap();
         assert_eq!(listed.len(), 2);
