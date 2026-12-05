@@ -152,6 +152,9 @@ fn stub(rows: Vec<Vec<Value>>, status_code: u16) -> Stub {
 struct Sqlited {
     stub: Stub,
     conn: Arc<Mutex<rusqlite::Connection>>,
+    /// Every statement the database ran, in order: a batch's steps only when their condition
+    /// held, so a test can tell a migration that ran from one that was skipped.
+    ran: Arc<Mutex<Vec<String>>>,
 }
 
 fn sqlited() -> Sqlited {
@@ -162,9 +165,16 @@ fn sqlited() -> Sqlited {
 /// body it was asked: what another machine wrote between two calls of this one.
 fn store_with(hook: impl Fn(&rusqlite::Connection, &Value) + Send + 'static) -> Sqlited {
     let conn = Arc::new(Mutex::new(rusqlite::Connection::open_in_memory().unwrap()));
+    let ran = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&conn);
+    let log = Arc::clone(&ran);
     let stub = serve(200, move |body| {
         let db = seen.lock().unwrap();
+        let run_one = |stmt: &Value| {
+            let sql = stmt["sql"].as_str().unwrap_or_default();
+            log.lock().unwrap().push(sql.to_owned());
+            sql_result(&db, sql, stmt["args"].as_array())
+        };
         let results: Vec<Value> = body["requests"]
             .as_array()
             .map(|requests| {
@@ -173,15 +183,43 @@ fn store_with(hook: impl Fn(&rusqlite::Connection, &Value) + Send + 'static) -> 
                     .map(|r| match r["type"].as_str() {
                         // what this database refuses is answered as Turso answers it: an
                         // error of its own, in the place of the statement's result
-                        Some("execute") => match sql_result(
-                            &db,
-                            r["stmt"]["sql"].as_str().unwrap_or_default(),
-                            r["stmt"]["args"].as_array(),
-                        ) {
+                        Some("execute") => match run_one(&r["stmt"]) {
                             Ok(result) => json!({"type":"ok","response":{"type":"execute",
                                 "result": result}}),
                             Err(message) => json!({"type":"error","error": {"message": message}}),
                         },
+                        // Hrana's batch: each step runs when its condition holds on the steps
+                        // before it; a step that fails is an error of that step, not of the batch
+                        Some("batch") => {
+                            let mut outcome: Vec<Option<bool>> = Vec::new();
+                            let mut step_results = Vec::new();
+                            let mut step_errors = Vec::new();
+                            for step in r["batch"]["steps"].as_array().unwrap() {
+                                let go = step
+                                    .get("condition")
+                                    .is_none_or(|c| condition_holds(c, &outcome));
+                                if !go {
+                                    outcome.push(None);
+                                    step_results.push(Value::Null);
+                                    step_errors.push(Value::Null);
+                                    continue;
+                                }
+                                match run_one(&step["stmt"]) {
+                                    Ok(result) => {
+                                        outcome.push(Some(true));
+                                        step_results.push(result);
+                                        step_errors.push(Value::Null);
+                                    }
+                                    Err(message) => {
+                                        outcome.push(Some(false));
+                                        step_results.push(Value::Null);
+                                        step_errors.push(json!({"message": message}));
+                                    }
+                                }
+                            }
+                            json!({"type":"ok","response":{"type":"batch","result":{
+                                "step_results": step_results, "step_errors": step_errors}}})
+                        }
                         _ => json!({"type":"ok","response":{"type":"close"}}),
                     })
                     .collect()
@@ -190,7 +228,29 @@ fn store_with(hook: impl Fn(&rusqlite::Connection, &Value) + Send + 'static) -> 
         hook(&db, body);
         json!({"results": results})
     });
-    Sqlited { stub, conn }
+    Sqlited { stub, conn, ran }
+}
+
+/// A Hrana batch condition, on what the steps before it came to (`Some(true)` ran and succeeded,
+/// `Some(false)` failed, `None` was skipped).
+fn condition_holds(c: &Value, outcome: &[Option<bool>]) -> bool {
+    let step = |c: &Value| outcome[c["step"].as_u64().unwrap() as usize];
+    match c["type"].as_str().unwrap() {
+        "ok" => step(c) == Some(true),
+        "error" => step(c) == Some(false),
+        "not" => !condition_holds(&c["cond"], outcome),
+        "and" => c["conds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| condition_holds(c, outcome)),
+        "or" => c["conds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| condition_holds(c, outcome)),
+        other => panic!("a batch condition the stub does not know: {other}"),
+    }
 }
 
 /// One statement on SQLite, answered as Turso answers: the rows of a SELECT, else how many rows
@@ -215,7 +275,9 @@ fn sql_result(
     let values: Vec<Sql> = args
         .map(|a| a.iter().map(sql_value).collect())
         .unwrap_or_default();
-    let mut stmt = db.prepare(sql).unwrap();
+    // a statement that cannot be prepared (a column that is not there) is the database's
+    // refusal, as Turso answers it
+    let mut stmt = db.prepare(sql).map_err(|e| e.to_string())?;
     if sql.starts_with("SELECT") {
         let columns = stmt.column_count();
         let mut rows = stmt.query(rusqlite::params_from_iter(values)).unwrap();
@@ -383,7 +445,7 @@ fn fleet_json_lists_every_host_with_its_state() {
         ],
         200,
     );
-    let v = json_of(&s, &["fleet", "--json"]);
+    let v = json_of(&s, &["fleet", "--json"])["hosts"].clone();
     let states: Vec<(&str, &str)> = v
         .as_array()
         .unwrap()
@@ -418,7 +480,7 @@ fn fleet_json_reports_the_capacity_of_each_host_and_no_slot_count() {
         ],
         200,
     );
-    let v = json_of(&s, &["fleet", "--json"]);
+    let v = json_of(&s, &["fleet", "--json"])["hosts"].clone();
     let gpu = &v[0];
     assert_eq!(
         sorted_keys(gpu),
@@ -491,7 +553,7 @@ fn an_idle_machine_does_not_report_that_nothing_runs() {
     ]);
     quiet["compiling"] = json!([{"pid": 3, "name": "rustc", "cwd": "/x"}]);
     let s = stub(vec![db_row("quiet", 600, Ok(quiet))], 200);
-    let v = json_of(&s, &["fleet", "--json"]);
+    let v = json_of(&s, &["fleet", "--json"])["hosts"].clone();
     assert_eq!(v[0]["state"], "idle");
     assert_eq!(
         (v[0]["holders"].clone(), v[0]["compiling"].clone()),
@@ -528,7 +590,7 @@ fn a_row_keeps_its_reservations_for_the_reporting_machines_warm_up_window() {
         ],
         200,
     );
-    let v = json_of(&s, &["fleet", "--json"]);
+    let v = json_of(&s, &["fleet", "--json"])["hosts"].clone();
     let row = |host: &str| {
         v.as_array()
             .unwrap()
@@ -1087,7 +1149,7 @@ fn pick_skips_blocked_machines_and_reserved_memory_only_while_the_report_is_fres
         assert_eq!(hosts(&v), ["big", "small", "room"], "{kind}");
         assert_eq!(v[2]["mem_headroom_mb"], 4000);
     }
-    let v = json_of(&s, &["fleet", "--json"]);
+    let v = json_of(&s, &["fleet", "--json"])["hosts"].clone();
     let used_up = v
         .as_array()
         .unwrap()
@@ -1113,7 +1175,7 @@ fn pick_skips_blocked_machines_and_reserved_memory_only_while_the_report_is_fres
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(hosts(&v), ["used-up"]);
     assert_eq!(v[0]["mem_headroom_mb"], 4000);
-    let v = json_of(&s, &["fleet", "--json"]);
+    let v = json_of(&s, &["fleet", "--json"])["hosts"].clone();
     assert_eq!(v[0]["mem_headroom_mb"], 4000);
     assert_eq!(v[0]["load_headroom"], 5.5);
     assert_eq!(v[0]["warming"], 0);
@@ -1281,7 +1343,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
             "dir": "~/b/finance-engineering", "name": "Bsr gpu", "start": "new",
             "launcher": "zcode",
             "args": ["--remote-control", "finance-engineering", "--model", "opus"],
-            "enabled": false, "state": "invalid",
+            "enabled": false, "squad": null, "flagship": false, "state": "invalid",
             "reason": "launcher `zcode` is not in this machine's allowlist",
         }])
     );
@@ -1311,7 +1373,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
         json!({
             "host": "nuc", "session": "bsrnuc", "dir": "~/c/agent-portal-tpm",
             "name": "Bsr nuc", "start": "continue", "launcher": "claude", "args": [],
-            "enabled": true, "state": "ok",
+            "enabled": true, "squad": null, "flagship": false, "state": "ok",
         })
     );
     // set replaces the row whole: enabled again, and no flag or window left over
@@ -1424,7 +1486,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
     );
     assert_eq!(listed(&db.stub, &["fleet", "sessions", "--json"]).len(), 2);
     // a row that breaks a rule is still a row that can be removed
-    exec(&db, "INSERT INTO claudecat_fleet_sessions_v2 VALUES ('gpu', 'a:b', NULL, '/x', 'n', 'continue', 'claude', '[]', 1, '2026-11-28T00:00:00Z')");
+    exec(&db, "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at) VALUES ('gpu', 'a:b', NULL, '/x', 'n', 'continue', 'claude', '[]', 1, '2026-11-28T00:00:00Z')");
     let o = run(&db.stub, &["fleet", "sessions", "rm", "gpu", "a:b"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(
@@ -1611,14 +1673,14 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
     assert_eq!(
         lines,
         [
-            "HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS EN STATE REASON",
-            "gpu attach - - n ~/c/u claude [] 1 invalid cannot be read: start `attach` is unknown",
-            "gpu evil - continue n ~/c/v claude [\"--dangerously-skip-permissions\",\"x\"] 1 invalid flag `--dangerously-skip-permissions` is not in this machine's allowlist",
-            "gpu off - resume n ~/c/t claude [] 0 ok",
-            "gpu path - continue n ~/c/z ./sh [] 0 invalid launcher must be a bare name of A-Z a-z 0-9 _ -",
-            "nuc a:b - continue n ~/c/x claude [] 1 invalid session must be 1-64 of A-Z a-z 0-9 _ -",
-            "nuc bsrnuc - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] 1 ok",
-            "nuc dash - continue -x ~/c/y claude [] 1 invalid name must not start with - (it would be read as a flag)",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS EN STATE REASON",
+            "- gpu attach - - n ~/c/u claude [] 1 invalid cannot be read: start `attach` is unknown",
+            "- gpu evil - continue n ~/c/v claude [\"--dangerously-skip-permissions\",\"x\"] 1 invalid flag `--dangerously-skip-permissions` is not in this machine's allowlist",
+            "- gpu off - resume n ~/c/t claude [] 0 ok",
+            "- gpu path - continue n ~/c/z ./sh [] 0 invalid launcher must be a bare name of A-Z a-z 0-9 _ -",
+            "- nuc a:b - continue n ~/c/x claude [] 1 invalid session must be 1-64 of A-Z a-z 0-9 _ -",
+            "- nuc bsrnuc - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] 1 ok",
+            "- nuc dash - continue -x ~/c/y claude [] 1 invalid name must not start with - (it would be read as a flag)",
         ]
     );
     let v = listed(&db.stub, &["fleet", "sessions", "--json"]);
@@ -1665,7 +1727,7 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
         v[0],
         json!({
             "host": "gpu", "session": "attach", "dir": "~/c/u", "name": "n", "launcher": "claude",
-            "args": [], "enabled": true, "state": "invalid",
+            "args": [], "enabled": true, "squad": null, "flagship": false, "state": "invalid",
             "reason": "cannot be read: start `attach` is unknown",
         })
     );
@@ -1882,8 +1944,8 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
     assert_eq!(
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
-            "HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS EN STATE REASON",
-            "nuc new - continue New ~/y claude [] 1 ok",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS EN STATE REASON",
+            "- nuc new - continue New ~/y claude [] 1 ok",
         ]
     );
     // without the old table nothing is said of it
@@ -6830,4 +6892,508 @@ fn the_notify_script_keeps_its_own_files_private_whatever_the_umask() {
     assert_eq!(mode(&state), 0o600);
     assert_eq!(std::fs::read_to_string(&state).unwrap().lines().count(), 2);
     assert!(!state.with_extension("new").exists());
+}
+
+// ---- squads: `--squad`, `--flagship`, the SQUAD column and the lines above `fleet` -------------
+
+/// `fleet sessions set <host> <session> --dir /srv/<session> --name n` and `extra` (exit code,
+/// stdout, stderr).
+fn set_in(db: &Sqlited, host: &str, session: &str, extra: &[&str]) -> (i32, String, String) {
+    let dir = format!("/srv/{session}");
+    let mut args = vec![
+        "fleet", "sessions", "set", host, session, "--dir", &dir, "--name", "n",
+    ];
+    args.extend_from_slice(extra);
+    let o = run(&db.stub, &args);
+    (
+        o.status.code().unwrap_or(-1),
+        text(&o.stdout),
+        text(&o.stderr),
+    )
+}
+
+/// (host, session, squad, flagship) of every row `fleet sessions --json <extra>` lists, in its
+/// order.
+fn squads_listed(db: &Sqlited, extra: &[&str]) -> Vec<(String, String, Value, Value)> {
+    let mut args = vec!["fleet", "sessions", "--json"];
+    args.extend_from_slice(extra);
+    listed(&db.stub, &args)
+        .iter()
+        .map(|r| {
+            (
+                r["host"].as_str().unwrap().to_owned(),
+                r["session"].as_str().unwrap().to_owned(),
+                r["squad"].clone(),
+                r["flagship"].clone(),
+            )
+        })
+        .collect()
+}
+
+/// What `fleet sessions set` wrote before squads, copied from that version: it lists its own
+/// columns and sets only those on a conflict. Not the program's constant: the point is what the
+/// binaries already installed send.
+const OLD_UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at";
+/// What `fleet sessions` read before squads, copied from that version.
+const OLD_SELECT_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
+/// The table as the version before squads made it.
+const OLD_CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, PRIMARY KEY(host, session))";
+
+/// The columns of the sessions table, in order.
+fn session_columns(db: &Sqlited) -> Vec<String> {
+    let conn = db.conn.lock().unwrap();
+    let mut stmt = conn
+        .prepare("SELECT name FROM pragma_table_info('claudecat_fleet_sessions_v2') ORDER BY cid")
+        .unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn set_writes_the_squad_and_the_flagship_and_the_listing_shows_them() {
+    let db = sqlited();
+    let (code, out, err) = set_in(&db, "NUC11i5", "bsrnuc", &["--squad", "bsr", "--flagship"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.trim().ends_with(" squad=bsr flagship=1"), "{out}");
+    let (code, out, err) = set_in(&db, "Thinkpade15", "bsrthink", &["--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.trim().ends_with(" squad=bsr flagship=0"), "{out}");
+    let (code, out, err) = set_in(&db, "gpu", "lone", &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !out.contains("squad"),
+        "no squad, nothing said of one: {out}"
+    );
+    // stored as asked: a NULL squad is no squad, and flagship 0 or 1
+    let stored: Vec<(String, Option<String>, i64)> = {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT session, squad, flagship FROM claudecat_fleet_sessions_v2 ORDER BY session",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        stored,
+        [
+            ("bsrnuc".to_owned(), Some("bsr".to_owned()), 1),
+            ("bsrthink".to_owned(), Some("bsr".to_owned()), 0),
+            ("lone".to_owned(), None, 0),
+        ]
+    );
+    // JSON: `squad` is null or the name, `flagship` a bool, on every row
+    assert_eq!(
+        squads_listed(&db, &[]),
+        [
+            ("NUC11i5".into(), "bsrnuc".into(), json!("bsr"), json!(true)),
+            (
+                "Thinkpade15".into(),
+                "bsrthink".into(),
+                json!("bsr"),
+                json!(false)
+            ),
+            ("gpu".into(), "lone".into(), Value::Null, json!(false)),
+        ]
+    );
+    // the table: SQUAD first, the flagship marked with `*`, no squad `-`
+    let o = run(&db.stub, &["fleet", "sessions"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let lines: Vec<String> = text(&o.stdout).lines().map(squeeze).collect();
+    assert!(lines[0].starts_with("SQUAD HOST SESSION "), "{}", lines[0]);
+    assert!(lines[1].starts_with("bsr* NUC11i5 bsrnuc "), "{}", lines[1]);
+    assert!(
+        lines[2].starts_with("bsr Thinkpade15 bsrthink "),
+        "{}",
+        lines[2]
+    );
+    assert!(lines[3].starts_with("- gpu lone "), "{}", lines[3]);
+
+    // `set` replaces the row whole: without --squad the row is in no squad again, and without
+    // --flagship a flagship is a member
+    let (code, _, err) = set_in(&db, "Thinkpade15", "bsrthink", &[]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = set_in(&db, "NUC11i5", "bsrnuc", &["--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    let of = |session: &str| {
+        squads_listed(&db, &[])
+            .into_iter()
+            .find(|r| r.1 == session)
+            .map(|r| (r.2, r.3))
+            .unwrap()
+    };
+    assert_eq!(of("bsrthink"), (Value::Null, json!(false)));
+    assert_eq!(of("bsrnuc"), (json!("bsr"), json!(false)));
+}
+
+#[test]
+fn flagship_without_squad_and_a_squad_that_breaks_the_name_rule_are_argument_errors() {
+    let db = sqlited();
+    for (extra, says) in [
+        (&["--flagship"][..], "--squad"),
+        (&["--squad", "BSR"][..], "a-z 0-9 -"),
+        (&["--squad", "bsr_1"][..], "a-z 0-9 -"),
+        (&["--squad", ""][..], "a-z 0-9 -"),
+        (&["--squad", &"a".repeat(33)][..], "1-32"),
+    ] {
+        let (code, _, err) = set_in(&db, "nuc", "a", extra);
+        assert_eq!(code, 2, "{extra:?}: {err}");
+        assert!(err.contains(says), "{extra:?}: {err}");
+    }
+    for name in ["bsr", "saleslead", "a-1", &"z".repeat(32)] {
+        let (code, _, err) = set_in(&db, "nuc", "a", &["--squad", name]);
+        assert_eq!(code, 0, "{name}: {err}");
+    }
+    // the filter is held to the same rule
+    let o = run(&db.stub, &["fleet", "sessions", "--squad", "Bsr"]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o.stderr));
+    // and is no option of `set`, as `--host` is not
+    let seen = db.stub.requests.lock().unwrap().len();
+    let o = run(
+        &db.stub,
+        &[
+            "fleet", "sessions", "--squad", "bsr", "set", "nuc", "b", "--dir", "/srv/b", "--name",
+            "n",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    assert!(
+        text(&o.stderr).contains("--squad only narrows the list"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert_eq!(
+        db.stub.requests.lock().unwrap().len(),
+        seen,
+        "nothing was sent"
+    );
+}
+
+#[test]
+fn a_squad_has_one_flagship_and_set_names_the_one_it_has() {
+    let db = sqlited();
+    let (code, _, err) = set_in(&db, "NUC11i5", "bsrnuc", &["--squad", "bsr", "--flagship"]);
+    assert_eq!(code, 0, "{err}");
+    // another row as the same squad's flagship: refused, naming the flagship there is
+    let (code, out, err) = set_in(
+        &db,
+        "Thinkpade15",
+        "bsrthink",
+        &["--squad", "bsr", "--flagship"],
+    );
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        err.contains("squad bsr already has a flagship: NUC11i5/bsrnuc"),
+        "{err}"
+    );
+    assert!(
+        err.contains("set NUC11i5 bsrnuc"),
+        "says which row to change first: {err}"
+    );
+    // and nothing was written for it
+    assert_eq!(squads_listed(&db, &[]).len(), 1);
+    // the same row set again as flagship is no conflict
+    let (code, _, err) = set_in(&db, "NUC11i5", "bsrnuc", &["--squad", "bsr", "--flagship"]);
+    assert_eq!(code, 0, "{err}");
+    // another squad has a flagship of its own
+    let (code, _, err) = set_in(
+        &db,
+        "MacBook-Pro.local",
+        "wfmac",
+        &["--squad", "saleslead", "--flagship"],
+    );
+    assert_eq!(code, 0, "{err}");
+    // a member of the squad is no conflict either
+    let (code, _, err) = set_in(&db, "Thinkpade15", "bsrthink", &["--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    // once the flagship is a member, another row may be the flagship
+    let (code, _, err) = set_in(&db, "NUC11i5", "bsrnuc", &["--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = set_in(
+        &db,
+        "Thinkpade15",
+        "bsrthink",
+        &["--squad", "bsr", "--flagship"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        squads_listed(&db, &["--squad", "bsr"]),
+        [
+            (
+                "Thinkpade15".into(),
+                "bsrthink".into(),
+                json!("bsr"),
+                json!(true)
+            ),
+            (
+                "NUC11i5".into(),
+                "bsrnuc".into(),
+                json!("bsr"),
+                json!(false)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_listing_orders_by_squad_flagship_first_then_host_and_session_and_squadless_last() {
+    let db = sqlited();
+    for (host, session, extra) in [
+        ("aaa", "free", &[][..]),
+        ("zzz", "s1", &["--squad", "saleslead"][..]),
+        ("bbb", "s2", &["--squad", "saleslead", "--flagship"][..]),
+        ("mmm", "b2", &["--squad", "bsr"][..]),
+        ("mmm", "b1", &["--squad", "bsr"][..]),
+        ("zzz", "b0", &["--squad", "bsr", "--flagship"][..]),
+        ("aaa", "b3", &["--squad", "bsr"][..]),
+    ] {
+        let (code, _, err) = set_in(&db, host, session, extra);
+        assert_eq!(code, 0, "{err}");
+    }
+    let order = |extra: &[&str]| -> Vec<String> {
+        squads_listed(&db, extra)
+            .into_iter()
+            .map(|(h, s, _, _)| format!("{h}/{s}"))
+            .collect()
+    };
+    assert_eq!(
+        order(&[]),
+        ["zzz/b0", "aaa/b3", "mmm/b1", "mmm/b2", "bbb/s2", "zzz/s1", "aaa/free"]
+    );
+    // `--squad` narrows it to one squad; with `--host`, to that host's rows of it
+    assert_eq!(order(&["--squad", "saleslead"]), ["bbb/s2", "zzz/s1"]);
+    assert_eq!(order(&["--squad", "bsr", "--host", "zzz"]), ["zzz/b0"]);
+    assert_eq!(order(&["--squad", "nosuch"]), Vec::<String>::new());
+    // the table in the same order
+    let o = run(&db.stub, &["fleet", "sessions"]);
+    let firsts: Vec<String> = text(&o.stdout)
+        .lines()
+        .skip(1)
+        .map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            format!("{} {}/{}", w[0], w[1], w[2])
+        })
+        .collect();
+    assert_eq!(
+        firsts,
+        [
+            "bsr* zzz/b0",
+            "bsr aaa/b3",
+            "bsr mmm/b1",
+            "bsr mmm/b2",
+            "saleslead* bbb/s2",
+            "saleslead zzz/s1",
+            "- aaa/free"
+        ]
+    );
+}
+
+#[test]
+fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() {
+    let db = sqlited();
+    exec(&db, OLD_CREATE_SESSIONS_SQL);
+    exec(
+        &db,
+        "INSERT INTO claudecat_fleet_sessions_v2 (host, session, dir, name, start, launcher, args, enabled, updated_at) VALUES \
+         ('nuc', 'bsrnuc', '/srv/bsrnuc', 'n', 'continue', 'claude', '[]', 1, '2026-11-28T00:00:00Z')",
+    );
+    assert!(!session_columns(&db).contains(&"squad".to_owned()));
+    // reading the list adds them, in the pipeline that makes the table
+    let o = run(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let columns = session_columns(&db);
+    assert_eq!(&columns[columns.len() - 2..], ["squad", "flagship"]);
+    let last = db.stub.requests.lock().unwrap().len() - 1;
+    let sent = statements(&db.stub, last);
+    assert!(
+        sent[0]["stmt"]["sql"]
+            .as_str()
+            .unwrap()
+            .starts_with("CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2"),
+        "{sent:?}"
+    );
+    assert_eq!(sent[1]["type"], "batch", "{sent:?}");
+    // the old row: in no squad, not a flagship
+    assert_eq!(
+        squads_listed(&db, &[]),
+        [("nuc".into(), "bsrnuc".into(), Value::Null, json!(false))]
+    );
+    // and again: no ALTER runs once the columns are there, and nothing fails
+    db.ran.lock().unwrap().clear();
+    let (code, _, err) = set_in(&db, "nuc", "bsrnuc", &["--squad", "bsr", "--flagship"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(squads_listed(&db, &[]).len(), 1);
+    let ran = db.ran.lock().unwrap().clone();
+    assert!(!ran.iter().any(|s| s.starts_with("ALTER")), "{ran:?}");
+    assert_eq!(session_columns(&db).len(), columns.len());
+    // a table made new has them from the start: no ALTER either
+    let fresh = sqlited();
+    let o = run(&fresh.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(session_columns(&fresh), columns);
+    let ran = fresh.ran.lock().unwrap().clone();
+    assert!(!ran.iter().any(|s| s.starts_with("ALTER")), "{ran:?}");
+}
+
+#[test]
+fn the_old_versions_upsert_and_select_leave_the_squad_alone() {
+    assert!(!OLD_UPSERT_SESSION_SQL.contains("squad"));
+    assert!(!OLD_UPSERT_SESSION_SQL.contains("flagship"));
+    let db = sqlited();
+    let (code, _, err) = set_in(&db, "nuc", "bsrnuc", &["--squad", "bsr", "--flagship"]);
+    assert_eq!(code, 0, "{err}");
+    // another machine's old binary sets the same row, and adds one of its own
+    {
+        let conn = db.conn.lock().unwrap();
+        for (session, enabled) in [("bsrnuc", 0), ("other", 1)] {
+            conn.execute(
+                OLD_UPSERT_SESSION_SQL,
+                rusqlite::params![
+                    "nuc",
+                    session,
+                    None::<String>,
+                    format!("/srv/{session}"),
+                    "n",
+                    "continue",
+                    "claude",
+                    "[]",
+                    enabled,
+                    "2026-12-05T00:00:00Z"
+                ],
+            )
+            .unwrap();
+        }
+        // its listing still reads the table
+        let n: usize = conn
+            .prepare(OLD_SELECT_SESSIONS_SQL)
+            .unwrap()
+            .query_map([], |_| Ok(()))
+            .unwrap()
+            .count();
+        assert_eq!(n, 2);
+    }
+    let rows = listed(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(
+        (
+            rows[0]["session"].clone(),
+            rows[0]["squad"].clone(),
+            rows[0]["flagship"].clone(),
+            rows[0]["enabled"].clone()
+        ),
+        (json!("bsrnuc"), json!("bsr"), json!(true), json!(false)),
+        "the old binary's write changed what it names and nothing else"
+    );
+    assert_eq!(
+        (
+            rows[1]["session"].clone(),
+            rows[1]["squad"].clone(),
+            rows[1]["flagship"].clone()
+        ),
+        (json!("other"), Value::Null, json!(false))
+    );
+}
+
+/// A `claudecat_fleet` row for `host`, fresh: what `fleet` lists.
+fn put_snapshot(db: &Sqlited, host: &str) {
+    let row = db_row(host, 5, Ok(status(5000, 0.5, 0)));
+    let v = |i: usize| row[i]["value"].as_str().unwrap().to_owned();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO claudecat_fleet (host, updated_at, payload) VALUES (?, ?, ?)",
+            rusqlite::params![v(0), v(1), v(2)],
+        )
+        .unwrap();
+}
+
+#[test]
+fn fleet_puts_a_line_per_squad_above_its_table_and_squads_in_its_json() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_snapshot(&db, "NUC11i5");
+    // no squad: nothing above the table, and an empty list in the JSON
+    let (code, _, err) = set_in(&db, "gpu", "lone", &[]);
+    assert_eq!(code, 0, "{err}");
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).starts_with("HOST"), "{}", text(&o.stdout));
+    let v: Value = serde_json::from_slice(&run(&db.stub, &["fleet", "--json"]).stdout).unwrap();
+    assert_eq!(v["squads"], json!([]));
+    assert_eq!(v["hosts"][0]["host"], "NUC11i5");
+
+    for (host, session, extra) in [
+        ("NUC11i5", "bsrnuc", &["--squad", "bsr", "--flagship"][..]),
+        (
+            "Thinkpade15",
+            "bsrthink",
+            &["--squad", "bsr", "--disable"][..],
+        ),
+        ("gpu", "bsrgpu", &["--squad", "bsr"][..]),
+        (
+            "MacBook-Pro.local",
+            "wfmac",
+            &["--squad", "saleslead", "--flagship"][..],
+        ),
+        ("ccc", "sl", &["--squad", "nolead"][..]),
+    ] {
+        let (code, _, err) = set_in(&db, host, session, extra);
+        assert_eq!(code, 0, "{err}");
+    }
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines[..3],
+        [
+            "squad bsr: flagship NUC11i5/bsrnuc (enabled); members: Thinkpade15/bsrthink (disabled), gpu/bsrgpu (enabled)",
+            "squad nolead: flagship -; members: ccc/sl (enabled)",
+            "squad saleslead: flagship MacBook-Pro.local/wfmac (enabled); members: -",
+        ],
+        "{out}"
+    );
+    assert!(lines[3].starts_with("HOST"), "{out}");
+    let v: Value = serde_json::from_slice(&run(&db.stub, &["fleet", "--json"]).stdout).unwrap();
+    assert_eq!(
+        v["squads"][0],
+        json!({
+            "squad": "bsr",
+            "flagship": {"host": "NUC11i5", "session": "bsrnuc", "enabled": true},
+            "members": [
+                {"host": "Thinkpade15", "session": "bsrthink", "enabled": false},
+                {"host": "gpu", "session": "bsrgpu", "enabled": true},
+            ],
+        })
+    );
+    assert_eq!(v["squads"][1]["flagship"], Value::Null);
+    assert_eq!(v["squads"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn fleet_puts_the_squad_lines_after_the_patrol_lines() {
+    let rig = PatrolRig::new();
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_patrol (role, host, heartbeat_at, effective_at, assigned_by, assigned_at, generation) VALUES \
+         ('primary', 'nuc', strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'me', strftime('%Y-%m-%dT%H:%M:%SZ','now'), 1)",
+    );
+    put_snapshot(&rig.db, "nuc");
+    let (code, _, err) = set_in(&rig.db, "nuc", "bsrnuc", &["--squad", "bsr", "--flagship"]);
+    assert_eq!(code, 0, "{err}");
+    let o = run(&rig.db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("patrol primary nuc:"), "{out}");
+    assert_eq!(
+        lines[1], "squad bsr: flagship nuc/bsrnuc (enabled); members: -",
+        "{out}"
+    );
+    assert!(lines[2].starts_with("HOST"), "{out}");
 }

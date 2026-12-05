@@ -1,8 +1,9 @@
 //! The `claudecat fleet` subcommands.
 use crate::fleet_allow::{allow_path, load_allow, Allow};
 use crate::fleet_sessions::{
-    check_key, check_row, check_ssh, render_hosts_json, render_hosts_table, render_sessions_json,
-    render_sessions_table, HostRow, SessionRow, Start, OLD_SESSIONS_TABLE,
+    check_key, check_row, check_ssh, printable, render_hosts_json, render_hosts_table,
+    render_sessions_json, render_sessions_table, shown_value, squad_lines, squads, HostRow,
+    Membership, SessionRow, Start, OLD_SESSIONS_TABLE,
 };
 use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
 use crate::fleet_view::{pick, render_table, summarize, Need, Pool, Summary};
@@ -57,16 +58,34 @@ fn summaries() -> Result<Vec<Summary>, String> {
     Ok(rows.iter().map(|r| summarize(r, now)).collect())
 }
 
-/// Every machine's latest snapshot: a table, or JSON.
+/// The squads of the sessions table. A table that cannot be read is said on stderr and is no
+/// reason to hide the hosts: `None` then.
+fn fleet_squads() -> Option<Vec<crate::fleet_sessions::Squad>> {
+    match with_store("squads", |s| s.squad_rows()) {
+        Ok(rows) => Some(squads(&rows)),
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "fleet: the squads cannot be read: {e}");
+            None
+        }
+    }
+}
+
+/// Every machine's latest snapshot: a table, or JSON (`hosts`, and `squads`: `null` when the
+/// sessions table cannot be read).
 pub fn show(json: bool) -> i32 {
     let rows = match summaries() {
         Ok(r) => r,
         Err(e) => return fail(&e),
     };
     if json {
+        let squads = fleet_squads();
         println!(
             "{}",
-            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+            serde_json::to_string_pretty(&serde_json::json!({
+                "hosts": rows,
+                "squads": squads.map(|s| shown_value(&s)),
+            }))
+            .unwrap_or_else(|_| "{}".into())
         );
     } else if rows.is_empty() {
         return fail(
@@ -88,6 +107,10 @@ pub fn show(json: bool) -> i32 {
                     "fleet: the patrol roles cannot be read: {e}"
                 );
             }
+        }
+        // one line per squad, after the patrol's; nothing while no row is in a squad
+        for line in squad_lines(&fleet_squads().unwrap_or_default()) {
+            println!("{line}");
         }
         print!("{}", render_table(&rows));
     }
@@ -209,9 +232,10 @@ fn allow(home: &str) -> Result<Allow, String> {
     load_allow(&allow_path(home), uid)
 }
 
-/// Every desired session, or only one host's: a table, or JSON. Every row is checked again
-/// against this machine's allowlist; one that fails is listed as `invalid` with the reason.
-pub fn sessions_cmd(host: Option<String>, json: bool) -> i32 {
+/// Every desired session, or only one host's, or one squad's: a table, or JSON, in squad order.
+/// Every row is checked again against this machine's allowlist; one that fails is listed as
+/// `invalid` with the reason.
+pub fn sessions_cmd(host: Option<String>, squad: Option<String>, json: bool) -> i32 {
     let what = "sessions";
     let host = match host.map(|h| host_arg(&h)).transpose() {
         Ok(h) => h,
@@ -223,12 +247,15 @@ pub fn sessions_cmd(host: Option<String>, json: bool) -> i32 {
         Err(e) => return fail(&format!("fleet {what}: {e}")),
     };
     let me = crate::host::resolve_host();
-    let (rows, old_table) = match with_store(what, |s| {
+    let (mut rows, old_table) = match with_store(what, |s| {
         s.list_sessions(host.as_deref(), &allow, &home, me.as_deref())
     }) {
         Ok(r) => r,
         Err(e) => return fail(&e),
     };
+    if let Some(squad) = &squad {
+        rows.retain(|r| r.squad.as_ref() == Some(squad));
+    }
     if old_table {
         let _ = writeln!(
             std::io::stderr(),
@@ -248,10 +275,11 @@ pub fn sessions_cmd(host: Option<String>, json: bool) -> i32 {
     0
 }
 
-/// What `fleet sessions set` was given. `filter` is the `--host` of the listing, which has no
-/// meaning with `set`.
+/// What `fleet sessions set` was given. `filter` and `squad_filter` are the `--host` and
+/// `--squad` of the listing, which have no meaning with `set`.
 pub struct SessionSet {
     pub filter: Option<String>,
+    pub squad_filter: Option<String>,
     pub host: String,
     pub session: String,
     pub dir: String,
@@ -261,12 +289,17 @@ pub struct SessionSet {
     pub launcher: String,
     pub args: Vec<String>,
     pub disable: bool,
+    /// The squad, already held to its rule; `None` puts the row in none.
+    pub squad: Option<String>,
+    /// The row is its squad's flagship: given only with `squad`.
+    pub flagship: bool,
 }
 
 /// Create or replace one desired session. The row is replaced whole, so a session disabled with
 /// `--disable` is enabled again by a later `set` without it. The row is held to the rules of
 /// 3.1, not to this machine's allowlist: the machine that runs it holds it to its own when it
-/// reads the row.
+/// reads the row. The squad goes with the row: a `set` without `--squad` leaves it in none. A
+/// squad has one flagship at most: a row is not made one while another row is.
 pub fn sessions_set(given: SessionSet) -> i32 {
     let what = "sessions set";
     if given.filter.is_some() {
@@ -274,6 +307,15 @@ pub fn sessions_set(given: SessionSet) -> i32 {
             "fleet sessions set: --host only narrows the list; it cannot be given with `set` (the host is `set`'s first argument)",
         );
     }
+    if given.squad_filter.is_some() {
+        return fail(
+            "fleet sessions set: --squad only narrows the list when it comes before `set`; to put the row in a squad give it after `set`",
+        );
+    }
+    let membership = Membership {
+        flagship: given.flagship && given.squad.is_some(),
+        squad: given.squad,
+    };
     let valid = host_arg(&given.host).and_then(|h| {
         let row = SessionRow {
             host: h,
@@ -307,7 +349,19 @@ pub fn sessions_set(given: SessionSet) -> i32 {
         }
         Err(e) => return fail(&e),
     }
-    if let Err(e) = with_store(what, |s| s.upsert_session(&row)) {
+    if let (Some(squad), true) = (&membership.squad, membership.flagship) {
+        match with_store(what, |s| s.flagship_of(squad, &row.host, &row.session)) {
+            Ok(None) => {}
+            Ok(Some((host, session))) => {
+                let (host, session) = (printable(&host), printable(&session));
+                return fail(&format!(
+                    "fleet {what}: squad {squad} already has a flagship: {host}/{session}; make that row a member first (`claudecat fleet sessions set {host} {session} … --squad {squad}` without --flagship), then set this one"
+                ));
+            }
+            Err(e) => return fail(&e),
+        }
+    }
+    if let Err(e) = with_store(what, |s| s.upsert_session(&row, &membership)) {
         return fail(&e);
     }
     // 3.1: a host no machine has pushed under is probably a misspelt name. The row is saved:
@@ -326,8 +380,13 @@ pub fn sessions_set(given: SessionSet) -> i32 {
         .as_deref()
         .map(|w| format!(" window={w}"))
         .unwrap_or_default();
+    let squad = membership
+        .squad
+        .as_deref()
+        .map(|squad| format!(" squad={squad} flagship={}", u8::from(membership.flagship)))
+        .unwrap_or_default();
     println!(
-        "saved: {} {}{window} start={} dir='{}' name='{}' launcher={} args={} enabled={}",
+        "saved: {} {}{window} start={} dir='{}' name='{}' launcher={} args={} enabled={}{squad}",
         row.host,
         row.session,
         row.start.as_str(),

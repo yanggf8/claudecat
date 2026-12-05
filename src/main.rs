@@ -16,6 +16,9 @@ struct Cli {
     command: Commands,
 }
 
+// Parsed once per run: `fleet sessions set`, the largest variant (it grew with --squad and
+// --flagship), costs a few hundred bytes of stack, and boxing it would only reshape the parsing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
     /// Check whether a heavy task may start
@@ -74,6 +77,9 @@ enum FleetAction {
         /// Only this host's sessions (`.` is this machine)
         #[arg(long)]
         host: Option<String>,
+        /// Only this squad's sessions
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -146,6 +152,12 @@ enum SessionsAction {
         /// Keep the row but do not start the session
         #[arg(long)]
         disable: bool,
+        /// The squad the session sails in (1-32 of a-z 0-9 -); without it the row is in none
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: Option<String>,
+        /// The row is its squad's flagship (one per squad); needs --squad
+        #[arg(long, requires = "squad")]
+        flagship: bool,
     },
     /// Stop starting a session automatically (a session running now is not stopped)
     Rm {
@@ -308,8 +320,13 @@ fn main() {
                 need_load,
                 json,
             }) => claudecat::fleet_cmd::pick_cmd(kind, need_mb, need_load, json),
-            Some(FleetAction::Sessions { action, host, json }) => match action {
-                None => claudecat::fleet_cmd::sessions_cmd(host, json),
+            Some(FleetAction::Sessions {
+                action,
+                host,
+                squad: squad_filter,
+                json,
+            }) => match action {
+                None => claudecat::fleet_cmd::sessions_cmd(host, squad_filter, json),
                 Some(SessionsAction::Set {
                     host: target,
                     session,
@@ -320,8 +337,11 @@ fn main() {
                     launcher,
                     args,
                     disable,
+                    squad,
+                    flagship,
                 }) => claudecat::fleet_cmd::sessions_set(claudecat::fleet_cmd::SessionSet {
                     filter: host,
+                    squad_filter,
                     host: target,
                     session,
                     dir,
@@ -331,6 +351,8 @@ fn main() {
                     launcher,
                     args,
                     disable,
+                    squad,
+                    flagship,
                 }),
                 Some(SessionsAction::Rm { host, session }) => {
                     claudecat::fleet_cmd::sessions_rm(&host, &session)

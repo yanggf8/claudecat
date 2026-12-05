@@ -1,0 +1,11 @@
+# Mutation check, 2026-12-05: each new behaviour broken on purpose, its tests run (claudecat gate run --kind test -- cargo test --locked --no-fail-fast <filter>), then restored.
+# M1 first survived (a weak index assertion); the assertion was tightened and M1 re-run.
+M1 upsert no longer sets squad/flagship on conflict: exit=0 failed=[]
+M2 ALTER runs unconditionally: exit=101 failed=['fleet_sessions::tests::the_columns_are_added_where_the_table_is_made_and_only_when_missing', 'the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept']
+M3 one-flagship check skipped: exit=101 failed=['a_squad_has_one_flagship_and_set_names_the_one_it_has']
+M4 squad order is store order: exit=101 failed=['the_listing_orders_by_squad_flagship_first_then_host_and_session_and_squadless_last']
+M5 squad lines not printed above fleet: exit=101 failed=['fleet_puts_a_line_per_squad_above_its_table_and_squads_in_its_json', 'fleet_puts_the_squad_lines_after_the_patrol_lines']
+M6 squad cell read makes the row invalid: exit=101 failed=['fleet_sessions::tests::squad_and_flagship_are_read_from_the_two_cells_after_updated_at']
+M7 squad name rule allows upper case: exit=101 failed=['flagship_without_squad_and_a_squad_that_breaks_the_name_rule_are_argument_errors', 'fleet_sessions::tests::a_squad_name_is_1_to_32_of_a_z_0_9_and_dash']
+# re-run after tightening:
+M1 upsert no longer sets squad/flagship on conflict: exit=101 failed=['set_writes_the_squad_and_the_flagship_and_the_listing_shows_them']
