@@ -433,6 +433,39 @@ done < "$STATE.lines"
 rm -f "$STATE.lines"
 ```
 
+## Fleet keys：艦隊 ssh public key 分發
+
+機器之間的 ssh 直連自己補齊：每台把自己的 public key 登記到 Turso，其他機器**在本機明確信任**之後才裝進自己的 `~/.ssh/authorized_keys`。新機器或離線過的機器上線後，不必再由人經 NUC 一台台 scp key。
+
+| 指令 | 做什麼 |
+|---|---|
+| `claudecat fleet keys publish [--key PATH]` | 把本機 public key 登記為本機**唯一**的一把（表 `claudecat_fleet_keys`，主鍵 `host, fingerprint`）：預設 `~/.ssh/id_ed25519.pub`，沒有就依序 `id_ecdsa.pub`、`id_rsa.pub`。host 是本機名（同其他 fleet 指令）。寫入新的一列之後，刪掉本機在表上其他指紋的列（換 key 就是換掉） |
+| `claudecat fleet keys [--json]` | 表上每把 key：`HOST`、`FINGERPRINT`（`SHA256:…`，與 `ssh-keygen -lf` 同格式）、`COMMENT`、`STATE`。STATE 是**本機**看到的：`self`（本機自己的）、`installed`（key 本體已在 authorized_keys，不論 options 與 comment）、`trusted`（已信任、還沒裝）、`untrusted`、`invalid`（指紋與 key 本身算出的不符、不是接受的型別、讀不出來；附原因，絕不使用）。`--json` 每列有 `host`、`fingerprint`、`key`、`comment`、`updated_at`、`state`；`invalid` 的列**只有** `host`、`fingerprint`、`state`、`reason`，不印 key 原文。任一欄（host、fingerprint、key、comment、updated_at，集中在一個函式檢查）含 `PRIVATE KEY` 字樣的列，表格與 JSON 都只說 `looks like a private key; hidden`，key、comment、updated_at 都不印。`installed` 的判斷用與 sync 相同的安全開檔（只讀、不加鎖）；authorized_keys 被拒（symlink、FIFO、不是本人的…）時列表照印，stderr 多一行 `fleet keys: warning: which keys are installed cannot be told: …`，這時沒有任何列判為 `installed` |
+| `claudecat fleet keys trust <host> <fingerprint>` | 在本機信任那台的那把 key。指紋必須等於表上那把 key **實際算出**的指紋（只比對表上的指紋欄不算），否則拒絕（exit 1）。信任清單存在本機資料目錄的 `fleet-trusted-keys`（`~/.local/share/claudecat/`，0600，整檔原子寫入），**不放 Turso**；每筆記 host、指紋與 key 本體。trust、untrust 與 sync 對同目錄的 `fleet-trusted-keys.lock` 取 `flock` 排他鎖：trust／untrust 在鎖內讀—改—rename，sync 在鎖內讀信任清單並寫完 authorized_keys，所以 untrust 一返回，之後不會再有 sync 把那把 key 寫進去。鎖是有限等待（`LOCK_NB` 每 50 ms 重試）：手動的 `fleet keys trust／untrust／sync` 最多等 30 秒，`fleet ensure` 的 keys 步驟最多 5 秒；逾時回錯、什麼都不改（ensure 裡就是一行 warning，結束碼不變） |
+| `claudecat fleet keys untrust <host> <fingerprint>` | 從信任清單移除；之後的 sync 不再加它。**不刪** authorized_keys 裡任何一行，而是印出要人手動刪的那一行。不連 Turso |
+| `claudecat fleet keys sync [--dry-run]` | 把「表上有、本機已 trust（同 host、同指紋、同 key 本體）、authorized_keys 還沒有」的 key append 進 `~/.ssh/authorized_keys`，每把一行 `<type> <base64> claudecat-fleet:<host>`，並印出加了哪幾把。比對看 key 本體（type + base64），不看 comment 與 options。`--dry-run` 只說會加哪幾把，不寫。sync（含 dry run）規劃前一律先以安全開檔讀 authorized_keys，**用同一個 fd 的內容規劃**，沒有要加的也照樣檢查、不合格就報錯（exit 1）。信任清單是空的時候不連 Turso，也不碰 authorized_keys |
+
+**流程**：
+
+1. 每台跑一次 `claudecat fleet keys publish`（之後 `fleet ensure` 每次都會順手再登記一次）。
+2. 在要放行的機器上，`claudecat fleet keys` 看表上的指紋，**和來源機器本機的 `ssh-keygen -lf ~/.ssh/id_ed25519.pub` 對照**（在來源機器上看，或經另一條你本來就信得過的管道，不要只看表），相符才 `claudecat fleet keys trust <host> <fingerprint>`。
+3. `claudecat fleet keys sync`（Linux 上 `fleet ensure` 每次結束前也會跑；Mac 的 ensure 直接結束，所以 Mac 要手動跑 sync）。
+
+**安全原則**：
+
+- **表只負責分發，不自動授權。** 能寫 Turso 表的人改不了任何一台的 authorized_keys：沒有在那台本機以指紋 trust 過的 key，sync 不會加。trust 綁的是 host + 指紋 + key 本體；表上的 key 被換掉（同 host 新指紋），舊的 trust **不轉移**，sync 不加新的，並提示去比對新指紋再 trust。有人把表上的 key 換掉卻留著舊指紋，那列算出的指紋對不上，列為 `invalid`，trust 與 sync 都不用它。
+- **信任清單的檔案**以 `O_NOFOLLOW` 開一次，對**同一個 fd** `fstat`：本人的、一般檔、mode 不給 group/other 任何權限（0600），再從該 fd 讀；它所在的目錄與其上每一層直到 `/` 都要合格（見下方「資料目錄的假設」），否則拒絕。claudecat 建的目錄一律 0700。
+- **sync 只新增，永不刪除或改寫**任何既有的行（包括不是 claudecat 加的）。`~/.ssh` 不存在時以 0700 建；它是 symlink、不是本人的、或 group/other 可寫時拒絕。authorized_keys 以 `O_RDWR|O_APPEND|O_NOFOLLOW` 開**一次**（不存在時 `O_CREAT|O_EXCL` 0600，不先建再 chmod），`fstat` 確認是本人的一般檔，**從同一個 fd 讀**內容做去重與結尾換行判斷，再**用同一個 fd append**：開檔之後檔案被換掉，寫入的仍是當初開啟的那個檔；mode 不動。authorized_keys 是 symlink 或不是一般檔案時拒絕、什麼都不寫。同一把 key 已經在檔裡（例如帶 `command=` 限制的那行），不會再加一行不受限的。
+- **只接受 public key**：`ssh-ed25519`、`ecdsa-sha2-nistp256/384/521`、`ssh-rsa`（至少 3072 bits）；key 內部的型別、曲線、長度都檢查。帶 options 前綴（`command=`、`from=`、`no-pty`…）的行、憑證、`sk-` key、多行、含控制字元的都拒絕。`publish` 只開檔名以 `.pub` 結尾的檔，`O_NOFOLLOW`（symlink 拒絕）、`fstat` 須是一般檔，**只讀第一行**（逐位元組讀到換行為止，最多 16 KiB），第一行不是合法 public key（例如 `-----BEGIN … PRIVATE KEY-----`）就拒絕、不再往下讀；錯誤訊息不引用檔案內容。**不讀取、不上傳、不印出 private key。**
+- **刻意不做的事（遇到就拒絕，訊息會說原因與怎麼處理）**：
+  - `~/.ssh` 是 symlink：claudecat 只寫真的 `~/.ssh` 目錄，不經 link 寫。改成真目錄（0700），或手動加那一行。
+  - authorized_keys 是 symlink、FIFO 或其他非一般檔、不是本人的：不讀也不寫（列表照印，但看不出 `installed`）。
+  - authorized_keys 唯讀：有要加的 key 時拒絕，**不改它的 mode**；`chmod u+w` 後再 sync，或手動加。沒有要加的就不算錯。
+  - `~/.ssh` 不是本人的、或 group/other 可寫：拒絕。
+  - 手動加的那一行格式是 `<type> <base64> claudecat-fleet:<host>`，key 用 `claudecat fleet keys --json` 的 `key` 欄。
+- **資料目錄（信任清單與鎖）的假設**：路徑先 `canonicalize` 一次，再對每一層 `lstat` 檢查，一路查到 `/`：每一層必須是本人或 root 的（`$HOME` 以內只能是本人的），且 group/other 不可寫；唯一例外是 root 擁有、設了 sticky bit 的目錄（如 `/tmp`），條件是它的下一層屬於本人且他人不可寫。之後以**路徑**開檔，不是目錄 fd 相對操作（`openat`）。這安全的前提是：檢查通過時，路徑上每一層只有本人或 root 能改名或替換，所以檢查與開檔之間別人換不掉其中任何一層；root 不在防範之內。檢查之後本人自己改 mode 或搬目錄，不在防範之內。
+- **`fleet ensure` 的這一步**：在 push 之後做 `publish` 與 `sync`（dry run 與 Mac 不做）。任一步失敗只在 stderr 印一行 `fleet ensure: warning: fleet keys: …`，**不改變 ensure 的結束碼**；加了哪幾把印在 stdout。
+
 ## 不再提供的東西
 
 - **V2 導航地圖**（`scan`、`update`、`navigate`、`explore`、`track`、`cort-status`，與本機導覽統計

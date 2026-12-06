@@ -168,6 +168,9 @@ pub struct Env<'a> {
     pub rows: &'a dyn Fn() -> Result<Vec<Vec<Value>>, String>,
     /// `fleet push`, once everything is done.
     pub push: Option<&'a dyn Fn() -> i32>,
+    /// `fleet keys publish` and `sync`, after the push: what fails is a warning, never the
+    /// exit code (`fleet_keys::after_ensure`).
+    pub keys: Option<&'a dyn Fn()>,
     /// Says a line to the person.
     pub say: &'a dyn Fn(&str),
 }
@@ -1694,6 +1697,9 @@ fn finish(
             say("fleet ensure: the push after ensure did not succeed.".to_owned());
         }
     }
+    if let Some(keys) = env.keys {
+        keys();
+    }
 }
 
 /// 4.7: each desired session of this host and how it is, from the local copy, one reading of
@@ -2004,6 +2010,7 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
         timing,
         rows: &rows,
         push: Some(&|| crate::fleet_cmd::push(crate::fleet_cmd::DEFAULT_TIMEOUT_SECS)),
+        keys: Some(&crate::fleet_keys::after_ensure),
         say: &|line| println!("{line}"),
     };
     run(&env)
@@ -2623,6 +2630,8 @@ mod tests {
         rows: RefCell<VecDeque<Result<Vec<Vec<Value>>, String>>>,
         reads: Cell<usize>,
         pushes: Cell<usize>,
+        /// The pushes done when the keys step ran, once for each time it ran.
+        keyed: RefCell<Vec<usize>>,
         systemd: FakeSystemd,
         clock: FakeClock,
         runtime: RefCell<String>,
@@ -2650,6 +2659,7 @@ mod tests {
                 rows: RefCell::new(VecDeque::new()),
                 reads: Cell::new(0),
                 pushes: Cell::new(0),
+                keyed: RefCell::new(Vec::new()),
                 systemd: FakeSystemd {
                     present: false,
                     reachable: Cell::new(true),
@@ -2741,6 +2751,7 @@ mod tests {
             }
             self.reads.set(0);
             self.pushes.set(0);
+            self.keyed.borrow_mut().clear();
             self.clock.0.set(self.now.get());
             self.w.crash.set(o.crash);
             self.w.readings.borrow_mut().clear();
@@ -2776,6 +2787,7 @@ mod tests {
                     self.pushes.set(self.pushes.get() + 1);
                     0
                 }),
+                keys: Some(&|| self.keyed.borrow_mut().push(self.pushes.get())),
                 say: &|l| said.borrow_mut().push(l.to_owned()),
             };
             // a crash is a panic where the keys go, caught as a crash leaves nothing to clean up
@@ -2862,6 +2874,30 @@ mod tests {
         h.push(my_rows(&["bsr"]));
         assert_eq!(h.run(&Opts::default()).0, 0);
         assert_eq!(state(&h.run(&Opts::default()).1, "bsr"), "ok");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac() {
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(*h.keyed.borrow(), vec![1], "after the one push: {said:?}");
+        // no rows at all: the keys still go round
+        h.push(vec![]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, h.keyed.borrow().clone()), (0, vec![1]), "{said:?}");
+        // a dry run writes nothing: no push, no keys
+        h.push(my_rows(&["bsr"]));
+        let (_, said) = h.run(&Opts {
+            dry_run: true,
+            ..Opts::default()
+        });
+        assert!(h.keyed.borrow().is_empty(), "{said:?}");
+        // a Mac does nothing, keys included
+        let (code, said) = h.run_as("macos", &Opts::default());
+        assert_eq!((code, h.keyed.borrow().len()), (0, 0), "{said:?}");
     }
 
     #[cfg(target_os = "linux")]

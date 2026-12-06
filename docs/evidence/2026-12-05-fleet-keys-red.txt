@@ -1,0 +1,407 @@
+# Red run before implementation, 2026-12-05, branch feat/fleet-keys (tests written, production code only stubbed with todo!(); fleet_ensure's new Env::keys field not yet called)
+# claudecat gate run --kind test -- cargo test --locked --no-fail-fast
+# Result: the 19 new tests fail (lib: 12 fleet_keys + 1 fleet_ensure; fleet_cli_test: 6); every other test passes.
+
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 21.10s
+     Running unittests src/lib.rs (target/debug/deps/claudecat-21dcc61e48a0fd54)
+
+running 266 tests
+test fleet_ensure::tests::the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac ... FAILED
+test fleet_keys::tests::a_fingerprint_is_the_one_ssh_keygen_prints ... FAILED
+test fleet_keys::tests::a_key_in_authorized_keys_is_known_by_its_body_whatever_its_options_and_comment ... FAILED
+test fleet_keys::tests::a_replaced_key_does_not_inherit_the_trust_of_the_old_one ... FAILED
+test fleet_keys::tests::a_row_is_valid_only_when_its_fingerprint_is_its_keys_own ... FAILED
+test fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode ... FAILED
+test fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there ... FAILED
+test fleet_keys::tests::each_row_has_one_state_here ... FAILED
+test fleet_keys::tests::appending_refuses_an_authorized_keys_that_is_not_a_plain_file ... FAILED
+test fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken ... FAILED
+test fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else ... FAILED
+test fleet_keys::tests::the_key_published_is_a_pub_file_ed25519_first ... FAILED
+test fleet_keys::tests::the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused ... FAILED
+
+failures:
+
+---- fleet_ensure::tests::the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac stdout ----
+
+thread 'fleet_ensure::tests::the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac' (1828579) panicked at src/fleet_ensure.rs:2883:9:
+assertion `left == right` failed: after the one push: ["bsr: started — typed into %1; claude is pid 1002"]
+  left: []
+ right: [1]
+
+---- fleet_keys::tests::a_fingerprint_is_the_one_ssh_keygen_prints stdout ----
+
+thread 'fleet_keys::tests::a_fingerprint_is_the_one_ssh_keygen_prints' (1828591) panicked at src/fleet_keys.rs:51:5:
+not yet implemented
+
+---- fleet_keys::tests::a_key_in_authorized_keys_is_known_by_its_body_whatever_its_options_and_comment stdout ----
+
+thread 'fleet_keys::tests::a_key_in_authorized_keys_is_known_by_its_body_whatever_its_options_and_comment' (1828592) panicked at src/fleet_keys.rs:56:5:
+not yet implemented
+
+---- fleet_keys::tests::a_replaced_key_does_not_inherit_the_trust_of_the_old_one stdout ----
+
+thread 'fleet_keys::tests::a_replaced_key_does_not_inherit_the_trust_of_the_old_one' (1828593) panicked at src/fleet_keys.rs:51:5:
+not yet implemented
+
+---- fleet_keys::tests::a_row_is_valid_only_when_its_fingerprint_is_its_keys_own stdout ----
+
+thread 'fleet_keys::tests::a_row_is_valid_only_when_its_fingerprint_is_its_keys_own' (1828594) panicked at src/fleet_keys.rs:51:5:
+not yet implemented
+
+---- fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode stdout ----
+
+thread 'fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode' (1828595) panicked at src/fleet_keys.rs:105:5:
+not yet implemented
+
+---- fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there stdout ----
+
+thread 'fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there' (1828596) panicked at src/fleet_keys.rs:105:5:
+not yet implemented
+
+---- fleet_keys::tests::each_row_has_one_state_here stdout ----
+
+thread 'fleet_keys::tests::each_row_has_one_state_here' (1828598) panicked at src/fleet_keys.rs:51:5:
+not yet implemented
+
+---- fleet_keys::tests::appending_refuses_an_authorized_keys_that_is_not_a_plain_file stdout ----
+
+thread 'fleet_keys::tests::appending_refuses_an_authorized_keys_that_is_not_a_plain_file' (1828597) panicked at src/fleet_keys.rs:105:5:
+not yet implemented
+
+---- fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken stdout ----
+
+thread 'fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken' (1828599) panicked at src/fleet_keys.rs:51:5:
+not yet implemented
+
+---- fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else stdout ----
+
+thread 'fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else' (1828600) panicked at src/fleet_keys.rs:51:5:
+not yet implemented
+
+---- fleet_keys::tests::the_key_published_is_a_pub_file_ed25519_first stdout ----
+
+thread 'fleet_keys::tests::the_key_published_is_a_pub_file_ed25519_first' (1828601) panicked at src/fleet_keys.rs:156:5:
+not yet implemented
+
+---- fleet_keys::tests::the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused stdout ----
+
+thread 'fleet_keys::tests::the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused' (1828602) panicked at src/fleet_keys.rs:95:5:
+not yet implemented
+
+
+failures:
+    fleet_ensure::tests::the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac
+    fleet_keys::tests::a_fingerprint_is_the_one_ssh_keygen_prints
+    fleet_keys::tests::a_key_in_authorized_keys_is_known_by_its_body_whatever_its_options_and_comment
+    fleet_keys::tests::a_replaced_key_does_not_inherit_the_trust_of_the_old_one
+    fleet_keys::tests::a_row_is_valid_only_when_its_fingerprint_is_its_keys_own
+    fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode
+    fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there
+    fleet_keys::tests::appending_refuses_an_authorized_keys_that_is_not_a_plain_file
+    fleet_keys::tests::each_row_has_one_state_here
+    fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken
+    fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else
+    fleet_keys::tests::the_key_published_is_a_pub_file_ed25519_first
+    fleet_keys::tests::the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused
+
+test result: FAILED. 253 passed; 13 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+
+error: test failed, to rerun pass `--lib`
+     Running unittests src/main.rs (target/debug/deps/claudecat-7a3f7fce14fdc6eb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/claudecat.rs (target/debug/deps/claudecat-124c67d3611501db)
+
+running 3 tests
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/fleet_cli_test.rs (target/debug/deps/fleet_cli_test-466f32343b219d41)
+
+running 121 tests
+test ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning ... FAILED
+test keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line ... FAILED
+test keys_lists_every_key_with_how_it_stands_on_this_machine ... FAILED
+test keys_publish_registers_this_machines_public_key_as_its_one_key ... FAILED
+test keys_sync_appends_after_every_line_there_and_changes_none_of_them ... FAILED
+test keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted ... FAILED
+
+failures:
+
+---- ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning stdout ----
+
+thread 'ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning' (1830237) panicked at tests/fleet_cli_test.rs:8267:5:
+assertion `left == right` failed: 
+thread 'main' (1830264) panicked at src/fleet_keys.rs:246:5:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  left: Some(101)
+ right: Some(0)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line stdout ----
+
+thread 'keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line' (1831117) panicked at tests/fleet_cli_test.rs:8221:5:
+assertion `left == right` failed: 
+thread 'main' (1831119) panicked at src/fleet_keys.rs:246:5:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  left: Some(101)
+ right: Some(0)
+
+---- keys_lists_every_key_with_how_it_stands_on_this_machine stdout ----
+
+thread 'keys_lists_every_key_with_how_it_stands_on_this_machine' (1831121) panicked at tests/fleet_cli_test.rs:8089:5:
+assertion `left == right` failed: 
+thread 'main' (1831123) panicked at src/fleet_keys.rs:246:5:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  left: Some(101)
+ right: Some(0)
+
+---- keys_publish_registers_this_machines_public_key_as_its_one_key stdout ----
+
+thread 'keys_publish_registers_this_machines_public_key_as_its_one_key' (1831124) panicked at tests/fleet_cli_test.rs:8035:5:
+assertion `left == right` failed: 
+thread 'main' (1831126) panicked at src/fleet_keys.rs:242:5:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  left: Some(101)
+ right: Some(0)
+
+---- keys_sync_appends_after_every_line_there_and_changes_none_of_them stdout ----
+
+thread 'keys_sync_appends_after_every_line_there_and_changes_none_of_them' (1831127) panicked at tests/fleet_cli_test.rs:8201:9:
+assertion `left == right` failed: 
+thread 'main' (1831129) panicked at src/fleet_keys.rs:246:5:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  left: Some(101)
+ right: Some(0)
+
+---- keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted stdout ----
+
+thread 'keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted' (1831130) panicked at tests/fleet_cli_test.rs:8141:5:
+assertion `left == right` failed: 
+thread 'main' (1831132) panicked at src/fleet_keys.rs:254:5:
+not yet implemented
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+  left: Some(101)
+ right: Some(0)
+
+
+failures:
+    ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning
+    keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line
+    keys_lists_every_key_with_how_it_stands_on_this_machine
+    keys_publish_registers_this_machines_public_key_as_its_one_key
+    keys_sync_appends_after_every_line_there_and_changes_none_of_them
+    keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted
+
+test result: FAILED. 115 passed; 6 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.10s
+
+error: test failed, to rerun pass `--test fleet_cli_test`
+     Running tests/fleet_macos_test.rs (target/debug/deps/fleet_macos_test-26e292fc989ab13c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/gate_test.rs (target/debug/deps/gate_test-472997bbac88f4bf)
+
+running 116 tests
+
+test result: ok. 116 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.08s
+
+     Running tests/gate_usage_test.rs (target/debug/deps/gate_usage_test-7a5f6fc7331c7d45)
+
+running 8 tests
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+     Running tests/memory_eval_test.rs (target/debug/deps/memory_eval_test-0ef7928caa74ea5e)
+
+running 2 tests
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/memory_test.rs (target/debug/deps/memory_test-6c20c8d9ec609106)
+
+running 7 tests
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/v3_cli_test.rs (target/debug/deps/v3_cli_test-2becee8617dcb3e7)
+
+running 10 tests
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+   Doc-tests claudecat
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: 2 targets failed:
+    `--lib`
+    `--test fleet_cli_test`
+exit=101
+
+# Mutation check, 2026-12-05 (code at d07f822): each new behaviour broken on purpose in one place, its tests run
+# (claudecat gate run --kind test -- cargo test --locked --no-fail-fast -- <filters>), then restored with git checkout.
+# compiled=yes: the run's output had 'Compiling claudecat', so the mutant was what ran.
+# M02 was not applied (its text is in the file twice); M02b is it, anchored. M19 and M28 survived because each guards
+# twice (O_NOFOLLOW behind the plain-file check; sync()'s own early return behind cmd_sync's): M19b and M28b take off both.
+M01 fingerprint keeps base64 padding: exit=101 compiled=yes passed=10 failed=['fleet_keys::tests::a_fingerprint_is_the_one_ssh_keygen_prints', 'fleet_keys::tests::a_row_is_valid_only_when_its_fingerprint_is_its_keys_own', 'keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line', 'keys_lists_every_key_with_how_it_stands_on_this_machine', 'keys_publish_registers_this_machines_public_key_as_its_one_key', 'keys_sync_appends_after_every_line_there_and_changes_none_of_them', 'keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+M02 options before the key are skipped instead of refused: MUTATION NOT APPLIED (old text found 2 times)
+M03 ssh-rsa of 2048 bits accepted: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken']
+M04 the key blob's own type is not checked: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken']
+M05 private-key text not refused: exit=101 compiled=yes passed=1 failed=['fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken']
+M06 a row's fingerprint column is believed (not computed from the key): exit=101 compiled=yes passed=1 failed=['fleet_keys::tests::a_row_is_valid_only_when_its_fingerprint_is_its_keys_own', 'fleet_keys::tests::each_row_has_one_state_here', 'keys_lists_every_key_with_how_it_stands_on_this_machine', 'keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+M07 trust takes any key of the host whatever the fingerprint: exit=101 compiled=yes passed=0 failed=['keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+M08 trust is not bound to the host: exit=101 compiled=yes passed=1 failed=['fleet_keys::tests::each_row_has_one_state_here']
+M09 trust is not bound to the key body: exit=101 compiled=yes passed=1 failed=['fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else']
+M10 status/sync ignore what authorized_keys holds: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::each_row_has_one_state_here', 'fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else', 'keys_lists_every_key_with_how_it_stands_on_this_machine']
+M11 this machine's own key counted as another's: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::each_row_has_one_state_here', 'fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else', 'keys_lists_every_key_with_how_it_stands_on_this_machine']
+M12 one body on two hosts appended twice: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::sync_adds_a_trusted_key_not_yet_there_and_nothing_else']
+M13 a replaced key is not reported: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::a_replaced_key_does_not_inherit_the_trust_of_the_old_one', 'keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line']
+M14 authorized_keys created 0644: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there', 'keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+M15 ~/.ssh created 0755: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there', 'keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+M16 an existing authorized_keys is truncated, not appended to: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode', 'keys_sync_appends_after_every_line_there_and_changes_none_of_them']
+M17 no newline put after a last line that lacks one: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode', 'keys_sync_appends_after_every_line_there_and_changes_none_of_them']
+M18 a key already in the file is appended again: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_keeps_every_line_there_and_the_files_mode', 'fleet_keys::tests::appending_makes_ssh_0700_and_the_file_0600_when_they_are_not_there']
+M19 an authorized_keys that is a link is followed: exit=0 compiled=yes passed=1 failed=[]
+M20 a restricted copy (options) of a key is not seen as there: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::a_key_in_authorized_keys_is_known_by_its_body_whatever_its_options_and_comment', 'keys_lists_every_key_with_how_it_stands_on_this_machine', 'keys_sync_appends_after_every_line_there_and_changes_none_of_them']
+M21 trust file written 0644: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused', 'keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line', 'keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+M22 a trust file others could write is read: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::the_trusted_keys_are_kept_0600_and_one_that_others_could_write_is_refused']
+M23 untrust does not print the line to delete: exit=101 compiled=yes passed=0 failed=['keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line']
+M24 untrust keeps the trust: exit=101 compiled=yes passed=0 failed=['keys_a_replaced_key_is_not_trusted_and_untrust_deletes_no_line']
+M25 publish leaves the host's old key on the table: exit=101 compiled=yes passed=0 failed=['keys_publish_registers_this_machines_public_key_as_its_one_key']
+M26 a file whose name does not end in .pub is read: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::the_key_published_is_a_pub_file_ed25519_first', 'keys_publish_registers_this_machines_public_key_as_its_one_key']
+M27 id_rsa.pub looked for before id_ed25519.pub: exit=101 compiled=yes passed=1 failed=['fleet_keys::tests::the_key_published_is_a_pub_file_ed25519_first']
+M28 sync with nothing trusted still asks Turso: exit=0 compiled=yes passed=1 failed=[]
+M29 ensure does not run the keys step: exit=101 compiled=yes passed=0 failed=['ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning', 'fleet_ensure::tests::the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac']
+M30 ensure runs the keys step first, dry run and Mac included: exit=101 compiled=yes passed=0 failed=['fleet_ensure::tests::the_keys_step_runs_once_after_the_push_and_never_on_a_dry_run_or_a_mac']
+M31 ensure's keys step does not sync: exit=101 compiled=yes passed=0 failed=['ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning']
+M32 ensure's keys failure is one line per failure on stdout: exit=101 compiled=yes passed=0 failed=['ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning']
+M02b options before the key are skipped instead of refused: exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::only_a_plain_public_key_of_an_accepted_type_is_taken']
+M19b an authorized_keys that is a link is followed (both guards off): exit=101 compiled=yes passed=0 failed=['fleet_keys::tests::appending_refuses_an_authorized_keys_that_is_not_a_plain_file']
+M28b sync with nothing trusted still asks Turso (both guards off): exit=101 compiled=yes passed=0 failed=['keys_trust_takes_only_the_fingerprint_of_the_tables_key_and_sync_appends_only_what_is_trusted']
+
+# ==== Rework after the security review of 89d522c, 2026-12-05 ====
+# 1) The new tests on the code before the fixes (only seams added: hooks, the home passed in), through the gate:
+# Rework of 89d522c (security review), 2026-12-05: the new tests on the code before the fixes (seams only: hooks, the home passed in).
+# claudecat gate run --kind test -- cargo test --locked --no-fail-fast -- keys
+test fleet_keys::tests::a_public_key_file_that_is_a_link_is_refused ... FAILED
+test fleet_keys::tests::a_trust_file_in_a_directory_others_could_write_is_refused_up_to_the_home ... FAILED
+test fleet_keys::tests::only_the_first_line_of_a_public_key_file_is_read ... FAILED
+test fleet_keys::tests::appending_refuses_an_ssh_directory_that_is_a_link_or_that_others_could_write ... FAILED
+test fleet_keys::tests::appending_writes_to_the_file_it_read_even_when_it_is_swapped_after_the_read ... FAILED
+test fleet_keys::tests::a_trust_file_that_is_a_link_or_that_others_could_read_is_refused ... FAILED
+test fleet_keys::tests::an_untrust_while_a_trust_is_between_its_read_and_its_write_is_not_undone ... FAILED
+test fleet_keys::tests::an_untrust_that_returns_while_a_sync_is_under_way_comes_after_its_write ... FAILED
+test result: FAILED. 19 passed; 8 failed; 0 ignored; 0 measured; 247 filtered out; finished in 0.62s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s
+test keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_be_hidden ... FAILED
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 116 filtered out; finished in 1.21s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 116 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit=101
+# (No 'Compiling claudecat' in this run: the test targets had been built from this same source just before, by cargo build --tests.)
+# ensure_keeps_its_exit_code_of_3_whether_the_keys_step_succeeds_or_fails passed here: it fills a test gap (point 6), the code was right; R6a/R6b below show it guards it.
+# appending_writes_to_the_file_it_read_even_when_it_is_swapped_after_the_read became appending_reads_and_writes_the_file_it_opened_even_when_it_is_swapped_after_the_open_or_the_read (an 'opened' stage added); R3c/R3d below.
+# 2) After the fixes: claudecat gate run --kind test -- cargo test --locked --no-fail-fast -- keys
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 247 filtered out; finished in 0.64s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 116 filtered out; finished in 1.21s
+exit=0
+# 3) Mutation check: each fix broken in one place (text replaced in the file, the file written back after), the tests run with
+#    claudecat gate run --kind test -- cargo test --locked --no-fail-fast -- keys ; compiled=yes: the output had 'Compiling claudecat'.
+R1a trust file opened following a link (no O_NOFOLLOW): exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::a_trust_file_that_is_a_link_or_that_others_could_read_is_refused']
+R1b trust file group/other read allowed (0o077 -> 0o022): exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::a_trust_file_that_is_a_link_or_that_others_could_read_is_refused']
+R1c trust file's directories not checked: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::a_trust_file_in_a_directory_others_could_write_is_refused_up_to_the_home']
+R1d only the trust file's own directory checked, not up to the home: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::a_trust_file_in_a_directory_others_could_write_is_refused_up_to_the_home']
+R2a trust/untrust read-modify-write without the lock: exit=101 compiled=yes passed=32 failed=['fleet_keys::tests::an_untrust_that_returns_while_a_sync_is_under_way_comes_after_its_write', 'fleet_keys::tests::an_untrust_while_a_trust_is_between_its_read_and_its_write_is_not_undone']
+R2b sync reads the trust and writes authorized_keys without the lock: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::an_untrust_that_returns_while_a_sync_is_under_way_comes_after_its_write']
+R3a ~/.ssh judged by following a link (metadata, not symlink_metadata): exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::appending_refuses_an_ssh_directory_that_is_a_link_or_that_others_could_write']
+R3b ~/.ssh others could write is taken: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::appending_refuses_an_ssh_directory_that_is_a_link_or_that_others_could_write']
+R3c authorized_keys read for the dedupe by its path, not from the opened fd: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::appending_reads_and_writes_the_file_it_opened_even_when_it_is_swapped_after_the_open_or_the_read']
+R3d authorized_keys appended to by reopening its path, not through the opened fd: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::appending_reads_and_writes_the_file_it_opened_even_when_it_is_swapped_after_the_open_or_the_read']
+R4a a .pub opened following a link (no O_NOFOLLOW): exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::a_public_key_file_that_is_a_link_is_refused']
+R4b a .pub read whole (16 KiB) before its first line is taken: exit=101 compiled=yes passed=33 failed=['fleet_keys::tests::only_the_first_line_of_a_public_key_file_is_read']
+R5a --json prints an invalid row whole, key included: exit=101 compiled=yes passed=33 failed=['keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_be_hidden']
+R5b a private key's words looked for in the key column only: exit=101 compiled=yes passed=33 failed=['keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_be_hidden']
+R5c a private-looking row's comment shown: exit=101 compiled=yes passed=33 failed=['keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_be_hidden']
+R6a a failed keys step makes ensure exit 1: exit=101 compiled=yes passed=33 failed=['ensure_keeps_its_exit_code_of_3_whether_the_keys_step_succeeds_or_fails']
+R6b a keys step that succeeds makes ensure exit 0: exit=101 compiled=yes passed=33 failed=['ensure_keeps_its_exit_code_of_3_whether_the_keys_step_succeeds_or_fails']
+# R6a: the filter 'keys' does not take ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning (its name has 'key_'),
+#      so it was not in that run. Run alone under R6a (cargo test --locked --test fleet_cli_test -- ensure_publishes), with 'Compiling claudecat':
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 122 filtered out; finished in 0.79s
+thread 'ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning' (1940738) panicked at tests/fleet_cli_test.rs:8439:5:
+  left: 1
+ right: 0
+# 4) Without tmux (PATH holding only sh), the two ensure tests say SKIP on the real stderr, not captured:
+SKIP: tmux is not installed: ensure_keeps_its_exit_code_of_3_whether_the_keys_step_succeeds_or_fails did not run
+SKIP: tmux is not installed: ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning did not run
+# 5) Checks: cargo fmt --check exit 0; cargo clippy --all-targets -- -D warnings exit 0; cargo test --locked --no-fail-fast exit 0 (274+3+123+116+8+2+7+10 passed, none skipped: tmux is installed).
+
+# 6) Round 3 (review of bfc3a07): each fix broken in one place, tests run via claudecat gate run --kind test; every one red with 'Compiling claudecat'.
+#    R3-1a,1b (ancestor chain to / not checked), 2a-2d (sync not through the safe open / same-fd read / empty plan unchecked / FIFO), 3a (updated_at left out of the private-key check), 4a:
+#    run in the earlier session (log keys-fix2.log): all red. The rest:
+R3-4b ensure's keys step waits 30 s instead of 5 s: red: ensure_gives_up_on_a_held_trust_lock_within_its_time_with_one_warning_and_its_exit_code
+R3-4c manual trust/untrust/sync wait 5 s instead of 30 s: red: fleet_keys::tests::the_trust_files_lock_is_waited_for_a_while_only
+R3-4d lock taken with blocking LOCK_EX (no LOCK_NB): red: the_trust_files_lock_is_waited_for_a_while_only, ensure_gives_up_on_a_held_trust_lock_within_its_time_with_one_warning_and_its_exit_code
+R3-5a ~/.ssh symlink message without the reason/what to do: red: fleet_keys::tests::a_refusal_says_why_and_what_to_do
+R3-5b authorized_keys symlink message without 'by hand': red: a_refusal_says_why_and_what_to_do
+R3-5c read-only message without 'chmod u+w': red: a_refusal_says_why_and_what_to_do
+R3-1c sticky exception given to any owner, not root only: red: fleet_keys::tests::a_trust_file_outside_the_home_is_held_to_every_directory_up_to_the_root
+R3-2e keys listing reads authorized_keys by path (through a link): red: keys_listing_reads_authorized_keys_only_as_a_real_file_and_never_waits_on_one
+
+# 7) Round 3, how each break was recorded.
+#    R3-1a,1b, 2a-2d, 3a, 4a: run in the earlier session, which was cut off; its log (keys-fix2.log) says only "fails as expected"
+#    and names no test. They were NOT re-run in round 4: "per the last log, not re-run"; no test names are known for them.
+#    R3-4b ... R3-2e above: run in round 3 by claudecat gate run --kind test -- cargo test --locked --no-fail-fast -- keys,
+#    with the test names listed; the lines changed were not written down then, and the code has moved since (round 4 edited the
+#    same functions), so no line numbers can be given for them now.
+
+# 8) Round 4 (review of 2cbfada): each fix broken in one place, line numbers of the fixed src/fleet_keys.rs of this commit.
+#    Command for M1a-M2b: claudecat gate run --kind test -- cargo test --locked --no-fail-fast -- keys ; every run had 'Compiling claudecat'.
+M1a  line 646 (update_trusted_with): lock/read/write by the path as given, resolve_trust's result dropped:
+     red: fleet_keys::tests::what_is_written_goes_to_the_directory_that_was_checked_even_when_a_link_to_it_is_swapped
+M1b  line 1373 (apply_sync_with): lock_trusted(&ctx.trusted, ..) instead of the resolved path:
+     red: the same test
+M1c  line 1377 (apply_sync_with): load_trusted(&ctx.trusted, ..) instead of the resolved path:
+     red: the same test
+M2a  line 869 (check_authorized_fd): `meta.nlink() > 1` -> `> 1000000`:
+     red: fleet_keys::tests::an_authorized_keys_with_another_name_or_a_private_key_in_it_is_refused_and_never_shown,
+          keys_listing_and_sync_refuse_an_authorized_keys_with_two_names_or_a_private_key_and_never_print_it
+M2b  line 845 (open_authorized_with): `if looks_private(&out.text)` -> `if false && looks_private(&out.text)`:
+     red: the same two tests
+M3   line 608 (try_until): `Some(libc::EINTR) | Some(libc::EWOULDBLOCK) => {}` -> `Some(libc::EINTR) => continue, Some(libc::EWOULDBLOCK) => {}`:
+     run as `timeout 120 cargo test --locked --lib -- interrupted` (one lib test, not through the gate), 'Compiling claudecat':
+     red: fleet_keys::tests::a_lock_try_that_is_interrupted_again_and_again_still_gives_up_at_the_deadline
+     (the first version of this test hung on the broken code, so the gate run was stopped by hand; the try now ends with EBADF after 1000
+     EINTRs, so the broken loop fails the test instead of hanging it.)
+#    The mutation script's background run hit its time limit during M3 and left the M3 text in the file: found, restored from the
+#    saved good copy, git diff checked (no 'EINTR) => continue' left). Round-3 and 4 tests are red against the old behaviour only
+#    by these breaks, not by a run on the old code: the seams (update_trusted_with, apply_sync_with, try_until) are new in this round.
+# 9) Checks on this commit: cargo fmt --check exit 0; claudecat gate run --kind build -- cargo clippy --all-targets -- -D warnings exit 0;
+#    claudecat gate run --kind test -- cargo test --locked --no-fail-fast exit 0 (283+3+126+116+8+2+7+10 passed, none failed).
+# Remaining risk: the tests that wait on a blocked read (FIFO tests, `within`) run the stuck call on a scoped thread that is joined at the
+#    end, so a call that never returns still hangs the test run after the timeout fires (codex point 3 of round 3): not fixed, by decision.
