@@ -8209,6 +8209,16 @@ fn keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_b
         &key_body(K_C),
         &format!("BEGIN PRIVATE KEY {PRIVATE_SENTINEL}"),
     );
+    // and one with them in its updated_at, every other column fine
+    exec(
+        &db,
+        &format!(
+            "INSERT INTO claudecat_fleet_keys (host, fingerprint, key, comment, updated_at) VALUES ('leaky3', {}, {}, 'c', {})",
+            sql_text(K_C_FP),
+            sql_text(&key_body(K_C)),
+            sql_text(&format!("BEGIN PRIVATE KEY {PRIVATE_SENTINEL}"))
+        ),
+    );
     let out = run_home(home.path(), &db.stub, &["fleet", "keys", "--json"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let said = text(&out.stdout);
@@ -8217,7 +8227,7 @@ fn keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_b
     let of = |host: &str| rows.iter().find(|r| r["host"] == host).unwrap();
     // a valid row: all of it
     assert_eq!(of("good")["key"], key_body(K_B));
-    for host in ["forged", "leaky", "leaky2"] {
+    for host in ["forged", "leaky", "leaky2", "leaky3"] {
         let row = of(host);
         assert_eq!(row["state"], "invalid", "{row}");
         assert_eq!(
@@ -8226,7 +8236,7 @@ fn keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_b
             "{row}"
         );
     }
-    for host in ["leaky", "leaky2"] {
+    for host in ["leaky", "leaky2", "leaky3"] {
         assert_eq!(
             of(host)["reason"],
             "looks like a private key; hidden",
@@ -8241,7 +8251,7 @@ fn keys_an_invalid_rows_key_is_never_printed_and_a_private_key_is_only_said_to_b
     let out = run_home(home.path(), &db.stub, &["fleet", "keys"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let table = text(&out.stdout);
-    for host in ["leaky ", "leaky2 "] {
+    for host in ["leaky ", "leaky2 ", "leaky3 "] {
         let line = table.lines().find(|l| l.starts_with(host)).unwrap();
         assert!(
             line.ends_with("invalid (looks like a private key; hidden)"),
@@ -8491,4 +8501,130 @@ fn ensure_keeps_its_exit_code_of_3_whether_the_keys_step_succeeds_or_fails() {
     let warnings: Vec<&str> = err.lines().filter(|l| l.contains("warning")).collect();
     assert_eq!(warnings.len(), 1, "{err}");
     assert!(warnings[0].contains("keys"), "{err}");
+}
+
+/// `cmd`, its output, and how long it took; it fails the test (killed, by its own pid) when it
+/// has not ended within `secs`: a command that hangs must fail, not hang the run.
+fn output_within(mut cmd: Command, secs: u64) -> (Output, std::time::Duration) {
+    use std::process::Stdio;
+    let started = std::time::Instant::now();
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(secs) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{cmd:?} did not end within {secs} s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let took = started.elapsed();
+    (child.wait_with_output().unwrap(), took)
+}
+
+#[test]
+fn keys_listing_reads_authorized_keys_only_as_a_real_file_and_never_waits_on_one() {
+    let db = sqlited();
+    let home = keys_home("list-unsafe");
+    put_key(&db, "a", K_A_FP, K_A);
+    let ssh = home.path().join(".ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let file = ssh.join("authorized_keys");
+    // a link to a file that has a's key: not read through, so a's key is not "installed"
+    let elsewhere = home.path().join("elsewhere");
+    std::fs::write(&elsewhere, format!("{K_A}\n")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
+    let list = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        c.args(args)
+            .env("CLAUDECAT_FLEET_URL", &db.stub.url)
+            .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+            .env("CLAUDECAT_DATA_DIR", home.path().join("data"))
+            .env("CLAUDECAT_GATE_DIR", home.path().join("gate"))
+            .env("HOME", home.path());
+        output_within(c, 20).0
+    };
+    let out = list(&["fleet", "keys", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["state"], "untrusted", "{v}");
+    assert!(
+        text(&out.stderr).contains("symlink"),
+        "{}",
+        text(&out.stderr)
+    );
+    // a fifo: not waited on
+    std::fs::remove_file(&file).unwrap();
+    let c = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: a valid C string
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let out = list(&["fleet", "keys"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("not a plain file"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ensure_gives_up_on_a_held_trust_lock_within_its_time_with_one_warning_and_its_exit_code() {
+    use std::os::unix::io::AsRawFd;
+    let Some(tmux) = real_tmux() else {
+        skip("tmux is not installed: ensure_gives_up_on_a_held_trust_lock_within_its_time_with_one_warning_and_its_exit_code did not run");
+        return;
+    };
+    let rig = Rig::named(&tmux, "ensure-keys-lock");
+    let _server = Server::guard(&rig);
+    let ssh = rig.home.path().join(".ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    std::fs::write(ssh.join("id_ed25519.pub"), format!("{K_A}\n")).unwrap();
+    put_key(&rig.db, "peer", K_B_FP, K_B);
+    let out = rig.binary(&["fleet", "keys", "trust", "peer", K_B_FP]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let ensure = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        c.args(["fleet", "ensure"]);
+        rig.env(&mut c);
+        output_within(c, 90)
+    };
+    // how long an ensure takes here with the lock free
+    let (out, free) = ensure();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("warning"),
+        "{}",
+        text(&out.stderr)
+    );
+    // the lock held by another process (this one): ensure waits 5 s, then gives up
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(rig.path_of("data/fleet-trusted-keys.lock"))
+        .unwrap();
+    // SAFETY: the descriptor is open
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let (out, took) = ensure();
+    drop(lock);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let warnings: Vec<&str> = err.lines().filter(|l| l.contains("warning")).collect();
+    assert_eq!(warnings.len(), 1, "{err}");
+    assert!(
+        warnings[0].contains("keys") && warnings[0].contains("lock"),
+        "{err}"
+    );
+    assert!(
+        took >= std::time::Duration::from_secs(5)
+            && took < free + std::time::Duration::from_secs(15),
+        "{took:?} (free: {free:?})"
+    );
 }

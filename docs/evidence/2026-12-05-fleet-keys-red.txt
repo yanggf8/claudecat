@@ -360,3 +360,15 @@ thread 'ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_fail
 SKIP: tmux is not installed: ensure_keeps_its_exit_code_of_3_whether_the_keys_step_succeeds_or_fails did not run
 SKIP: tmux is not installed: ensure_publishes_this_machines_key_and_syncs_the_trusted_ones_and_a_failure_is_one_warning did not run
 # 5) Checks: cargo fmt --check exit 0; cargo clippy --all-targets -- -D warnings exit 0; cargo test --locked --no-fail-fast exit 0 (274+3+123+116+8+2+7+10 passed, none skipped: tmux is installed).
+
+# 6) Round 3 (review of bfc3a07): each fix broken in one place, tests run via claudecat gate run --kind test; every one red with 'Compiling claudecat'.
+#    R3-1a,1b (ancestor chain to / not checked), 2a-2d (sync not through the safe open / same-fd read / empty plan unchecked / FIFO), 3a (updated_at left out of the private-key check), 4a:
+#    run in the earlier session (log keys-fix2.log): all red. The rest:
+R3-4b ensure's keys step waits 30 s instead of 5 s: red: ensure_gives_up_on_a_held_trust_lock_within_its_time_with_one_warning_and_its_exit_code
+R3-4c manual trust/untrust/sync wait 5 s instead of 30 s: red: fleet_keys::tests::the_trust_files_lock_is_waited_for_a_while_only
+R3-4d lock taken with blocking LOCK_EX (no LOCK_NB): red: the_trust_files_lock_is_waited_for_a_while_only, ensure_gives_up_on_a_held_trust_lock_within_its_time_with_one_warning_and_its_exit_code
+R3-5a ~/.ssh symlink message without the reason/what to do: red: fleet_keys::tests::a_refusal_says_why_and_what_to_do
+R3-5b authorized_keys symlink message without 'by hand': red: a_refusal_says_why_and_what_to_do
+R3-5c read-only message without 'chmod u+w': red: a_refusal_says_why_and_what_to_do
+R3-1c sticky exception given to any owner, not root only: red: fleet_keys::tests::a_trust_file_outside_the_home_is_held_to_every_directory_up_to_the_root
+R3-2e keys listing reads authorized_keys by path (through a link): red: keys_listing_reads_authorized_keys_only_as_a_real_file_and_never_waits_on_one
