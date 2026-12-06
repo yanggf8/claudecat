@@ -372,3 +372,36 @@ R3-5b authorized_keys symlink message without 'by hand': red: a_refusal_says_why
 R3-5c read-only message without 'chmod u+w': red: a_refusal_says_why_and_what_to_do
 R3-1c sticky exception given to any owner, not root only: red: fleet_keys::tests::a_trust_file_outside_the_home_is_held_to_every_directory_up_to_the_root
 R3-2e keys listing reads authorized_keys by path (through a link): red: keys_listing_reads_authorized_keys_only_as_a_real_file_and_never_waits_on_one
+
+# 7) Round 3, how each break was recorded.
+#    R3-1a,1b, 2a-2d, 3a, 4a: run in the earlier session, which was cut off; its log (keys-fix2.log) says only "fails as expected"
+#    and names no test. They were NOT re-run in round 4: "per the last log, not re-run"; no test names are known for them.
+#    R3-4b ... R3-2e above: run in round 3 by claudecat gate run --kind test -- cargo test --locked --no-fail-fast -- keys,
+#    with the test names listed; the lines changed were not written down then, and the code has moved since (round 4 edited the
+#    same functions), so no line numbers can be given for them now.
+
+# 8) Round 4 (review of 2cbfada): each fix broken in one place, line numbers of the fixed src/fleet_keys.rs of this commit.
+#    Command for M1a-M2b: claudecat gate run --kind test -- cargo test --locked --no-fail-fast -- keys ; every run had 'Compiling claudecat'.
+M1a  line 646 (update_trusted_with): lock/read/write by the path as given, resolve_trust's result dropped:
+     red: fleet_keys::tests::what_is_written_goes_to_the_directory_that_was_checked_even_when_a_link_to_it_is_swapped
+M1b  line 1373 (apply_sync_with): lock_trusted(&ctx.trusted, ..) instead of the resolved path:
+     red: the same test
+M1c  line 1377 (apply_sync_with): load_trusted(&ctx.trusted, ..) instead of the resolved path:
+     red: the same test
+M2a  line 869 (check_authorized_fd): `meta.nlink() > 1` -> `> 1000000`:
+     red: fleet_keys::tests::an_authorized_keys_with_another_name_or_a_private_key_in_it_is_refused_and_never_shown,
+          keys_listing_and_sync_refuse_an_authorized_keys_with_two_names_or_a_private_key_and_never_print_it
+M2b  line 845 (open_authorized_with): `if looks_private(&out.text)` -> `if false && looks_private(&out.text)`:
+     red: the same two tests
+M3   line 608 (try_until): `Some(libc::EINTR) | Some(libc::EWOULDBLOCK) => {}` -> `Some(libc::EINTR) => continue, Some(libc::EWOULDBLOCK) => {}`:
+     run as `timeout 120 cargo test --locked --lib -- interrupted` (one lib test, not through the gate), 'Compiling claudecat':
+     red: fleet_keys::tests::a_lock_try_that_is_interrupted_again_and_again_still_gives_up_at_the_deadline
+     (the first version of this test hung on the broken code, so the gate run was stopped by hand; the try now ends with EBADF after 1000
+     EINTRs, so the broken loop fails the test instead of hanging it.)
+#    The mutation script's background run hit its time limit during M3 and left the M3 text in the file: found, restored from the
+#    saved good copy, git diff checked (no 'EINTR) => continue' left). Round-3 and 4 tests are red against the old behaviour only
+#    by these breaks, not by a run on the old code: the seams (update_trusted_with, apply_sync_with, try_until) are new in this round.
+# 9) Checks on this commit: cargo fmt --check exit 0; claudecat gate run --kind build -- cargo clippy --all-targets -- -D warnings exit 0;
+#    claudecat gate run --kind test -- cargo test --locked --no-fail-fast exit 0 (283+3+126+116+8+2+7+10 passed, none failed).
+# Remaining risk: the tests that wait on a blocked read (FIFO tests, `within`) run the stuck call on a scoped thread that is joined at the
+#    end, so a call that never returns still hangs the test run after the timeout fires (codex point 3 of round 3): not fixed, by decision.

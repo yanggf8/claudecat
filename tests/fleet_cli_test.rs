@@ -8574,6 +8574,68 @@ fn keys_listing_reads_authorized_keys_only_as_a_real_file_and_never_waits_on_one
     );
 }
 
+#[test]
+fn keys_listing_and_sync_refuse_an_authorized_keys_with_two_names_or_a_private_key_and_never_print_it(
+) {
+    use std::os::unix::fs::PermissionsExt;
+    const SECRET: &str = "SECRETMATERIAL0123456789";
+    let db = sqlited();
+    let home = keys_home("list-private");
+    put_key(&db, "a", K_A_FP, K_A);
+    let ssh = home.path().join(".ssh");
+    std::fs::create_dir(&ssh).unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = ssh.join("authorized_keys");
+    let run = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        c.args(args)
+            .env("CLAUDECAT_FLEET_URL", &db.stub.url)
+            .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+            .env("CLAUDECAT_DATA_DIR", home.path().join("data"))
+            .env("CLAUDECAT_GATE_DIR", home.path().join("gate"))
+            .env("HOME", home.path());
+        output_within(c, 20).0
+    };
+    // a second name of a private key
+    let private = home.path().join("id_ed25519");
+    let private_text = format!(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n{SECRET}\n-----END OPENSSH PRIVATE KEY-----\n"
+    );
+    std::fs::write(&private, &private_text).unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::hard_link(&private, &file).unwrap();
+    // a's key is trusted, so a sync has something to add
+    let out = run(&["fleet", "keys", "trust", "a", K_A_FP]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let check = |why: &str, word: &str| {
+        for (args, lists) in [
+            (&["fleet", "keys"][..], true),
+            (&["fleet", "keys", "--json"][..], true),
+            (&["fleet", "keys", "sync", "--dry-run"][..], false),
+            (&["fleet", "keys", "sync"][..], false),
+        ] {
+            let out = run(args);
+            let (o, e) = (text(&out.stdout), text(&out.stderr));
+            assert!(
+                !o.contains(SECRET) && !e.contains(SECRET),
+                "{why} {args:?}: {o}{e}"
+            );
+            assert!(e.contains(word), "{why} {args:?}: {e}");
+            // the listing goes on without it; a sync is refused
+            let code = if lists { Some(0) } else { Some(1) };
+            assert_eq!(out.status.code(), code, "{why} {args:?}: {e}");
+        }
+    };
+    check("hard link", "hard links");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), private_text);
+    // one name, a private key inside
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(&file, &private_text).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    check("private key", "private key");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), private_text);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn ensure_gives_up_on_a_held_trust_lock_within_its_time_with_one_warning_and_its_exit_code() {

@@ -434,7 +434,7 @@ fn make_dir(dir: &Path) -> Result<(), String> {
 /// sticky bit (`/tmp`): others may write it, so long as the directory below it is this user's
 /// and written by no one else. Then no one but this user and root can rename or replace any
 /// directory on the way, and the path judged is the path opened.
-fn check_dirs(dir: &Path, home: &Path) -> Result<(), String> {
+fn check_dirs(dir: &Path, home: &Path) -> Result<PathBuf, String> {
     let dir = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let home = fs::canonicalize(home).ok();
     let me = euid();
@@ -466,19 +466,34 @@ fn check_dirs(dir: &Path, home: &Path) -> Result<(), String> {
         }
         below = Some(meta);
     }
-    Ok(())
+    Ok(dir)
+}
+
+/// The trust file at `path`, by its directory resolved once and judged by `check_dirs`: the
+/// path every later open, lock and rename must use, never `path` again (a link on it could be
+/// swapped after the check). `make`: the directory is made when it is not there; without it,
+/// None for a directory that is not there.
+fn resolve_trust(path: &Path, home: &Path, make: bool) -> Result<Option<PathBuf>, String> {
+    let dir = dir_of(path);
+    if make {
+        make_dir(dir)?;
+    } else if matches!(fs::symlink_metadata(dir), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(None);
+    }
+    let real = check_dirs(dir, home)?;
+    Ok(Some(real.join(path.file_name().unwrap_or_default())))
 }
 
 /// The trusted keys in `path`: none when there is no file. The file is opened once, not
 /// following a link, and held to the rules through that one descriptor: this user's, a plain
 /// file, 0600; its directories up to `home` this user's and written by no one else.
 pub fn load_trusted(path: &Path, home: &Path) -> Result<Vec<Trusted>, String> {
+    let Some(path) = resolve_trust(path, home, false)? else {
+        return Ok(Vec::new());
+    };
+    let path = path.as_path();
     let shown = path.display();
-    let dir = dir_of(path);
-    match fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        _ => check_dirs(dir, home)?,
-    }
     let f = match fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -549,11 +564,9 @@ pub fn lock_trusted(
     home: &Path,
     wait: std::time::Duration,
 ) -> Result<TrustLock, String> {
-    let dir = dir_of(path);
-    make_dir(dir)?;
-    check_dirs(dir, home)?;
+    let path = resolve_trust(path, home, true)?.unwrap_or_default();
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let lock = dir.join(format!("{name}.lock"));
+    let lock = dir_of(&path).join(format!("{name}.lock"));
     let shown = lock.display();
     let f = fs::OpenOptions::new()
         .read(true)
@@ -564,16 +577,35 @@ pub fn lock_trusted(
         .open(&lock)
         .map_err(|e| format!("{shown} cannot be opened: {e}"))?;
     // tried without blocking, again and again, until `wait` is over: never waited on for good
+    try_until(
+        || {
+            // SAFETY: the descriptor is open for as long as `f` is.
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        },
+        wait,
+        &shown,
+    )?;
+    Ok(TrustLock { _file: f })
+}
+
+/// Call `try_once` until it is Ok or `wait` is over. A try that says held (EWOULDBLOCK) or
+/// interrupted (EINTR) is tried again, and both look at the deadline; any other error ends it.
+fn try_until(
+    mut try_once: impl FnMut() -> std::io::Result<()>,
+    wait: std::time::Duration,
+    shown: &impl std::fmt::Display,
+) -> Result<(), String> {
     let deadline = std::time::Instant::now() + wait;
     loop {
-        // SAFETY: the descriptor is open for as long as `f` is.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(TrustLock { _file: f });
-        }
-        let e = std::io::Error::last_os_error();
+        let Err(e) = try_once() else {
+            return Ok(());
+        };
         match e.raw_os_error() {
-            Some(libc::EINTR) => continue,
-            Some(libc::EWOULDBLOCK) => {}
+            Some(libc::EINTR) | Some(libc::EWOULDBLOCK) => {}
             _ => return Err(format!("{shown} cannot be locked: {e}")),
         }
         let now = std::time::Instant::now();
@@ -597,6 +629,23 @@ pub fn update_trusted<T>(
     after_read: &dyn Fn(),
     f: impl FnOnce(&mut Vec<Trusted>) -> Result<T, String>,
 ) -> Result<T, String> {
+    update_trusted_with(path, home, wait, &|| {}, after_read, f)
+}
+
+/// `update_trusted`, with `after_check` (a seam of the tests) run once the directory was
+/// resolved and checked, before anything is opened: the lock, the reading and the writing all
+/// go by that resolved path.
+pub fn update_trusted_with<T>(
+    path: &Path,
+    home: &Path,
+    wait: std::time::Duration,
+    after_check: &dyn Fn(),
+    after_read: &dyn Fn(),
+    f: impl FnOnce(&mut Vec<Trusted>) -> Result<T, String>,
+) -> Result<T, String> {
+    let path = resolve_trust(path, home, true)?.unwrap_or_default();
+    let path = path.as_path();
+    after_check();
     let _lock = lock_trusted(path, home, wait)?;
     let mut list = load_trusted(path, home)?;
     let before = list.clone();
@@ -793,6 +842,13 @@ pub fn open_authorized_with(
     (&f).read_to_string(&mut out.text)
         .map_err(|e| format!("{shown} cannot be read: {e}"))?;
     after("read");
+    if looks_private(&out.text) {
+        // what it holds is not said, and not kept
+        out.text.clear();
+        return Err(format!(
+            "{shown} holds a private key: claudecat reads and writes only a file of public keys, and shows nothing from it; take the private key out of it (it is not an authorized_keys) and run it again, {BY_HAND}"
+        ));
+    }
     out.file = Some(f);
     Ok(out)
 }
@@ -808,6 +864,12 @@ fn check_authorized_fd(f: &fs::File, shown: &impl std::fmt::Display) -> Result<(
     if meta.uid() != euid() {
         return Err(format!(
             "{shown} is not this user's: nothing is written; give it back to this user, {BY_HAND}"
+        ));
+    }
+    if meta.nlink() > 1 {
+        return Err(format!(
+            "{shown} has {} names (hard links): it may be another file, a private key, under a second name, so nothing is read from it or written to it; make it a plain file of its own (copy it, remove the old name), {BY_HAND}",
+            meta.nlink()
         ));
     }
     Ok(())
@@ -1291,14 +1353,30 @@ pub fn apply_sync(
     dry_run: bool,
     after_read: &dyn Fn(),
 ) -> Result<SyncReport, String> {
+    apply_sync_with(ctx, rows, dry_run, &|| {}, after_read)
+}
+
+/// `apply_sync`, with `after_check` (a seam of the tests) run once the trust file's directory
+/// was resolved and checked: the lock and the reading go by that resolved path.
+pub fn apply_sync_with(
+    ctx: &Ctx,
+    rows: &[KeyRow],
+    dry_run: bool,
+    after_check: &dyn Fn(),
+    after_read: &dyn Fn(),
+) -> Result<SyncReport, String> {
+    let trust = resolve_trust(&ctx.trusted, &ctx.home, !dry_run)?;
+    after_check();
     // a real sync holds the lock from reading the trust to the end of its writing: an untrust
     // that has returned is seen by every sync that writes after it
-    let _lock = if dry_run {
-        None
-    } else {
-        Some(lock_trusted(&ctx.trusted, &ctx.home, ctx.lock_wait)?)
+    let _lock = match (&trust, dry_run) {
+        (Some(path), false) => Some(lock_trusted(path, &ctx.home, ctx.lock_wait)?),
+        _ => None,
     };
-    let trusted = load_trusted(&ctx.trusted, &ctx.home)?;
+    let trusted = match &trust {
+        Some(path) => load_trusted(path, &ctx.home)?,
+        None => Vec::new(),
+    };
     after_read();
     // the file planned by is the file written to: opened and checked once, its text read from
     // that descriptor, whether or not anything is to be added
@@ -2398,6 +2476,166 @@ mod tests {
             std::time::Duration::from_secs(30)
         );
         assert_eq!(LOCK_WAIT_ENSURE, std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn what_is_written_goes_to_the_directory_that_was_checked_even_when_a_link_to_it_is_swapped() {
+        for case in ["trust", "untrust", "sync"] {
+            let dir = tmp(&format!("swap-{case}"));
+            let home = dir.path();
+            let (checked, other) = (home.join("checked"), home.join("other"));
+            for d in [&checked, &other] {
+                fs::create_dir(d).unwrap();
+                set_mode(d, 0o700);
+            }
+            // the data directory is a link to a safe directory
+            std::os::unix::fs::symlink(&checked, home.join("data")).unwrap();
+            let ctx = ctx_in(home);
+            save_trusted(&checked.join(TRUSTED_FILE), &[trusted("a", ED_A)]).unwrap();
+            fs::create_dir(&ctx.ssh_dir).unwrap();
+            set_mode(&ctx.ssh_dir, 0o700);
+            // once the check is done, the link is made to point elsewhere
+            let swap = || {
+                fs::remove_file(home.join("data")).unwrap();
+                std::os::unix::fs::symlink(&other, home.join("data")).unwrap();
+            };
+            match case {
+                "trust" => {
+                    update_trusted_with(&ctx.trusted, home, ctx.lock_wait, &swap, &|| {}, |t| {
+                        t.push(trusted("c", ED_C));
+                        Ok(())
+                    })
+                    .unwrap()
+                }
+                "untrust" => {
+                    update_trusted_with(&ctx.trusted, home, ctx.lock_wait, &swap, &|| {}, |t| {
+                        t.clear();
+                        Ok(())
+                    })
+                    .unwrap()
+                }
+                _ => {
+                    let r = apply_sync_with(&ctx, &[row("a", ED_A)], false, &swap, &|| {}).unwrap();
+                    // it was read from the checked directory: a's key was trusted there
+                    assert_eq!(r.added.len(), 1, "{case}");
+                }
+            }
+            let names = |d: &Path| -> Vec<String> {
+                fs::read_dir(d)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            };
+            assert!(names(&other).is_empty(), "{case}: {:?}", names(&other));
+            let kept = load_trusted(&checked.join(TRUSTED_FILE), home).unwrap();
+            match case {
+                "trust" => assert_eq!(kept.len(), 2, "{case}"),
+                "untrust" => assert!(kept.is_empty(), "{case}"),
+                _ => assert_eq!(kept.len(), 1, "{case}"),
+            }
+        }
+    }
+
+    fn sync_err(ctx: &Ctx, rows: &[KeyRow], dry_run: bool) -> String {
+        match apply_sync(ctx, rows, dry_run, &|| {}) {
+            Err(e) => e,
+            Ok(r) => panic!("dry run {dry_run}: taken, {} added", r.added.len()),
+        }
+    }
+
+    #[test]
+    fn an_authorized_keys_with_another_name_or_a_private_key_in_it_is_refused_and_never_shown() {
+        const SECRET: &str = "SECRETMATERIAL0123456789";
+        let (dir, ctx, rows) = trusting_a("authorized-unsafe");
+        let file = ctx.ssh_dir.join("authorized_keys");
+        let is_clean = |what: &str, err: &str| {
+            assert!(!err.contains(SECRET), "{what}: {err}");
+            assert!(err.contains("by hand"), "{what}: {err}");
+        };
+        // 1) a second name: the file is a hard link to something else (a private key)
+        let private = dir.path().join("id_ed25519");
+        fs::write(
+            &private,
+            format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{SECRET}\n-----END OPENSSH PRIVATE KEY-----\n"),
+        )
+        .unwrap();
+        set_mode(&private, 0o600);
+        fs::hard_link(&private, &file).unwrap();
+        for dry_run in [false, true] {
+            let err = sync_err(&ctx, &rows, dry_run);
+            assert!(err.contains("hard links"), "{err}");
+            is_clean("hard link", &err);
+        }
+        let err = installed_here(&ctx).1.expect("a note");
+        assert!(err.contains("hard links"), "{err}");
+        is_clean("hard link, listing", &err);
+        // a hard link of a file of public keys is refused as well
+        fs::remove_file(&file).unwrap();
+        fs::remove_file(&private).unwrap();
+        fs::write(&private, format!("{ED_C}\n")).unwrap();
+        set_mode(&private, 0o600);
+        fs::hard_link(&private, &file).unwrap();
+        assert!(sync_err(&ctx, &rows, false).contains("hard links"));
+        assert_eq!(fs::read_to_string(&private).unwrap(), format!("{ED_C}\n"));
+        fs::remove_file(&file).unwrap();
+        // 2) one name, but a private key inside
+        fs::write(
+            &file,
+            format!("{ED_C}\n-----BEGIN OPENSSH PRIVATE KEY-----\n{SECRET}\n"),
+        )
+        .unwrap();
+        set_mode(&file, 0o600);
+        let before = fs::read_to_string(&file).unwrap();
+        for dry_run in [false, true] {
+            let err = sync_err(&ctx, &rows, dry_run);
+            assert!(err.contains("private key"), "{err}");
+            is_clean("private key", &err);
+        }
+        let err = installed_here(&ctx).1.expect("a note");
+        assert!(err.contains("private key"), "{err}");
+        is_clean("private key, listing", &err);
+        // not planned, not appended
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        let err =
+            append_authorized(&ctx.ssh_dir, &[authorized_line("a", &body(ED_A))]).unwrap_err();
+        is_clean("private key, append", &err);
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn a_lock_try_that_is_interrupted_again_and_again_still_gives_up_at_the_deadline() {
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        let started = std::time::Instant::now();
+        let got = within(
+            5,
+            || {},
+            || {
+                try_until(
+                    || {
+                        // interrupted every time; stopped after 1000 tries, so a loop that
+                        // never looks at the deadline fails this test instead of hanging it
+                        let n = tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let errno = if n < 1000 { libc::EINTR } else { libc::EBADF };
+                        Err(std::io::Error::from_raw_os_error(errno))
+                    },
+                    std::time::Duration::from_millis(300),
+                    &"the-lock",
+                )
+            },
+        );
+        let err = got.expect_err("interrupted for good");
+        assert!(err.contains("not let go within"), "{err}");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(300));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(tries.load(std::sync::atomic::Ordering::SeqCst) > 1);
+        // another error ends it at once
+        let err = try_until(
+            || Err(std::io::Error::from_raw_os_error(libc::EBADF)),
+            std::time::Duration::from_secs(60),
+            &"the-lock",
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot be locked"), "{err}");
     }
 
     #[test]
