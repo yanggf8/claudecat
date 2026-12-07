@@ -924,6 +924,10 @@ pub struct Snapshot {
     /// Recent hook admissions (see `Admission`); counted by `reserved` like warming-up holders.
     #[serde(skip)]
     admissions: Vec<Admission>,
+    /// Gradle client JVMs of our own uid (`gradlew`/`gradle` while a build runs; see
+    /// `is_gradle_client`). None where processes were not read: then nothing is released early.
+    #[serde(skip)]
+    gradle_clients: Option<usize>,
     /// Whose lock files count, and where they are: for `refresh`.
     #[serde(skip)]
     uid: u32,
@@ -960,6 +964,8 @@ struct Config {
     reserve_gradle_mb: u64,
     reserve_cargo_mb: u64,
     reserve_warmup_secs: u64,
+    /// `CLAUDECAT_GRADLE_CLIENT_GRACE_SECS`, else `GRADLE_CLIENT_GRACE_SECS`.
+    gradle_client_grace_secs: u64,
     reserve_cargo_load: f64,
     reserve_gradle_load: f64,
     reserve_other_mb: u64,
@@ -1116,6 +1122,10 @@ fn config() -> io::Result<Config> {
         reserve_warmup_secs: positive_u64(
             "CLAUDECAT_RESERVE_WARMUP_SECS",
             DEFAULT_RESERVE_WARMUP_SECS,
+        ),
+        gradle_client_grace_secs: positive_u64(
+            "CLAUDECAT_GRADLE_CLIENT_GRACE_SECS",
+            GRADLE_CLIENT_GRACE_SECS,
         ),
         reserve_cargo_load,
         reserve_gradle_load: positive_f64(
@@ -1341,8 +1351,13 @@ fn reserved(s: &Snapshot, cfg: &Config, now: u64) -> Reservation {
             );
         }
     }
+    let finished = |a: &Admission| {
+        s.gradle_clients == Some(0)
+            && a.toolchains == [Toolchain::Gradle]
+            && now.saturating_sub(a.ts) >= cfg.gradle_client_grace_secs
+    };
     for admission in &s.admissions {
-        if warming(admission.ts) {
+        if warming(admission.ts) && !finished(admission) {
             out.warming += 1;
             // Only a command that names a toolchain is admitted, so a row never needs `other_mb`.
             reserve_into(
@@ -1406,6 +1421,12 @@ const ADMISSION_LOCK: &str = "admission.lock";
 const ADMISSION_MAX_ROWS: usize = 64;
 const ADMISSION_LOCK_BUDGET: Duration = Duration::from_millis(50);
 const ADMISSION_CLOCK_SLACK_SECS: u64 = 5;
+
+/// How long a Gradle-only admission is held whatever the processes say: the time `./gradlew` takes
+/// to start its client JVM. Past it, an admission with no Gradle client left has finished, and its
+/// memory is MemAvailable's again -- holding it to the end of the warm-up window refused the next
+/// build for up to a minute after a short one.
+const GRADLE_CLIENT_GRACE_SECS: u64 = 10;
 
 /// Admissions younger than the warm-up window; unparsable lines are skipped.
 fn read_admissions(dir: &Path, now: u64, warmup: u64) -> io::Result<Vec<Admission>> {
@@ -1817,6 +1838,28 @@ fn native_processes(own_uid: u32, read_environ: bool) -> Vec<ProcEntry> {
     found
 }
 
+/// A Gradle client JVM: what `./gradlew` (`GradleWrapperMain`) or `gradle` (`GradleMain`) runs for
+/// exactly as long as the build. Unlike the daemon and the workers it does not outlive the command,
+/// so none of them left means every admitted Gradle command has finished.
+fn is_gradle_client(p: &ProcEntry) -> bool {
+    p.name == "java"
+        && p.cmdline
+            .iter()
+            .any(|a| a.ends_with(".GradleWrapperMain") || a.ends_with(".GradleMain"))
+}
+
+/// Gradle clients of `uid` among `procs`; None where no process was read at all -- a listing that
+/// failed (macOS's comes back empty rather than as an error), since a successful one always has
+/// this process in it -- so that a failed reading never releases an admission early.
+fn gradle_clients(procs: &[ProcEntry], uid: u32) -> Option<usize> {
+    (!procs.is_empty()).then(|| {
+        procs
+            .iter()
+            .filter(|p| p.uid == uid && is_gradle_client(p))
+            .count()
+    })
+}
+
 /// Gradle only counts while a test or compile worker JVM is running: its main class is an argument
 /// ending in `.GradleWorkerMain`. The daemon is deliberately not counted -- it stays resident for
 /// hours after a build (three by default) and is idle most of that time, so counting it refused
@@ -1977,6 +2020,7 @@ fn snapshot_with_processes(
         orphan_brokers: brokers(&procs),
         admissions: read_admissions(&cfg.gate_dir, unix_now(), cfg.reserve_warmup_secs)
             .unwrap_or_default(),
+        gradle_clients: gradle_clients(&procs, uid),
         uid,
         gate_dir: cfg.gate_dir.clone(),
         exempt: exempt_holders(),
@@ -3298,6 +3342,7 @@ mod duplicate_tests {
             compiling: Vec::new(),
             orphan_brokers: Vec::new(),
             admissions: Vec::new(),
+            gradle_clients: None,
             uid: 5002,
             gate_dir: PathBuf::new(),
             exempt: BTreeSet::new(),
@@ -3390,6 +3435,7 @@ mod estimate_tests {
             reserve_gradle_mb: 3072,
             reserve_cargo_mb: 1536,
             reserve_warmup_secs: 60,
+            gradle_client_grace_secs: GRADLE_CLIENT_GRACE_SECS,
             reserve_cargo_load: 2.0,
             reserve_gradle_load: 1.0,
             reserve_other_mb: 1024,
@@ -3409,6 +3455,7 @@ mod estimate_tests {
             compiling: Vec::new(),
             orphan_brokers: Vec::new(),
             admissions: Vec::new(),
+            gradle_clients: None,
             uid: 0,
             gate_dir: PathBuf::new(),
             exempt: BTreeSet::new(),
@@ -3583,6 +3630,95 @@ mod estimate_tests {
             argv_estimate(&words(&["sh", "-c", "echo hi"]), &cfg),
             Estimate::default()
         );
+    }
+
+    #[test]
+    fn a_gradle_admission_is_released_once_no_gradle_client_is_left() {
+        let cfg = config(16, 32_000);
+        let mut snap = snapshot();
+        snap.admissions = vec![row(None, &[GRADLE], 2)];
+        let held = BTreeMap::from([(GRADLE, 2 * 3072)]);
+        // Processes not read: held for the whole window, as before.
+        assert_eq!(reserved(&snap, &cfg, 1030).memory, held);
+        // A client still running holds it.
+        snap.gradle_clients = Some(1);
+        assert_eq!(reserved(&snap, &cfg, 1030).memory, held);
+        // None left, but inside the start-up grace: the client may not be up yet.
+        snap.gradle_clients = Some(0);
+        assert_eq!(reserved(&snap, &cfg, 1009).memory, held);
+        assert_eq!(reserved(&snap, &cfg, 1009).warming, 1);
+        // None left past the grace: finished, nothing held and nothing warming.
+        let after = reserved(&snap, &cfg, 1010);
+        assert_eq!(after.memory, BTreeMap::new());
+        assert_eq!((after.load, after.warming), (0.0, 0));
+        // A row naming another toolchain too is not judged by Gradle clients alone.
+        snap.admissions = vec![row(None, &[Toolchain::Cargo, GRADLE], 1)];
+        assert_ne!(reserved(&snap, &cfg, 1030).memory, BTreeMap::new());
+    }
+
+    #[test]
+    fn gradle_clients_are_the_wrapper_and_launcher_jvms_only() {
+        let p = |name: &str, argv: &[&str]| ProcEntry {
+            uid: 1,
+            pid: 1,
+            name: name.into(),
+            cmdline: argv.iter().map(|a| a.to_string()).collect(),
+            cwd: String::new(),
+            ppid: None,
+            environ_target: None,
+            environ_readable: true,
+        };
+        assert!(is_gradle_client(&p(
+            "java",
+            &[
+                "java",
+                "-cp",
+                "w.jar",
+                "org.gradle.wrapper.GradleWrapperMain",
+                "test"
+            ]
+        )));
+        assert!(is_gradle_client(&p(
+            "java",
+            &["java", "org.gradle.launcher.GradleMain"]
+        )));
+        assert!(!is_gradle_client(&p(
+            "java",
+            &["java", "org.gradle.launcher.daemon.bootstrap.GradleDaemon"]
+        )));
+        assert!(!is_gradle_client(&p(
+            "java",
+            &[
+                "java",
+                "worker.org.gradle.process.internal.worker.GradleWorkerMain"
+            ]
+        )));
+        assert!(!is_gradle_client(&p(
+            "rg",
+            &["rg", "org.gradle.wrapper.GradleWrapperMain"]
+        )));
+    }
+
+    #[test]
+    fn no_process_read_is_no_count_of_gradle_clients_rather_than_none_left() {
+        let p = |uid: u32, argv: &[&str]| ProcEntry {
+            uid,
+            pid: 1,
+            name: "java".into(),
+            cmdline: argv.iter().map(|a| a.to_string()).collect(),
+            cwd: String::new(),
+            ppid: None,
+            environ_target: None,
+            environ_readable: true,
+        };
+        // a listing that failed: not "none left", which would release every Gradle admission
+        assert_eq!(gradle_clients(&[], 1), None);
+        let client = |uid| p(uid, &["java", "org.gradle.wrapper.GradleWrapperMain"]);
+        let other = || p(1, &["java", "-jar", "x.jar"]);
+        assert_eq!(gradle_clients(&[other()], 1), Some(0));
+        assert_eq!(gradle_clients(&[other(), client(1)], 1), Some(1));
+        // another user's build is not ours to wait for
+        assert_eq!(gradle_clients(&[other(), client(2)], 1), Some(0));
     }
 
     #[test]

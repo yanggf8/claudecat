@@ -91,6 +91,9 @@ agent 把重工跑得不擾民。
 - **預留（暖機窗內）**：剛起動（預設 60 秒，`CLAUDECAT_RESERVE_WARMUP_SECS`）的工作還沒把資源用出來，gate 先替它預留估計值；
   暖機後的實際用量已在 `load_1m` 與 `MemAvailable` 裡，不再重複預留。誰在預留：`gate run` 的持有者（登記在 gate 目錄的
   `run-<pid>-<隨機>.lock`，數量不設上限；換版前起動、還沒結束的舊 `slot-N`／`other-N`／`compiler-*.lock` 也算）加 hook 的放行紀錄。
+  - 提早放行：只含 Gradle 的 hook 放行紀錄，過了起動寬限（預設 10 秒，`CLAUDECAT_GRADLE_CLIENT_GRACE_SECS`）後，
+    若本 uid 已看不到 Gradle 用戶端 JVM（`GradleWrapperMain`／`GradleMain`，跟指令同生同死；daemon 與 worker 不算），
+    就視為跑完、不再預留。短的 Gradle 指令不會再把下一支擋滿整個暖機窗。
   - 記憶體：gradle 3072 MB、cargo 1536 MB、`other` 1024 MB（`CLAUDECAT_RESERVE_GRADLE_MB`、`CLAUDECAT_RESERVE_CARGO_MB`、
     `CLAUDECAT_RESERVE_OTHER_MB`）；`MemAvailable` 扣掉預留後不夠新指令的估計值就拒絕（`reserved`）。Gradle **測試**
     （gradle／gradlew 帶 `test` 或 `*:test` 任務；`-x test` 這類選項值不算）的 Gradle 預留是「fork 數 × 3072 MB」：fork 數取
@@ -145,7 +148,8 @@ agent 把重工跑得不擾民。
 （NUC 的 WSL 是 6 顆，即舊值 6），讀不到 cpuinfo 時退回 6。門檻用 `CLAUDECAT_MAX_LOAD`、
 `CLAUDECAT_MAX_MEM_PRESSURE`、`CLAUDECAT_MIN_AVAILABLE_MB` 覆寫（不是正數就用推得值或預設）；預留用
 `CLAUDECAT_RESERVE_WARMUP_SECS`、`CLAUDECAT_RESERVE_GRADLE_MB`、`CLAUDECAT_RESERVE_CARGO_MB`、
-`CLAUDECAT_RESERVE_OTHER_MB`、`CLAUDECAT_RESERVE_CARGO_LOAD`、`CLAUDECAT_RESERVE_GRADLE_LOAD` 覆寫；有時限工作的上限比例用
+`CLAUDECAT_RESERVE_OTHER_MB`、`CLAUDECAT_RESERVE_CARGO_LOAD`、`CLAUDECAT_RESERVE_GRADLE_LOAD`、
+`CLAUDECAT_GRADLE_CLIENT_GRACE_SECS` 覆寫；有時限工作的上限比例用
 `CLAUDECAT_TIMED_LOAD_FACTOR`（(0, 1]，預設 0.7）。
 `CLAUDECAT_SLOTS`、`CLAUDECAT_OTHER_SLOTS` 不再有作用。gate 目錄是 `CLAUDECAT_GATE_DIR`，否則
 `$XDG_RUNTIME_DIR/claudecat/gate`，再否則 `/tmp/claudecat-<uid>/gate`。`gate check` 只回答「現在能不能開工」，
