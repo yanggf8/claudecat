@@ -63,6 +63,30 @@ pub struct Summary {
     /// None where the machine told nothing of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desired_no_rc: Option<usize>,
+    /// The commit the machine's binary was built from, as its row tells it; null in a row of a
+    /// build before it.
+    pub build: Option<String>,
+}
+
+/// The BUILD cell: the commit's first 7 hex, `-dirty` kept, `unknown` as it is; a dash where the
+/// row told none, and `?` for anything that is none of these, so a stray value cannot stretch
+/// the table.
+pub fn short_build(build: Option<&str>) -> String {
+    let Some(b) = build else {
+        return "-".to_owned();
+    };
+    if b == "unknown" {
+        return b.to_owned();
+    }
+    let (head, dirty) = match b.strip_suffix("-dirty") {
+        Some(head) => (head, "-dirty"),
+        None => (b, ""),
+    };
+    if head.len() == 40 && head.bytes().all(|c| c.is_ascii_hexdigit()) {
+        format!("{}{dirty}", &head[..7])
+    } else {
+        "?".to_owned()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -270,6 +294,7 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
     // 0. So is None for a build that reports no such list.
     let counted = |figure: &str| st[figure].as_array().map(Vec::len).filter(|_| !idle);
     Summary {
+        build: snap.build.clone(),
         host: row.host.clone(),
         os: snap.os.clone(),
         state,
@@ -346,12 +371,13 @@ pub(crate) fn align(cells: &[Vec<String>]) -> String {
 /// its headroom in cores. MISS counts the desired sessions that are not running, where the
 /// machine told of them; NORC those whose Claude runs with remote control off (4.8). RUN counts the `gate run` jobs and COMP the compiler processes, each on
 /// its own; a dash says the row cannot tell, which is the case for every idle row. Idle rows show
-/// the last reported load and memory, marked as old values.
+/// the last reported load and memory, marked as old values. BUILD is the commit the machine's
+/// binary was built from (`short_build`), as of its last report.
 pub fn render_table(rows: &[Summary]) -> String {
-    const COLUMNS: usize = 15;
+    const COLUMNS: usize = 16;
     let mut cells: Vec<[String; COLUMNS]> = vec![[
         "HOST", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED", "WARM",
-        "RUN", "COMP", "SESS", "MISS", "NORC",
+        "RUN", "COMP", "SESS", "MISS", "NORC", "BUILD",
     ]
     .map(str::to_owned)];
     let dash = || "-".to_owned();
@@ -396,6 +422,7 @@ pub fn render_table(rows: &[Summary]) -> String {
             r.desired_missing
                 .map_or_else(dash, |missing| missing.to_string()),
             r.desired_no_rc.map_or_else(dash, |n| n.to_string()),
+            short_build(r.build.as_deref()),
         ]);
     }
     let widths: Vec<usize> = (0..COLUMNS)
@@ -561,6 +588,47 @@ mod tests {
     }
 
     #[test]
+    fn build_is_shown_short_dirty_kept_and_a_dash_where_the_row_told_none() {
+        let head = "417d7cd0123456789abcdef0123456789abcdef0";
+        assert_eq!(short_build(Some(head)), "417d7cd");
+        assert_eq!(short_build(Some(&format!("{head}-dirty"))), "417d7cd-dirty");
+        assert_eq!(short_build(Some("unknown")), "unknown");
+        assert_eq!(short_build(None), "-");
+        for stray in [
+            "417d7cd",
+            "",
+            "zz7d7cd0123456789abcdef0123456789abcdef0",
+            "a very long value from some other build",
+        ] {
+            assert_eq!(short_build(Some(stray)), "?", "{stray}");
+        }
+    }
+
+    #[test]
+    fn the_table_ends_with_the_build_and_a_row_of_an_older_build_shows_a_dash() {
+        let mine = unreported("nuc", 0, 0.0, 4000);
+        assert_eq!(mine.build.as_deref(), Some(crate::BUILD_COMMIT));
+        let mut older = unreported("mac", 0, 0.0, 4000);
+        older.build = None;
+        let out = render_table(&[mine.clone(), older.clone()]);
+        let last: Vec<&str> = out
+            .lines()
+            .map(|l| l.split_whitespace().last().unwrap())
+            .collect();
+        assert_eq!(
+            last,
+            [
+                "BUILD",
+                short_build(Some(crate::BUILD_COMMIT)).as_str(),
+                "-"
+            ],
+            "{out}"
+        );
+        assert_eq!(json_of(&mine)["build"], crate::BUILD_COMMIT);
+        assert!(json_of(&older)["build"].is_null());
+    }
+
+    #[test]
     fn the_table_has_miss_and_norc_columns_and_shows_a_dash_where_it_cannot_tell() {
         let two = unreported("nuc", 0, 0.0, 4000);
         assert_eq!(
@@ -578,13 +646,13 @@ mod tests {
             .lines()
             .map(|l| l.split_whitespace().collect())
             .collect();
-        let tail = |i: usize| cells[i][cells[i].len() - 2..].to_vec();
+        let tail = |i: usize| cells[i][cells[i].len() - 3..cells[i].len() - 1].to_vec();
         assert_eq!(tail(0), ["MISS", "NORC"], "{out}");
         assert_eq!((tail(1), tail(2)), (vec!["2", "1"], vec!["0", "0"]));
         let three = unreported("mac", 0, 0.0, 4000);
         let out = render_table(std::slice::from_ref(&three));
         let line: Vec<&str> = out.lines().nth(1).unwrap().split_whitespace().collect();
-        assert_eq!(line[line.len() - 2..], ["-", "-"], "{out}");
+        assert_eq!(line[line.len() - 3..line.len() - 1], ["-", "-"], "{out}");
         // the JSON of a row that told nothing has no figure, rather than a 0
         assert!(json_of(&three).get("desired_missing").is_none());
         assert!(json_of(&three).get("desired_no_rc").is_none());
@@ -748,6 +816,9 @@ mod tests {
             summarize(&row("mac", 5, Err("x".into())), NOW),
         ];
         let out = render_table(&rows);
+        // every row here was made by this binary, so tells the commit it was built from
+        let b = short_build(Some(crate::BUILD_COMMIT));
+        let b = b.as_str();
         let lines: Vec<Vec<&str>> = out
             .lines()
             .map(|l| l.split_whitespace().collect())
@@ -757,7 +828,7 @@ mod tests {
             lines[0],
             [
                 "HOST", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED",
-                "WARM", "RUN", "COMP", "SESS", "MISS", "NORC",
+                "WARM", "RUN", "COMP", "SESS", "MISS", "NORC", "BUILD",
             ]
         );
         // A build with capacity: 6 - 0.5 - 2.0 cores left, 5120 - 1536 MB free, three runs
@@ -781,6 +852,7 @@ mod tests {
                 "3",
                 "-",
                 "-",
+                b,
             ]
         );
         // A build that counted slots, with all of them used: read on its top-level figures; a dash
@@ -803,6 +875,7 @@ mod tests {
                 "3",
                 "-",
                 "-",
+                b,
             ]
         );
         // The same row once old: the last reported figures, marked as such, and who runs there
@@ -825,6 +898,7 @@ mod tests {
                 "3",
                 "-",
                 "-",
+                b,
             ]
         );
         // A build with neither capacity nor slots: the same figures, and holders, so who runs.
@@ -846,11 +920,15 @@ mod tests {
                 "3",
                 "-",
                 "-",
+                b,
             ]
         );
         assert_eq!(
             lines[5],
-            ["mac", "UNKNOWN", "5s", "-", "-", "-", "-", "-", "-", "-", "-", "-", "3", "-", "-",]
+            [
+                "mac", "UNKNOWN", "5s", "-", "-", "-", "-", "-", "-", "-", "-", "-", "3", "-", "-",
+                b
+            ]
         );
         assert!(lines[6][0].starts_with('*'), "{out}");
         assert!(out.contains("AGE"), "{out}");

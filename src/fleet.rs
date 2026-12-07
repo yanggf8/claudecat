@@ -26,6 +26,10 @@ pub struct FleetSnapshot {
     pub os: String,
     pub collected_at: String,
     pub claudecat_version: String,
+    /// The commit the reporting binary was built from (`crate::BUILD_COMMIT`); None in a row of a
+    /// build before it, which is not to be guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
     /// The `status --json` document; None when the machine's resources could not be read.
     pub status: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,6 +330,7 @@ pub fn assemble(
         os: os.to_owned(),
         collected_at: rfc3339_utc(now_secs),
         claudecat_version: env!("CARGO_PKG_VERSION").to_owned(),
+        build: Some(crate::BUILD_COMMIT.to_owned()),
         status,
         status_error,
         sessions_unsupported: sessions.is_none(),
@@ -450,6 +455,8 @@ mod tests {
         let payload = r#"{"host":"h","os":"linux","collected_at":"2026-11-20T10:11:12Z","claudecat_version":"2.1.0","sessions":[]}"#;
         let snap: FleetSnapshot = serde_json::from_str(payload).unwrap();
         assert!(snap.desired_sessions.is_none() && snap.desired_sessions_error.is_none());
+        // a build before the commit was carried tells none
+        assert!(snap.build.is_none());
         // not told is not written, and 0 told is not the same as not told
         let told = FleetSnapshot {
             desired_sessions: Some(Vec::new()),
@@ -607,6 +614,7 @@ mod tests {
         assert_eq!(s.os, "macos");
         assert_eq!(s.collected_at, "1970-01-01T00:00:00Z");
         assert_eq!(s.claudecat_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(s.build.as_deref(), Some(crate::BUILD_COMMIT));
         assert!(s.status.is_none());
         assert_eq!(s.status_error.as_deref(), Some("no /proc"));
         let v = serde_json::to_value(&s).unwrap();

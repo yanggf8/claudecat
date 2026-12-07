@@ -228,6 +228,7 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 | SESS | 執行中的 Claude session 數 |
 | MISS | 期望清單（`fleet sessions`）裡缺 Claude 的列數（missing、failed、attended、running-elsewhere、indeterminate）；`-` 表示那台沒回報 |
 | NORC | 期望清單裡 Claude 在跑、但列上要求的 `--remote-control` 沒開的列數（`no-rc`，例如 Claude 新版自己重啟後 RC 會掉）；`-` 表示那台沒回報 |
+| BUILD | 那台 claudecat 是從哪個 commit build 的（前 7 碼；build 時 `src/`、`Cargo.toml`、`Cargo.lock`、`build.rs` 與 HEAD 不同就加 `-dirty`，沒有 git 時是 `unknown`）。取自那台最後一次回報；`-` 表示那台的版本還不回報這一項，`?` 表示回報的值看不懂。`claudecat --version` 也印同一個 commit（完整 40 碼） |
 
 RUN 與 COMP 是兩個數字，不相加。`-` 表示這一列說不上來，不是 0：`IDLE` 的列兩欄都是 `-`（機器沒在回報，現在跑著什麼不得而知）；
 WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列的 COMP 照它的 `compiling` 顯示）。
@@ -235,7 +236,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 名額不再是任何地方的判斷依據，表裡也沒有這一欄。`fleet --json` 每台一個物件，欄位是 `host`、`os`、`state`、
 `updated_at`、`age_secs`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、`load_headroom`、`mem_available_mb`、
 `mem_headroom_mb`、`blocked`、`warming`、`holders`、`compiling`、`sessions_busy`、`sessions_total`、`sessions_unsupported`，
-有回報期望清單時另有 `desired_missing`、`desired_no_rc`（MISS、NORC）。
+有回報期望清單時另有 `desired_missing`、`desired_no_rc`（MISS、NORC）；`build` 是 BUILD 的完整值，舊版的列是 `null`。
 `holders`、`compiling` 是上面 RUN、COMP 的兩個數；說不上來時是 `null`（`IDLE` 的列、沒有該欄位的舊版列），不是 0。
 `fleet pick --json` 每筆有 `host`、`load_headroom`、`mem_headroom_mb`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、
 `blocked`（列得出來的主機一律是 `[]`）與 `idle`；`idle: true` 表示記憶體與 load 是舊值。文字版每台一行：

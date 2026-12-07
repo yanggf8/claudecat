@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "claudecat",
-    version,
+    version = claudecat::VERSION_LINE,
     about = "ClaudeCat V3 — 重工的資源把關（gate）與各機器艦隊（fleet）"
 )]
 struct Cli {
