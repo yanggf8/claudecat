@@ -415,6 +415,8 @@ fn push_upserts_this_host_with_a_bearer_token_and_prints_no_secret() {
         serde_json::from_str(upsert["args"][2]["value"].as_str().unwrap()).unwrap();
     assert_eq!(payload["host"], upsert["args"][0]["value"]);
     assert_eq!(payload["claudecat_version"], env!("CARGO_PKG_VERSION"));
+    // and the commit it was built from, so the fleet table can tell which build each machine runs
+    assert_eq!(payload["build"], claudecat::BUILD_COMMIT);
     // A machine with a process tree to read tells its Claude sessions, and does not say it cannot.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     assert!(payload.get("sessions_unsupported").is_none(), "{payload}");
@@ -507,6 +509,7 @@ fn fleet_json_reports_the_capacity_of_each_host_and_no_slot_count() {
         [
             "age_secs",
             "blocked",
+            "build",
             "compiling",
             "cpus",
             "holders",
@@ -698,10 +701,13 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
         lines[0],
         [
             "HOST", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED",
-            "WARM", "RUN", "COMP", "SESS", "MISS", "NORC",
+            "WARM", "RUN", "COMP", "SESS", "MISS", "NORC", "BUILD",
         ],
         "{out}"
     );
+    // Every row here was made by this binary, so tells the commit it was built from.
+    let b = claudecat::fleet_view::short_build(Some(claudecat::BUILD_COMMIT));
+    let b = b.as_str();
     // The age is 10s or 11s, by when the clock last turned over: not what this is about.
     let row = |i: usize| {
         let mut cells = lines[i].clone();
@@ -726,7 +732,8 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
             "1",
             "0",
             "-",
-            "-"
+            "-",
+            b
         ],
         "{out}"
     );
@@ -749,7 +756,8 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
             "0",
             "0",
             "-",
-            "-"
+            "-",
+            b
         ],
         "{out}"
     );
@@ -771,12 +779,13 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
             "0",
             "-",
             "-",
+            b,
         ],
         "{out}"
     );
     assert_eq!(
         row(4),
-        ["mac", "UNKNOWN", "-", "-", "-", "-", "-", "-", "-", "-", "-", "0", "-", "-"],
+        ["mac", "UNKNOWN", "-", "-", "-", "-", "-", "-", "-", "-", "-", "0", "-", "-", b],
         "{out}"
     );
     assert!(lines[5][0].starts_with('*'), "{out}");

@@ -18,3 +18,32 @@ pub mod host;
 #[cfg(target_os = "macos")]
 pub mod host_macos;
 pub mod memory_eval;
+
+/// The commit this binary was built from, as build.rs read it: 40 hex, then `-dirty` when what it
+/// is built from differed from that commit, or `unknown` where git could not tell.
+pub const BUILD_COMMIT: &str = env!("CLAUDECAT_GIT_COMMIT");
+
+/// What `--version` prints after the name.
+pub const VERSION_LINE: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("CLAUDECAT_GIT_COMMIT"),
+    ")"
+);
+
+#[cfg(test)]
+mod build_commit_tests {
+    #[test]
+    fn the_build_commit_is_forty_hex_maybe_dirty_or_unknown() {
+        let c = super::BUILD_COMMIT;
+        let head = c.strip_suffix("-dirty").unwrap_or(c);
+        assert!(
+            c == "unknown" || (head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit())),
+            "{c}"
+        );
+        assert_eq!(
+            super::VERSION_LINE,
+            format!("{} ({c})", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}

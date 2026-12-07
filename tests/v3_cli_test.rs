@@ -388,3 +388,22 @@ fn the_rules_file_has_no_seeded_block_and_names_the_table_prefix() {
         "AGENTS.md does not say the tables are named with the `claudecat_` prefix"
     );
 }
+
+/// `--version` tells the commit the binary was built from, not only the crate's version: that
+/// was the same on every machine whatever each was built from.
+#[test]
+fn version_tells_the_commit_the_binary_was_built_from() {
+    let o = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        format!(
+            "claudecat {} ({})\n",
+            env!("CARGO_PKG_VERSION"),
+            claudecat::BUILD_COMMIT
+        )
+    );
+}
