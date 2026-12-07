@@ -1838,14 +1838,6 @@ fn native_processes(own_uid: u32, read_environ: bool) -> Vec<ProcEntry> {
     found
 }
 
-/// Gradle only counts while a test or compile worker JVM is running: its main class is an argument
-/// ending in `.GradleWorkerMain`. The daemon is deliberately not counted -- it stays resident for
-/// hours after a build (three by default) and is idle most of that time, so counting it refused
-/// every build/test until it timed out. A gated Gradle build is covered by what its holder reserves instead.
-/// The JVM requirement and the dotted suffix keep `rg …GradleWorkerMain` and `tail -f` on a log --
-/// mentions, not compilers -- from blocking the gate. Workers outlive the build too (issue #1: an
-/// idle one denied every compile for three hours), so a worker is only a candidate; `compiling`
-/// counts it only if its CPU ticks grew across a short sample.
 /// A Gradle client JVM: what `./gradlew` (`GradleWrapperMain`) or `gradle` (`GradleMain`) runs for
 /// exactly as long as the build. Unlike the daemon and the workers it does not outlive the command,
 /// so none of them left means every admitted Gradle command has finished.
@@ -1856,6 +1848,26 @@ fn is_gradle_client(p: &ProcEntry) -> bool {
             .any(|a| a.ends_with(".GradleWrapperMain") || a.ends_with(".GradleMain"))
 }
 
+/// Gradle clients of `uid` among `procs`; None where no process was read at all -- a listing that
+/// failed (macOS's comes back empty rather than as an error), since a successful one always has
+/// this process in it -- so that a failed reading never releases an admission early.
+fn gradle_clients(procs: &[ProcEntry], uid: u32) -> Option<usize> {
+    (!procs.is_empty()).then(|| {
+        procs
+            .iter()
+            .filter(|p| p.uid == uid && is_gradle_client(p))
+            .count()
+    })
+}
+
+/// Gradle only counts while a test or compile worker JVM is running: its main class is an argument
+/// ending in `.GradleWorkerMain`. The daemon is deliberately not counted -- it stays resident for
+/// hours after a build (three by default) and is idle most of that time, so counting it refused
+/// every build/test until it timed out. A gated Gradle build is covered by what its holder reserves instead.
+/// The JVM requirement and the dotted suffix keep `rg …GradleWorkerMain` and `tail -f` on a log --
+/// mentions, not compilers -- from blocking the gate. Workers outlive the build too (issue #1: an
+/// idle one denied every compile for three hours), so a worker is only a candidate; `compiling`
+/// counts it only if its CPU ticks grew across a short sample.
 fn is_gradle(p: &ProcEntry) -> bool {
     p.name == "java" && p.cmdline.iter().any(|a| a.ends_with(".GradleWorkerMain"))
 }
@@ -2008,12 +2020,7 @@ fn snapshot_with_processes(
         orphan_brokers: brokers(&procs),
         admissions: read_admissions(&cfg.gate_dir, unix_now(), cfg.reserve_warmup_secs)
             .unwrap_or_default(),
-        gradle_clients: Some(
-            procs
-                .iter()
-                .filter(|p| p.uid == uid && is_gradle_client(p))
-                .count(),
-        ),
+        gradle_clients: gradle_clients(&procs, uid),
         uid,
         gate_dir: cfg.gate_dir.clone(),
         exempt: exempt_holders(),
@@ -3690,6 +3697,28 @@ mod estimate_tests {
             "rg",
             &["rg", "org.gradle.wrapper.GradleWrapperMain"]
         )));
+    }
+
+    #[test]
+    fn no_process_read_is_no_count_of_gradle_clients_rather_than_none_left() {
+        let p = |uid: u32, argv: &[&str]| ProcEntry {
+            uid,
+            pid: 1,
+            name: "java".into(),
+            cmdline: argv.iter().map(|a| a.to_string()).collect(),
+            cwd: String::new(),
+            ppid: None,
+            environ_target: None,
+            environ_readable: true,
+        };
+        // a listing that failed: not "none left", which would release every Gradle admission
+        assert_eq!(gradle_clients(&[], 1), None);
+        let client = |uid| p(uid, &["java", "org.gradle.wrapper.GradleWrapperMain"]);
+        let other = || p(1, &["java", "-jar", "x.jar"]);
+        assert_eq!(gradle_clients(&[other()], 1), Some(0));
+        assert_eq!(gradle_clients(&[other(), client(1)], 1), Some(1));
+        // another user's build is not ours to wait for
+        assert_eq!(gradle_clients(&[other(), client(2)], 1), Some(0));
     }
 
     #[test]
