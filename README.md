@@ -295,6 +295,8 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 把關（gating）仍是 ClaudeCat 的主要功能；這一段是它的延伸：每台機器（Mac 除外）開機後自己補起缺的 Claude session，再由主巡檢機定期叫各台自己補。設計見 `docs/2026-11-28-fleet-sessions-design.md`。
 
+安裝路徑只有一個：`~/.cargo/bin/claudecat`（下面的 systemd unit 與艦隊 ssh 都指這裡），用 `cargo install --path . --force` 更新（再以 `claudecat --version` 的 commit 戳記核對）。不要在 `~/.local/bin` 留指向 `target/release/claudecat` 的 symlink：兩個副本並存時 PATH 先選到哪個就跑哪個，而 `cargo build --release` 只更新 symlink 那側、另一側會靜默過期（2026-12-08 實測）。
+
 | 指令 | 做什麼 |
 |---|---|
 | `claudecat fleet sessions [set … \| rm …] [--host H] [--squad NAME] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--disable] [--squad NAME [--flagship]]` 寫一列（`.` 是本機）。分隊見下。launcher 與旗標只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
