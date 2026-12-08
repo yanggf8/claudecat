@@ -129,6 +129,14 @@ enum FleetAction {
         #[arg(long)]
         json: bool,
     },
+    /// The codex, turso and wrangler versions each machine reports, and whether it is logged in
+    Tools {
+        /// Only this host's tools (`.` is this machine)
+        #[arg(long)]
+        host: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -444,6 +452,7 @@ fn main() {
                 }
                 Some(HostsAction::Rm { host }) => claudecat::fleet_cmd::hosts_rm(&host),
             },
+            Some(FleetAction::Tools { host, json }) => claudecat::fleet_cmd::tools_cmd(host, json),
         }),
         Commands::Memory { action } => match action {
             MemoryAction::EvalReport { file, json } => match memory_eval::report(&file) {

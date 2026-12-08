@@ -215,6 +215,7 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 | `claudecat fleet [--json]` | 全部機器一張表，每台一列（欄位見下）。超過 180 秒沒更新標 `IDLE`；讀不到資源的機器標 `UNKNOWN` |
 | `claudecat fleet pick [--need-mb N] [--need-load X] [--json]` | 依適合度列出放得下的機器：非 UNKNOWN、沒被擋（`blocked` 為空）、記憶體餘裕 ≥ N MB、負載餘裕 ≥ X 核（兩個旗標預設 0，也就是不要求）。負載餘裕最大者優先，同值看記憶體餘裕，再同值照主機名。沒有任何機器合適時 exit 1 |
 | `claudecat fleet pick --kind gradle\|other` | **已棄用，保留一個版本。** 等於 `--need-mb 3072 --need-load 1`（gradle）或 `--need-mb 1024 --need-load 0`（other）；明寫的 `--need-mb`／`--need-load` 蓋過對應的預設，並在 stderr 印一行提示改用哪兩個旗標。提示裡的是這次實際的需求值：被蓋過的那一個照旗標的值印，照著提示改寫不會改變需求 |
+| `claudecat fleet tools [--host H] [--json]` | 每台的 codex／turso／wrangler 版本與登入狀態一張表（只需回報；偵測到版本不一致只標 `*`，登入失效只顯示，不會自動升級或重新登入）。`--host .` 是本機；沒這台主機或還沒有機器回報過時 exit 1 |
 
 表的欄位：
 
@@ -241,6 +242,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 `updated_at`、`age_secs`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、`load_headroom`、`mem_available_mb`、
 `mem_headroom_mb`、`blocked`、`warming`、`holders`、`compiling`、`sessions_busy`、`sessions_total`、`sessions_unsupported`，
 有回報期望清單時另有 `desired_missing`、`desired_no_rc`（MISS、NORC）；`build` 是 BUILD 的完整值，舊版的列是 `null`。
+有回報工具時另有 `tools`，裡面是 `codex`、`turso`、`wrangler` 三項，各有 `version`（原始第一行）、`logged_in`、`login_expires_at`，回報不到的欄位省略、找不到該工具的機器是 `null`；`fleet tools --json` 的陣列與 `fleet --json` 相同，只是這一欄的用法一樣。
 `holders`、`compiling` 是上面 RUN、COMP 的兩個數；說不上來時是 `null`（`IDLE` 的列、沒有該欄位的舊版列），不是 0。
 `fleet pick --json` 每筆有 `host`、`load_headroom`、`mem_headroom_mb`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、
 `blocked`（列得出來的主機一律是 `[]`）與 `idle`；`idle: true` 表示記憶體與 load 是舊值。文字版每台一行：
@@ -257,6 +259,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 | `load_ratio`（`fleet pick --json`） | `load_headroom`（還能再加幾核；排序改依它）。要比值用 `load_1m` 除以 `max_load` |
 
 - **快照內容：**`status --json` 的同一份資料，加上本機執行中的 `claude` 程序（pid、cwd、CPU%、已執行秒數，抓得到時加 tmux session 名）。
+  還有 codex／turso／wrangler 的版本第一行與登入狀態（布林與到期日），不含憑證值：`fleet tools` 的 `-` 是舊版未回報、`absent` 是那台沒有該工具、`?` 是探測失敗或登入狀態不明。
   不含環境變數、指令列參數、檔案內容。session 掃描支援 Linux 與 macOS（macOS 把原生安裝的程序命名成版號，所以認執行檔路徑 `…/claude/versions/`，或核心名稱正好是 `claude`）；其他系統回報 `sessions_unsupported: true` 與空清單。
 - **容量（`status --json` 的 `capacity`，也是 `fleet push` 上傳的內容）：**`cpus`、`mem_total_mb`、`max_load`、`load_1m`、
   `reserved_load`、`held_load`、`load_headroom`、`mem_available_mb`、`reserved_mb`、`mem_headroom_mb`、`mem_pressure`、`blocked`、`warming`、

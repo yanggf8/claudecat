@@ -10,6 +10,7 @@ pub mod fleet_proc;
 pub mod fleet_sessions;
 pub mod fleet_store;
 pub mod fleet_tmux;
+pub mod fleet_tools;
 pub mod fleet_view;
 pub mod gate;
 pub mod gate_cpu_busy;

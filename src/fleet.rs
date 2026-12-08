@@ -1,6 +1,8 @@
 //! Fleet snapshot: what one machine reports about itself so a coordinator can pick where to
 //! dispatch work. Holds the same data as `status --json` plus the running Claude Code sessions.
-//! Nothing secret is collected: no environment, no command-line arguments, no file contents.
+//! Nothing secret is collected: no environment, no command-line arguments, no file contents. The
+//! tools report (`fleet_tools`) collects version first-lines and login bool/expiry dates only,
+//! never credential values.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -45,6 +47,10 @@ pub struct FleetSnapshot {
     /// Why `desired_sessions` is None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_sessions_error: Option<String>,
+    /// The tools this machine depends on (codex, turso, wrangler): their version first-lines and
+    /// login bool/expiry dates, never credential values. None in a row of a build before it told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<crate::fleet_tools::Tools>,
 }
 
 /// Kernel clock ticks per second; 100 on every Linux target we run (USER_HZ is fixed by the ABI).
@@ -337,6 +343,7 @@ pub fn assemble(
         sessions: sessions.unwrap_or_default(),
         desired_sessions: None,
         desired_sessions_error: None,
+        tools: None,
     }
 }
 
@@ -383,9 +390,18 @@ pub fn collect() -> FleetSnapshot {
         None
     };
     let (desired_sessions, desired_sessions_error) = desired();
+    // A fixture's `/proc` describes no machine, so its tools -- the developer's own binaries and
+    // config files -- are not told either; there is no Linux-only gate here, as macOS hosts report
+    // their tools too.
+    let tools = if std::env::var_os("CLAUDECAT_PROC_ROOT").is_some() {
+        None
+    } else {
+        crate::fleet_tools::collect_tools()
+    };
     FleetSnapshot {
         desired_sessions,
         desired_sessions_error,
+        tools,
         ..assemble(
             &host,
             std::env::consts::OS,
@@ -457,6 +473,8 @@ mod tests {
         assert!(snap.desired_sessions.is_none() && snap.desired_sessions_error.is_none());
         // a build before the commit was carried tells none
         assert!(snap.build.is_none());
+        // and nothing of tools, which a build before it told no more than it told of sessions
+        assert!(snap.tools.is_none());
         // not told is not written, and 0 told is not the same as not told
         let told = FleetSnapshot {
             desired_sessions: Some(Vec::new()),
@@ -465,6 +483,40 @@ mod tests {
         let v = serde_json::to_value(&told).unwrap();
         assert!(v.get("desired_sessions_error").is_none());
         assert_eq!(v["desired_sessions"], serde_json::json!([]));
+        assert!(v.get("tools").is_none(), "{v}");
+    }
+
+    #[test]
+    fn a_row_that_told_its_tools_reads_them_back() {
+        use crate::fleet_tools::{ToolInfo, Tools};
+        let payload = r#"{"host":"h","os":"linux","collected_at":"2026-11-20T10:11:12Z","claudecat_version":"2.1.0","sessions":[]}"#;
+        let snap: FleetSnapshot = serde_json::from_str(payload).unwrap();
+        let told = FleetSnapshot {
+            tools: Some(Tools {
+                codex: Some(ToolInfo {
+                    version: Some("codex-cli 0.174.0".into()),
+                    logged_in: Some(true),
+                    login_expires_at: None,
+                }),
+                turso: None,
+                wrangler: Some(ToolInfo {
+                    version: None,
+                    logged_in: None,
+                    login_expires_at: None,
+                }),
+            }),
+            ..snap
+        };
+        let v = serde_json::to_value(&told).unwrap();
+        assert_eq!(v["tools"]["codex"]["version"], "codex-cli 0.174.0");
+        assert_eq!(v["tools"]["codex"]["logged_in"], true);
+        assert!(v["tools"]["codex"].get("login_expires_at").is_none(), "{v}");
+        assert!(v["tools"]["turso"].is_null(), "{v}");
+        // a tool that is there but whose probe failed is told as an empty object, not as absent
+        assert_eq!(v["tools"]["wrangler"], serde_json::json!({}));
+        let back: FleetSnapshot =
+            serde_json::from_str(&serde_json::to_string(&told).unwrap()).unwrap();
+        assert_eq!(back.tools, told.tools);
     }
 
     #[test]

@@ -66,6 +66,10 @@ pub struct Summary {
     /// The commit the machine's binary was built from, as its row tells it; null in a row of a
     /// build before it.
     pub build: Option<String>,
+    /// The tools the machine depends on (codex, turso, wrangler), as its row tells them: None
+    /// where the row told nothing of them, which is not written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<crate::fleet_tools::Tools>,
 }
 
 /// The BUILD cell: the commit's first 7 hex, `-dirty` kept, `unknown` as it is; a dash where the
@@ -341,6 +345,7 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
             .desired_sessions
             .as_deref()
             .map(crate::fleet_ensure::no_rc_count),
+        tools: snap.tools.clone(),
     }
 }
 
@@ -444,6 +449,123 @@ pub fn render_table(rows: &[Summary]) -> String {
         + "\n";
     if footnote {
         out.push_str("* last reported values (see AGE); IDLE = no recent report, no work\n");
+    }
+    out
+}
+
+/// One tool of a `Tools`, by position: 0 codex, 1 turso, 2 wrangler.
+fn tool_of(
+    tools: &crate::fleet_tools::Tools,
+    which: usize,
+) -> Option<&crate::fleet_tools::ToolInfo> {
+    match which {
+        0 => tools.codex.as_ref(),
+        1 => tools.turso.as_ref(),
+        _ => tools.wrangler.as_ref(),
+    }
+}
+
+/// The version most rows report for one tool -- most frequent, the lexicographically smallest on a
+/// tie, so the answer does not depend on row order -- and `None` where fewer than two rows report a
+/// version for it, there being nothing to differ from yet.
+fn modal_version(rows: &[Summary], which: usize) -> Option<String> {
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut reporting = 0usize;
+    for row in rows {
+        let Some(version) = row
+            .tools
+            .as_ref()
+            .and_then(|t| tool_of(t, which))
+            .and_then(|info| info.version.as_deref())
+        else {
+            continue;
+        };
+        reporting += 1;
+        *counts.entry(version).or_default() += 1;
+    }
+    if reporting < 2 {
+        return None;
+    }
+    let mut ranked: Vec<(&str, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    ranked.first().map(|(version, _)| (*version).to_owned())
+}
+
+/// One tool's cell in the tools table. `-` is a row that told nothing of tools (a build before
+/// it), `absent` a binary not found on that host, `?` a probe that failed or told no version.
+/// Otherwise the version as printed with its known prefix stripped, then the login state --
+/// ` in`, ` out`, or ` ?` where it could not be told -- and the first ten characters of the expiry
+/// (its date) where there is one. A trailing `*` marks a version differing from `modal`.
+fn tool_cell(row: &Summary, which: usize, modal: Option<&str>) -> String {
+    let Some(tools) = &row.tools else {
+        return "-".to_owned();
+    };
+    let Some(info) = tool_of(tools, which) else {
+        return "absent".to_owned();
+    };
+    let Some(version) = &info.version else {
+        return "?".to_owned();
+    };
+    let stripped = match which {
+        0 => version.strip_prefix("codex-cli ").unwrap_or(version),
+        1 => version.strip_prefix("turso version ").unwrap_or(version),
+        _ => version.as_str(),
+    };
+    let login = match info.logged_in {
+        Some(true) => " in",
+        Some(false) => " out",
+        None => " ?",
+    };
+    let expiry = info
+        .login_expires_at
+        .as_ref()
+        .map_or_else(String::new, |e| {
+            format!(" exp {}", e.chars().take(10).collect::<String>())
+        });
+    let star = modal.is_some_and(|m| m != version);
+    format!("{stripped}{login}{expiry}{}", if star { "*" } else { "" })
+}
+
+/// The table of `claudecat fleet tools`: one line per host, by host name, with the codex, turso and
+/// wrangler each host reports. A version that differs from the fleet's most common one for that
+/// tool carries a trailing `*`, and the legend under the table says so; where no tool has two
+/// reports to compare there is no star and no legend. No rows, just the header.
+pub fn render_tools_table(rows: &[Summary]) -> String {
+    let modals: [Option<String>; 3] = [
+        modal_version(rows, 0),
+        modal_version(rows, 1),
+        modal_version(rows, 2),
+    ];
+    let mut sorted: Vec<&Summary> = rows.iter().collect();
+    sorted.sort_by(|a, b| a.host.cmp(&b.host));
+    let mut cells: Vec<Vec<String>> = vec![vec![
+        "HOST".to_owned(),
+        "CODEX".to_owned(),
+        "TURSO".to_owned(),
+        "WRANGLER".to_owned(),
+    ]];
+    for row in &sorted {
+        cells.push(vec![
+            row.host.clone(),
+            tool_cell(row, 0, modals[0].as_deref()),
+            tool_cell(row, 1, modals[1].as_deref()),
+            tool_cell(row, 2, modals[2].as_deref()),
+        ]);
+    }
+    let mut out = align(&cells);
+    let differs = (0..3).any(|which| {
+        modals[which].as_deref().is_some_and(|modal| {
+            rows.iter().any(|row| {
+                row.tools
+                    .as_ref()
+                    .and_then(|t| tool_of(t, which))
+                    .and_then(|info| info.version.as_deref())
+                    .is_some_and(|v| v != modal)
+            })
+        })
+    });
+    if differs {
+        out.push_str("* differs from the fleet's most common version for that tool\n");
     }
     out
 }
@@ -658,6 +780,143 @@ mod tests {
         assert!(json_of(&three).get("desired_no_rc").is_none());
         assert_eq!(json_of(&rows[0])["desired_missing"], serde_json::json!(2));
         assert_eq!(json_of(&rows[0])["desired_no_rc"], serde_json::json!(1));
+    }
+
+    fn tool_info(
+        version: Option<&str>,
+        logged_in: Option<bool>,
+        login_expires_at: Option<&str>,
+    ) -> crate::fleet_tools::ToolInfo {
+        crate::fleet_tools::ToolInfo {
+            version: version.map(str::to_owned),
+            logged_in,
+            login_expires_at: login_expires_at.map(str::to_owned),
+        }
+    }
+
+    fn all_tools(
+        codex: Option<crate::fleet_tools::ToolInfo>,
+        turso: Option<crate::fleet_tools::ToolInfo>,
+        wrangler: Option<crate::fleet_tools::ToolInfo>,
+    ) -> Option<crate::fleet_tools::Tools> {
+        Some(crate::fleet_tools::Tools {
+            codex,
+            turso,
+            wrangler,
+        })
+    }
+
+    fn with_tools(host: &str, tools: Option<crate::fleet_tools::Tools>) -> Summary {
+        let mut s = unreported(host, 0, 0.0, 4000);
+        s.tools = tools;
+        s
+    }
+
+    #[test]
+    fn the_tools_table_shows_a_dash_absent_a_question_and_the_login_suffixes() {
+        // a row of a build before tools were told: a dash in every tool's column, and no JSON key
+        let old = with_tools("a-old", None);
+        assert!(json_of(&old).get("tools").is_none());
+        // one of each kind of cell, passed in out of host order to show the sort
+        let mixed = with_tools(
+            "b-mixed",
+            all_tools(
+                Some(tool_info(Some("codex-cli 0.174.0"), Some(true), None)),
+                None,
+                Some(tool_info(
+                    Some("4.131.2"),
+                    Some(false),
+                    Some("2027-01-02T03:04:05Z"),
+                )),
+            ),
+        );
+        let unsure = with_tools(
+            "c-unsure",
+            all_tools(
+                Some(tool_info(None, None, None)),
+                Some(tool_info(Some("turso version v1.0.32"), None, None)),
+                None,
+            ),
+        );
+        assert_eq!(
+            json_of(&mixed)["tools"]["codex"]["version"],
+            "codex-cli 0.174.0"
+        );
+        let out = render_tools_table(&[mixed, unsure, old]);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 4, "{out}");
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            ["HOST", "CODEX", "TURSO", "WRANGLER"]
+        );
+        assert_eq!(
+            lines[1].split_whitespace().collect::<Vec<_>>(),
+            ["a-old", "-", "-", "-"],
+            "{out}"
+        );
+        assert!(lines[2].contains("0.174.0 in"), "{}", lines[2]);
+        assert!(lines[2].contains("absent"), "{}", lines[2]);
+        assert!(
+            lines[2].contains("4.131.2 out exp 2027-01-02"),
+            "{}",
+            lines[2]
+        );
+        assert!(lines[3].contains('?'), "{}", lines[3]);
+        assert!(lines[3].contains("v1.0.32 ?"), "{}", lines[3]);
+        // one report per tool at most, so nothing differs from anything and no legend is printed
+        assert!(!out.contains('*'), "{out}");
+        assert_eq!(render_tools_table(&[]), "HOST  CODEX  TURSO  WRANGLER\n");
+    }
+
+    #[test]
+    fn the_tools_table_stars_a_version_off_the_fleet_common_one() {
+        let at = |host: &str, version: &str| {
+            with_tools(
+                host,
+                all_tools(Some(tool_info(Some(version), Some(true), None)), None, None),
+            )
+        };
+        let rows = vec![
+            at("a-common", "codex-cli 0.174.0"),
+            at("b-common", "codex-cli 0.174.0"),
+            at("c-off", "codex-cli 0.99.0"),
+        ];
+        let out = render_tools_table(&rows);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 5, "{out}");
+        assert!(
+            lines[1].contains("0.174.0 in") && !lines[1].contains('*'),
+            "{}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("0.174.0 in") && !lines[2].contains('*'),
+            "{}",
+            lines[2]
+        );
+        assert!(lines[3].contains("0.99.0 in*"), "{}", lines[3]);
+        assert_eq!(
+            lines[4],
+            "* differs from the fleet's most common version for that tool"
+        );
+
+        // a tie is the lexicographically smallest version: "0.10.0" over "0.2.0", as strings
+        let rows = vec![
+            at("a-two", "codex-cli 0.2.0"),
+            at("b-ten", "codex-cli 0.10.0"),
+        ];
+        let out = render_tools_table(&rows);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[1].contains("0.2.0 in*"), "{}", lines[1]);
+        assert!(
+            lines[2].contains("0.10.0 in") && !lines[2].contains('*'),
+            "{}",
+            lines[2]
+        );
+
+        // a single report differs from nothing there is to compare it with
+        let out = render_tools_table(&[at("only", "codex-cli 0.174.0")]);
+        assert!(!out.contains('*'), "{out}");
     }
 
     #[test]

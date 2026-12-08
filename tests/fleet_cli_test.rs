@@ -70,6 +70,34 @@ fn db_row(host: &str, age: u64, st: Result<Value, String>) -> Vec<Value> {
     ]
 }
 
+/// A fleet row as a machine that told its tools pushed it.
+fn db_row_tools(
+    host: &str,
+    age: u64,
+    st: Result<Value, String>,
+    tools: Option<claudecat::fleet_tools::Tools>,
+) -> Vec<Value> {
+    let mut snap = assemble(host, "linux", now() - age, st, Some(vec![]));
+    snap.tools = tools;
+    vec![
+        json!({"type":"text","value":host}),
+        json!({"type":"text","value":snap.collected_at}),
+        json!({"type":"text","value":serde_json::to_string(&snap).unwrap()}),
+    ]
+}
+
+fn tool_info(
+    version: Option<&str>,
+    logged_in: Option<bool>,
+    login_expires_at: Option<&str>,
+) -> claudecat::fleet_tools::ToolInfo {
+    claudecat::fleet_tools::ToolInfo {
+        version: version.map(str::to_owned),
+        logged_in,
+        login_expires_at: login_expires_at.map(str::to_owned),
+    }
+}
+
 /// Serve the pipeline endpoint on 127.0.0.1, answering each request body with `reply` (as the
 /// status line `status_code`); every (authorization header, body) is recorded.
 fn serve(status_code: u16, reply: impl Fn(&Value) -> Value + Send + 'static) -> Stub {
@@ -433,6 +461,130 @@ fn push_failure_is_one_error_line_and_nonzero() {
     assert_eq!(err.trim().lines().count(), 1, "{err}");
     assert!(err.starts_with("fleet push: "), "{err}");
     assert!(!err.contains("TOPSECRET"));
+}
+
+#[test]
+fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
+    let told = db_row_tools(
+        "aaa-tools",
+        5,
+        Ok(new_status(0.5, 9000, 6.0, &[])),
+        Some(claudecat::fleet_tools::Tools {
+            codex: Some(tool_info(Some("codex-cli 0.174.0"), Some(true), None)),
+            turso: Some(tool_info(
+                Some("turso version v1.0.32"),
+                Some(false),
+                Some("2026-01-02T03:04:05Z"),
+            )),
+            wrangler: None,
+        }),
+    );
+    let silent = db_row("bbb-tools", 5, Ok(new_status(0.5, 9000, 6.0, &[])));
+    let s = stub(vec![told, silent], 200);
+
+    let o = run(&s, &["fleet", "tools"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    assert!(out.contains("HOST"), "{out}");
+    assert!(out.contains("CODEX"), "{out}");
+    assert!(out.contains("aaa-tools"), "{out}");
+    assert!(out.contains("0.174.0 in"), "{out}");
+    assert!(out.contains("v1.0.32 out exp 2026-01-02"), "{out}");
+    assert!(out.contains("bbb-tools"), "{out}");
+    assert!(
+        !out.contains('*'),
+        "one report per tool drifts from nothing: {out}"
+    );
+
+    let o = run(&s, &["fleet", "tools", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v.len(), 2, "{v:?}");
+    let aaa = v.iter().find(|r| r["host"] == "aaa-tools").unwrap();
+    assert_eq!(aaa["tools"]["codex"]["version"], "codex-cli 0.174.0");
+    assert_eq!(aaa["tools"]["codex"]["logged_in"], true);
+    assert_eq!(aaa["tools"]["turso"]["logged_in"], false);
+    assert_eq!(
+        aaa["tools"]["turso"]["login_expires_at"],
+        "2026-01-02T03:04:05Z"
+    );
+    assert!(aaa["tools"]["wrangler"].is_null(), "{aaa}");
+    let bbb = v.iter().find(|r| r["host"] == "bbb-tools").unwrap();
+    assert!(bbb.get("tools").is_none(), "a row that told nothing: {bbb}");
+}
+
+#[test]
+fn fleet_tools_host_filter_hits_and_an_unknown_host_exits_1() {
+    let told = db_row_tools(
+        "aaa-tools",
+        5,
+        Ok(new_status(0.5, 9000, 6.0, &[])),
+        Some(claudecat::fleet_tools::Tools {
+            codex: Some(tool_info(Some("codex-cli 0.174.0"), Some(true), None)),
+            turso: None,
+            wrangler: None,
+        }),
+    );
+    let other = db_row("bbb-tools", 5, Ok(new_status(0.5, 9000, 6.0, &[])));
+    let s = stub(vec![told, other], 200);
+
+    let o = run(&s, &["fleet", "tools", "--host", "aaa-tools"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    assert!(out.contains("aaa-tools"), "{out}");
+    assert!(!out.contains("bbb-tools"), "{out}");
+
+    let o = run(&s, &["fleet", "tools", "--host", "no-such-host"]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = text(&o.stderr);
+    assert!(err.contains("no such host: no-such-host"), "{err}");
+    assert!(err.contains("claudecat fleet"), "{err}");
+
+    // and no machine at all: the remedy is to push, in text and in JSON alike
+    let s = stub(vec![], 200);
+    for args in [&["fleet", "tools"][..], &["fleet", "tools", "--json"][..]] {
+        let o = run(&s, args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(
+            text(&o.stderr).contains("no machine has pushed yet"),
+            "{}",
+            text(&o.stderr)
+        );
+    }
+}
+
+#[test]
+fn a_push_under_a_fixture_proc_root_tells_no_tools() {
+    // The fixture guard (as for desired sessions): a snapshot taken from a fixture's /proc
+    // describes no machine, so the developer's own tools are not told either.
+    let s = stub(vec![], 200);
+    let data = tempfile::tempdir().unwrap();
+    let proc_dir = data.path().join("proc");
+    std::fs::create_dir(&proc_dir).unwrap();
+    std::fs::write(proc_dir.join("loadavg"), "0.1 0 0 1/1 1\n").unwrap();
+    std::fs::write(
+        proc_dir.join("meminfo"),
+        "MemAvailable: 4096000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+    )
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+        .args(["fleet", "push"])
+        .env("CLAUDECAT_FLEET_URL", &s.url)
+        .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+        .env("CLAUDECAT_DATA_DIR", home.path().join("data"))
+        .env("CLAUDECAT_GATE_DIR", home.path().join("gate"))
+        .env("CLAUDECAT_PROC_ROOT", &proc_dir)
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let reqs = s.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    let upsert = &reqs[0].1["requests"][1]["stmt"];
+    let payload: Value =
+        serde_json::from_str(upsert["args"][2]["value"].as_str().unwrap()).unwrap();
+    assert!(payload.get("tools").is_none(), "{payload}");
 }
 
 /// Run `fleet` or `fleet pick` and parse its JSON; it must have exited 0 and said nothing.

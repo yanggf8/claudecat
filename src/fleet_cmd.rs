@@ -6,7 +6,7 @@ use crate::fleet_sessions::{
     HostRow, Membership, SessionRow, Start, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
 };
 use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
-use crate::fleet_view::{pick, render_table, summarize, Need, Pool, Summary};
+use crate::fleet_view::{pick, render_table, render_tools_table, summarize, Need, Pool, Summary};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -469,6 +469,43 @@ pub fn hosts_cmd(json: bool) -> i32 {
         );
     } else {
         print!("{}", render_hosts_table(&rows));
+    }
+    0
+}
+
+/// Every machine's codex, turso and wrangler versions and login states, or only one host's
+/// (`.` is this machine): a table, or JSON. A host that has not pushed, or no machine at all, is
+/// exit 1 with the remedy, as `hosts` answers an empty store.
+pub fn tools_cmd(host: Option<String>, json: bool) -> i32 {
+    let host = match host.map(|h| host_arg(&h)).transpose() {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet tools: {e}")),
+    };
+    let rows = match summaries() {
+        Ok(mut r) => {
+            if let Some(host) = &host {
+                r.retain(|s| &s.host == host);
+            }
+            r
+        }
+        Err(e) => return fail(&e),
+    };
+    if rows.is_empty() {
+        return fail(&match &host {
+            Some(host) => format!(
+                "fleet tools: no such host: {host}; run `claudecat fleet` to see the machines that have pushed"
+            ),
+            None => "fleet tools: no machine has pushed yet; run `claudecat fleet push` on each machine"
+                .to_owned(),
+        });
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+        );
+    } else {
+        print!("{}", render_tools_table(&rows));
     }
     0
 }

@@ -393,6 +393,112 @@ pub fn wait_with_timeout(child: &mut Child, budget: Duration) -> Result<(), Stri
     }
 }
 
+/// How a bounded run ended. `NotFound` is told apart from the rest because a program that is not
+/// there says something different from one that was there and could not be read: the fleet tools
+/// probe reports the first as the binary being absent, and the second as a probe that failed.
+#[derive(Clone, Debug)]
+pub enum BoundedOutcome {
+    /// The program ran: its exit status, and what it wrote to stdout (capped; stderr is dropped).
+    Ran(std::process::ExitStatus, String),
+    /// The program could not be found on the PATH.
+    NotFound,
+    /// The program could not be started for another reason, timed out, or could not be waited for.
+    Failed,
+}
+
+/// Run `program` with `args` (an argv array, never a shell), taking at most `budget`. Stdin and
+/// stderr are null, stdout is piped and capped at 64 KiB (more is drained and dropped, so the
+/// child is never blocked on a full pipe). The child runs in a process group of its own and the
+/// whole group is killed past the budget, as the patrol kills its children, so nothing it started
+/// is left behind.
+pub fn run_bounded(program: &str, args: &[&str], budget: Duration) -> BoundedOutcome {
+    use std::os::unix::process::CommandExt;
+    if budget.is_zero() {
+        return BoundedOutcome::Failed;
+    }
+    let began = Instant::now();
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BoundedOutcome::NotFound,
+        Err(_) => return BoundedOutcome::Failed,
+    };
+    // A capped pump on a thread of its own: a grandchild that inherited stdout would hold a plain
+    // read open past the child's death, so the read, like the wait, is bounded by the budget.
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let mine = Arc::clone(&buffer);
+    let (done, told) = std::sync::mpsc::channel();
+    if let Some(mut pipe) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut kept = mine.lock().unwrap();
+                        let room = 64 * 1024usize.saturating_sub(kept.len());
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+            let _ = done.send(());
+        });
+    }
+    let kill_group = |child: &mut Child| {
+        if let Ok(pid) = i32::try_from(child.id()) {
+            if pid > 0 {
+                // SAFETY: `kill(2)` takes a process group and a signal; the child was started in
+                // a group of its own (`process_group(0)`), whose id is its pid.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(_) => {
+                kill_group(&mut child);
+                return BoundedOutcome::Failed;
+            }
+        }
+        if began.elapsed() >= budget {
+            kill_group(&mut child);
+            return BoundedOutcome::Failed;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // The pipes have to have come to their end by the deadline, as in `within`: what a child of
+    // the child's wrote is not known to be whole until the pipe closes, so none of it is used.
+    if told
+        .recv_timeout(budget.saturating_sub(began.elapsed()))
+        .is_err()
+    {
+        if let Ok(pid) = i32::try_from(child.id()) {
+            if pid > 0 {
+                // SAFETY: as above; the group is the child's own, and a grandchild still holding
+                // its stdout is still in it.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
+        return BoundedOutcome::Failed;
+    }
+    let read = buffer.lock().unwrap().clone();
+    BoundedOutcome::Ran(status, String::from_utf8_lossy(&read).into_owned())
+}
+
 /// The pid of the tmux child a listing waits for, so that a report past its deadline kills it.
 #[derive(Clone, Default)]
 pub struct ChildWatch(std::sync::Arc<std::sync::Mutex<Option<u32>>>);
@@ -912,6 +1018,50 @@ mod tests {
             Ok(())
         );
         assert_eq!(quick.wait().unwrap().code(), Some(3));
+    }
+
+    #[test]
+    fn a_bounded_run_tells_a_missing_program_from_a_failed_probe_and_a_timeout() {
+        // not there at all
+        assert!(matches!(
+            run_bounded(
+                "claudecat-no-such-program-for-bounded-run",
+                &[],
+                Duration::from_secs(2)
+            ),
+            BoundedOutcome::NotFound
+        ));
+        // ran, and its exit status and stdout are told; stderr is dropped, never stored
+        match run_bounded(
+            "sh",
+            &[
+                "-c",
+                "printf 'out-line\\nsecond\\n'; printf err >&2; exit 3",
+            ],
+            Duration::from_secs(2),
+        ) {
+            BoundedOutcome::Ran(status, out) => {
+                assert_eq!(status.code(), Some(3));
+                assert_eq!(out, "out-line\nsecond\n");
+            }
+            other => panic!("ran: {other:?}"),
+        }
+        // past the budget: killed whole, and told as failed, promptly
+        let began = Instant::now();
+        assert!(matches!(
+            run_bounded("sleep", &["30"], Duration::from_millis(50)),
+            BoundedOutcome::Failed
+        ));
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        // no budget: nothing is started
+        assert!(matches!(
+            run_bounded("sleep", &["30"], Duration::ZERO),
+            BoundedOutcome::Failed
+        ));
     }
 
     fn lines(expected: &[&[&str]]) -> Vec<String> {
