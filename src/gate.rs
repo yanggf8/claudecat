@@ -2121,11 +2121,19 @@ fn duplicate(wanted: &Identity, snap: &Snapshot, procs: &[ProcEntry], uid: u32) 
 }
 
 impl Snapshot {
-    /// Re-read the registry under the admission lock: the holders and admissions were read
-    /// without it.
+    /// Re-read decision inputs under the admission lock, after the unlocked snapshot.
     fn refresh(&mut self, cfg: &Config) -> io::Result<()> {
         self.holders = holders(&self.gate_dir, self.uid)?;
         self.admissions = read_admissions(&self.gate_dir, unix_now(), cfg.reserve_warmup_secs)?;
+        if self
+            .admissions
+            .iter()
+            .any(|a| a.toolchains == [Toolchain::Gradle])
+        {
+            self.gradle_clients = processes(&cfg.proc_root, self.uid, false)
+                .ok()
+                .and_then(|procs| gradle_clients(&procs, self.uid));
+        }
         Ok(())
     }
 }
@@ -3653,7 +3661,71 @@ mod estimate_tests {
         assert_eq!((after.load, after.warming), (0.0, 0));
         // A row naming another toolchain too is not judged by Gradle clients alone.
         snap.admissions = vec![row(None, &[Toolchain::Cargo, GRADLE], 1)];
-        assert_ne!(reserved(&snap, &cfg, 1030).memory, BTreeMap::new());
+        assert_eq!(
+            reserved(&snap, &cfg, 1030).memory,
+            BTreeMap::from([(CARGO, 1536), (GRADLE, 3072)])
+        );
+    }
+
+    #[test]
+    fn refresh_rechecks_gradle_clients_before_deciding_under_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc_root = dir.path().join("proc");
+        let gate_dir = dir.path().join("gate");
+        fs::create_dir_all(proc_root.join("1")).unwrap();
+        fs::create_dir(&gate_dir).unwrap();
+        fs::write(proc_root.join("1/comm"), "other").unwrap();
+        let mut cfg = config(16, 32_000);
+        cfg.proc_root = proc_root.clone();
+        cfg.gate_dir = gate_dir.clone();
+        let mut snap = snapshot();
+        snap.uid = own_uid().unwrap();
+        snap.gate_dir = gate_dir.clone();
+        snap.gradle_clients =
+            gradle_clients(&processes(&proc_root, snap.uid, false).unwrap(), snap.uid);
+        assert_eq!(snap.gradle_clients, Some(0));
+        let mut admission = row(None, &[GRADLE], 1);
+        admission.ts = unix_now() - cfg.gradle_client_grace_secs;
+        fs::write(
+            gate_dir.join(ADMISSION_FILE),
+            format!("{}\n", serde_json::to_string(&admission).unwrap()),
+        )
+        .unwrap();
+
+        // The client starts after the initial process listing and before the locked decision.
+        fs::create_dir(proc_root.join("2")).unwrap();
+        fs::write(proc_root.join("2/comm"), "java").unwrap();
+        fs::write(
+            proc_root.join("2/cmdline"),
+            b"java\0org.gradle.wrapper.GradleWrapperMain\0",
+        )
+        .unwrap();
+        let _guard = AdmissionGuard::acquire(&gate_dir, ADMISSION_LOCK_BUDGET).unwrap();
+        snap.refresh(&cfg).unwrap();
+        assert_eq!(snap.gradle_clients, Some(1));
+        assert_eq!(
+            reserved(&snap, &cfg, unix_now()).memory,
+            BTreeMap::from([(GRADLE, 3072)])
+        );
+
+        // Empty and failed listings must never be interpreted as zero clients.
+        // The failed listing points proc_root at an existing regular file: a
+        // missing root would take macOS's native-process path (see
+        // `host_macos::native`) and read this machine's real processes instead.
+        let not_a_dir = dir.path().join("not-a-dir");
+        fs::write(&not_a_dir, "x").unwrap();
+        cfg.proc_root = not_a_dir;
+        snap.refresh(&cfg).unwrap();
+        assert_eq!(snap.gradle_clients, None);
+        assert_eq!(
+            reserved(&snap, &cfg, unix_now()).memory,
+            BTreeMap::from([(GRADLE, 3072)])
+        );
+        cfg.proc_root = proc_root.clone();
+        fs::remove_dir_all(&proc_root).unwrap();
+        fs::create_dir(&proc_root).unwrap();
+        snap.refresh(&cfg).unwrap();
+        assert_eq!(snap.gradle_clients, None);
     }
 
     #[test]
