@@ -12,6 +12,10 @@
 //! codex login probe discards all output and keeps only whether it succeeded, and the turso and
 //! wrangler probes read a credential file only to take a bool and an expiry date out of it. No
 //! token value is ever stored in a `ToolInfo`, let alone serialized.
+//!
+//! For turso the bool tracks token presence, not the JWT `exp`: 2026-12-08 ssh probes found four
+//! machines whose token `exp` was up to a month past yet `turso db list` still exited 0, so
+//! acceptance does not follow JWT exp and the decoded date is informational only.
 use crate::fleet_sessions::printable;
 use crate::fleet_tmux::{run_bounded, BoundedOutcome};
 use serde::{Deserialize, Serialize};
@@ -176,13 +180,17 @@ fn codex_logged_in(
     }
 }
 
-/// Turso's login, from its settings file alone: no subprocess, no network. Only the `token` string
-/// is taken, and only to read the `exp` of its JWT payload; the token itself never leaves this
-/// function. The choices where the file cannot answer are deliberate, and they lean to unknown:
-/// a missing or unreadable file, invalid JSON, an undecodable token, or an `exp` that is missing
-/// or not a number are all `None` (unknown). `Some(false)` is said only where the file was read
-/// and there is no token in it to be logged in with, or where its `exp` is already past.
-fn turso_login(home: Option<&Path>, now: u64) -> (Option<bool>, Option<String>) {
+/// Turso's login, from its settings file alone: no subprocess, no network. Presence decides the
+/// bool: a readable file with a non-empty string `token` is `Some(true)` logged in, regardless
+/// of `exp`. Only the `token` string is taken, and only to read the `exp` of its JWT payload as an
+/// informational date (kept even when past, `None` when undecodable); the token itself never
+/// leaves this function. Acceptance does not follow JWT exp: 2026-12-08 ssh probes found four
+/// machines whose token `exp` was up to a month past yet `turso db list` still exited 0, so the
+/// bool tracks presence and the date is informational only. The choices where the file cannot
+/// answer are deliberate, and they lean to unknown: a missing or unreadable file, invalid JSON,
+/// or a non-string `token` are all `None` (unknown). `Some(false)` is said only where the file
+/// was read and there is no token in it to be logged in with (absent, empty, or whitespace).
+fn turso_login(home: Option<&Path>, _now: u64) -> (Option<bool>, Option<String>) {
     let Some(home) = home else {
         return (None, None);
     };
@@ -199,10 +207,8 @@ fn turso_login(home: Option<&Path>, now: u64) -> (Option<bool>, Option<String>) 
         Some(serde_json::Value::String(s)) => s,
         Some(_) => return (None, None),
     };
-    let Some(exp) = jwt_exp(token) else {
-        return (None, None);
-    };
-    (Some(exp > now), Some(crate::fleet::rfc3339_utc(exp)))
+    let login_expires_at = jwt_exp(token).map(crate::fleet::rfc3339_utc);
+    (Some(true), login_expires_at)
 }
 
 /// The `exp` claim of a JWT, decoded by hand: base64url-decode the middle segment (no signature
@@ -534,17 +540,18 @@ mod tests {
     }
 
     #[test]
-    fn turso_login_reads_only_the_exp_of_its_token() {
+    fn turso_login_tracks_presence_not_its_exp() {
         let mut map = HashMap::new();
         map.insert(
             "turso --version",
             Fake::Ran(true, "turso version v1.0.32\n".into()),
         );
 
-        // a token still good, and one already past: the date is told either way
+        // presence decides the bool, whatever the exp: a future exp and one already past
+        // (before NOW) are both logged in, and the date is told either way
         for (exp, logged_in) in [
             (1_800_000_000u64, Some(true)),
-            (1_600_000_000u64, Some(false)),
+            (1_600_000_000u64, Some(true)),
         ] {
             let token = fake_jwt(exp);
             let home = turso_home(&format!(r#"{{"token":"{token}"}}"#));
@@ -564,13 +571,17 @@ mod tests {
             assert!(!json.contains(&token), "{json}");
         }
 
-        // read, but no token in it: logged out, which is a thing the file does tell
-        let home = turso_home(r#"{"other":1}"#);
-        let turso = tools_with(map.clone(), Some(home.path())).turso.unwrap();
-        assert_eq!(turso.logged_in, Some(false));
-        assert_eq!(turso.login_expires_at, None);
+        // read, but no token in it: logged out, which is a thing the file does tell;
+        // an empty or whitespace-only token is no token either
+        for settings in [r#"{"other":1}"#, r#"{"token":""}"#, r#"{"token":"   "}"#] {
+            let home = turso_home(settings);
+            let turso = tools_with(map.clone(), Some(home.path())).turso.unwrap();
+            assert_eq!(turso.logged_in, Some(false), "{settings}");
+            assert_eq!(turso.login_expires_at, None, "{settings}");
+        }
 
-        // unreadable as a token: unknown, never guessed either way
+        // a token present but undecodable, or not JWT-shaped at all: present, so logged in,
+        // with no date to tell
         for settings in [
             r#"{"token":"not-a-jwt"}"#.to_owned(),
             format!(
@@ -582,9 +593,19 @@ mod tests {
                 r#"{{"token":"{}.not*base64url.sig"}}"#,
                 b64url_encode(b"{}")
             ),
-            "{not json".to_owned(),
         ] {
             let home = turso_home(&settings);
+            let tools = tools_with(map.clone(), Some(home.path()));
+            let turso = tools.turso.clone().unwrap();
+            assert_eq!(turso.logged_in, Some(true), "{settings}");
+            assert_eq!(turso.login_expires_at, None, "{settings}");
+            let json = serde_json::to_string(&tools).unwrap();
+            assert!(!json.contains("not-a-jwt"), "{json}");
+        }
+
+        // the file itself unreadable as JSON, or the token not a string: unknown
+        for settings in ["{not json", r#"{"token":123}"#] {
+            let home = turso_home(settings);
             let turso = tools_with(map.clone(), Some(home.path())).turso.unwrap();
             assert_eq!(turso.logged_in, None, "{settings}");
             assert_eq!(turso.login_expires_at, None, "{settings}");
