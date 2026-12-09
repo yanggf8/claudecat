@@ -723,21 +723,36 @@ fn read_session_row(row: &Value) -> Listed {
     }
 }
 
-/// `s` with every control character written as `\u{3}`, so that reporting a row cannot act on
-/// the terminal that shows it.
+/// `s` with every control character and invisible format character written as `\u{3}`, so that
+/// reporting a row cannot act on, or be reordered by, the terminal that shows it.
 pub(crate) fn printable(s: &str) -> String {
-    if !s.chars().any(is_control) {
+    let hidden = |c: char| is_control(c) || is_invisible_format(c);
+    if !s.chars().any(hidden) {
         return s.to_owned();
     }
     s.chars()
         .map(|c| {
-            if is_control(c) {
+            if hidden(c) {
                 format!("\\u{{{:x}}}", u32::from(c))
             } else {
                 c.to_string()
             }
         })
         .collect()
+}
+
+/// A format character that reorders or hides text on a terminal: zero-width space and joiners,
+/// direction marks and overrides (U+200B-U+200F, U+202A-U+202E, U+2066-U+2069), word joiner and
+/// invisible operators (U+2060-U+2064), and the byte order mark (U+FEFF).
+pub fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 /// One host row as Turso sent it, held to 3.2 again. Whatever is wrong with it, it comes back

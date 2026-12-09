@@ -2828,6 +2828,188 @@ fn nick_is_set_listed_shown_in_the_table_and_removed() {
     assert_eq!(run(&db.stub, &["fleet", "nick"]).status.code(), Some(1));
 }
 
+/// No raw control, C1 or bidi/zero-width character may reach the terminal.
+fn has_raw_hidden(bytes: &[u8]) -> bool {
+    text(bytes)
+        .chars()
+        .any(|c| (c.is_control() && c != '\n') || claudecat::fleet_sessions::is_invisible_format(c))
+}
+
+/// Another writer can put anything in the shared nick table: what is shown comes out escaped or
+/// as a dash with a line on stderr naming the host, and the hosts are listed all the same.
+#[test]
+fn hostile_nick_rows_are_never_shown_raw() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    exec(&db, claudecat::fleet_nicks::CREATE_NICKS_SQL);
+    let long = "x".repeat(40);
+    let hostile = [
+        ("esc", "\u{1b}[2J\u{1b}]0;x\u{7}"),
+        ("c1", "a\u{9b}31m"),
+        ("bidi", "ab\u{202e}cd"),
+        ("empty", ""),
+        ("long", long.as_str()),
+    ];
+    for (host, nick) in hostile {
+        put_row(&db, host, 60, Ok(new_status(0.5, 9000, 6.0, &[])));
+        db.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO claudecat_fleet_nicks (host, nick, updated_at) VALUES (?, ?, 'x')",
+                rusqlite::params![host, nick],
+            )
+            .unwrap();
+    }
+    for args in [
+        &["fleet"][..],
+        &["fleet", "--json"],
+        &["fleet", "nick"],
+        &["fleet", "nick", "--json"],
+    ] {
+        let o = run(&db.stub, args);
+        let err = text(&o.stderr);
+        assert!(
+            !has_raw_hidden(&o.stdout),
+            "{args:?}: {:?}",
+            text(&o.stdout)
+        );
+        assert!(!has_raw_hidden(&o.stderr), "{args:?}: {err:?}");
+        for (host, _) in hostile {
+            assert!(
+                err.contains(&format!("fleet: the nickname of {host} is not shown: ")),
+                "{args:?}: {err}"
+            );
+        }
+        if args == ["fleet"] || args == ["fleet", "--json"] {
+            assert_eq!(o.status.code(), Some(0), "{err}");
+        }
+    }
+    let out = text(&run(&db.stub, &["fleet"]).stdout);
+    for (host, _) in hostile {
+        let line = out.lines().find(|l| l.starts_with(host)).unwrap();
+        assert_eq!(line.split_whitespace().nth(1), Some("-"), "{out}");
+    }
+    let v = json_of_loose(&db.stub, &["fleet", "--json"]);
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r.get("nick").is_none()),
+        "{v}"
+    );
+}
+
+/// `fleet --json` shows DEL and C1 characters of a host name escaped, as the other commands do.
+#[test]
+fn fleet_json_shows_c1_and_del_escaped() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_row(
+        &db,
+        "h\u{9b}x\u{7f}",
+        60,
+        Ok(new_status(0.5, 9000, 6.0, &[])),
+    );
+    let o = run(&db.stub, &["fleet", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(!has_raw_hidden(&o.stdout), "{:?}", text(&o.stdout));
+    assert!(
+        text(&o.stdout).contains(r"h\\u{9b}x\\u{7f}"),
+        "{}",
+        text(&o.stdout)
+    );
+}
+
+/// `json_of` without the demand of a silent stderr.
+fn json_of_loose(s: &Stub, args: &[&str]) -> Value {
+    let o = run(s, args);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+/// A nick table that cannot be read is one stderr line and no reason to hide the hosts.
+#[test]
+fn an_unreadable_nick_table_leaves_the_hosts_shown_with_dashes() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    exec(&db, "CREATE TABLE claudecat_fleet_nicks (host TEXT)");
+    put_row(&db, "gpu", 60, Ok(new_status(0.5, 9000, 6.0, &[])));
+    put_row(&db, "nuc", 60, Ok(new_status(0.5, 9000, 6.0, &[])));
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    for host in ["gpu", "nuc"] {
+        let line = out.lines().find(|l| l.starts_with(host)).unwrap();
+        assert_eq!(line.split_whitespace().nth(1), Some("-"), "{out}");
+    }
+    let err = text(&o.stderr);
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(
+        err.starts_with("fleet: the nicknames cannot be read: "),
+        "{err}"
+    );
+    assert!(!err.contains("fleet nick:"), "the prefix once: {err}");
+}
+
+/// A nick table that does not exist yet is made by the read: no host has a nickname, no complaint.
+#[test]
+fn a_missing_nick_table_is_made_and_shows_dashes() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_row(&db, "gpu", 60, Ok(new_status(0.5, 9000, 6.0, &[])));
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stderr), "");
+    let out = text(&o.stdout);
+    assert_eq!(
+        out.lines().nth(1).unwrap().split_whitespace().nth(1),
+        Some("-"),
+        "{out}"
+    );
+}
+
+/// `fleet nick` lines its table up by width, a second `set` replaces, and `.` is this machine.
+#[test]
+fn nick_table_with_cjk_set_twice_and_dot_for_this_machine() {
+    let db = sqlited();
+    assert_eq!(
+        run(&db.stub, &["fleet", "nick", "set", "gpu", "珠機"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run(&db.stub, &["fleet", "nick", "set", "nuc", "ab"])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run(&db.stub, &["fleet", "nick", "set", "gpu", "新名"])
+            .status
+            .code(),
+        Some(0)
+    );
+    let out = text(&run(&db.stub, &["fleet", "nick"]).stdout);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{out}");
+    assert_eq!(squeeze(lines[0]), "HOST NICK", "{out}");
+    assert_eq!(squeeze(lines[1]), "gpu 新名", "{out}");
+    assert_eq!(squeeze(lines[2]), "nuc ab", "{out}");
+    assert!(!out.contains("珠機"), "{out}");
+    let o = run(&db.stub, &["fleet", "nick", "set", ".", "本機"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let listed = json_of(&db.stub, &["fleet", "nick", "--json"]);
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .contains(&json!({"host": this_host(), "nick": "本機"})),
+        "{listed}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn caps_migrate_and_filter_with_checkouts() {

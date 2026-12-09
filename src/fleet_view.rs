@@ -499,7 +499,9 @@ pub fn render_table(rows: &[Summary]) -> String {
         let old = if r.state == State::Idle { "*" } else { "" };
         cells.push([
             r.host.clone(),
-            r.nick.clone().unwrap_or_else(dash),
+            r.nick
+                .as_deref()
+                .map_or_else(dash, crate::fleet_sessions::printable),
             match r.state {
                 State::Ok => "ok",
                 State::Idle => "IDLE",

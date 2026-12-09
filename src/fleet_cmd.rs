@@ -97,10 +97,7 @@ pub fn show(json: bool) -> i32 {
         Err(e) => return fail(&e),
     };
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
-        );
+        println!("{}", crate::fleet_sessions::shown_json(&rows));
     } else if rows.is_empty() {
         return fail(
             "fleet: no machine has pushed yet; run `claudecat fleet push` on each machine",
@@ -135,12 +132,15 @@ pub fn show(json: bool) -> i32 {
 /// reason to hide the hosts: the rows then have none.
 fn with_nicks(mut rows: Vec<Summary>) -> Vec<Summary> {
     match with_store("nick", |s| s.list_nicks()) {
-        Ok(mut nicks) => {
+        Ok((mut nicks, skipped)) => {
             for r in &mut rows {
                 r.nick = nicks.remove(&r.host);
             }
+            warn_skipped_nicks(&skipped);
         }
         Err(e) => {
+            // with_store already led with `fleet nick: `
+            let e = e.strip_prefix("fleet nick: ").unwrap_or(&e);
             let _ = writeln!(
                 std::io::stderr(),
                 "fleet: the nicknames cannot be read: {e}"
@@ -150,12 +150,24 @@ fn with_nicks(mut rows: Vec<Summary>) -> Vec<Summary> {
     rows
 }
 
+/// On stderr, one line per host whose nickname row was left out, with the reason.
+fn warn_skipped_nicks(skipped: &[(String, String)]) {
+    for (host, reason) in skipped {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet: the nickname of {} is not shown: {reason}",
+            printable(host)
+        );
+    }
+}
+
 /// Every host's nickname: a table, or JSON (`[{"host", "nick"}]`).
 pub fn nick_cmd(json: bool) -> i32 {
-    let nicks = match with_store("nick", |s| s.list_nicks()) {
+    let (nicks, skipped) = match with_store("nick", |s| s.list_nicks()) {
         Ok(n) => n,
         Err(e) => return fail(&e),
     };
+    warn_skipped_nicks(&skipped);
     if json {
         let rows: Vec<_> = nicks
             .iter()
