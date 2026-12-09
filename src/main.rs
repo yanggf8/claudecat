@@ -48,7 +48,8 @@ enum Commands {
     },
 }
 
-// The same as `Commands`: `sessions set` grew again (--nudge, --notify), and it is parsed once.
+// The same as `Commands`: `sessions set` grew again (--nudge, --notify, --wake-on), and it is
+// parsed once.
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum FleetAction {
@@ -197,6 +198,9 @@ enum SessionsAction {
         /// Where the host tells that it could not wake the session: `aib:BOARD:TO` (each 1-64 of A-Z a-z 0-9 . _ , -); without it the failure is only logged
         #[arg(long, value_name = "aib:BOARD:TO")]
         notify: Option<String>,
+        /// The board whose new messages addressed to the row wake its idle claude: `aib:BOARD:TO` (each 1-64 of A-Z a-z 0-9 . _ , -); without it no board is read for this row
+        #[arg(long, value_name = "aib:BOARD:TO")]
+        wake_on: Option<String>,
         /// Keep the row but do not start the session
         #[arg(long)]
         disable: bool,
@@ -442,6 +446,7 @@ fn main() {
                     env,
                     nudge,
                     notify,
+                    wake_on,
                     disable,
                     squad,
                     flagship,
@@ -459,6 +464,7 @@ fn main() {
                     env,
                     nudge,
                     notify,
+                    wake_on,
                     disable,
                     squad,
                     flagship,

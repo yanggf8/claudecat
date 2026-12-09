@@ -4,7 +4,8 @@
 //! own, the Enter after it (`submit_nudge`: Claude Code takes text and Enter in one burst for a
 //! paste and swallows the Enter). The only screen read is the input box and the words `esc to
 //! interrupt`, to see what is typed there and whether it was submitted; nothing here reads a
-//! transcript's text or a board.
+//! transcript's text, and a board is read only for a row with `wake_on` — its `To:` lines and
+//! its ids, and of a message nothing but its id is ever written anywhere.
 //!
 //! Per row, per episode — one stop of one conversation, told by the `uuid` of the line that
 //! stopped it — the wake is tried at most `CLAUDECAT_WAKE_MAX` times, `CLAUDECAT_WAKE_RETRY_MIN`
@@ -13,6 +14,11 @@
 //! minutes is `dialog-stuck`. Both are told once per episode, and again every hour while they
 //! last, to the board the row names (`notify`), through `llm4cc`; a post that fails is tried
 //! again by the next round and never fails ensure.
+//!
+//! A row with `wake_on` has its idle claude woken for the board messages addressed to it
+//! (`board_round`): the board is read from a cursor kept in the state file, history is never
+//! woken for, and the nudge says only the board, the first id and the row's `to`. A board wake
+//! never changes ensure's exit code.
 use crate::fleet::rfc3339_utc;
 use crate::fleet_actual::{
     claude_files, claudes_below, outermost, stuck_compact_minutes, ClaudeFiles, API_ERROR, BUSY,
@@ -20,10 +26,11 @@ use crate::fleet_actual::{
 };
 use crate::fleet_ensure::{append_log, Env, RowOutcome, StateFile};
 use crate::fleet_proc::ProcSnapshot;
-use crate::fleet_sessions::{parse_notify, printable, SessionRow, DEFAULT_NUDGE};
+use crate::fleet_sessions::{parse_notify, parse_wake_on, printable, SessionRow, DEFAULT_NUDGE};
 use crate::fleet_tmux::{Guard, Keys, Pane, Sent};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -51,6 +58,19 @@ pub const NOT_SUBMITTED: &str = "not-submitted";
 /// Between two presses of one wake the claude was no longer idle (a dialog), or the box was not
 /// what the step expects.
 const CHANGED_MID_WAKE: &str = "skip:changed-mid-wake";
+
+/// At most this many tries at submitting the board nudge of one batch of messages; then the
+/// batch is given up on — the cursor moves past it, so those messages are never woken for
+/// again — and nothing is posted. A constant, not an env var: nobody asked for the knob, and a
+/// silent one is worse than none.
+const BOARD_WAKE_MAX: u32 = 3;
+/// The log actions of the board wake: the cursor set at the first sight of a board; a read
+/// that failed (`: <reason>`); a batch submitted (`:#<first id>`); a batch given up on after
+/// `BOARD_WAKE_MAX` tries (`:#<first id>`).
+const BOARD_CURSOR_SET: &str = "board-cursor-set";
+const BOARD_READ_FAILED: &str = "board-read-failed";
+const BOARD_WOKEN: &str = "board-woken";
+const BOARD_GAVE_UP: &str = "board-gave-up";
 
 /// The waits of the wake: after typing, before the box is read (Claude Code has to have taken the
 /// keys in); between two readings of the screen after an Enter; how many readings that is
@@ -187,6 +207,37 @@ pub struct WakeState {
     pub dialog: Option<Dialog>,
 }
 
+/// A board wake that was tried and not confirmed: the first id of the batch it is of, and how
+/// many tries sent keys. A skip or a draft sends none and waits instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingBoardWake {
+    /// The lowest id of the batch: the nudge names it, and while the batch waits the cursor
+    /// does not move, so this stays the same and the nudge with it.
+    pub first: u64,
+    /// Tries that sent keys.
+    pub tries: u32,
+    /// The nudge text of the batch, fixed when it started: it is made of the board, `first` and
+    /// the row's `to` alone (never message content), and while the batch waits it is what is
+    /// typed and what a copy in the box is compared with, even if the row's `to` was changed
+    /// meanwhile. A file from before this field has none: the text is built from `first`.
+    #[serde(default)]
+    pub nudge: String,
+}
+
+/// What the board wake keeps of one row in the ensure state file: the board of the row's
+/// `wake_on` this is the cursor of (another board, after `set` changed the row, starts afresh),
+/// where that board was read to, and a wake that did not take. A file from before `wake_on`
+/// has none, and a row without `wake_on` keeps none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardState {
+    pub board: String,
+    /// The last id dealt with; 0 where the board was empty at its first sight. History is
+    /// never woken for.
+    pub cursor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingBoardWake>,
+}
+
 impl WakeState {
     pub fn is_empty(&self) -> bool {
         self.episode.is_none() && self.dialog.is_none()
@@ -212,62 +263,146 @@ impl WakeState {
     }
 }
 
-/// The board a notice is posted to. A seam: the tests' is a fake that touches no network.
+/// The board a notice is posted to, and read from. A seam: the tests' is a fake that touches no
+/// network.
 pub trait Board {
     /// `llm4cc board post <board> --to <to> --author <author> --body <body>`.
     fn post(&self, board: &str, to: &str, author: &str, body: &str) -> Result<(), String>;
+    /// `llm4cc board read <board> --since <since> --json`, or `--last 1 --json` where `since`
+    /// is `None` (the first read of a board): its messages, each (id, author, body). `Err`
+    /// says why they cannot be read, in words that are none of their text.
+    fn read(&self, board: &str, since: Option<u64>) -> Result<Vec<BoardMessage>, String>;
 }
 
-/// `llm4cc`, the program that posts (under the PATH of a systemd user unit it is not on, so
-/// `search` is put in front of the PATH: `~/.local/bin` and `~/.cargo/bin`).
+/// One message of a board as `Board::read` gives it: (id, author, body). The author and the
+/// body are read for the `To:` match only; of a message nothing but its id is ever written
+/// anywhere (`wake_on`'s rule).
+pub type BoardMessage = (u64, String, String);
+
+/// `llm4cc`, the program that posts and reads (under the PATH of a systemd user unit it is not
+/// on, so `search` is put in front of the PATH: `~/.local/bin` and `~/.cargo/bin`).
 pub struct Llm4cc {
     pub program: PathBuf,
     pub search: Vec<PathBuf>,
 }
 
-impl Board for Llm4cc {
-    fn post(&self, board: &str, to: &str, author: &str, body: &str) -> Result<(), String> {
+impl Llm4cc {
+    /// The command as it is run: its stdio closed but for what the caller opens, and the search
+    /// path in front of the PATH.
+    fn command(&self, args: &[&str]) -> Command {
         let mut path: Vec<PathBuf> = self.search.clone();
         if let Some(rest) = std::env::var_os("PATH") {
             path.extend(std::env::split_paths(&rest));
         }
         let mut command = Command::new(&self.program);
         command
-            .args([
-                "board", "post", board, "--to", to, "--author", author, "--body", body,
-            ])
+            .args(args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
             .stderr(Stdio::null());
         if let Ok(joined) = std::env::join_paths(path) {
             command.env("PATH", joined);
         }
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("llm4cc cannot be run: {e}"))?;
-        let deadline = Instant::now() + POST_TIMEOUT;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) if status.success() => return Ok(()),
-                Ok(Some(status)) => {
-                    return Err(match status.code() {
-                        Some(code) => format!("llm4cc exited {code}"),
-                        None => "llm4cc was killed by a signal".to_owned(),
-                    })
-                }
-                Ok(None) => {}
-                Err(e) => return Err(format!("llm4cc cannot be waited for: {e}")),
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "llm4cc did not end within {} s",
-                    POST_TIMEOUT.as_secs()
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        command
+    }
+}
+
+/// `llm4cc` run to its end, its stdout as `command` has it: `Ok` what it wrote there (nothing,
+/// where it is closed); `Err` why its answer cannot be used. Over `POST_TIMEOUT` it is killed
+/// and the read is tried again by the next round.
+fn run(mut command: Command) -> Result<Vec<u8>, String> {
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("llm4cc cannot be run: {e}"))?;
+    let deadline = Instant::now() + POST_TIMEOUT;
+    // Its stdout is read while it runs: a reply past the pipe's buffer (a read of a board can be
+    // 150 KB) blocks llm4cc on its write for as long as nobody reads, and it would never exit.
+    let (sender, reader) = std::sync::mpsc::channel();
+    match child.stdout.take() {
+        Some(mut stdout) => {
+            std::thread::spawn(move || {
+                let mut said = Vec::new();
+                let _ = stdout.read_to_end(&mut said);
+                let _ = sender.send(said);
+            });
         }
+        None => drop(sender),
+    }
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                // the pipe ends with the child; a process of its own that holds it open is
+                // waited for no longer than the deadline (at least a second)
+                let left = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_secs(1));
+                // closed (no pipe was asked for) is nothing said
+                return match reader.recv_timeout(left) {
+                    Ok(said) => Ok(said),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                        "llm4cc did not end within {} s",
+                        POST_TIMEOUT.as_secs()
+                    )),
+                };
+            }
+            Ok(Some(status)) => {
+                return Err(match status.code() {
+                    Some(code) => format!("llm4cc exited {code}"),
+                    None => "llm4cc was killed by a signal".to_owned(),
+                })
+            }
+            Ok(None) => {}
+            Err(e) => return Err(format!("llm4cc cannot be waited for: {e}")),
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "llm4cc did not end within {} s",
+                POST_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+impl Board for Llm4cc {
+    fn post(&self, board: &str, to: &str, author: &str, body: &str) -> Result<(), String> {
+        let mut command = self.command(&[
+            "board", "post", board, "--to", to, "--author", author, "--body", body,
+        ]);
+        command.stdout(Stdio::null());
+        run(command).map(|_| ())
+    }
+
+    fn read(&self, board: &str, since: Option<u64>) -> Result<Vec<BoardMessage>, String> {
+        let since = since.map(|id| id.to_string());
+        let args: Vec<&str> = match since.as_deref() {
+            Some(id) => vec!["board", "read", board, "--since", id, "--json"],
+            None => vec!["board", "read", board, "--last", "1", "--json"],
+        };
+        let mut command = self.command(&args);
+        command.stdout(Stdio::piped());
+        let said = run(command)?;
+        // the reply's shape is llm4cc's own; anything else is a short reason, never a piece of
+        // the messages it may have carried
+        let reply: serde_json::Value =
+            serde_json::from_slice(&said).map_err(|_| "llm4cc did not answer JSON".to_owned())?;
+        let rows = reply["messages"]
+            .as_array()
+            .ok_or_else(|| "llm4cc did not answer its messages".to_owned())?;
+        let mut messages = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (Some(id), Some(author), Some(body)) = (
+                row["id"].as_u64(),
+                row["author"].as_str(),
+                row["body"].as_str(),
+            ) else {
+                return Err("llm4cc did not answer its messages".to_owned());
+            };
+            messages.push((id, author.to_owned(), body.to_owned()));
+        }
+        Ok(messages)
     }
 }
 
@@ -445,6 +580,7 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
         }
     }
     let mut said: Option<String> = None;
+    let mut board_said: Option<String> = None;
     match health.as_deref() {
         Some(h @ (COMPACT_STUCK | API_ERROR)) => {
             let action = stuck(
@@ -494,12 +630,19 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             said = Some(action);
         }
         Some(IDLE) => {
-            let wake = &mut state.rows.entry(key.clone()).or_default().wake;
-            // an episode is over once the claude is idle with no stop left in its transcript
-            if let Some(over) = wake.episode.take() {
-                log.line(Some(&over.key), "recovered");
+            {
+                let wake = &mut state.rows.entry(key.clone()).or_default().wake;
+                // an episode is over once the claude is idle with no stop left in its transcript
+                if let Some(over) = wake.episode.take() {
+                    log.line(Some(&over.key), "recovered");
+                }
+                wake.dialog = None;
             }
-            wake.dialog = None;
+            // the row's board messages, only now that the claude is idle and no episode or
+            // dialog is live: the stuck wake acts in its own arms and never in this round
+            if row.wake_on.is_some() {
+                board_said = board_round(env, state, row, pid, &log);
+            }
         }
         // a claude at work: any dialog is gone; the episode stays, for it may stop again at the
         // same line
@@ -515,6 +658,294 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             .detail
             .push_str(&printable(&format!("; wake {name}: {action}")));
     }
+    // a board wake is never an outcome of the wake column or of the exit code: it says itself
+    // in the row's detail, as the stuck wake does
+    if let Some(action) = board_said {
+        outcome
+            .detail
+            .push_str(&printable(&format!("; board: {action}")));
+    }
+}
+
+/// The `To:` names of a message body, by the board's own contract (`aib readme`, as `aib wait
+/// --to` reads it): the header is the first line when it starts with `To:`, or the second when
+/// the first, trimmed, is exactly `Re #<digits>` and the second starts with `To:`; no other
+/// shape. `To:` is read in any case, a BOM at the start of the body is skipped and a CRLF line
+/// end is a line end. The names are the comma-separated ones, trimmed, the empty ones left out.
+fn to_names(body: &str) -> Vec<&str> {
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+    let mut lines = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+    let after_to = |line: &'_ str| -> Option<usize> {
+        line.get(..3)
+            .filter(|head| head.eq_ignore_ascii_case("to:"))
+            .map(|_| 3)
+    };
+    let first = lines.next().unwrap_or("");
+    let header = match after_to(first) {
+        Some(_) => Some(first),
+        None => {
+            let re = first.trim().strip_prefix("Re #");
+            match re {
+                Some(digits)
+                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    lines.next().filter(|second| after_to(second).is_some())
+                }
+                _ => None,
+            }
+        }
+    };
+    header
+        .map(|line| {
+            line[3..]
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a board message is for the row: claudecat's own posts (author `claudecat@…`) are
+/// never for it — a row would be woken for its own notice — and its `To:` header (`to_names`)
+/// has to be a broadcast (`all` or `*`) or have a name equal to one of the row's `to` names (a
+/// comma list as the row is written, its empty names left out too), ASCII case-insensitively.
+fn is_for_row((_, author, body): &BoardMessage, to: &str) -> bool {
+    if author.starts_with("claudecat@") {
+        return false;
+    }
+    let mine: Vec<&str> = to
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect();
+    to_names(body).into_iter().any(|name| {
+        name.eq_ignore_ascii_case("all")
+            || name == "*"
+            || mine.iter().any(|m| m.eq_ignore_ascii_case(name))
+    })
+}
+
+/// The pane to type into, from a reading of the machine made now: the same claude (`pid`) alone
+/// in its session, idle, and `can_type`'s checks (the session not held, not attended, the pane
+/// its own and the claude in its foreground). `Err` is the reason to skip, as it is logged.
+/// The board is read in up to `POST_TIMEOUT`, and the state file is synced, which is slow:
+/// what was read before is not what is there now.
+fn fresh_target(env: &Env, row: &SessionRow, pid: u32) -> Result<(String, u32, String), String> {
+    let procs = env.procs.snapshot();
+    let panes = env.tmux.panes().unwrap_or_default();
+    let mine: Vec<&Pane> = panes.iter().filter(|p| p.session == row.session).collect();
+    let again = claude_files(
+        env.procs,
+        &procs,
+        &env.home,
+        pid,
+        env.clock.now(),
+        env.wake.stuck_secs,
+    );
+    let same = outermost(
+        &procs,
+        &claudes_below(&procs, &mine.iter().map(|p| p.pane_pid).collect::<Vec<_>>()),
+    ) == [pid]
+        && again.health.as_deref() == Some(IDLE);
+    if !same {
+        return Err("skip:changed-since-board-read".to_owned());
+    }
+    let (pane, comm) = can_type(env, &mine, &procs, pid, &again)?;
+    Ok((pane.pane_id.clone(), pane.pane_pid, comm))
+}
+
+/// Save the state file right after a board wake's outcome is applied, not at the end of the run:
+/// the keys went, and a run killed on a later row must not type again or try past the max. A
+/// save that fails is logged and the run goes on.
+fn save_outcome(env: &Env, state: &StateFile, log: &Log) {
+    if let Err(e) = state.save(&env.paths.state()) {
+        log.line(None, &format!("board-state-unwritable: {e}"));
+    }
+}
+
+/// One round of the row's board wake (`wake_on`), for a claude that is idle with no live
+/// episode or dialog. The board is read from the cursor kept in the state file (by the row's
+/// session, so that a `set` does not lose it) — the first sight of a board sets the cursor to
+/// its newest message and wakes nothing, for history is never woken for — and the messages for
+/// the row (`is_for_row`) are woken as one batch, through `submit_nudge` with their own nudge.
+/// The nudge text is fixed for a batch: it is made of the board, the batch's first id and the
+/// row's `to` alone, and the first id is the pending wake's while one waits (the board may no
+/// longer return that message, and a copy left in the box by an earlier round must still be
+/// known for ours and get the Enter only); a batch with none pending starts at the lowest new id.
+///
+/// The cursor moves to the highest id read. Where the board's reply is `truncated` that is
+/// still right: `--since` gives the OLDEST messages after the id (up to 200), so the newer ones
+/// that may exist are after the highest id and are read by the next round.
+///
+/// A try is written down and the file saved before the keys go (as `type_nudge` does for the
+/// stuck wake: a run that stops in between keeps the try, a file that cannot be written means
+/// no keys), and taken back when no key went. A batch is tried at most `BOARD_WAKE_MAX` times
+/// that sent keys; a skip before any key, a draft in the box or a busy claude is not a try and
+/// waits. At the max the batch is given up on — the cursor moves past it — and nothing is
+/// posted. A read that fails is logged and changes nothing. Of the messages nothing but their
+/// ids is written anywhere: not to the log, the state file, the board or the pane.
+///
+/// The action as it goes into the row's report (`; board: …`), or `None` where nothing was
+/// done that says anything.
+fn board_round(
+    env: &Env,
+    state: &mut StateFile,
+    row: &SessionRow,
+    pid: u32,
+    log: &Log,
+) -> Option<String> {
+    let target = row.wake_on.as_deref()?;
+    let Ok((board, to)) = parse_wake_on(target) else {
+        // a row that reaches the wake was held to this rule when it was read; still it is said,
+        // never silently dropped
+        log.line(
+            None,
+            &format!("{BOARD_READ_FAILED}: the row's wake-on is not aib:<board>:<to>"),
+        );
+        return None;
+    };
+    let session = row.session.as_str();
+    // the cursor of this board; another board (the row's `wake_on` was changed) starts afresh
+    let kept = state.boards.get(session).cloned();
+    let first_sight = kept.as_ref().is_none_or(|b| b.board != board);
+    let since = match &kept {
+        Some(b) if !first_sight => Some(b.cursor),
+        _ => None,
+    };
+    let messages = match env.board.read(&board, since) {
+        Ok(messages) => messages,
+        Err(why) => {
+            log.line(None, &format!("{BOARD_READ_FAILED}: {why}"));
+            return None;
+        }
+    };
+    let highest = messages.iter().map(|(id, ..)| *id).max();
+    if first_sight {
+        state.boards.insert(
+            session.to_owned(),
+            BoardState {
+                board: board.to_owned(),
+                cursor: highest.unwrap_or(0),
+                pending: None,
+            },
+        );
+        log.line(None, BOARD_CURSOR_SET);
+        return None;
+    }
+    let kept = kept.expect("not the first sight");
+    let cursor = kept.cursor;
+    // where the cursor goes once these messages are dealt with
+    let past = highest.unwrap_or(cursor).max(cursor);
+    // the ids of the messages for the row: from here a body or an author is never touched again
+    let new: Vec<u64> = messages
+        .iter()
+        .filter(|m| is_for_row(m, &to))
+        .map(|(id, ..)| *id)
+        .collect();
+    let set = |state: &mut StateFile, cursor: u64, pending: Option<PendingBoardWake>| {
+        if let Some(b) = state.boards.get_mut(session) {
+            b.cursor = cursor;
+            b.pending = pending;
+        }
+    };
+    let Some(lowest) = new.into_iter().min() else {
+        // nothing for the row: the cursor moves past everything read, the batch behind it is
+        // over, and nothing is said
+        set(state, past, None);
+        return None;
+    };
+    let first = kept.pending.as_ref().map_or(lowest, |p| p.first);
+    // a batch that is pending keeps its own text; a new one (or a file without it) builds it
+    let nudge = match kept.pending.as_ref().map(|p| p.nudge.as_str()) {
+        Some(text) if !text.is_empty() => text.to_owned(),
+        _ => format!("看 {board} 板 #{first} 起給 {to} 的新訊息"),
+    };
+    // a batch that used its tries is over, even if a run was killed before it said so: no key
+    if kept
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.tries >= BOARD_WAKE_MAX)
+    {
+        set(state, past, None);
+        log.line(None, &format!("{BOARD_GAVE_UP}:#{first}"));
+        save_outcome(env, state, log);
+        return Some(format!("gave-up #{first}"));
+    }
+    // the machine as it is now, after the read: a skip is no try and the batch waits
+    if let Err(why) = fresh_target(env, row, pid) {
+        log.line(None, &why);
+        return Some(why);
+    }
+    // the try is written down first; a file that cannot be written means no keys
+    let before = kept.pending.clone();
+    let tries_before = before.as_ref().map_or(0, |p| p.tries);
+    set(
+        state,
+        cursor,
+        Some(PendingBoardWake {
+            first,
+            tries: tries_before + 1,
+            nudge: nudge.clone(),
+        }),
+    );
+    if state.save(&env.paths.state()).is_err() {
+        set(state, cursor, before);
+        let why = "skip:state-unwritable".to_owned();
+        log.line(None, &why);
+        return Some(why);
+    }
+    // the last reading before the keys, after the file was synced (which is slow)
+    let (pane_id, pane_pid, comm) = match fresh_target(env, row, pid) {
+        Ok(found) => found,
+        Err(why) => {
+            // the try was saved before this check and no key went: take it back on disk too,
+            // or a run killed now leaves a try that never happened
+            set(state, cursor, before);
+            log.line(None, &why);
+            save_outcome(env, state, log);
+            return Some(why);
+        }
+    };
+    let guard = Guard {
+        pane_pid,
+        idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
+        comm,
+    };
+    let (action, keys_went, confirmed) = match submit_nudge(env, &pane_id, pid, &nudge, &guard) {
+        Ok(WOKEN) => (format!("{WOKEN} #{first}"), true, true),
+        Ok(_) => (NOT_SUBMITTED.to_owned(), true, false),
+        Err(stop) => (stop.action, !stop.revert, false),
+    };
+    if confirmed {
+        // the batch is told of: the cursor moves past everything read, and no wake waits
+        set(state, past, None);
+        log.line(None, &format!("{BOARD_WOKEN}:#{first}"));
+        save_outcome(env, state, log);
+        return Some(action);
+    }
+    log.line(None, &action);
+    // a try counts only where keys were sent; the one written down before is taken back if none
+    let tried = tries_before + u32::from(keys_went);
+    if tried >= BOARD_WAKE_MAX {
+        // the max is used: these messages are given up on, the cursor moves past them, and
+        // nothing is posted
+        set(state, past, None);
+        log.line(None, &format!("{BOARD_GAVE_UP}:#{first}"));
+        save_outcome(env, state, log);
+        return Some(format!("gave-up #{first}"));
+    }
+    set(
+        state,
+        cursor,
+        Some(PendingBoardWake {
+            first,
+            tries: tried,
+            nudge,
+        }),
+    );
+    save_outcome(env, state, log);
+    Some(action)
 }
 
 /// An idle claude that stopped (`health` is `compact-stuck` or `api-error`): the episode it is
@@ -1527,5 +1958,187 @@ mod tests {
         };
         assert_eq!(by_name.post("b", "t", "a", "x"), Ok(()));
         let _ = found;
+    }
+
+    #[test]
+    fn llm4cc_is_read_with_since_or_last_1_and_its_json_is_the_messages() {
+        use crate::fleet_tmux::write_program;
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("argv");
+        let program = crate::fleet_tmux::write_program_to(&record);
+        // the reply shape as llm4cc gives it (`--json`): the messages with their ids
+        let reply = t.path().join("reply");
+        fs::write(
+            &reply,
+            "{\"board\":\"claude-code\",\"messages\":[{\"author\":\"claude-code@nuc11i5\",\
+             \"body\":\"To: catgpu\\nRe #8165\",\"created_at\":1796837626952,\"id\":8166}],\
+             \"oldest_id\":8166,\"truncated\":false}\n",
+        )
+        .unwrap();
+        write_program(
+            &program,
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {record}; done\n\
+                 printf -- '---\\n' >> {record}\ncat {reply}\n",
+                record = crate::fleet_sessions::quote(&record.to_string_lossy()),
+                reply = crate::fleet_sessions::quote(&reply.to_string_lossy()),
+            ),
+        );
+        let llm4cc = Llm4cc {
+            program,
+            search: vec![],
+        };
+        assert_eq!(
+            llm4cc.read("claude-code", Some(8160)).unwrap(),
+            vec![(
+                8166,
+                "claude-code@nuc11i5".to_owned(),
+                "To: catgpu\nRe #8165".to_owned()
+            )]
+        );
+        assert_eq!(
+            fs::read_to_string(&record).unwrap(),
+            "board\nread\nclaude-code\n--since\n8160\n--json\n---\n"
+        );
+        // the first read asks for the newest message alone
+        fs::remove_file(&record).unwrap();
+        llm4cc.read("claude-code", None).unwrap();
+        assert_eq!(
+            fs::read_to_string(&record).unwrap(),
+            "board\nread\nclaude-code\n--last\n1\n--json\n---\n"
+        );
+        // `truncated` says newer messages may exist beyond the ones given: the messages are all
+        // there is to read, the rest is for the next `--since`
+        let truncated = board(
+            t.path(),
+            "#!/bin/sh\nprintf '{\"messages\":[{\"id\":3,\"author\":\"a\",\"body\":\"x\"}],\"truncated\":true}'\n",
+        );
+        assert_eq!(
+            truncated.read("b", Some(1)),
+            Ok(vec![(3, "a".to_owned(), "x".to_owned())])
+        );
+        // an empty board is no message, not an error
+        let empty = board(
+            t.path(),
+            "#!/bin/sh\nprintf '{\"board\":\"b\",\"messages\":[],\"oldest_id\":null}'\n",
+        );
+        assert_eq!(empty.read("b", None), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn llm4cc_read_failing_bad_json_or_a_wrong_shape_is_an_error_without_the_text() {
+        let t = tempfile::tempdir().unwrap();
+        let failing = board(t.path(), "#!/bin/sh\nexit 4\n");
+        assert_eq!(
+            failing.read("b", Some(1)),
+            Err("llm4cc exited 4".to_owned())
+        );
+        let missing = Llm4cc {
+            program: t.path().join("nothing-here"),
+            search: vec![],
+        };
+        let e = missing.read("b", None).unwrap_err();
+        assert!(e.starts_with("llm4cc cannot be run:"), "{e}");
+        // not JSON, JSON without the messages, a message without its id: each a short reason
+        // that carries none of what the reply said
+        let not_json = board(
+            t.path(),
+            "#!/bin/sh\nprintf 'To: catgpu is asked something'\n",
+        );
+        assert_eq!(
+            not_json.read("b", Some(1)),
+            Err("llm4cc did not answer JSON".to_owned())
+        );
+        let no_messages = board(t.path(), "#!/bin/sh\nprintf '{\"board\":\"b\"}'\n");
+        assert_eq!(
+            no_messages.read("b", Some(1)).unwrap_err(),
+            "llm4cc did not answer its messages"
+        );
+        let no_id = board(
+            t.path(),
+            "#!/bin/sh\nprintf '{\"messages\":[{\"author\":\"a\",\"body\":\"To: catgpu\"}]}'\n",
+        );
+        assert_eq!(
+            no_id.read("b", Some(1)).unwrap_err(),
+            "llm4cc did not answer its messages"
+        );
+    }
+
+    #[test]
+    fn a_message_is_for_the_row_by_its_to_header_and_never_our_own_post() {
+        let m = |author: &str, body: &str| (8166, author.to_owned(), body.to_owned());
+        let yes = |body: &str, to: &str| is_for_row(&m("a@b", body), to);
+        // the row's to as written, a comma list of its own
+        for to in ["catgpu", "catgpu,NUC", " catgpu "] {
+            assert!(
+                is_for_row(&m("claude-code@nuc11i5", "To: catgpu\nRe #8165"), to),
+                "{to}"
+            );
+        }
+        // several names on the line, either side of the comma: one match is enough, trimmed
+        assert!(yes("To: NUC, catgpu\nx", "catgpu"));
+        assert!(yes("To: catgpu ,NUC", "NUC,catgpu"));
+        assert!(!yes("To: catgpu2", "catgpu"));
+        assert!(!yes("To: acatgpu", "catgpu"));
+        // names are compared ASCII case-insensitively, and `To:` itself too
+        assert!(yes("To: Catgpu", "catgpu"));
+        assert!(yes("to: CATGPU", "catgpu"));
+        assert!(yes("TO:catgpu", "catgpu"));
+        // the header is the second line behind a `Re #<digits>` line, and nowhere else
+        assert!(yes("Re #8165\nTo: catgpu", "catgpu"));
+        assert!(yes("  Re #8165  \nTo: catgpu", "catgpu"));
+        assert!(!yes("Re #1\nRe #2\nTo: catgpu", "catgpu"));
+        assert!(!yes("Re #x\nTo: catgpu", "catgpu"));
+        assert!(!yes("Re #\nTo: catgpu", "catgpu"));
+        assert!(!yes("Hello\nTo: catgpu", "catgpu"));
+        assert!(!yes("\nTo: catgpu", "catgpu"));
+        assert!(!yes("Re #8165", "catgpu"));
+        // a BOM at the start of line 1 is skipped, CRLF line ends are line ends
+        assert!(yes("\u{feff}To: catgpu\nx", "catgpu"));
+        assert!(yes("\u{feff}Re #5\r\nTo: catgpu\r\nx", "catgpu"));
+        assert!(yes("To: catgpu\r\nx", "catgpu"));
+        assert!(yes("Re #5\r\nTo: catgpu\r\n", "catgpu"));
+        // `all` and `*` are broadcasts: for every row
+        assert!(yes("To: all", "catgpu"));
+        assert!(yes("To: ALL\nx", "catgpu"));
+        assert!(yes("To: *", "catgpu"));
+        assert!(yes("Re #9\nTo: NUC, *", "catgpu"));
+        // empty names are left out, on either side: `x,` is `x` and no more
+        assert!(!yes("To: x,", "catgpu"));
+        assert!(!yes("To: ,", "catgpu"));
+        assert!(!yes("To:", "catgpu"));
+        assert!(yes("To: ,catgpu,,", "catgpu"));
+        assert!(yes("To: catgpu", "x,,catgpu,"));
+        assert!(!yes("To: ", ",,"));
+        // claudecat's own posts are never for the row, whatever their To: line
+        assert!(!is_for_row(
+            &m("claudecat@gpu", "To: catgpu\napi-error not woken"),
+            "catgpu"
+        ));
+        assert!(!is_for_row(&m("claudecat@gpu", "To: all"), "catgpu"));
+        // no header, no message for anyone
+        assert!(!yes("XTo: catgpu", "catgpu"));
+        assert!(!yes("", "catgpu"));
+    }
+
+    #[test]
+    fn a_reply_larger_than_the_pipe_is_read_while_llm4cc_runs() {
+        // 2 MB in one message, valid JSON: past the pipe's buffer (64 KB) llm4cc blocks on its
+        // write until someone reads, so a read taken only after it exits never sees it end
+        let t = tempfile::tempdir().unwrap();
+        let big = board(
+            t.path(),
+            "#!/bin/sh\nprintf '{\"messages\":[{\"id\":7,\"author\":\"a\",\"body\":\"'\n\
+             head -c 2000000 /dev/zero | tr '\\0' x\nprintf '\"}]}'\n",
+        );
+        let started = Instant::now();
+        let messages = big.read("b", Some(1)).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(messages.len(), 1);
+        assert_eq!((messages[0].0, messages[0].2.len()), (7, 2_000_000));
     }
 }

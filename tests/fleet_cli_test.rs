@@ -1740,6 +1740,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
             "env": {},
             "nudge": null,
             "notify": null,
+            "wake_on": null,
             "enabled": false, "squad": null, "flagship": false, "state": "invalid",
             "reason": "launcher `zcode` is not in this machine's allowlist",
             "actual": null,
@@ -1774,6 +1775,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
             "env": {},
             "nudge": null,
             "notify": null,
+            "wake_on": null,
             "enabled": true, "squad": null, "flagship": false, "state": "ok",
             "actual": null,
         })
@@ -1931,24 +1933,24 @@ fn sessions_set_nudge_and_notify_round_trip_show_and_are_checked() {
     );
     assert_eq!(of("waker")["nudge"], "carry on; $HOME");
     assert_eq!(of("waker")["notify"], "aib:claude-code:NUC,mgpu");
-    // the table: NUDGE is `default` for none, the text otherwise; NOTIFY `-` for none
+    // the table: NUDGE is `default` for none, the text otherwise; NOTIFY and WAKE_ON `-` for none
     let o = run(&db.stub, &["fleet", "sessions"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let lines: Vec<String> = text(&o.stdout).lines().map(squeeze).collect();
     assert!(
-        lines[0].contains(" ENV NUDGE NOTIFY EN ROW "),
+        lines[0].contains(" ENV NUDGE NOTIFY WAKE_ON EN ROW "),
         "{}",
         lines[0]
     );
     assert!(lines[0].ends_with(" HEALTH WAKE FLAG SNAP"), "{}", lines[0]);
     assert!(
-        lines[1].contains(" plain ") && lines[1].contains(" {} default - 1 "),
+        lines[1].contains(" plain ") && lines[1].contains(" {} default - - 1 "),
         "{}",
         lines[1]
     );
     assert!(
         lines[2].contains(" waker ")
-            && lines[2].contains(" {} carry on; $HOME aib:claude-code:NUC,mgpu 1 "),
+            && lines[2].contains(" {} carry on; $HOME aib:claude-code:NUC,mgpu - 1 "),
         "{}",
         lines[2]
     );
@@ -2005,6 +2007,89 @@ fn sessions_set_nudge_and_notify_round_trip_show_and_are_checked() {
 }
 
 #[test]
+fn sessions_set_wake_on_round_trips_shows_and_is_checked_as_a_notify_is() {
+    let db = sqlited();
+    // none given: the board is never read for the row, and the saved line as it always was
+    let (code, out, err) = set_in(&db, "nuc", "plain", &[]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("wake_on"), "{out}");
+    // given: saved with the row, told in the saved line, and read back as written
+    let (code, out, err) = set_in(
+        &db,
+        "nuc",
+        "reader",
+        &["--wake-on", "aib:claude-code:catgpu,NUC"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.trim()
+            .ends_with("enabled=1 wake_on=aib:claude-code:catgpu,NUC"),
+        "{out}"
+    );
+    let v = listed(&db.stub, &["fleet", "sessions", "--json"]);
+    let of = |session: &str| v.iter().find(|r| r["session"] == session).unwrap().clone();
+    assert_eq!(of("plain")["wake_on"], Value::Null);
+    assert_eq!(of("reader")["wake_on"], "aib:claude-code:catgpu,NUC");
+    // the table: WAKE_ON `-` for none, the text otherwise
+    let o = run(&db.stub, &["fleet", "sessions"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let lines: Vec<String> = text(&o.stdout).lines().map(squeeze).collect();
+    assert!(lines[0].contains("NOTIFY WAKE_ON EN"), "{}", lines[0]);
+    assert!(
+        lines[1].contains(" plain ") && lines[1].contains(" {} default - - 1 "),
+        "{}",
+        lines[1]
+    );
+    assert!(
+        lines[2].contains(" reader ") && lines[2].contains(" aib:claude-code:catgpu,NUC 1 "),
+        "{}",
+        lines[2]
+    );
+    // the row is replaced whole: a `set` without it leaves the board unread again
+    let (code, _, err) = set_in(&db, "nuc", "reader", &[]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        listed(&db.stub, &["fleet", "sessions", "--json"])[0]["wake_on"],
+        Value::Null
+    );
+    // refused as a notify is refused, in the wake-on's own words, before anything is written
+    let before = listed(&db.stub, &["fleet", "sessions", "--json"]);
+    for value in ["aib:claude-code", "slack:a:b", "aib:board:to:x", "aib:-b:t"] {
+        let (code, out, err) = set_in(&db, "nuc", "reader", &["--wake-on", value]);
+        assert_eq!(code, 1, "{value:?}: {out}");
+        assert!(
+            err.contains("wake-on must be aib:<board>:<to>"),
+            "{value:?}: {err}"
+        );
+        assert!(out.is_empty(), "{value:?}: {out}");
+    }
+    assert_eq!(
+        listed(&db.stub, &["fleet", "sessions", "--json"]),
+        before,
+        "nothing was written"
+    );
+    // an old table without the column gets it, and an old binary's row reads as none
+    let old = sqlited();
+    exec(&old, OLD_CREATE_SESSIONS_SQL);
+    exec(
+        &old,
+        "INSERT INTO claudecat_fleet_sessions_v2 (host, session, dir, name, start, launcher, args, enabled, updated_at) VALUES \
+         ('nuc', 'oldrow', '/srv/old', 'n', 'continue', 'claude', '[]', 1, '2026-11-28T00:00:00Z')",
+    );
+    let (code, _, err) = set_in(&old, "nuc", "newrow", &["--wake-on", "aib:b:t"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(session_columns(&old).contains(&"wake_on".to_owned()));
+    let v = listed(&old.stub, &["fleet", "sessions", "--json"]);
+    let of = |session: &str| v.iter().find(|r| r["session"] == session).unwrap().clone();
+    assert_eq!(
+        of("oldrow")["wake_on"],
+        Value::Null,
+        "the old row keeps none"
+    );
+    assert_eq!(of("newrow")["wake_on"], "aib:b:t");
+}
+
+#[test]
 fn sessions_set_env_round_trips_and_a_repeated_key_is_refused() {
     let db = sqlited();
     let o = run(
@@ -2039,7 +2124,7 @@ fn sessions_set_env_round_trips_and_a_repeated_key_is_refused() {
             "host": "gpu", "session": "bsrgpu", "dir": "~/b/x", "name": "Bsr gpu",
             "start": "continue", "launcher": "claude", "args": [],
             "env": {"CLAUDE_CONFIG_DIR": "~/.claude-work", "NO_COLOR": "1"},
-            "nudge": null, "notify": null,
+            "nudge": null, "notify": null, "wake_on": null,
             "enabled": true, "squad": null, "flagship": false, "state": "invalid",
             "reason": "env key `CLAUDE_CONFIG_DIR` is not in this machine's allowlist",
         }])
@@ -2299,14 +2384,14 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
     assert_eq!(
         lines,
         [
-            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
-            "- gpu attach - - n ~/c/u claude [] {} - - 1 invalid cannot be read: start `attach` is unknown - - - - - - -",
-            "- gpu evil - continue n ~/c/v claude [\"--dangerously-skip-permissions\",\"x\"] {} - - 1 invalid flag `--dangerously-skip-permissions` is not in this machine's allowlist - - - - - - -",
-            "- gpu off - resume n ~/c/t claude [] {} default - 0 ok - - - - - - -",
-            "- gpu path - continue n ~/c/z ./sh [] {} - - 0 invalid launcher must be a bare name of A-Z a-z 0-9 _ - - - - - - - -",
-            "- nuc a:b - continue n ~/c/x claude [] {} - - 1 invalid session must be 1-64 of A-Z a-z 0-9 _ - - - - - - - -",
-            "- nuc bsrnuc - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - 1 ok - - - - - - -",
-            "- nuc dash - continue -x ~/c/y claude [] {} - - 1 invalid name must not start with - (it would be read as a flag) - - - - - - -",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
+            "- gpu attach - - n ~/c/u claude [] {} - - - 1 invalid cannot be read: start `attach` is unknown - - - - - - -",
+            "- gpu evil - continue n ~/c/v claude [\"--dangerously-skip-permissions\",\"x\"] {} - - - 1 invalid flag `--dangerously-skip-permissions` is not in this machine's allowlist - - - - - - -",
+            "- gpu off - resume n ~/c/t claude [] {} default - - 0 ok - - - - - - -",
+            "- gpu path - continue n ~/c/z ./sh [] {} - - - 0 invalid launcher must be a bare name of A-Z a-z 0-9 _ - - - - - - - -",
+            "- nuc a:b - continue n ~/c/x claude [] {} - - - 1 invalid session must be 1-64 of A-Z a-z 0-9 _ - - - - - - - -",
+            "- nuc bsrnuc - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - 1 ok - - - - - - -",
+            "- nuc dash - continue -x ~/c/y claude [] {} - - - 1 invalid name must not start with - (it would be read as a flag) - - - - - - -",
         ]
     );
     let v = listed(&db.stub, &["fleet", "sessions", "--json"]);
@@ -2353,7 +2438,7 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
         v[0],
         json!({
             "host": "gpu", "session": "attach", "dir": "~/c/u", "name": "n", "launcher": "claude",
-            "args": [], "env": {}, "nudge": null, "notify": null, "enabled": true, "squad": null, "flagship": false, "state": "invalid",
+            "args": [], "env": {}, "nudge": null, "notify": null, "wake_on": null, "enabled": true, "squad": null, "flagship": false, "state": "invalid",
             "reason": "cannot be read: start `attach` is unknown",
             "actual": null,
         })
@@ -2477,10 +2562,10 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
     assert_eq!(
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
-            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
-            "bsr nuc bsrnuc - continue Bsr ~/c/y claude [] {} default - 1 ok no - - - - desired-not-running 2m",
-            "- gpu bsrgpu - continue Bsr ~/b/x claude [] {} default - 1 ok yes 4242 5m busy - - 2m",
-            "- gpu stray - - - /srv/stray - - - - - - - yes 9 11m compact-stuck - running-not-desired 2m",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
+            "bsr nuc bsrnuc - continue Bsr ~/c/y claude [] {} default - - 1 ok no - - - - desired-not-running 2m",
+            "- gpu bsrgpu - continue Bsr ~/b/x claude [] {} default - - 1 ok yes 4242 5m busy - - 2m",
+            "- gpu stray - - - /srv/stray - - - - - - - - yes 9 11m compact-stuck - running-not-desired 2m",
         ]
     );
     // the JSON: each row gains `actual`, and the claude beyond the list has no row and no state
@@ -2566,8 +2651,8 @@ fn sessions_listing_without_readable_snapshots_warns_once_and_shows_dashes() {
     assert_eq!(
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
-            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
-            "- nuc bsrnuc - continue Bsr ~/c/y claude [] {} default - 1 ok - - - - - - -",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
+            "- nuc bsrnuc - continue Bsr ~/c/y claude [] {} default - - 1 ok - - - - - - -",
         ]
     );
     // the JSON rows are there, each told nothing of what runs
@@ -2770,8 +2855,8 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
     assert_eq!(
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
-            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
-            "- nuc new - continue New ~/y claude [] {} default - 1 ok - - - - - - -",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
+            "- nuc new - continue New ~/y claude [] {} default - - 1 ok - - - - - - -",
         ]
     );
     // without the old table nothing is said of it
@@ -3471,7 +3556,7 @@ fn on_its_own_host_two_rows_in_one_directory_are_both_invalid() {
         );
     }
     assert!(
-        lines[3].ends_with(" own - continue Own ~/own claude [] {} default - 1 ok - - - - - - -"),
+        lines[3].ends_with(" own - continue Own ~/own claude [] {} default - - 1 ok - - - - - - -"),
         "{}",
         lines[3]
     );
@@ -8548,8 +8633,8 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let columns = session_columns(&db);
     assert_eq!(
-        &columns[columns.len() - 5..],
-        ["squad", "flagship", "env", "nudge", "notify"]
+        &columns[columns.len() - 6..],
+        ["squad", "flagship", "env", "nudge", "notify", "wake_on"]
     );
     let sqls = |call: usize| -> Vec<String> {
         statements(&db.stub, call)
@@ -8558,7 +8643,7 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
             .collect()
     };
     let calls = db.stub.requests.lock().unwrap().len() - first;
-    assert_eq!(calls, 9);
+    assert_eq!(calls, 10);
     assert_eq!(
         sqls(first),
         [
@@ -8586,15 +8671,19 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
         sqls(first + 5),
         ["ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN notify TEXT"]
     );
-    // the index alone, before the read
     assert_eq!(
         sqls(first + 6),
+        ["ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN wake_on TEXT"]
+    );
+    // the index alone, before the read
+    assert_eq!(
+        sqls(first + 7),
         ["CREATE UNIQUE INDEX IF NOT EXISTS claudecat_fleet_sessions_v2_one_flagship ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1"]
     );
     // the row's own read, then the snapshots -- the same read `fleet` uses -- for the actual
     // columns
     assert_eq!(
-        sqls(first + 8),
+        sqls(first + 9),
         [
             claudecat::fleet_store::CREATE_SQL,
             "SELECT host, updated_at, payload FROM claudecat_fleet ORDER BY host"
@@ -9088,8 +9177,8 @@ fn a_column_another_machine_added_meanwhile_is_no_error() {
     assert_eq!(code, 0, "{err}");
     let columns = session_columns(&db);
     assert_eq!(
-        &columns[columns.len() - 5..],
-        ["squad", "flagship", "env", "nudge", "notify"]
+        &columns[columns.len() - 6..],
+        ["squad", "flagship", "env", "nudge", "notify", "wake_on"]
     );
     assert_eq!(
         squads_listed(&db, &[]),

@@ -419,6 +419,7 @@ mod tests {
             env: BTreeMap::new(),
             nudge: None,
             notify: None,
+            wake_on: None,
             enabled: true,
             updated_at: "2026-11-28T00:00:00Z".into(),
         }

@@ -384,14 +384,15 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 ### 叫醒卡住的 session（wake 與 notify）
 
-Claude 有時在 compaction 之後或 API 錯誤之後停在提示字元，沒人推它就不會動。`fleet ensure`（巡檢每 10 分鐘在每台跑一次）現在對本機每個**啟用且有效**、claude 在其中跑的列判斷一次，必要時打一行字叫醒它。只看程序層：用的是上一節的 health（Claude Code 自己的 pid 檔與 transcript 尾巴）；不讀 transcript 的內容、不讀任何板子（pane 畫面只讀輸入框與 `esc to interrupt`，見下），也沒有角色的概念。
+Claude 有時在 compaction 之後或 API 錯誤之後停在提示字元，沒人推它就不會動。`fleet ensure`（巡檢每 10 分鐘在每台跑一次）現在對本機每個**啟用且有效**、claude 在其中跑的列判斷一次，必要時打一行字叫醒它。只看程序層：用的是上一節的 health（Claude Code 自己的 pid 檔與 transcript 尾巴）；不讀 transcript 的內容；板子只有設了 `--wake-on` 的列才讀（只讀 `To:` 行與 id，見下），pane 畫面只讀輸入框與 `esc to interrupt`，也沒有角色的概念。
 
-**列上的兩個設定**（`fleet sessions set … [--nudge TEXT] [--notify aib:BOARD:TO]`；整列取代，不給就是 NULL）：
+**列上的三個設定**（`fleet sessions set … [--nudge TEXT] [--notify aib:BOARD:TO] [--wake-on aib:BOARD:TO]`；整列取代，不給就是 NULL）：
 
 - `--nudge TEXT`：叫醒時打的字句，1–500 個字元、不得含控制字元（換行也是；字句打完另按一個 Enter，第二行會是第二則訊息）。NULL＝預設字句，一行：
   `claudecat wake: this session stopped after a compaction or an API error. Continue the work in progress. This is a scheduled wake, not a reply from the user.`
 - `--notify aib:BOARD:TO`：叫不醒時由跑 ensure 的那台發到哪個板。BOARD 與 TO 各是 1–64 個 `A-Z a-z 0-9 . _ , -`（TO 可用逗號列好幾個收件人），且不以 `-` 開頭（`llm4cc` 會把它當旗標讀；比 `[A-Za-z0-9._,-]{1,64}` 多這一條）。NULL＝只寫 log。
-- 表格多 `NUDGE`（`default`／字句；讀不出來的列 `-`）與 `NOTIFY`（`-`＝只 log）兩欄，在 `ENV` 之後；`--json` 每列有 `nudge`、`notify`（NULL 是 `null`）。表上多 `nudge TEXT`、`notify TEXT` 兩欄（可為 NULL），舊表走 squad 同一條 ALTER 補上；`fleet ensure` 讀這兩欄，表上還沒有時它自己補（和 `env` 一樣）。
+- `--wake-on aib:BOARD:TO`：板上有人留言給這列時把它叫醒（語法同 `--notify`，TO 也可用逗號列）；見下面的「板子訊息的叫醒（wake-on）」。NULL＝不為這列讀任何板。
+- 表格多 `NUDGE`（`default`／字句；讀不出來的列 `-`）、`NOTIFY` 與 `WAKE_ON`（`-`＝只 log／不讀板）三欄，在 `ENV` 之後；`--json` 每列有 `nudge`、`notify`、`wake_on`（NULL 是 `null`）。表上多 `nudge TEXT`、`notify TEXT`、`wake_on TEXT` 三欄（可為 NULL），舊表走 squad 同一條 ALTER 補上；`fleet ensure` 讀這三欄，表上還沒有時它自己補（和 `env` 一樣）。
 
 **什麼時候叫醒**——health 是 `compact-stuck` 或 `api-error`（兩者都要求 pid 檔 `status` 是 `idle`），而且：
 
@@ -419,7 +420,7 @@ Claude 有時在 compaction 之後或 API 錯誤之後停在提示字元，沒�
 
 **環境變數**（都是正整數；不是的印一行 stderr、照用預設，ensure 絕不為它失敗）：`CLAUDECAT_WAKE_MAX`（3）、`CLAUDECAT_WAKE_RETRY_MIN`（15）、`CLAUDECAT_DIALOG_STUCK_MIN`（10）；compact-stuck 的年齡仍是 `CLAUDECAT_STUCK_COMPACT_MIN`（10）。
 
-**怎麼報**：每個決定在 ensure log（`fleet-ensure.log`，一行一個 JSON）寫一行 `{"ts","kind":"wake","session","health","episode","action"}`，action 是 `woken`、`not-submitted`、`skip:<原因>`（含 `skip:input-unreadable`、`skip:input-has-draft`、`skip:input-not-cleared`、`skip:typed-not-seen`、`skip:changed-mid-wake`）、`skip:retry-in-N-min`、`cannot-wake`、`dialog-waiting:N-min`、`dialog-stuck`、`recovered`、`claude-restarted`、`notified`、`notify-failed: …`。`fleet push` 的 `desired_sessions` 每列多 `wake`，`fleet sessions` 多 `WAKE` 欄（HEALTH 旁）。`cannot-wake` 或 `dialog-stuck` 的列讓 ensure 結束碼是 **5**，巡檢把那台記成 `attention`，原因固定（不含 session 名）：`ensure answered exit 5: a session could not be woken or sits in a dialog`。巡檢只看得到結束碼，所以原因帶不了 session 名與 health；哪一列看 `claudecat fleet sessions` 的 WAKE 欄，或看下面的板上訊息。
+**怎麼報**：每個決定在 ensure log（`fleet-ensure.log`，一行一個 JSON）寫一行 `{"ts","kind":"wake","session","health","episode","action"}`，action 是 `woken`、`not-submitted`、`skip:<原因>`（含 `skip:input-unreadable`、`skip:input-has-draft`、`skip:input-not-cleared`、`skip:typed-not-seen`、`skip:changed-mid-wake`）、`skip:retry-in-N-min`、`cannot-wake`、`dialog-waiting:N-min`、`dialog-stuck`、`recovered`、`claude-restarted`、`notified`、`notify-failed: …`，以及板子叫醒的 `board-cursor-set`、`board-read-failed: …`、`board-woken:#<id>`、`board-gave-up:#<id>`（見下）。`fleet push` 的 `desired_sessions` 每列多 `wake`，`fleet sessions` 多 `WAKE` 欄（HEALTH 旁）。`cannot-wake` 或 `dialog-stuck` 的列讓 ensure 結束碼是 **5**，巡檢把那台記成 `attention`，原因固定（不含 session 名）：`ensure answered exit 5: a session could not be woken or sits in a dialog`。巡檢只看得到結束碼，所以原因帶不了 session 名與 health；哪一列看 `claudecat fleet sessions` 的 WAKE 欄，或看下面的板上訊息。
 
 **通知（notify）**：列上有 `notify` 時，跑 ensure 的那台對每個 episode（對話框是每一段）發**一則**固定句，之後只要還成立，至多每 60 分鐘再發一次：
 
@@ -429,6 +430,17 @@ llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<se
 ```
 
 句子只有主機、session、health、次數與分鐘；絕不含 transcript 或 pane 的內容。`llm4cc` 找不到、結束碼不是 0、或 30 秒沒結束：log `notify-failed`、下一輪再試，ensure 不因此失敗。systemd user unit 的 PATH 沒有 `~/.local/bin`，所以呼叫前先把 `~/.local/bin` 與 `~/.cargo/bin` 放到 PATH 前面。
+
+**板子訊息的叫醒（wake-on）**：列上有 `--wake-on aib:BOARD:TO` 時，ensure 每輪用 `llm4cc board read <board> --since <cursor> --json` 讀那個板，把 `To:` 標頭點到這列的新訊息叫醒閒置的 claude——claudecat 自己發的通知（作者 `claudecat@…`）永遠不算。訊息內容只用在這個比對：**絕不寫進 log、狀態檔、快照、板子或 pane**，到處都只有 id。`--wake-on` 的 TO 不可有空名字（`aib:b:catgpu,`、`aib:b:,x` 會被 `set` 拒絕）。
+
+- **`To:` 標頭**（照板子自己的契約，同 `aib wait --to`）：標頭是第 1 行（以 `To:` 開頭），或是第 1 行去空白後恰為 `Re #<數字>`、第 2 行以 `To:` 開頭——沒有別的形狀（`Re #1` 後面再一行 `Re #2`、`Re #x` 都不算）。`To:` 不分大小寫，第 1 行開頭的 BOM（U+FEFF）略過，CRLF 換行照常。名字以逗號分開、去空白、空名字略過，名字之間**不分大小寫（ASCII）**比對；標頭裡有 `all` 或 `*` 是廣播，對每一列都算。
+- **游標**：ensure 狀態檔每個有 wake_on 的列記一個游標（該板已處理到的最後 id），以**列的 session 名**為鍵（同一台上唯一），所以 `sessions set` 改了列（`updated_at` 變了）游標還在，不會把 `set` 之前的訊息當歷史。第一次看到一個板先讀 `--last 1`，游標設成那則的 id（空板是 0）、log `board-cursor-set`，**歷史訊息一律不叫醒**。列的 wake_on 換了板，游標重來；列的 wake_on 被拿掉或列不在了，它的游標一併刪掉。沒有給這列的訊息時，游標照樣推進到這輪讀到的最大 id，什麼都不留。板子回 `truncated: true` 時（`--since` 給的是最舊的最多 200 則，更新的可能還有）游標仍推到讀到的最大 id，其餘的下一輪接著讀。
+- **什麼時候打字**：只有 claude 的 health 是 `idle`、沒有進行中的卡住 episode 或對話框的那輪（卡住與對話框走它們自己的路；busy 或讀不出來就不打字，游標也不越過還沒處理的訊息，等它閒下來）。接著同卡住叫醒的 `can_type` 檢查（held、attended、mode、前景……），再走同一條 `submit_nudge`（讀框、草稿不碰、清自己的份數、單獨打字、單獨 Enter、確認、只補 Enter、每個鍵前重讀）。一輪最多叫一次，卡住叫醒已動手的那輪絕不再叫。
+- **固定字句**：`看 <board> 板 #<first> 起給 <to> 的新訊息`，`<first>` 是這批訊息最小的 id、`<to>` 是列上 TO 的原文。這批還在等（有未完成的叫醒）時 `<first>` 取狀態檔記下的那個，不是這輪重讀的最小 id，所以字句不變，前一輪留在框裡的一份會被認出是自己打的，只補 Enter。
+- **先存檔再打字**：每次試之前先把這次的計次寫進狀態檔並存檔（同卡住叫醒的 `type_nudge`），存不了就不打字、log `skip:state-unwritable`；之後沒有任何按鍵送出就把這次計次退回。讀板最多 30 秒，讀完後會重讀 pane、程序與 claude 的檔案，claude 不再閒置、session 被 hold 等都只 log 那個 `skip:*` 然後等，不算一次。
+- **結果立刻存檔**：按鍵送出後馬上套用結果（游標推過、或留下最終計次）並存檔，不等整輪 ensure 結束；所以 ensure 在後面的列被殺掉，也不會重打，一批訊息即使跨過崩潰也絕不超過 `BOARD_WAKE_MAX` 次（進場時已用完次數的批次直接放棄、不送任何鍵）。叫醒字句也存在這批的狀態裡，列的 TO 中途被改也不變。
+- **次數**：一批訊息最多試 `BOARD_WAKE_MAX`＝3 次（常數，沒有環境變數）；只有真的送出過按鍵才計次，框裡有草稿或 claude 忙只是等。用完就放棄：游標推過這批、log `board-gave-up:#<first>`、**不發任何通知**。讀板失敗：log `board-read-failed: <原因>`，其他什麼都不動。
+- **不是 attention**：板子叫醒絕不改 ensure 的結束碼、絕不設 WAKE 欄（那欄仍只講卡住的 episode）；它的結果只接在該列報告的後面（`; board: woken #8166` 這樣）。dry run 不打字也不動游標。
 
 **沒有從 ap-compact-watch 接過來的**：它的 Monitor 檢查（`aib wait` 是否在跑、游標落後）、板子事件與心跳的叫醒、coordinator 缺席的警報、以 `claude agents --json` 找背景 session 再用臨時 `cw-wake-` tmux session `claude attach` 去叫醒的路徑（這裡只對本機 tmux session 裡、列所登記的 claude 打字），都還留在原專案。fleet 只接了「compaction／API 錯誤之後卡住的叫醒」與「對話框卡住的通知」。
 

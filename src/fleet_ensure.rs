@@ -287,6 +287,14 @@ pub struct RowState {
 pub struct StateFile {
     pub boot: String,
     pub rows: BTreeMap<String, RowState>,
+    /// The board wake's cursor of each row with a `wake_on` (`fleet_wake`), by the row's session
+    /// name (unique on its host) and not by `rows`' key: a `sessions set` changes the row's
+    /// `updated_at` and so its key, and the cursor must outlive it, or the next round would
+    /// take everything since as history. A file from before it has none and reads fine, and a
+    /// file with none stays as it was; an entry is dropped when its row has no `wake_on` or is
+    /// gone (`drop_orphan_boards`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub boards: BTreeMap<String, crate::fleet_wake::BoardState>,
 }
 
 impl StateFile {
@@ -314,6 +322,17 @@ impl StateFile {
 
     pub fn key(session: &str, window: Option<&str>, updated_at: &str) -> String {
         format!("{session}\u{1f}{}\u{1f}{updated_at}", window.unwrap_or(""))
+    }
+
+    /// The board cursors of sessions that have no row with a `wake_on` among `listed` (this
+    /// host's rows as read): the row's `wake_on` was removed, or the row is gone. A listing that
+    /// could not be read whole (`row()` is `None`) cannot say, and its session keeps its cursor.
+    pub fn drop_orphan_boards(&mut self, listed: &[Listed]) {
+        self.boards.retain(|session, _| {
+            listed
+                .iter()
+                .any(|l| &l.session == session && (l.row().is_none() || l.wake_on.is_some()))
+        });
     }
 
     /// `--retry <session>`: its stops are lifted.
@@ -1759,6 +1778,7 @@ fn finish(
             break;
         }
     }
+    state.drop_orphan_boards(listed);
     if let Err(e) = state.save(&env.paths.state()) {
         say(format!(
             "fleet ensure: the state file {} could not be written ({e}).",
@@ -2250,7 +2270,8 @@ mod tests {
     }
 
     /// A change run into the world of a test once a press or a reading of its number was taken.
-    type Changes = Vec<(usize, Box<dyn Fn(&W)>)>;
+    type Change = Box<dyn Fn(&W)>;
+    type Changes = Vec<(usize, Change)>;
 
     /// tmux and the processes as one world: what one does, the other shows.
     struct W {
@@ -2317,6 +2338,9 @@ mod tests {
         /// Run once the reading with this number (from 0) is taken, before its screen is drawn:
         /// the world changes between two readings.
         at_capture: RefCell<Changes>,
+        /// Run at every reading of the tree, before it is shown: the world changes at a moment
+        /// the closure picks by what it sees (the state file, say).
+        at_snapshot: RefCell<Option<Change>>,
     }
 
     impl W {
@@ -2356,6 +2380,7 @@ mod tests {
                 captures: Cell::new(0),
                 after_press: RefCell::new(Vec::new()),
                 at_capture: RefCell::new(Vec::new()),
+                at_snapshot: RefCell::new(None),
             }
         }
 
@@ -2849,6 +2874,9 @@ mod tests {
 
     impl ProcTree for FakeProc {
         fn snapshot(&self) -> ProcSnapshot {
+            if let Some(change) = self.0.at_snapshot.borrow().as_ref() {
+                change(&self.0);
+            }
             self.0.readings.borrow_mut().push(self.0.attempt_written());
             // what a starting shell runs is in front for as many readings as was said, then gone;
             // for as many readings before that as was said it is not in front yet, and the shell
@@ -2971,6 +2999,14 @@ mod tests {
         /// The next posts fail (llm4cc missing or failing).
         post_fails: Cell<bool>,
         wake_config: Cell<crate::fleet_wake::WakeConfig>,
+        /// What each board read was asked for, in order: (board, since; `None` is the first
+        /// read, `--last 1`).
+        board_reads: RefCell<Vec<(String, Option<u64>)>>,
+        /// The replies of the board reads, one per call, as scripted; a call without a reply
+        /// reads an empty board.
+        board_replies: RefCell<VecDeque<Result<Vec<crate::fleet_wake::BoardMessage>, String>>>,
+        /// What happens to the world while a board read is under way (it takes up to 30 s).
+        on_board_read: RefCell<Option<Change>>,
     }
 
     struct FakeBoard<'a>(&'a H);
@@ -2987,6 +3023,25 @@ mod tests {
                 body.to_owned(),
             ));
             Ok(())
+        }
+
+        fn read(
+            &self,
+            board: &str,
+            since: Option<u64>,
+        ) -> Result<Vec<crate::fleet_wake::BoardMessage>, String> {
+            self.0
+                .board_reads
+                .borrow_mut()
+                .push((board.to_owned(), since));
+            if let Some(change) = self.0.on_board_read.borrow().as_ref() {
+                change(&self.0.w);
+            }
+            self.0
+                .board_replies
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or_else(|| Ok(Vec::new()))
         }
     }
 
@@ -3024,6 +3079,9 @@ mod tests {
                 posts: RefCell::new(Vec::new()),
                 post_fails: Cell::new(false),
                 wake_config: Cell::new(crate::fleet_wake::WakeConfig::default()),
+                board_reads: RefCell::new(Vec::new()),
+                board_replies: RefCell::new(VecDeque::new()),
+                on_board_read: RefCell::new(None),
             }
         }
 
@@ -4591,6 +4649,7 @@ mod tests {
                 .unwrap()
                 .0,
             rows: BTreeMap::new(),
+            boards: BTreeMap::new(),
         };
         state.rows.insert(
             StateFile::key("gone", None, "2026-11-29T00:00:00Z"),
@@ -5313,6 +5372,7 @@ mod tests {
                 },
             )]
             .into(),
+            boards: BTreeMap::new(),
         };
         // the report does not call it ok
         assert_eq!(
@@ -6871,6 +6931,1030 @@ mod tests {
         minutes(&h, 1);
         wake_run(&h, row());
         assert_eq!(h.posts.borrow().len(), 1);
+    }
+
+    // ---- the board wake of a row with `wake_on` (`fleet_wake`) ----------------------------
+
+    /// The row `session` of this host with a wake_on, on top of the plain wake cells: the
+    /// squad's and the flagship's cells NULL and the wake_on last, as the local copy sends them.
+    #[cfg(target_os = "linux")]
+    fn board_cells(session: &str, wake_on: &str) -> Vec<Value> {
+        let mut c = wake_cells(session, None, None);
+        c.push(json!({"type": "null"}));
+        c.push(json!({"type": "null"}));
+        c.push(text(wake_on));
+        c
+    }
+
+    /// One message the fake board answers a read with: `to` on its first line, a marker below.
+    #[cfg(target_os = "linux")]
+    fn board_msg(id: u64, author: &str, to: &str) -> crate::fleet_wake::BoardMessage {
+        (
+            id,
+            author.to_owned(),
+            format!("To: {to}\nSECRET-BOARD-BODY-{id}"),
+        )
+    }
+
+    /// The fixed nudge of a batch that starts at `first`, for the row the tests give a wake_on.
+    #[cfg(target_os = "linux")]
+    fn board_nudge(first: u64, to: &str) -> String {
+        format!("看 claude-code 板 #{first} 起給 {to} 的新訊息")
+    }
+
+    /// What the board wake keeps of the row in the state file.
+    #[cfg(target_os = "linux")]
+    fn board_state(h: &H) -> Option<crate::fleet_wake::BoardState> {
+        StateFile::read(&h.paths(&Opts::default()).state())
+            .and_then(|s| s.boards.get("bsr").cloned())
+    }
+
+    /// Script one board read's reply.
+    #[cfg(target_os = "linux")]
+    fn board_reply(h: &H, messages: Vec<crate::fleet_wake::BoardMessage>) {
+        h.board_replies.borrow_mut().push_back(Ok(messages));
+    }
+
+    /// An idle claude in its session, its transcript clean, and the row with a wake_on: the
+    /// board wake's setup. Its claude's pid.
+    #[cfg(target_os = "linux")]
+    fn idle_on_board(h: &H) -> u32 {
+        stuck_session(h, "bsr", "idle", &[]).1
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_first_sight_of_a_board_sets_the_cursor_and_wakes_nothing() {
+        let h = H::new();
+        idle_on_board(&h);
+        // the newest message is for the row already: it is history, never woken for
+        board_reply(&h, vec![board_msg(8166, "claude-code@nuc11i5", "catgpu")]);
+        let (code, said) = wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        assert_eq!(
+            h.board_reads.borrow().as_slice(),
+            [("claude-code".to_owned(), None)]
+        );
+        assert_eq!(
+            board_state(&h),
+            Some(crate::fleet_wake::BoardState {
+                board: "claude-code".to_owned(),
+                cursor: 8166,
+                pending: None,
+            })
+        );
+        assert_eq!(wake_actions(&h), ["board-cursor-set"]);
+        assert!(h.posts.borrow().is_empty());
+        // an empty board is the cursor 0
+        let h = H::new();
+        idle_on_board(&h);
+        board_reply(&h, vec![]);
+        wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        assert_eq!(board_state(&h).unwrap().cursor, 0);
+        // another board (the row's wake_on was changed): the cursor starts over
+        board_reply(&h, vec![board_msg(7, "a@b", "other")]);
+        wake_run(&h, board_cells("bsr", "aib:other-board:catgpu"));
+        assert_eq!(
+            h.board_reads.borrow().as_slice(),
+            [
+                ("claude-code".to_owned(), None),
+                ("other-board".to_owned(), None),
+            ]
+        );
+        assert_eq!(
+            board_state(&h),
+            Some(crate::fleet_wake::BoardState {
+                board: "other-board".to_owned(),
+                cursor: 7,
+                pending: None,
+            })
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_message_for_the_idle_row_is_typed_entered_and_the_cursor_moves() {
+        let h = H::new();
+        let (_, claude, pane_id) = stuck_session(&h, "bsr", "idle", &[]);
+        let _ = claude;
+        // the first sight: someone else's message is the cursor
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        // a new round: two messages for the row and one for another name -- one batch, woken
+        // once, named by the batch's lowest id
+        board_reply(
+            &h,
+            vec![
+                board_msg(101, "claude-code@nuc11i5", "catgpu"),
+                board_msg(102, "a@b", "catgpu,NUC"),
+                board_msg(103, "a@b", "other"),
+            ],
+        );
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        // the text and the Enter are two presses of their own, into that claude's pane
+        assert_eq!(h.w.sent(), [(pane_id.clone(), board_nudge(101, "catgpu"))]);
+        assert_eq!(
+            h.w.keys(),
+            [
+                format!("type {}", board_nudge(101, "catgpu")),
+                "Enter".to_owned()
+            ]
+        );
+        assert_eq!(
+            h.board_reads.borrow().as_slice(),
+            [
+                ("claude-code".to_owned(), None),
+                ("claude-code".to_owned(), Some(100)),
+            ]
+        );
+        // the cursor moves past everything read, the pending wake is over
+        let b = board_state(&h).unwrap();
+        assert_eq!(
+            (b.board.as_str(), b.cursor, b.pending.is_none()),
+            ("claude-code", 103, true)
+        );
+        assert_eq!(wake_actions(&h), ["board-cursor-set", "board-woken:#101"]);
+        // a board wake is no finding: the exit code is 0, the WAKE column says nothing
+        assert_eq!(code, 0);
+        assert_eq!(reported(&h).wake, None);
+        assert!(
+            said.iter().any(|l| l.contains("; board: woken #101")),
+            "{said:?}"
+        );
+        // the next round, nothing new for the row: no keys, the cursor moves quietly
+        board_reply(&h, vec![board_msg(104, "a@b", "other")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 1, "typed again");
+        assert_eq!(board_state(&h).unwrap().cursor, 104);
+        // of the message nothing but its id is anywhere: not in the log, the state, the posts
+        // or what ensure said
+        assert!(h.posts.borrow().is_empty());
+        let paths = h.paths(&Opts::default());
+        for file in [paths.log(), paths.state()] {
+            let text = fs::read_to_string(&file).unwrap_or_default();
+            assert!(!text.contains("SECRET-BOARD-BODY"), "{file:?}: {text}");
+        }
+        assert!(
+            said.iter().all(|l| !l.contains("SECRET-BOARD-BODY")),
+            "{said:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_message_for_another_name_or_our_own_post_wakes_nobody() {
+        let h = H::new();
+        idle_on_board(&h);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu,NUC");
+        wake_run(&h, row());
+        // one message for another name, one of claudecat's own posts addressed to the row
+        board_reply(
+            &h,
+            vec![
+                board_msg(101, "a@b", "someone-else"),
+                board_msg(102, "claudecat@gpu", "catgpu"),
+            ],
+        );
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        // the cursor still moves past them, and nothing is logged
+        assert_eq!(board_state(&h).unwrap().cursor, 102);
+        assert_eq!(wake_actions(&h), ["board-cursor-set"]);
+        assert!(h.posts.borrow().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_claude_is_not_typed_into_and_the_cursor_waits() {
+        let h = H::new();
+        let (_, claude, _) = stuck_session(&h, "bsr", "idle", &[]);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        wake_run(&h, row());
+        // the claude is at work when the message arrives: the board is not read, nothing moves
+        claude_files(&h, claude, "busy", &format!("{}/bsr", h.home()), &[]);
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        assert_eq!(h.board_reads.borrow().len(), 1, "the board was not read");
+        assert_eq!(board_state(&h).unwrap().cursor, 100);
+        // idle again: the same message wakes it
+        claude_files(&h, claude, "idle", &format!("{}/bsr", h.home()), &[]);
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        let pane_id = h.w.panes.borrow().last().unwrap().pane_id.clone();
+        assert_eq!(h.w.sent(), [(pane_id, board_nudge(101, "catgpu"))]);
+        assert_eq!(board_state(&h).unwrap().cursor, 101);
+        assert_eq!(wake_actions(&h).last().unwrap(), "board-woken:#101");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stuck_row_with_a_wake_on_gets_only_the_stuck_wake() {
+        let h = H::new();
+        let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        let (code, said) = wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        assert_eq!(code, 0, "{said:?}");
+        // the stuck wake alone: the default nudge, once, and the board never read
+        assert_eq!(h.w.sent(), [(pane_id, DEFAULT_NUDGE.to_owned())]);
+        assert!(
+            h.board_reads.borrow().is_empty(),
+            "{:?}",
+            h.board_reads.borrow()
+        );
+        assert_eq!(board_state(&h), None, "no cursor is kept");
+        assert_eq!(wake_actions(&h), [WOKEN]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_board_nudge_not_submitted_is_entered_only_until_three_tries_give_up() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        h.w.swallow_enter.set(true);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        wake_run(&h, row());
+        // three rounds, each reading the same message for the row
+        for _ in 0..3 {
+            board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+            let (code, said) = wake_run(&h, row());
+            assert_eq!(
+                code, 0,
+                "a board wake never changes the exit code: {said:?}"
+            );
+            assert_eq!(reported(&h).wake, None, "nor the WAKE column");
+        }
+        let keys = h.w.keys();
+        // the first round typed the nudge and pressed Enter three times; the later rounds found
+        // the copy in the box and pressed Enter only, never retyping
+        assert_eq!(
+            keys,
+            [
+                format!("type {}", board_nudge(101, "catgpu")),
+                "Enter".to_owned(),
+                "Enter".to_owned(),
+                "Enter".to_owned(),
+                "Enter".to_owned(),
+                "Enter".to_owned(),
+                "Enter".to_owned(),
+                "Enter".to_owned(),
+                "Enter".to_owned(),
+                "Enter".to_owned(),
+            ]
+        );
+        assert_eq!(h.w.sent().len(), 1, "the nudge was typed once");
+        // the third try is the max: that round says its own failure and the giving up after it,
+        // the cursor moves past the batch, and nothing is posted
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.pending.is_none()), (101, true));
+        assert_eq!(
+            wake_actions(&h),
+            [
+                "board-cursor-set",
+                "not-submitted",
+                "not-submitted",
+                "not-submitted",
+                "board-gave-up:#101",
+            ]
+        );
+        assert!(h.posts.borrow().is_empty());
+        // and the next round reads from the new cursor: the message is gone for good
+        board_reply(&h, vec![]);
+        wake_run(&h, row());
+        assert_eq!(
+            h.board_reads.borrow().last(),
+            Some(&("claude-code".to_owned(), Some(101)))
+        );
+    }
+
+    /// A state file whose board wake of `bsr` is pending: `first`, `tries` and the nudge `text`
+    /// (empty is a file from before the text was kept), the cursor at 100.
+    #[cfg(target_os = "linux")]
+    fn write_pending(h: &H, first: u64, tries: u32, text: &str) {
+        let mut state = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        state.boards.get_mut("bsr").unwrap().pending = Some(crate::fleet_wake::PendingBoardWake {
+            first,
+            tries,
+            nudge: text.to_owned(),
+        });
+        state.save(&h.paths(&Opts::default()).state()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_confirmed_board_wake_is_on_disk_before_the_run_ends() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        stuck_session(&h, "bsr2", "idle", &[]);
+        let both = || {
+            vec![
+                board_cells("bsr", "aib:claude-code:catgpu"),
+                board_cells("bsr2", "aib:claude-code:catgpu"),
+            ]
+        };
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        h.push(both());
+        h.run(&Opts::default());
+        // the second row's board read happens after the first row's wake: what the state file
+        // says then is what a run killed on that row would leave
+        let seen = Rc::new(RefCell::new(None));
+        let (at, into, calls) = (
+            h.paths(&Opts::default()).state(),
+            Rc::clone(&seen),
+            Cell::new(0),
+        );
+        *h.on_board_read.borrow_mut() = Some(Box::new(move |_| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                *into.borrow_mut() =
+                    Some(StateFile::read(&at).and_then(|s| s.boards.get("bsr").cloned()));
+            }
+        }));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        board_reply(&h, vec![]);
+        h.push(both());
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 1, "{said:?}");
+        let seen = seen.borrow().clone().expect("the second row was read");
+        assert_eq!(
+            seen.map(|b| (b.cursor, b.pending)),
+            Some((101, None)),
+            "the outcome was saved before the next row"
+        );
+    }
+
+    /// Two idle rows on one board with `bsr` (cursor 100) holding a pending wake of `first`
+    /// 101 with `tries` tries; one message for the row waits. The run is made, and what the
+    /// state file said of `bsr` as the second row's board was read is returned: what a run
+    /// killed on that row would leave. `after` runs once the first round is set up.
+    #[cfg(target_os = "linux")]
+    fn on_disk_at_the_next_row(
+        h: &H,
+        tries: u32,
+        after: impl FnOnce(&H),
+    ) -> Option<crate::fleet_wake::BoardState> {
+        stuck_session(h, "bsr", "idle", &[]);
+        stuck_session(h, "bsr2", "idle", &[]);
+        let both = || {
+            vec![
+                board_cells("bsr", "aib:claude-code:catgpu"),
+                board_cells("bsr2", "aib:claude-code:catgpu"),
+            ]
+        };
+        board_reply(h, vec![board_msg(100, "a@b", "other")]);
+        board_reply(h, vec![board_msg(100, "a@b", "other")]);
+        h.push(both());
+        h.run(&Opts::default());
+        write_pending(h, 101, tries, &board_nudge(101, "catgpu"));
+        after(h);
+        let seen = Rc::new(RefCell::new(None));
+        let (at, into, calls) = (
+            h.paths(&Opts::default()).state(),
+            Rc::clone(&seen),
+            Cell::new(0),
+        );
+        *h.on_board_read.borrow_mut() = Some(Box::new(move |_| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                *into.borrow_mut() =
+                    Some(StateFile::read(&at).and_then(|s| s.boards.get("bsr").cloned()));
+            }
+        }));
+        board_reply(h, vec![board_msg(101, "a@b", "catgpu")]);
+        board_reply(h, vec![]);
+        h.push(both());
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        let seen = seen.borrow().clone();
+        seen.expect("the second row was read")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_try_taken_back_before_any_key_is_taken_back_on_disk_too() {
+        let h = H::new();
+        let b = on_disk_at_the_next_row(&h, 2, |h| {
+            // the session becomes held after the try was saved, before the second check
+            let (at, set) = (h.paths(&Opts::default()).state(), Cell::new(false));
+            *h.w.at_snapshot.borrow_mut() = Some(Box::new(move |w| {
+                let saved = StateFile::read(&at)
+                    .and_then(|s| s.boards.get("bsr").and_then(|b| b.pending.clone()));
+                if !set.get() && saved.is_some_and(|p| p.tries == 3) {
+                    set.set(true);
+                    w.flag("bsr", |p| p.held = true);
+                }
+            }));
+        });
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
+        let b = b.expect("the row has a board state");
+        assert_eq!(
+            (b.cursor, b.pending.map(|p| (p.first, p.tries))),
+            (100, Some((101, 2))),
+            "the try that no key went with is not on disk"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_state_file_from_before_the_nudge_was_kept_still_reads_and_types_from_first() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        // the file as an older claudecat wrote it: the pending wake has no `nudge`
+        let path = h.paths(&Opts::default()).state();
+        let mut json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        json["boards"]["bsr"]["pending"] =
+            serde_json::from_str(r#"{"first":101,"tries":1}"#).unwrap();
+        let literal = serde_json::to_string(&json).unwrap();
+        assert!(!literal.contains("nudge"), "{literal}");
+        fs::write(&path, &literal).unwrap();
+        let read = StateFile::read(&path).expect("a file without `nudge` parses");
+        let p = read.boards["bsr"].pending.clone().unwrap();
+        assert_eq!((p.first, p.tries, p.nudge.as_str()), (101, 1, ""));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent()[0].1, board_nudge(101, "catgpu"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_batch_given_up_at_entry_is_on_disk_before_the_run_ends() {
+        let h = H::new();
+        let b = on_disk_at_the_next_row(&h, 3, |_| {}).expect("the row has a board state");
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
+        assert_eq!((b.cursor, b.pending), (101, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_batch_given_up_on_its_third_try_is_on_disk_before_the_run_ends() {
+        let h = H::new();
+        let b = on_disk_at_the_next_row(&h, 2, |h| h.w.swallow_enter.set(true))
+            .expect("the row has a board state");
+        assert_eq!((b.cursor, b.pending), (101, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_batch_still_pending_is_on_disk_before_the_run_ends() {
+        let h = H::new();
+        let b = on_disk_at_the_next_row(&h, 0, |h| h.w.swallow_enter.set(true))
+            .expect("the row has a board state");
+        assert_eq!(
+            (b.cursor, b.pending.map(|p| (p.first, p.tries))),
+            (100, Some((101, 1)))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pending_batch_whose_try_is_taken_back_is_on_disk_before_the_run_ends() {
+        let h = H::new();
+        // a draft in the box: no key goes, so the try saved before the keys is taken back
+        let b = on_disk_at_the_next_row(&h, 1, |h| {
+            *h.w.input.borrow_mut() = vec!["A-DRAFT".to_owned()];
+        })
+        .expect("the row has a board state");
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
+        assert_eq!(
+            (b.cursor, b.pending.map(|p| (p.first, p.tries))),
+            (100, Some((101, 1)))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pending_batch_at_the_max_is_given_up_with_no_key() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        write_pending(&h, 101, 3, &board_nudge(101, "catgpu"));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        assert_eq!(wake_actions(&h), ["board-cursor-set", "board-gave-up:#101"]);
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.pending), (101, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_pending_text_stays_when_the_rows_to_changes() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        h.w.swallow_enter.set(true);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        assert_eq!(
+            h.w.sent(),
+            [(
+                h.w.panes.borrow()[0].pane_id.clone(),
+                board_nudge(101, "catgpu")
+            )]
+        );
+        let keys_before = h.w.keys().len();
+        // `to` becomes NUC on the same board and a message for NUC arrives: the stored text is
+        // what is in the box, so it gets the Enter only, never a retype
+        h.w.swallow_enter.set(false);
+        board_reply(&h, vec![board_msg(102, "a@b", "NUC")]);
+        let (code, said) = wake_run(&h, board_cells("bsr", "aib:claude-code:NUC"));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.keys()[keys_before..], ["Enter".to_owned()]);
+        assert_eq!(h.w.sent().len(), 1, "no retype");
+        assert_eq!(wake_actions(&h).last().unwrap(), "board-woken:#101");
+        // a pending state from before the text was kept builds it from `first`
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        write_pending(&h, 101, 1, "");
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        assert_eq!(h.w.sent()[0].1, board_nudge(101, "catgpu"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_draft_in_the_box_is_no_try_and_the_batch_waits() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        wake_run(&h, row());
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        *h.w.input.borrow_mut() = vec!["SECRET-DRAFT-OF-A-PERSON".to_owned()];
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        assert_eq!(
+            wake_actions(&h),
+            ["board-cursor-set", "skip:input-has-draft"]
+        );
+        // no try is counted and the cursor stays: the batch waits for the box to be free
+        let b = board_state(&h).unwrap();
+        assert_eq!(
+            (b.cursor, b.pending.as_ref().map(|p| (p.first, p.tries))),
+            (100, Some((101, 0)))
+        );
+        // the draft is in no file of ensure, and not in what it said
+        let paths = h.paths(&Opts::default());
+        for file in [paths.log(), paths.state()] {
+            let text = fs::read_to_string(&file).unwrap_or_default();
+            assert!(!text.contains("SECRET-DRAFT"), "{file:?}");
+        }
+        assert!(said.iter().all(|l| !l.contains("SECRET-DRAFT")), "{said:?}");
+        // the box free again: the batch is woken, from its own first id
+        h.w.input.borrow_mut().clear();
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(h.w.sent()[0].1, board_nudge(101, "catgpu"));
+        assert_eq!(board_state(&h).unwrap().cursor, 101);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_changed_to_ends_the_pending_batch_and_the_next_counts_from_zero() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        h.w.swallow_enter.set(true);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        // one try for a message to catgpu, not submitted
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        assert_eq!(
+            board_state(&h).unwrap().pending,
+            Some(crate::fleet_wake::PendingBoardWake {
+                first: 101,
+                tries: 1,
+                nudge: board_nudge(101, "catgpu"),
+            })
+        );
+        // the row's wake_on changes its to on the same board: the message is no longer for the
+        // row, the cursor moves past it and the pending batch is over
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, board_cells("bsr", "aib:claude-code:NUC"));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 1, "no new keys for another name");
+        let b = board_state(&h).unwrap();
+        assert_eq!(
+            (b.board.as_str(), b.cursor, b.pending.is_none()),
+            ("claude-code", 101, true)
+        );
+        // a message for the new to starts its own batch: one try, not two
+        h.w.swallow_enter.set(false);
+        h.w.input.borrow_mut().clear();
+        board_reply(&h, vec![board_msg(102, "a@b", "NUC")]);
+        wake_run(&h, board_cells("bsr", "aib:claude-code:NUC"));
+        assert_eq!(h.w.sent().len(), 2);
+        assert_eq!(h.w.sent()[1].1, board_nudge(102, "NUC"));
+        assert_eq!(wake_actions(&h).last().unwrap(), "board-woken:#102");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_board_read_that_fails_is_logged_and_changes_nothing() {
+        let h = H::new();
+        idle_on_board(&h);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        wake_run(&h, row());
+        h.board_replies
+            .borrow_mut()
+            .push_back(Err("llm4cc exited 4".to_owned()));
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        assert_eq!(
+            wake_actions(&h),
+            ["board-cursor-set", "board-read-failed: llm4cc exited 4"]
+        );
+        assert_eq!(board_state(&h).unwrap().cursor, 100);
+        assert!(h.posts.borrow().is_empty());
+        // the first sight failing is the same: nothing is set, nothing woken
+        let h = H::new();
+        idle_on_board(&h);
+        h.board_replies
+            .borrow_mut()
+            .push_back(Err("llm4cc cannot be run: not found".to_owned()));
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty(), "{said:?}");
+        assert_eq!(
+            wake_actions(&h),
+            ["board-read-failed: llm4cc cannot be run: not found"]
+        );
+        assert_eq!(board_state(&h), None);
+    }
+
+    /// The row of the board tests, its `updated_at` as a `sessions set` would have changed it.
+    #[cfg(target_os = "linux")]
+    fn board_row_at(session: &str, wake_on: &str, updated_at: &str) -> Vec<Value> {
+        with(board_cells(session, wake_on), 9, text(updated_at))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_set_does_not_reset_the_cursor_and_a_cursor_with_no_row_wake_on_is_dropped() {
+        let h = H::new();
+        idle_on_board(&h);
+        let wake_on = "aib:claude-code:catgpu";
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, board_row_at("bsr", wake_on, "2026-11-29T00:00:00Z"));
+        assert_eq!(board_state(&h).unwrap().cursor, 100);
+        // `sessions set` (a new nudge, say) changes the row's updated_at and with it the key of
+        // its state: the cursor is still 100, and 101-105 are not history
+        board_reply(
+            &h,
+            vec![
+                board_msg(101, "a@b", "catgpu"),
+                board_msg(102, "a@b", "other"),
+                board_msg(103, "a@b", "catgpu"),
+                board_msg(104, "a@b", "other"),
+                board_msg(105, "a@b", "other"),
+            ],
+        );
+        let (code, said) = wake_run(&h, board_row_at("bsr", wake_on, "2026-12-01T00:00:00Z"));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            h.board_reads.borrow().as_slice(),
+            [
+                ("claude-code".to_owned(), None),
+                ("claude-code".to_owned(), Some(100)),
+            ]
+        );
+        assert_eq!(h.w.sent().len(), 1, "{said:?}");
+        assert_eq!(h.w.sent()[0].1, board_nudge(101, "catgpu"));
+        assert_eq!(board_state(&h).unwrap().cursor, 105);
+        // the wake_on removed: no cursor stays behind
+        wake_run(
+            &h,
+            board_row_at("bsr", wake_on, "2026-12-02T00:00:00Z")[..12].to_vec(),
+        );
+        assert_eq!(
+            board_state(&h),
+            None,
+            "a row without wake_on keeps no cursor"
+        );
+        // set again: a first sight, as for a new row
+        board_reply(&h, vec![board_msg(200, "a@b", "catgpu")]);
+        wake_run(&h, board_row_at("bsr", wake_on, "2026-12-03T00:00:00Z"));
+        assert_eq!(
+            h.board_reads.borrow().last(),
+            Some(&("claude-code".to_owned(), None))
+        );
+        assert_eq!(board_state(&h).unwrap().cursor, 200);
+        // the row gone from the host's rows: no cursor stays behind either
+        wake_run(&h, cells("other-session", "~/other-session"));
+        assert_eq!(board_state(&h), None, "a row that is gone keeps no cursor");
+        assert!(StateFile::read(&h.paths(&Opts::default()).state())
+            .unwrap()
+            .boards
+            .is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_nudge_of_a_pending_batch_is_made_of_its_own_first_id() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        h.w.swallow_enter.set(true);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        wake_run(&h, row());
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+        let pending = board_state(&h).unwrap().pending;
+        assert_eq!(
+            pending,
+            Some(crate::fleet_wake::PendingBoardWake {
+                first: 101,
+                tries: 1,
+                nudge: board_nudge(101, "catgpu"),
+            })
+        );
+        let keys_before = h.w.keys().len();
+        // the board now returns only 102 for the row (101 is gone from it): the batch is still
+        // 101's, its copy is in the box, and it gets the Enter alone, never a retype
+        h.w.swallow_enter.set(false);
+        board_reply(&h, vec![board_msg(102, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.keys()[keys_before..], ["Enter".to_owned()]);
+        assert_eq!(h.w.sent().len(), 1, "no retype");
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.pending), (102, None));
+        assert_eq!(wake_actions(&h).last().unwrap(), "board-woken:#101");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_try_is_on_disk_before_the_keys_and_a_file_that_cannot_be_written_means_no_keys() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        // what the state file says at the moment of the first key
+        let seen = Rc::new(RefCell::new(None));
+        let (at, into) = (h.paths(&Opts::default()).state(), Rc::clone(&seen));
+        after_press(&h, 0, move |_| {
+            *into.borrow_mut() =
+                Some(StateFile::read(&at).and_then(|s| s.boards.get("bsr").cloned()));
+        });
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            seen.borrow().clone(),
+            Some(Some(crate::fleet_wake::BoardState {
+                board: "claude-code".to_owned(),
+                cursor: 100,
+                pending: Some(crate::fleet_wake::PendingBoardWake {
+                    first: 101,
+                    tries: 1,
+                    nudge: board_nudge(101, "catgpu"),
+                }),
+            })),
+            "the try was saved before the first key"
+        );
+        assert_eq!(board_state(&h).unwrap().cursor, 101);
+        // a state file that cannot be written: no keys, the stuck wake's reason, no try
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        let dir = h
+            .paths(&Opts::default())
+            .state()
+            .parent()
+            .unwrap()
+            .to_owned();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (_, said) = wake_run(&h, row());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("; board: skip:state-unwritable")),
+            "{said:?}"
+        );
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.pending), (100, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_machine_is_read_again_after_the_board_read_and_a_change_waits_with_no_try() {
+        let h = H::new();
+        let (_, claude, _) = stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        // the claude goes to work while the board is read: not typed into, the batch waits
+        let home = h.home();
+        *h.on_board_read.borrow_mut() = Some(Box::new(move |_| set_status(&home, claude, "busy")));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        let b = board_state(&h).unwrap();
+        assert_eq!(
+            (b.cursor, b.pending),
+            (100, None),
+            "no try, the cursor stays"
+        );
+        assert_eq!(
+            wake_actions(&h).last().unwrap(),
+            "skip:changed-since-board-read"
+        );
+        // the session is held while the board is read: the same
+        set_status(&h.home(), claude, "idle");
+        *h.on_board_read.borrow_mut() = Some(Box::new(|w| w.flag("bsr", |p| p.held = true)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        let b = board_state(&h).unwrap();
+        assert_eq!(
+            (b.cursor, b.pending),
+            (100, None),
+            "a held session is no try"
+        );
+        assert_eq!(wake_actions(&h).last().unwrap(), "skip:held");
+        // nothing in the way: woken for the same message
+        *h.on_board_read.borrow_mut() = None;
+        h.w.flag("bsr", |p| p.held = false);
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(board_state(&h).unwrap().cursor, 101);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_truncated_read_moves_the_cursor_to_the_highest_id_and_the_rest_is_read_next_round() {
+        // `--since` gives the OLDEST messages after the id and `truncated` says newer ones may
+        // exist: the highest id read is where the next round starts
+        let h = H::new();
+        idle_on_board(&h);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        board_reply(
+            &h,
+            vec![
+                board_msg(101, "a@b", "other"),
+                board_msg(102, "a@b", "other"),
+                board_msg(103, "a@b", "other"),
+            ],
+        );
+        wake_run(&h, row());
+        assert_eq!(board_state(&h).unwrap().cursor, 103);
+        assert!(h.w.sent().is_empty());
+        // the next round reads from 103 and finds the rest, a message for the row among it
+        board_reply(
+            &h,
+            vec![
+                board_msg(104, "a@b", "other"),
+                board_msg(105, "a@b", "catgpu"),
+            ],
+        );
+        wake_run(&h, row());
+        assert_eq!(
+            h.board_reads.borrow().last(),
+            Some(&("claude-code".to_owned(), Some(103)))
+        );
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(h.w.sent()[0].1, board_nudge(105, "catgpu"));
+        assert_eq!(board_state(&h).unwrap().cursor, 105);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_author_of_a_message_is_in_no_file_and_no_line_ensure_wrote() {
+        let h = H::new();
+        idle_on_board(&h);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "SECRET-AUTHOR-0@host", "other")]);
+        wake_run(&h, row());
+        board_reply(
+            &h,
+            vec![
+                board_msg(101, "SECRET-AUTHOR-1@host", "catgpu"),
+                board_msg(102, "SECRET-AUTHOR-2@host", "other"),
+            ],
+        );
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 1);
+        let paths = h.paths(&Opts::default());
+        for file in [paths.log(), paths.state()] {
+            let text = fs::read_to_string(&file).unwrap_or_default();
+            assert!(!text.contains("SECRET-AUTHOR"), "{file:?}: {text}");
+        }
+        assert!(
+            said.iter().all(|l| !l.contains("SECRET-AUTHOR")),
+            "{said:?}"
+        );
+        assert!(h.posts.borrow().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dialog_a_disabled_row_and_a_dry_run_read_no_board_and_move_no_cursor() {
+        // a dialog row: the stuck path's, no board read
+        let h = H::new();
+        stuck_session(&h, "bsr", "waiting", &[]);
+        board_reply(&h, vec![board_msg(100, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.board_reads.borrow().is_empty());
+        assert_eq!(board_state(&h), None);
+        assert!(h.w.keys().is_empty());
+        // an enabled row sets its cursor; then neither a disabled row nor a dry run reads
+        let h = H::new();
+        idle_on_board(&h);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        assert_eq!(h.board_reads.borrow().len(), 1);
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let off = with(row(), 8, json!({"type": "integer", "value": "0"}));
+        wake_run(&h, off.clone());
+        h.push(vec![off]);
+        h.run(&Opts {
+            include_disabled: true,
+            ..Opts::default()
+        });
+        h.w.server.set(true);
+        h.push(vec![row()]);
+        h.run(&Opts {
+            dry_run: true,
+            ..Opts::default()
+        });
+        assert_eq!(h.board_reads.borrow().len(), 1, "no read");
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
+        let b = board_state(&h).unwrap();
+        assert_eq!(
+            (b.cursor, b.pending),
+            (100, None),
+            "the cursor did not move"
+        );
+        // enabled again: the message that waited is woken for
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(board_state(&h).unwrap().cursor, 101);
+    }
+
+    #[test]
+    fn the_board_cursor_is_a_state_of_the_row_that_old_files_do_not_have() {
+        // a state file from before the board wake loads, its rows as they were
+        let old = r#"{"boot":"b","rows":{"k":{"failures":1,"started":[5],"last_result":"ok","last_at":9,"missing_since":null,"wake":{"episode":{"key":"u","health":"api-error","wakes":0,"last_wake_at":null,"gave_up":false,"claude":null},"dialog":null}}}}"#;
+        let state: StateFile = serde_json::from_str(old).unwrap();
+        assert!(state.boards.is_empty());
+        // and a row with no cursor does not write one
+        assert!(!serde_json::to_string(&state).unwrap().contains("board"));
+        // a cursor survives the file
+        let mut state = state;
+        state.boards.insert(
+            "bsr".into(),
+            crate::fleet_wake::BoardState {
+                board: "claude-code".into(),
+                cursor: 8166,
+                pending: Some(crate::fleet_wake::PendingBoardWake {
+                    first: 8166,
+                    tries: 1,
+                    nudge: String::new(),
+                }),
+            },
+        );
+        let back: StateFile =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(back, state);
     }
 
     #[test]
