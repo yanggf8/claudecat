@@ -51,6 +51,9 @@ pub struct FleetSnapshot {
     /// login bool/expiry dates, never credential values. None in a row of a build before it told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<crate::fleet_tools::Tools>,
+    /// Checkout names reported by this machine; None when scanning cannot be completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkouts: Option<Vec<String>>,
 }
 
 /// Kernel clock ticks per second; 100 on every Linux target we run (USER_HZ is fixed by the ABI).
@@ -344,6 +347,7 @@ pub fn assemble(
         desired_sessions: None,
         desired_sessions_error: None,
         tools: None,
+        checkouts: None,
     }
 }
 
@@ -366,6 +370,38 @@ fn tmux_panes() -> Vec<(u32, String)> {
             Some((pid.parse().ok()?, name.to_owned()))
         })
         .collect()
+}
+
+/// First-level checkouts under the three workspace directories, in sorted order.
+pub fn scan_checkouts(home: &Path) -> Option<Vec<String>> {
+    let mut found = Vec::new();
+    for parent in ["a", "b", "c"] {
+        let entries = match fs::read_dir(home.join(parent)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            match fs::metadata(entry.path()) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+            match fs::metadata(entry.path().join(".git")) {
+                Ok(metadata) if metadata.is_dir() || metadata.is_file() => {
+                    found.push(format!("~/{parent}/{}", entry.file_name().to_str()?))
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+        }
+    }
+    found.sort();
+    found.truncate(500);
+    Some(found)
 }
 
 /// Collect this machine's snapshot now.
@@ -402,6 +438,7 @@ pub fn collect() -> FleetSnapshot {
         desired_sessions,
         desired_sessions_error,
         tools,
+        checkouts: std::env::var_os("HOME").and_then(|h| scan_checkouts(Path::new(&h))),
         ..assemble(
             &host,
             std::env::consts::OS,
@@ -429,6 +466,52 @@ fn desired() -> (Option<Vec<DesiredSession>>, Option<String>) {
     ) {
         Ok(rows) => (Some(rows), None),
         Err(e) => (None, Some(e)),
+    }
+}
+
+#[cfg(test)]
+mod checkout_tests {
+    use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_checkout_parent_is_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::gate::own_uid().ok() == Some(0) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let parent = home.path().join("a");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(scan_checkouts(home.path()), None);
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn scans_checkouts_and_limits_sorted_results() {
+        let home = tempfile::tempdir().unwrap();
+        let a = home.path().join("a");
+        fs::create_dir(&a).unwrap();
+        for name in ["dir", "file", "empty"] {
+            fs::create_dir(a.join(name)).unwrap();
+        }
+        fs::create_dir(a.join("dir/.git")).unwrap();
+        fs::write(a.join("file/.git"), "gitdir: elsewhere").unwrap();
+        std::os::unix::fs::symlink(a.join("dir"), a.join("link")).unwrap();
+        assert_eq!(
+            scan_checkouts(home.path()).unwrap(),
+            ["~/a/dir", "~/a/file", "~/a/link"]
+        );
+        for i in 0..501 {
+            let path = a.join(format!("x{i:03}"));
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join(".git"), "").unwrap();
+        }
+        let found = scan_checkouts(home.path()).unwrap();
+        assert_eq!(found.len(), 500);
+        assert_eq!(found[0], "~/a/dir");
+        fs::write(home.path().join("b"), "not a directory").unwrap();
+        assert_eq!(scan_checkouts(home.path()), None);
     }
 }
 

@@ -3822,6 +3822,9 @@ fn fleet_pick_reads_the_status_document_of_this_build() {
     assert!(summaries.iter().all(|s| s.state == State::Ok));
     // As a plain pick reads them: every host routable, nothing stale, no filter.
     let plain = |need: Need| PickAsk {
+        checkouts: vec![],
+        caps: vec![],
+        host_caps: Default::default(),
         need,
         stale_secs: u64::MAX,
         routes: Routes::known(

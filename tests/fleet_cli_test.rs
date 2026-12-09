@@ -1002,6 +1002,8 @@ fn pick_json_orders_by_load_headroom_includes_idle_and_skips_unknown() {
         [
             "age_secs",
             "blocked",
+            "caps",
+            "checkouts_known",
             "cpus",
             "host",
             "idle",
@@ -1511,6 +1513,10 @@ fn pick_with_an_unreadable_hosts_table_keeps_every_host_or_refuses_routable() {
         ["fleet pick: --routable cannot be honoured: which hosts can be reached cannot be told: Turso statement failed: the table is locked"]
     );
     assert!(o.stdout.is_empty(), "{}", text(&o.stdout));
+    let o = run(&db.stub, &["fleet", "pick", "--cap", "heavy"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("--cap cannot be honoured"));
+    assert_eq!(text(&o.stderr).lines().count(), 1);
 }
 
 /// A report older than `CLAUDECAT_FLEET_STALE_MIN` minutes (120 by default) makes its pick
@@ -2351,6 +2357,74 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
     assert_eq!(text(&o.stderr), "");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn caps_migrate_and_filter_with_checkouts() {
+    let db = sqlited();
+    exec(&db, "CREATE TABLE claudecat_fleet_hosts (host TEXT PRIMARY KEY, ssh TEXT NOT NULL, updated_at TEXT NOT NULL)");
+    exec(
+        &db,
+        "INSERT INTO claudecat_fleet_hosts VALUES ('old', 'u@old', '2026-01-01T00:00:00Z')",
+    );
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    let mut status = new_status(0.5, 9000, 6.0, &[]);
+    // put_row accepts a status document; add checkout data to the snapshot payload afterwards.
+    put_row(&db, "gpu", 60, Ok(status.take()));
+    {
+        let conn = db.conn.lock().unwrap();
+        let payload: String = conn
+            .query_row(
+                "SELECT payload FROM claudecat_fleet WHERE host='gpu'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let mut value: Value = serde_json::from_str(&payload).unwrap();
+        value["checkouts"] = json!(["~/c/repo"]);
+        conn.execute(
+            "UPDATE claudecat_fleet SET payload=? WHERE host='gpu'",
+            [&value.to_string()],
+        )
+        .unwrap();
+    }
+    let o = run(
+        &db.stub,
+        &[
+            "fleet", "hosts", "set", "gpu", "u@gpu", "--cap", "heavy", "--cap", "gpu",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let table = run(&db.stub, &["fleet", "hosts"]);
+    assert!(text(&table.stdout).contains("heavy,gpu"));
+    let listed = json_of(&db.stub, &["fleet", "hosts", "--json"]);
+    assert_eq!(listed[0]["caps"], json!(["heavy", "gpu"]));
+    assert_eq!(listed[1]["caps"], json!([]));
+    let picked = json_of(
+        &db.stub,
+        &[
+            "fleet",
+            "pick",
+            "--checkout",
+            "~/c/repo",
+            "--cap",
+            "heavy",
+            "--json",
+        ],
+    );
+    assert_eq!(hosts(&picked), ["gpu"]);
+    assert_eq!(picked[0]["caps"], json!(["heavy", "gpu"]));
+    assert_eq!(picked[0]["checkouts_known"], true);
+    for args in [
+        &["fleet", "pick", "--cap", "other"][..],
+        &["fleet", "pick", "--checkout", "~/c/missing"][..],
+    ] {
+        assert_eq!(run(&db.stub, args).status.code(), Some(1));
+    }
+    let bad = run(&db.stub, &["fleet", "pick", "--checkout", "relative"]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert_eq!(text(&bad.stderr).lines().count(), 1);
+}
+
 #[test]
 fn hosts_table_and_json_list_how_each_host_is_reached() {
     let db = sqlited();
@@ -2366,7 +2440,7 @@ fn hosts_table_and_json_list_how_each_host_is_reached() {
     assert_eq!(
         text(&o.stdout),
         format!(
-            "HOST  {:<24}  STATE  REASON\naaa   {:<24}  ok\nzzz   {ssh}  ok\n",
+            "HOST  {:<24}  CAPS  STATE  REASON\naaa   {:<24}  -     ok\nzzz   {ssh}  -     ok\n",
             "SSH", "u@h"
         )
     );
@@ -2391,8 +2465,8 @@ fn hosts_table_and_json_list_how_each_host_is_reached() {
             ))
             .collect::<Vec<_>>(),
         [
-            ("aaa", "u@h", 4, "ok"),
-            ("zzz", "yanggf@100.69.52.22:2222", 4, "ok")
+            ("aaa", "u@h", 5, "ok"),
+            ("zzz", "yanggf@100.69.52.22:2222", 5, "ok")
         ]
     );
     assert!(!text(&o.stdout).contains("TOPSECRET"));
@@ -2473,7 +2547,7 @@ fn hosts_set_refuses_local_and_anything_but_user_at_host_port() {
     assert!(
         text(&o.stdout)
             .lines()
-            .any(|l| squeeze(l) == "gpu v@gpu:2223 ok"),
+            .any(|l| squeeze(l) == "gpu v@gpu:2223 - ok"),
         "{}",
         text(&o.stdout)
     );
@@ -2546,13 +2620,13 @@ fn hosts_reports_a_row_that_cannot_be_used_as_invalid_and_drops_none() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let lines: Vec<String> = text(&o.stdout).lines().map(squeeze).collect();
     assert_eq!(lines.len(), 4, "no row is dropped: {lines:?}");
-    assert_eq!(lines[0], "HOST SSH STATE REASON");
+    assert_eq!(lines[0], "HOST SSH CAPS STATE REASON");
     assert_eq!(
         lines[1],
-        format!("evil -oProxyCommand=evil@x invalid {why}")
+        format!("evil -oProxyCommand=evil@x - invalid {why}")
     );
-    assert_eq!(lines[2], "good u@h ok");
-    assert_eq!(lines[3], "none - invalid cannot be read: ssh is NULL");
+    assert_eq!(lines[2], "good u@h - ok");
+    assert_eq!(lines[3], "none - - invalid cannot be read: ssh is NULL");
     let o = run(&db.stub, &["fleet", "hosts", "--json"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
@@ -2580,10 +2654,10 @@ fn hosts_reports_a_row_that_cannot_be_used_as_invalid_and_drops_none() {
     );
     // the refused value is still shown, as text; a row that cannot be read has none to show
     assert_eq!(v[0]["ssh"], json!("-oProxyCommand=evil@x"));
-    assert_eq!(v[0].as_object().unwrap().len(), 5);
-    assert_eq!(v[1].as_object().unwrap().len(), 4);
+    assert_eq!(v[0].as_object().unwrap().len(), 6);
+    assert_eq!(v[1].as_object().unwrap().len(), 5);
     assert_eq!(v[2]["ssh"], Value::Null);
-    assert_eq!(v[2].as_object().unwrap().len(), 4);
+    assert_eq!(v[2].as_object().unwrap().len(), 5);
     // the listing wrote nothing
     let wrote = db
         .stub

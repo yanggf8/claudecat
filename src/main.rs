@@ -73,6 +73,12 @@ enum FleetAction {
         /// Leave out the hosts whose report is older than CLAUDECAT_FLEET_STALE_MIN minutes (120 by default; any other value is an error)
         #[arg(long)]
         fresh: bool,
+        /// Require each checkout
+        #[arg(long)]
+        checkout: Vec<String>,
+        /// Require each declared capability
+        #[arg(long)]
+        cap: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -217,6 +223,9 @@ enum HostsAction {
         host: String,
         /// `user@addr[:port]` (port 1-65535; `local` is not accepted)
         ssh: String,
+        /// Declared capability (repeatable)
+        #[arg(long)]
+        cap: Vec<String>,
     },
     /// Forget how a host is reached
     Rm { host: String },
@@ -369,8 +378,18 @@ fn main() {
                 need_load,
                 routable,
                 fresh,
+                checkout,
+                cap,
                 json,
-            }) => claudecat::fleet_cmd::pick_cmd(kind, need_mb, need_load, routable, fresh, json),
+            }) => claudecat::fleet_cmd::pick_cmd(
+                kind,
+                need_mb,
+                need_load,
+                routable,
+                fresh,
+                (checkout, cap),
+                json,
+            ),
             Some(FleetAction::Sessions {
                 action,
                 host,
@@ -455,8 +474,8 @@ fn main() {
             },
             Some(FleetAction::Hosts { action, json }) => match action {
                 None => claudecat::fleet_cmd::hosts_cmd(json),
-                Some(HostsAction::Set { host, ssh }) => {
-                    claudecat::fleet_cmd::hosts_set(&host, &ssh)
+                Some(HostsAction::Set { host, ssh, cap }) => {
+                    claudecat::fleet_cmd::hosts_set(&host, &ssh, cap)
                 }
                 Some(HostsAction::Rm { host }) => claudecat::fleet_cmd::hosts_rm(&host),
             },

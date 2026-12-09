@@ -58,10 +58,10 @@ pub const DELETE_SESSION_SQL: &str =
 /// Whether the retired table is still there. Its rows are not touched.
 pub const OLD_SESSIONS_TABLE_EXISTS_SQL: &str =
     "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'claudecat_fleet_sessions'";
-pub const CREATE_HOSTS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_hosts (host TEXT PRIMARY KEY, ssh TEXT NOT NULL, updated_at TEXT NOT NULL)";
-pub const UPSERT_HOST_SQL: &str = "INSERT INTO claudecat_fleet_hosts (host, ssh, updated_at) VALUES (?, ?, ?) ON CONFLICT(host) DO UPDATE SET ssh = excluded.ssh, updated_at = excluded.updated_at";
+pub const CREATE_HOSTS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_hosts (host TEXT PRIMARY KEY, ssh TEXT NOT NULL, updated_at TEXT NOT NULL, caps TEXT NOT NULL DEFAULT '[]')";
+pub const UPSERT_HOST_SQL: &str = "INSERT INTO claudecat_fleet_hosts (host, ssh, updated_at, caps) VALUES (?, ?, ?, ?) ON CONFLICT(host) DO UPDATE SET ssh = excluded.ssh, updated_at = excluded.updated_at, caps = excluded.caps";
 pub const SELECT_HOSTS_SQL: &str =
-    "SELECT host, ssh, updated_at FROM claudecat_fleet_hosts ORDER BY host";
+    "SELECT host, ssh, updated_at, caps FROM claudecat_fleet_hosts ORDER BY host";
 pub const DELETE_HOST_SQL: &str = "DELETE FROM claudecat_fleet_hosts WHERE host = ?";
 
 /// How to start a session that is not running. The default is `continue`: `resume` with an
@@ -393,6 +393,7 @@ pub fn squad_lines(squads: &[Squad]) -> Vec<String> {
 /// One row of `claudecat_fleet_hosts` as it is meant to be written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HostRow {
+    pub caps: Vec<String>,
     pub host: String,
     pub ssh: String,
     pub updated_at: String,
@@ -402,6 +403,7 @@ pub struct HostRow {
 /// fields as Turso sent them, `state` `ok` or `invalid`, and `reason`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ListedHost {
+    pub caps: Option<Vec<String>>,
     pub host: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssh: Option<String>,
@@ -420,6 +422,7 @@ impl ListedHost {
             return None;
         }
         Some(HostRow {
+            caps: self.caps.clone()?,
             host: self.host.clone(),
             ssh: self.ssh.clone()?,
             updated_at: self.updated_at.clone()?,
@@ -457,7 +460,7 @@ pub fn upsert_session_request(row: &SessionRow, membership: &Membership) -> Valu
 pub fn upsert_host_request(row: &HostRow) -> Value {
     json!({"type": "execute", "stmt": {
         "sql": UPSERT_HOST_SQL,
-        "args": [text_arg(&row.host), text_arg(&row.ssh), text_arg(&row.updated_at)],
+        "args": [text_arg(&row.host), text_arg(&row.ssh), text_arg(&row.updated_at), text_arg(&serde_json::to_string(&row.caps).unwrap())],
     }})
 }
 
@@ -641,26 +644,58 @@ pub(crate) fn printable(s: &str) -> String {
 /// `invalid` with the reason: a row that cannot be read, or whose `ssh` is not
 /// `user@host[:port]`, is exactly what a person has to see before a patrol uses it.
 fn read_host_row(row: &Value) -> ListedHost {
-    const COLUMNS: [(usize, &str, bool); 3] = [
+    const COLUMNS: [(usize, &str, bool); 4] = [
         (0, "host", false),
         (1, "ssh", false),
         (2, "updated_at", false),
+        (3, "caps", false),
     ];
-    let cells: Vec<Cell> = (0..3).map(|i| cell(row, i)).collect();
+    let cells: Vec<Cell> = (0..4).map(|i| cell(row, i)).collect();
     let host = cells[0].text().unwrap_or_default().to_owned();
     let ssh = cells[1].text().map(str::to_owned);
     let updated_at = cells[2].text().map(str::to_owned);
+    let caps = cells[3]
+        .text()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .filter(|c| check_caps(c).is_ok());
     let reason = unreadable(&cells, &COLUMNS)
         .map(|clauses| format!("cannot be read: {clauses}"))
         .or_else(|| check_key("host", &host).err())
-        .or_else(|| check_ssh(ssh.as_deref()?).err());
+        .or_else(|| check_ssh(ssh.as_deref()?).err())
+        .or_else(|| {
+            caps.is_none()
+                .then(|| "caps must be a JSON array of valid unique names".to_owned())
+        });
     ListedHost {
+        caps,
         state: if reason.is_some() { "invalid" } else { "ok" },
         reason,
         host,
         ssh,
         updated_at,
     }
+}
+
+/// Capability names are lowercase ASCII, unique, and at most 32 bytes.
+pub fn check_caps(caps: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for cap in caps {
+        let bytes = cap.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 32
+            || !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+            || !seen.insert(cap)
+        {
+            return Err(format!(
+                "invalid or duplicate capability: {}",
+                printable(cap)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Rows a statement changed. A reply without the count cannot say whether a row existed.
@@ -877,17 +912,40 @@ impl<H: Http> Store<'_, H> {
         Ok(affected_rows(&results[1])? > 0)
     }
 
+    /// The hosts table as this build reads it: made if missing, and given the `caps` column a
+    /// table of an older build lacks (another machine adding it first is no error).
+    fn hosts_ready(&self) -> Result<(), String> {
+        let results = self.pipeline(vec![
+            execute(CREATE_HOSTS_SQL),
+            execute("SELECT name FROM pragma_table_info('claudecat_fleet_hosts')"),
+        ])?;
+        let present = rows_of(&results[1])
+            .iter()
+            .any(|row| row.get(0).and_then(|v| v["value"].as_str()) == Some("caps"));
+        if !present {
+            match self.pipeline(vec![execute(
+                "ALTER TABLE claudecat_fleet_hosts ADD COLUMN caps TEXT NOT NULL DEFAULT '[]'",
+            )]) {
+                Ok(_) => {}
+                Err(e) if e.contains("duplicate column name") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// Every known host and how to reach it, ordered by host, each held to 3.2 again: one that
     /// cannot be used is `invalid` with the reason, and none is dropped.
     pub fn list_hosts(&self) -> Result<Vec<ListedHost>, String> {
-        let results = self.pipeline(vec![execute(CREATE_HOSTS_SQL), execute(SELECT_HOSTS_SQL)])?;
-        Ok(rows_of(&results[1]).iter().map(read_host_row).collect())
+        self.hosts_ready()?;
+        let results = self.pipeline(vec![execute(SELECT_HOSTS_SQL)])?;
+        Ok(rows_of(&results[0]).iter().map(read_host_row).collect())
     }
 
     /// Create or replace how `row.host` is reached; the row's `updated_at` is stored as given.
     pub fn upsert_host(&self, row: &HostRow) -> Result<(), String> {
-        self.pipeline(vec![execute(CREATE_HOSTS_SQL), upsert_host_request(row)])
-            .map(|_| ())
+        self.hosts_ready()?;
+        self.pipeline(vec![upsert_host_request(row)]).map(|_| ())
     }
 
     /// Delete one host; `Ok(false)` when there was no such row.
@@ -1422,14 +1480,18 @@ pub fn render_sessions_table(rows: &[Listed]) -> String {
     align(&cells)
 }
 
-/// The hosts table: HOST SSH STATE REASON.
+/// The hosts table: HOST SSH CAPS STATE REASON.
 pub fn render_hosts_table(rows: &[ListedHost]) -> String {
-    const HEADER: [&str; 4] = ["HOST", "SSH", "STATE", "REASON"];
+    const HEADER: [&str; 5] = ["HOST", "SSH", "CAPS", "STATE", "REASON"];
     let mut cells: Vec<Vec<String>> = vec![HEADER.map(str::to_owned).to_vec()];
     for r in rows {
         cells.push(vec![
             printable(&r.host),
             printable(r.ssh.as_deref().unwrap_or("-")),
+            r.caps
+                .as_ref()
+                .filter(|c| !c.is_empty())
+                .map_or_else(|| "-".to_owned(), |c| c.join(",")),
             r.state.to_owned(),
             r.reason.as_deref().map(printable).unwrap_or_default(),
         ]);
@@ -2414,7 +2476,7 @@ mod tests {
             render_sessions_table(&[]),
             "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  EN  STATE  REASON\n"
         );
-        assert_eq!(render_hosts_table(&[]), "HOST  SSH  STATE  REASON\n");
+        assert_eq!(render_hosts_table(&[]), "HOST  SSH  CAPS  STATE  REASON\n");
     }
 
     #[test]
@@ -2508,9 +2570,32 @@ mod tests {
             text("gpu"),
             text("yanggf@100.69.52.22:2222"),
             text("2026-11-28T00:00:00Z"),
+            text("[]"),
         ];
         edit(&mut c);
         read_host_row(&Value::Array(c))
+    }
+
+    #[test]
+    fn capability_names_and_stored_cells_are_checked() {
+        assert!(check_caps(&["heavy".into(), "gpu-2".into()]).is_ok());
+        for bad in [
+            "",
+            "Heavy",
+            "-x",
+            "x_1",
+            "abcdefghijklmnopqrstuvwxyz1234567",
+        ] {
+            assert!(check_caps(&[bad.into()]).is_err(), "{bad}");
+        }
+        assert!(check_caps(&["a".into(), "a".into()]).is_err());
+        for bad in ["{}", "[1]", "[\"BAD\"]", "[\"a\",\"a\"]"] {
+            let row = read_host(|c| c[3] = text(bad));
+            assert_eq!(row.state, "invalid", "{bad}");
+            assert!(row.row().is_none());
+        }
+        let row = read_host(|c| c[3] = text("[\"heavy\"]"));
+        assert_eq!(row.row().unwrap().caps, ["heavy"]);
     }
 
     #[test]
@@ -2522,6 +2607,7 @@ mod tests {
         assert_eq!(
             plain.row(),
             Some(HostRow {
+                caps: vec![],
                 host: "gpu".into(),
                 ssh: "yanggf@100.69.52.22:2222".into(),
                 updated_at: "2026-11-28T00:00:00Z".into(),
@@ -2554,15 +2640,15 @@ mod tests {
         for (row, why) in [
             (
                 json!([]),
-                "cannot be read: host, ssh, updated_at are missing",
+                "cannot be read: host, ssh, updated_at, caps are missing",
             ),
             (
                 json!("nonsense"),
-                "cannot be read: host, ssh, updated_at are missing",
+                "cannot be read: host, ssh, updated_at, caps are missing",
             ),
             (
                 json!([{"type":"text","value":"gpu"}, {"type":"null"}, {"type":"null"}]),
-                "cannot be read: ssh, updated_at are NULL",
+                "cannot be read: caps is missing; ssh, updated_at are NULL",
             ),
         ] {
             let l = read_host_row(&row);
@@ -2585,14 +2671,14 @@ mod tests {
         assert_eq!(
             render_hosts_table(&[plain.clone(), evil, none]),
             [
-                format!("HOST  {:<24}  {:<7}  REASON", "SSH", "STATE"),
-                format!("gpu   {:<24}  ok", "yanggf@100.69.52.22:2222"),
+                format!("HOST  {:<24}  CAPS  {:<7}  REASON", "SSH", "STATE"),
+                format!("gpu   {:<24}  -     ok", "yanggf@100.69.52.22:2222"),
                 format!(
-                    "gpu   {:<24}  {:<7}  {reason}",
+                    "gpu   {:<24}  -     {:<7}  {reason}",
                     "-oProxyCommand=evil@x", "invalid"
                 ),
                 format!(
-                    "gpu   {:<24}  {:<7}  cannot be read: ssh is NULL",
+                    "gpu   {:<24}  -     {:<7}  cannot be read: ssh is NULL",
                     "-", "invalid"
                 ),
             ]
@@ -2601,7 +2687,7 @@ mod tests {
         );
         assert_eq!(
             squeeze(&render_hosts_table(&[read_host(|c| c[0] = text("a\u{9b}b"))])),
-            "HOST SSH STATE REASON a\\u{9b}b yanggf@100.69.52.22:2222 invalid host must be non-empty and contain no whitespace or control characters"
+            "HOST SSH CAPS STATE REASON a\\u{9b}b yanggf@100.69.52.22:2222 - invalid host must be non-empty and contain no whitespace or control characters"
         );
         let json_out = render_hosts_json(&[read_host(|c| {
             c[0] = text("a\u{9b}b");

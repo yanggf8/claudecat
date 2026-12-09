@@ -166,8 +166,26 @@ pub fn pick_cmd(
     need_load: Option<f64>,
     routable: bool,
     fresh: bool,
+    filters: (Vec<String>, Vec<String>),
     json: bool,
 ) -> i32 {
+    let (checkouts, caps) = filters;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let checkouts = match checkouts
+        .iter()
+        .map(|d| normalize_checkout(d, home.as_deref()))
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "fleet pick: {e}");
+            return 2;
+        }
+    };
+    if let Err(e) = crate::fleet_sessions::check_caps(&caps) {
+        let _ = writeln!(std::io::stderr(), "fleet pick: {e}");
+        return 2;
+    }
     // The stale limit first, as an argument error is read before anything is: one line naming
     // the variable and the value.
     let stale = match stale_secs(std::env::var("CLAUDECAT_FLEET_STALE_MIN").ok().as_deref()) {
@@ -188,15 +206,28 @@ pub fn pick_cmd(
     // Which hosts can be reached: this machine needs no row, the rest as `fleet hosts` tells
     // them. A table that cannot be read tells no route -- never a guess of `no-route` -- and
     // `--routable`, which could not be honoured then, is an error.
+    let mut host_caps = std::collections::HashMap::new();
     let routes = match open_store().and_then(|s| s.list_hosts()) {
-        Ok(listed) => Routes::known(
-            crate::host::resolve_host(),
-            listed
-                .iter()
-                .filter(|h| h.row().is_some())
-                .map(|h| h.host.clone()),
-        ),
+        Ok(listed) => {
+            for row in &listed {
+                if let Some(row) = row.row() {
+                    host_caps.insert(row.host, row.caps);
+                }
+            }
+            Routes::known(
+                crate::host::resolve_host(),
+                listed
+                    .iter()
+                    .filter(|h| h.row().is_some())
+                    .map(|h| h.host.clone()),
+            )
+        }
         Err(e) => {
+            if !caps.is_empty() {
+                return fail(&format!(
+                    "fleet pick: --cap cannot be honoured: hosts table cannot be read: {e}"
+                ));
+            }
             if routable {
                 return fail(&format!(
                     "fleet pick: --routable cannot be honoured: which hosts can be reached cannot be told: {e}"
@@ -212,6 +243,9 @@ pub fn pick_cmd(
     let fit = pick(
         &rows,
         &PickAsk {
+            checkouts,
+            caps,
+            host_caps,
             need,
             stale_secs: stale,
             routes,
@@ -572,10 +606,39 @@ pub fn tools_cmd(host: Option<String>, json: bool) -> i32 {
     0
 }
 
+/// Turn a checkout argument under HOME into its reported `~/` form.
+pub fn normalize_checkout(dir: &str, home: Option<&std::path::Path>) -> Result<String, String> {
+    let relative = if let Some(rest) = dir.strip_prefix("~/") {
+        std::path::Path::new(rest)
+    } else {
+        let path = std::path::Path::new(dir);
+        let Some(home) = home else {
+            return Err("checkout must be ~/... or an absolute path under HOME".into());
+        };
+        if !path.is_absolute() {
+            return Err("checkout must be ~/... or an absolute path under HOME".into());
+        }
+        path.strip_prefix(home)
+            .map_err(|_| "checkout must be ~/... or an absolute path under HOME")?
+    };
+    if relative.as_os_str().is_empty()
+        || relative
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err("checkout must be ~/... or an absolute path under HOME".into());
+    }
+    Ok(format!("~/{}", relative.display()))
+}
+
 /// Record how a host is reached: `user@host[:port]`.
-pub fn hosts_set(host: &str, ssh: &str) -> i32 {
+pub fn hosts_set(host: &str, ssh: &str, caps: Vec<String>) -> i32 {
     let what = "hosts set";
+    if let Err(e) = crate::fleet_sessions::check_caps(&caps) {
+        return fail(&format!("fleet {what}: {e}"));
+    }
     let row = HostRow {
+        caps,
         host: match check_ssh(ssh).and_then(|()| host_arg(host)) {
             Ok(h) => h,
             Err(e) => return fail(&format!("fleet {what}: {e}")),
@@ -674,5 +737,31 @@ mod tests {
     #[test]
     fn a_stamp_in_the_future_is_due() {
         assert!(due(Some(200), 100));
+    }
+}
+
+#[cfg(test)]
+mod checkout_argument_tests {
+    use super::*;
+    #[test]
+    fn checkout_arguments_are_home_relative() {
+        let home = std::path::Path::new("/home/test");
+        assert_eq!(
+            normalize_checkout("~/c/repo", Some(home)).unwrap(),
+            "~/c/repo"
+        );
+        assert_eq!(
+            normalize_checkout("/home/test/c/repo", Some(home)).unwrap(),
+            "~/c/repo"
+        );
+        for bad in [
+            "repo",
+            "/home/tester/repo",
+            "~/../outside",
+            "~",
+            "/home/test",
+        ] {
+            assert!(normalize_checkout(bad, Some(home)).is_err(), "{bad}");
+        }
     }
 }

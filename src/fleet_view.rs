@@ -23,6 +23,8 @@ pub enum State {
 /// machine whose resources could not be read, or a build older than the figure.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Summary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkouts: Option<Vec<String>>,
     pub host: String,
     pub os: String,
     pub state: State,
@@ -143,6 +145,8 @@ impl Pool {
 /// A host fit for a job, with what it has left for it.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Pick {
+    pub caps: Option<Vec<String>>,
+    pub checkouts_known: bool,
     pub host: String,
     /// Cores that can still be added before the limit; never negative.
     pub load_headroom: f64,
@@ -234,6 +238,9 @@ pub fn stale_secs(value: Option<&str>) -> Result<u64, String> {
 /// routes of the hosts, and the `--routable` and `--fresh` filters.
 #[derive(Clone, Debug)]
 pub struct PickAsk {
+    pub checkouts: Vec<String>,
+    pub caps: Vec<String>,
+    pub host_caps: std::collections::HashMap<String, Vec<String>>,
     pub need: Need,
     /// The stale limit, in seconds (of `CLAUDECAT_FLEET_STALE_MIN`).
     pub stale_secs: u64,
@@ -384,6 +391,7 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
     // 0. So is None for a build that reports no such list.
     let counted = |figure: &str| st[figure].as_array().map(Vec::len).filter(|_| !idle);
     Summary {
+        checkouts: snap.checkouts.clone(),
         build: snap.build.clone(),
         host: row.host.clone(),
         os: snap.os.clone(),
@@ -671,12 +679,26 @@ pub fn pick(rows: &[Summary], ask: &PickAsk) -> Vec<Pick> {
         .filter_map(|r| {
             // Told outside, where this machine and the hosts table are read: here a unit test
             // needs neither.
+            let caps = ask.host_caps.get(&r.host);
+            if !ask
+                .checkouts
+                .iter()
+                .all(|c| r.checkouts.as_ref().is_some_and(|items| items.contains(c)))
+                || !ask
+                    .caps
+                    .iter()
+                    .all(|c| caps.is_some_and(|items| items.contains(c)))
+            {
+                return None;
+            }
             let route = ask.routes.route(&r.host);
             let stale = r.age_secs > ask.stale_secs;
             if (ask.routable_only && route == Some(false)) || (ask.fresh_only && stale) {
                 return None;
             }
             Some(Pick {
+                caps: caps.cloned(),
+                checkouts_known: r.checkouts.is_some(),
                 host: r.host.clone(),
                 load_headroom: r.load_headroom?,
                 mem_headroom_mb: r.mem_headroom_mb?,
@@ -1050,6 +1072,9 @@ mod tests {
         pick(
             rows,
             &PickAsk {
+                checkouts: vec![],
+                caps: vec![],
+                host_caps: Default::default(),
                 need,
                 stale_secs: u64::MAX,
                 routes: Routes::known(None, rows.iter().map(|r| r.host.clone())),
@@ -1057,6 +1082,44 @@ mod tests {
                 fresh_only: false,
             },
         )
+    }
+
+    #[test]
+    fn pick_requires_all_known_checkouts_and_caps() {
+        let mut rows = vec![
+            unreported("known", 5, 1.0, 9000),
+            unreported("unknown", 5, 1.0, 9000),
+        ];
+        rows[0].checkouts = Some(vec!["~/c/repo".into(), "~/a/other".into()]);
+        let mut ask = PickAsk {
+            checkouts: vec!["~/c/repo".into(), "~/a/other".into()],
+            caps: vec!["heavy".into(), "gpu".into()],
+            host_caps: [
+                ("known".into(), vec!["heavy".into(), "gpu".into()]),
+                ("unknown".into(), vec!["heavy".into(), "gpu".into()]),
+            ]
+            .into(),
+            need: Need::NOTHING,
+            stale_secs: u64::MAX,
+            routes: Routes::known(None, []),
+            routable_only: false,
+            fresh_only: false,
+        };
+        let result = pick(&rows, &ask);
+        assert_eq!(hosts(&result), ["known"]);
+        assert!(result[0].checkouts_known);
+        ask.checkouts.clear();
+        ask.host_caps.remove("known");
+        let result = pick(&rows, &ask);
+        assert_eq!(hosts(&result), ["unknown"]);
+        assert!(!result[0].checkouts_known);
+        ask.caps.clear();
+        assert!(pick(&rows, &ask)
+            .iter()
+            .find(|p| p.host == "known")
+            .unwrap()
+            .caps
+            .is_none());
     }
 
     #[test]
@@ -1662,6 +1725,9 @@ mod tests {
             reported("nowhere", 600, capacity(4.0, 9000, 0.0, 0, json!([]))),
         ];
         let ask = |routes: Routes| PickAsk {
+            checkouts: vec![],
+            caps: vec![],
+            host_caps: Default::default(),
             need: Need::NOTHING,
             stale_secs: 300,
             routes,
@@ -1699,6 +1765,9 @@ mod tests {
             reported("nowhere", 600, capacity(4.0, 9000, 0.0, 0, json!([]))),
         ];
         let ask = |routes: Routes, routable_only: bool, fresh_only: bool| PickAsk {
+            checkouts: vec![],
+            caps: vec![],
+            host_caps: Default::default(),
             need: Need::NOTHING,
             stale_secs: 300,
             routes,
@@ -1734,6 +1803,9 @@ mod tests {
             )]
         };
         let ask = |fresh_only: bool| PickAsk {
+            checkouts: vec![],
+            caps: vec![],
+            host_caps: Default::default(),
             need: Need::NOTHING,
             stale_secs: 300,
             routes: Routes::known(None, ["host".to_owned()]),
