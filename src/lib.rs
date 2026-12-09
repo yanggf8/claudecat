@@ -1,6 +1,7 @@
 pub mod data_dir;
 pub mod dates;
 pub mod fleet;
+pub mod fleet_actual;
 pub mod fleet_allow;
 pub mod fleet_cmd;
 pub mod fleet_ensure;

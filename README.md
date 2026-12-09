@@ -263,7 +263,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 - **快照內容：**`status --json` 的同一份資料，加上本機執行中的 `claude` 程序（pid、cwd、CPU%、已執行秒數，抓得到時加 tmux session 名）。
   還有 codex／turso／wrangler 的版本第一行與登入狀態（布林與到期日），不含憑證值：`fleet tools` 的 `-` 是舊版未回報、`absent` 是那台沒有該工具、`?` 是探測失敗或登入狀態不明。
-  不含環境變數、指令列參數、檔案內容。session 掃描支援 Linux 與 macOS（macOS 把原生安裝的程序命名成版號，所以認執行檔路徑 `…/claude/versions/`，或核心名稱正好是 `claude`）；其他系統回報 `sessions_unsupported: true` 與空清單。
+  不含環境變數、指令列參數、檔案內容——唯一的例外在「Fleet sessions」段的實際狀態回報：它讀每個 claude 程序自己的 `CLAUDE_CONFIG_DIR`（Linux 從 `/proc/<pid>/environ` 只找這一個變數，用來找它自己的檔案；值本身不外送）。session 掃描支援 Linux 與 macOS（macOS 把原生安裝的程序命名成版號，所以認執行檔路徑 `…/claude/versions/`，或核心名稱正好是 `claude`）；其他系統回報 `sessions_unsupported: true` 與空清單。
 - **容量（`status --json` 的 `capacity`，也是 `fleet push` 上傳的內容）：**`cpus`、`mem_total_mb`、`max_load`、`load_1m`、
   `reserved_load`、`held_load`、`load_headroom`、`mem_available_mb`、`reserved_mb`、`mem_headroom_mb`、`mem_pressure`、`blocked`、`warming`、
   `warmup_secs`（這台機器生效中的暖機窗，即 `CLAUDECAT_RESERVE_WARMUP_SECS`，沒設或不是正數就是 60；預留只能相信這麼久）；
@@ -307,7 +307,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 | 指令 | 做什麼 |
 |---|---|
-| `claudecat fleet sessions [set … \| rm …] [--host H] [--squad NAME] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--env KEY=VALUE]… [--disable] [--squad NAME [--flagship]]` 寫一列（`.` 是本機）。分隊與環境變數見下。launcher、旗標與環境變數只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
+| `claudecat fleet sessions [set … \| rm …] [--host H] [--squad NAME] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--env KEY=VALUE]… [--disable] [--squad NAME [--flagship]]` 寫一列（`.` 是本機）。分隊與環境變數見下，實際狀態欄見「實際狀態」一節。launcher、旗標與環境變數只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
 | `claudecat fleet hosts [set <host> <user@addr[:port]> [--cap NAME]... \| rm <host>] [--json]` | 各台怎麼連（`claudecat_fleet_hosts`），給另一台機器跑指令用。只接受 `user@host[:port]`，不接受 `local` |
 | `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`4` 有列是 `no-rc`（Claude 在跑但列上要求的 remote control 沒開；不打字補開）；`1` 有錯誤（failed、flapping、invalid、讀不到清單）。macOS 直接結束 |
 | `claudecat fleet patrol` | 跑一輪巡檢（只有主巡檢機與備援巡檢機會做事，見下）。結束碼 `0` 沒有錯誤、`1` 有錯誤（busy 不算）或這一輪是備援接手 |
@@ -344,6 +344,39 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 - **總表**：`claudecat fleet` 表格上方、巡檢那幾行之後，每隊一行：`squad bsr: flagship NUC11i5/bsrnuc (enabled); members: Thinkpade15/bsrthink (disabled), …`（沒有旗艦寫 `flagship -`，沒有隊員寫 `members: -`，`enabled` 讀不出來寫 `unknown`）；沒有任何隊就不印。期望清單讀不到時表格照印，stderr 說一行。`fleet --json` 不變（仍是主機陣列），隊的資訊只在 `fleet sessions --json` 每列的 `squad`／`flagship`。
 - **儲存與遷移**：表多兩欄 `squad TEXT`（可 NULL）、`flagship INTEGER NOT NULL DEFAULT 0`，以及上述一隊一旗艦的索引。新建的表直接就有兩欄；舊表在 `fleet sessions`、`fleet sessions set` 或 `fleet` 時補上，分兩趟：先在同一個 pipeline 裡 `CREATE TABLE IF NOT EXISTS` 並讀 `pragma_table_info`，缺哪欄才各送一次 `ALTER TABLE … ADD COLUMN`（Hrana batch 的 condition 分不出錯誤種類，所以不用它）。ALTER 回 `duplicate column name` 視為成功（另一台剛好同時補上）；讀欄位或 ALTER 的其他任何錯誤都讓指令失敗並印出 Turso 的原話。欄位齊了才在下一個 pipeline 開頭 `CREATE UNIQUE INDEX IF NOT EXISTS` 索引。重跑不會再 ALTER。`fleet ensure` 與巡檢不讀這兩欄、也不做遷移。
 - **與舊版共存**：舊版 binary 的 UPSERT 只 `SET` 它列出的欄位，在舊版機器上 `set` 一列**不會清掉**該列的隊；它新增的列是無隊、非旗艦。舊版 SELECT 列欄位名，加欄位不影響它。反過來，要改隊只能用新版。
+
+### 實際狀態（程序層，`fleet sessions` 的 actual 欄）
+
+期望清單原來只顯示「想要的狀態」（`STATE ok`＝那一列有效），讀起來像一顆健康燈：一列 `enabled:false, ok` 的 session 其實在跑、還每個請求都失敗，表面上一點都看不出來。所以 `fleet push` 的 `desired_sessions` 每列**多**回報該 session pane 下實際跑著什麼（新增欄位都可省略，舊讀者照樣讀得懂；`state` 欄位與意義不變，MISS／NORC 計數不變）：
+
+- `running`：該 session 的 pane（與 `fleet ensure` 判斷時看的同一批）下有沒有 claude。**停用的列照樣找**（列停用了，claude 可能還在跑）；列本身讀不出來（`invalid`）則一律不說（None）。
+- `pid`：找到的 claude 中最低的 pid。
+- `activity_at`：該 claude 最後活動時間（RFC 3339 UTC）＝其 pid 檔的 `statusUpdatedAt` 與 transcript 檔案 mtime 中較晚者。
+- `health`：busy／dialog／idle／compact-stuck／api-error（來源見下）；說不上來就是 None。
+- `flag`：`desired-not-running`（列啟用、有效、卻沒有 claude）或 `running-not-desired`（列停用、claude 卻在那裡跑）；其餘 None。
+
+另有快照欄位 `undesired_sessions`：本機每個**在 tmux session 裡**、但沒有任何列以該 session 名的 claude（在純終端機裡跑的不算 fleet session；pane 說不出來的不列）。每項帶 tmux session 名、pid、cwd、activity_at、health 與 `flag: running-not-desired`。這些計算都在 `fleet push` 既有的 2 秒時限內完成（超過就整個不回報，不給半套猜測），不多連任何網路。
+
+**health 的來源**（都是 Claude Code 的內部檔案，讀不到或不認得的格式一律「不說」，絕不猜）：
+
+- 每個執行中的 claude 一份 `<設定目錄>/sessions/<pid>.json`。設定目錄＝該程序自己的 `CLAUDE_CONFIG_DIR`（絕對路徑才算；Linux 上從 `/proc/<pid>/environ` 讀這一個變數——這是快照唯一碰環境變數的地方，值本身不外送——讀不到就用 `~/.claude`）。檔內 `pid` 相符、且 `procStart` 與程序實際啟動時間（兩邊都知道時）相符，才算這個程序的檔（4.8 的同一條規則）。
+- 檔內 `status`：`busy`→busy；`waiting`（畫面上有對話框或選單）→dialog；`idle`→再讀 transcript：`<設定目錄>/projects/<slug>/<sessionId>.jsonl`，`slug` 是 cwd 裡每個**不是** ASCII 英數字的字元換成 `-`（`/home/yanggf/a/claudecat`→`-home-yanggf-a-claudecat`），只讀**最後 256 KiB**，`isSidechain` 行略過——最後一個 `compact_boundary` 之後沒有 assistant 行、且它超過 `CLAUDECAT_STUCK_COMPACT_MIN` 分鐘→compact-stuck；否則最後一個 assistant 行有 `isApiErrorMessage:true`→api-error；再否則 idle。其他 status 值→不說。
+- `CLAUDECAT_STUCK_COMPACT_MIN`（分鐘，預設 10）：不是正整數時印一行 stderr 警告、照用 10，push 絕不為它失敗。
+
+**`fleet sessions` 表格**：標題 `STATE` 更名為 **`ROW`**（它說的是那一列的有效性；JSON 的鍵仍是 `state`）。`REASON` 之後新增六欄：
+
+| 欄 | 意義 |
+|---|---|
+| RUN | 該 session 有沒有 claude 在跑（`yes`／`no`；`-`＝說不上來） |
+| PID | claude 的 pid（多個取最低）；`-`＝沒有或說不上來 |
+| ACTIVE | `activity_at` 的年齡（`format_age`：`12s`/`5m`/`3h`/`2d`）；`-`＝說不上來 |
+| HEALTH | busy／dialog／idle／compact-stuck／api-error；`-`＝說不上來 |
+| FLAG | `desired-not-running`／`running-not-desired`；`-`＝無 |
+| SNAP | 那台主機快照（`claudecat_fleet`，與 `fleet` 同一次讀取）的年齡 |
+
+連線方式：每列以（session, window）對到該主機**最新快照**裡的對應列；對不上（該台沒推過、快照沒回報期望清單、或沒有這個 (session, window)）就整個 actual 說不上來。`--json` 每列多 `actual` 物件 `{running, pid, activity_at, health, flag, snapshot_at}`（沒說的欄位省略），說不上來是 `null`。undesired 的 claude 以**額外的行**附在表尾（期望清單的欄位 `-`、ROW `-`、FLAG `running-not-desired`、SESSION 是它的 tmux session 名、DIR 是它的 cwd），遵守 `--host`，`--squad` 時不列出。快照表讀不到時：表格照印、六欄全 `-`、stderr 說一行、結束碼不變。
+
+這一切都只描述**程序層**：在不在跑、最後什麼時候動、卡在哪。不評斷帳號或模型。
 
 ### 巡檢怎麼運作（設計 §5）
 

@@ -196,6 +196,12 @@ pub const ELSEWHERE: &str = "running-elsewhere";
 pub const INDETERMINATE: &str = "indeterminate";
 pub const UNTRUSTED: &str = "untrusted";
 pub const DISABLED: &str = "disabled";
+/// The actual-state flag of a row whose Claude does not run there, though the row is enabled
+/// and valid: what the row asks for is not running.
+pub const DESIRED_NOT_RUNNING: &str = "desired-not-running";
+/// The actual-state flag of a claude that runs where no enabled row asks for it: on the session
+/// of a disabled row, or in a tmux session no row names at all.
+pub const RUNNING_NOT_DESIRED: &str = "running-not-desired";
 
 /// What one row came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -593,38 +599,21 @@ pub enum RemoteControl {
 /// 4.8: whether the claude below the panes `pane_pids` has remote control on, by the file Claude
 /// Code keeps of each running process (`<sessions>/<pid>.json`). It is on when a claude's file
 /// has a `bridgeSessionId` that is a string and not empty; off when a file of one is read and has
-/// none (missing or `null`). A file is a claude's own only when its `pid` is that pid and, where
-/// both are known, its `procStart` is the process's start time: a file an earlier process of the
+/// none (missing or `null`). A file is a claude's own only by `fleet_actual::is_own_pid_file`
+/// (`pid` equal and `procStart` equal where both are known): a file an earlier process of the
 /// same pid left is no answer. Claude Code's file is its own internal format, so a file that
 /// cannot be read is `Unknown`, never `Off`. Any claude that is on makes the session on.
 pub fn remote_control(procs: &ProcSnapshot, pane_pids: &[u32], sessions: &Path) -> RemoteControl {
-    let mut claudes: Vec<u32> = pane_pids
-        .iter()
-        .flat_map(|p| procs.below(*p))
-        .filter(|p| procs.comm(*p).is_some_and(crate::fleet::is_claude_comm))
-        .collect();
-    claudes.sort_unstable();
-    claudes.dedup();
     let mut off = None;
-    for pid in claudes {
+    for pid in crate::fleet_actual::claudes_below(procs, pane_pids) {
         let Some(file) = fs::read_to_string(sessions.join(format!("{pid}.json")))
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         else {
             continue;
         };
-        if file.get("pid").and_then(Value::as_u64) != Some(u64::from(pid)) {
+        if !crate::fleet_actual::is_own_pid_file(&file, procs, pid) {
             continue;
-        }
-        let said_start = file.get("procStart").and_then(|v| match v {
-            Value::String(s) => s.parse::<u64>().ok(),
-            other => other.as_u64(),
-        });
-        let start = procs.procs.get(&pid).and_then(|p| p.start);
-        if let (Some(said), Some(start)) = (said_start, start) {
-            if said != start {
-                continue;
-            }
         }
         match file.get("bridgeSessionId") {
             Some(Value::String(id)) if !id.is_empty() => return RemoteControl::On,
@@ -638,7 +627,10 @@ pub fn remote_control(procs: &ProcSnapshot, pane_pids: &[u32], sessions: &Path) 
     off.map_or(RemoteControl::Unknown, RemoteControl::Off)
 }
 
-/// One desired session of this host as `fleet push` reports it (4.7).
+/// One desired session of this host as `fleet push` reports it (4.7): the desired state, and —
+/// the fields this build adds, each `None` where it cannot be told — what actually runs on the
+/// session's panes at the moment of the report. Process level only: nothing here judges an
+/// account or a model.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesiredSession {
     pub session: String,
@@ -648,6 +640,47 @@ pub struct DesiredSession {
     /// ok, no-rc, missing, failed, attended, held, busy, invalid, running-elsewhere,
     /// indeterminate or disabled.
     pub state: String,
+    /// Whether a claude runs below the session's panes. Told for a disabled row too (its Claude
+    /// may run there all the same); never for one that cannot be read, whose session is not to
+    /// be known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<bool>,
+    /// The lowest pid of the claudes below the session's panes; `None` when none runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// When that claude was last active (RFC 3339 UTC): the later of its own pid file's
+    /// `statusUpdatedAt` and its transcript's modification time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_at: Option<String>,
+    /// busy, dialog, idle, compact-stuck or api-error, from Claude Code's own files of the
+    /// claude there; `None` where none runs, several run, or it cannot be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    /// `desired-not-running` (enabled, valid, no claude below the panes) or
+    /// `running-not-desired` (the row is disabled but a claude runs there); `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<String>,
+}
+
+/// A claude of this uid inside a tmux session no row of this host names, as the same report
+/// tells it: what runs beyond the desired list. Only claudes inside tmux are these — one in a
+/// plain terminal is no fleet session — and a process whose pane cannot be told is never listed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndesiredSession {
+    /// The tmux session the claude runs in.
+    pub tmux: String,
+    pub pid: u32,
+    /// Where the claude runs; `None` where its directory cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Always true: the process is there, running.
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    /// Always `running-not-desired`.
+    pub flag: String,
 }
 
 /// The `MISS` figure: missing and failed rows, and those kept from their Claude by a person or
@@ -1707,7 +1740,10 @@ fn finish(
 }
 
 /// 4.7: each desired session of this host and how it is, from the local copy, one reading of
-/// tmux and the state file. No Turso, no keys. `Err` when it cannot be told: never a zero.
+/// tmux and the state file — each row told next to its desired state of what actually runs on
+/// its session's panes — and the claudes that run beyond the desired list. No Turso, no keys.
+/// `Err` when it cannot be told: never a zero. `stuck_secs` is the compact-stuck age
+/// (`CLAUDECAT_STUCK_COMPACT_MIN`).
 #[allow(clippy::too_many_arguments)]
 pub fn desired_sessions(
     cache: &Path,
@@ -1719,7 +1755,8 @@ pub fn desired_sessions(
     procs: &dyn ProcTree,
     view: Result<(Vec<Pane>, Vec<Client>), String>,
     now: u64,
-) -> Result<Vec<DesiredSession>, String> {
+    stuck_secs: u64,
+) -> Result<(Vec<DesiredSession>, Vec<UndesiredSession>), String> {
     let cache = read_cache(cache).ok_or_else(|| {
         format!(
             "no local copy of the desired sessions at {} (`claudecat fleet ensure` writes one)",
@@ -1727,31 +1764,73 @@ pub fn desired_sessions(
         )
     })?;
     let (panes, clients) = view?;
-    let procs = procs.snapshot();
+    let snapshot = procs.snapshot();
     let timing = Timing::default();
     let view = View {
         panes: &panes,
         clients: &clients,
-        procs: &procs,
+        procs: &snapshot,
         now,
         attended_window: timing.attended_window,
         home,
     };
     let state = StateFile::read(state).unwrap_or_default();
     let cells: Vec<Value> = cache.rows.iter().map(|c| Value::Array(c.clone())).collect();
-    Ok(read_cells(&cells, allow, home, self_host)
+    let listed = read_cells(&cells, allow, home, self_host);
+    let mine: Vec<&Listed> = listed
         .iter()
         .filter(|l| Some(l.host.as_str()) == self_host)
+        .collect();
+    let rows = mine
+        .iter()
         .map(|l| {
             let name = state_name(&view, &state, l, sessions);
+            let row = l.row();
+            // what actually runs below the session's panes, the same processes `judge` looks
+            // below: told for a row that can be read — a disabled one too, whose Claude may run
+            // there all the same — and never for one that cannot, whose session is not to be
+            // known
+            let actual = row.as_ref().map(|_| {
+                let pane_pids: Vec<u32> = panes
+                    .iter()
+                    .filter(|p| p.session == l.session)
+                    .map(|p| p.pane_pid)
+                    .collect();
+                crate::fleet_actual::actual(procs, &snapshot, home, &pane_pids, now, stuck_secs)
+            });
+            let (running, pid, activity_at, health, flag) = match actual {
+                Some(told) => (
+                    Some(told.running),
+                    told.pid,
+                    told.activity_at,
+                    told.health,
+                    match (&row, told.running) {
+                        (Some(row), false) if row.enabled => Some(DESIRED_NOT_RUNNING),
+                        (Some(row), true) if !row.enabled => Some(RUNNING_NOT_DESIRED),
+                        _ => None,
+                    },
+                ),
+                None => (None, None, None, None, None),
+            };
             DesiredSession {
                 session: l.session.clone(),
                 window: l.window.clone(),
                 enabled: l.enabled.unwrap_or(true),
                 state: name.to_owned(),
+                running,
+                pid,
+                activity_at,
+                health,
+                flag: flag.map(str::to_owned),
             }
         })
-        .collect())
+        .collect();
+    // a tmux session a row of this host names — any row, however invalid — is no finding beyond
+    // the desired list
+    let named: Vec<String> = mine.iter().map(|l| l.session.clone()).collect();
+    let undesired =
+        crate::fleet_actual::undesired(procs, &snapshot, &panes, &named, home, now, stuck_secs);
+    Ok((rows, undesired))
 }
 
 fn state_name(view: &View, state: &StateFile, l: &Listed, sessions: &Path) -> &'static str {
@@ -1791,7 +1870,7 @@ fn state_name(view: &View, state: &StateFile, l: &Listed, sessions: &Path) -> &'
 pub fn collect_desired(
     socket: Vec<String>,
     budget: Duration,
-) -> Result<Vec<DesiredSession>, String> {
+) -> Result<(Vec<DesiredSession>, Vec<UndesiredSession>), String> {
     let home = std::env::var("HOME")
         .ok()
         .filter(|h| h.starts_with('/'))
@@ -1811,6 +1890,13 @@ pub fn collect_desired(
     if !paths.cache().exists() {
         return Err("this machine has no local copy of its desired sessions (`claudecat fleet ensure` writes one)".to_owned());
     }
+    // a bad value is ignored with one line on stderr and the default used: the push never
+    // fails for it
+    let stuck_secs =
+        crate::fleet_actual::stuck_compact_minutes(&|k| std::env::var(k).ok(), &|line| {
+            eprintln!("{line}")
+        })
+        .saturating_mul(60);
     let tmux = RealTmux {
         program: PathBuf::from("tmux"),
         socket,
@@ -1820,26 +1906,29 @@ pub fn collect_desired(
     let child = tmux.child.clone();
     // all of it on a thread of its own, under the one deadline: the reading of tmux, of the
     // processes and of the files. Past it tmux is stopped and nothing is told, rather than late.
-    let work = std::thread::spawn(move || -> Result<Vec<DesiredSession>, String> {
-        // SAFETY: `geteuid` has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        let allow = load_allow(&allow_path(&home), uid)?;
-        let procs = ProcFs {
-            root: PathBuf::from("/proc"),
-            uid,
-        };
-        desired_sessions(
-            &paths.cache(),
-            &paths.state(),
-            &paths.claude_sessions,
-            &allow,
-            &home,
-            crate::host::resolve_host().as_deref(),
-            &procs,
-            tmux.report_view(budget),
-            crate::gate::unix_now(),
-        )
-    });
+    let work = std::thread::spawn(
+        move || -> Result<(Vec<DesiredSession>, Vec<UndesiredSession>), String> {
+            // SAFETY: `geteuid` has no preconditions.
+            let uid = unsafe { libc::geteuid() };
+            let allow = load_allow(&allow_path(&home), uid)?;
+            let procs = ProcFs {
+                root: PathBuf::from("/proc"),
+                uid,
+            };
+            desired_sessions(
+                &paths.cache(),
+                &paths.state(),
+                &paths.claude_sessions,
+                &allow,
+                &home,
+                crate::host::resolve_host().as_deref(),
+                &procs,
+                tmux.report_view(budget),
+                crate::gate::unix_now(),
+                stuck_secs,
+            )
+        },
+    );
     within_deadline(work, &child, budget)?
 }
 
@@ -4259,21 +4348,23 @@ mod tests {
             "another boot starts clean"
         );
         let view = || Ok((w.panes.borrow().clone(), w.clients.borrow().clone()));
-        let report = desired_sessions(
-            &paths.cache(),
-            &paths.state(),
-            &paths.claude_sessions,
-            &Allow::default(),
-            &h.home(),
-            Some("me"),
-            &FakeProc(Rc::clone(w)),
-            view(),
-            h.now.get(),
-        )
-        .unwrap();
+        let report = |view: Result<(Vec<Pane>, Vec<Client>), String>| {
+            desired_sessions(
+                &paths.cache(),
+                &paths.state(),
+                &paths.claude_sessions,
+                &Allow::default(),
+                &h.home(),
+                Some("me"),
+                &FakeProc(Rc::clone(w)),
+                view,
+                h.now.get(),
+                600,
+            )
+        };
+        let (told, _) = report(view()).unwrap();
         assert_eq!(
-            report
-                .iter()
+            told.iter()
                 .map(|d| (d.session.as_str(), d.state.as_str()))
                 .collect::<Vec<_>>(),
             [
@@ -4290,33 +4381,19 @@ mod tests {
             "this host's rows only"
         );
         assert_eq!(
-            (
-                report[0].enabled,
-                report[6].enabled,
-                report[0].window.clone()
-            ),
+            (told[0].enabled, told[6].enabled, told[0].window.clone()),
             (true, false, None)
         );
         assert_eq!(
-            miss_count(&report),
+            miss_count(&told),
             4,
             "missing, failed, attended and running elsewhere"
         );
         // what cannot be told is an error, never a zero
+        assert!(report(Err("timed out".to_owned())).is_err());
+        let gone = paths.cache().join("absent");
         assert!(desired_sessions(
-            &paths.cache(),
-            &paths.state(),
-            &paths.claude_sessions,
-            &Allow::default(),
-            &h.home(),
-            Some("me"),
-            &FakeProc(Rc::clone(w)),
-            Err("timed out".to_owned()),
-            h.now.get()
-        )
-        .is_err());
-        assert!(desired_sessions(
-            &paths.cache().join("absent"),
+            &gone,
             &paths.state(),
             &paths.claude_sessions,
             &Allow::default(),
@@ -4324,10 +4401,145 @@ mod tests {
             Some("me"),
             &FakeProc(Rc::clone(w)),
             view(),
-            h.now.get()
+            h.now.get(),
+            600,
         )
         .is_err());
         assert_eq!(miss_count(&[]), 0);
+    }
+
+    /// The report next to the desired state: what actually runs on each row's session — a
+    /// disabled row's too, never an unreadable one's — and the claudes beyond the desired list.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_report_tells_what_actually_runs_and_what_runs_beyond_the_list() {
+        let h = H::new();
+        let w = &h.w;
+        // a row's claude, with Claude Code's own file of it
+        let p = w.pane("run", "0", "zsh", Some(&format!("{}/run", h.home())));
+        let run_pid = w.prog(p, "claude", Some(&format!("{}/run", h.home())));
+        session_file(
+            &h,
+            run_pid,
+            json!({"pid": run_pid, "status": "busy", "statusUpdatedAt": (h.now.get() - 30) * 1000}),
+        );
+        // a disabled row whose claude runs there all the same (the case that began this)
+        let p = w.pane("off", "0", "zsh", Some(&format!("{}/off", h.home())));
+        let off_pid = w.prog(p, "claude", Some(&format!("{}/off", h.home())));
+        // an enabled row with nothing below its panes, and one that cannot be read at all
+        w.pane("idle", "0", "zsh", None);
+        // a claude in a tmux session no row names
+        let p = w.pane("stray", "0", "zsh", None);
+        let stray_pid = w.prog(p, "claude", Some(&format!("{}/stray", h.home())));
+        session_file(
+            &h,
+            stray_pid,
+            json!({"pid": stray_pid, "status": "waiting", "statusUpdatedAt": (h.now.get() - 90) * 1000}),
+        );
+        // and one below no pane at all: no fleet session
+        w.claude_elsewhere(&format!("{}/plain", h.home()));
+        let rows: Vec<Vec<Value>> = [
+            cells("run", "~/run"),
+            with(
+                cells("off", "~/off"),
+                8,
+                json!({"type":"integer","value":"0"}),
+            ),
+            cells("idle", "~/idle"),
+            with(cells("bad", "~/bad"), 4, text("-x")),
+        ]
+        .to_vec();
+        let paths = h.paths(&Opts::default());
+        write_cache(
+            &paths.cache(),
+            &Cache {
+                fetched_at: h.now.get(),
+                rows,
+            },
+        )
+        .unwrap();
+        let (panes, clients) = (w.panes.borrow().clone(), w.clients.borrow().clone());
+        let (told, undesired) = desired_sessions(
+            &paths.cache(),
+            &paths.state(),
+            &paths.claude_sessions,
+            &Allow::default(),
+            &h.home(),
+            Some("me"),
+            &FakeProc(Rc::clone(w)),
+            Ok((panes, clients)),
+            h.now.get(),
+            600,
+        )
+        .unwrap();
+        let of = |session: &str| told.iter().find(|d| d.session == session).unwrap();
+        // the enabled row whose claude runs: told of it, and no flag
+        assert_eq!(
+            (
+                of("run").running,
+                of("run").pid,
+                of("run").activity_at.as_deref(),
+                of("run").health.as_deref(),
+                of("run").flag.as_deref()
+            ),
+            (
+                Some(true),
+                Some(run_pid),
+                Some(rfc3339_utc(h.now.get() - 30).as_str()),
+                Some("busy"),
+                None
+            )
+        );
+        // the disabled row whose claude runs there: running-not-desired
+        assert_eq!(
+            (
+                of("off").state.as_str(),
+                of("off").running,
+                of("off").pid,
+                of("off").flag.as_deref()
+            ),
+            (
+                "disabled",
+                Some(true),
+                Some(off_pid),
+                Some(RUNNING_NOT_DESIRED)
+            )
+        );
+        // the enabled row with nothing below its panes: desired-not-running
+        assert_eq!(
+            (
+                of("idle").running,
+                of("idle").pid,
+                of("idle").flag.as_deref(),
+                of("idle").health.clone()
+            ),
+            (Some(false), None, Some(DESIRED_NOT_RUNNING), None)
+        );
+        // a row that cannot be read: nothing actual is told of it
+        assert_eq!(
+            (
+                of("bad").running,
+                of("bad").pid,
+                of("bad").activity_at.as_deref(),
+                of("bad").health.as_deref(),
+                of("bad").flag.as_deref()
+            ),
+            (None, None, None, None, None)
+        );
+        // the claude in the session no row names is the one finding beyond the list; the one
+        // below no pane is not, and neither is any row's own
+        assert_eq!(
+            undesired,
+            vec![UndesiredSession {
+                tmux: "stray".to_owned(),
+                pid: stray_pid,
+                cwd: Some(format!("{}/stray", h.home())),
+                running: true,
+                activity_at: Some(rfc3339_utc(h.now.get() - 90)),
+                health: Some("dialog".to_owned()),
+                flag: RUNNING_NOT_DESIRED.to_owned(),
+            }]
+        );
     }
 
     // ---- what the review of batch 2 found ----
@@ -4607,8 +4819,10 @@ mod tests {
             &procs,
             Ok((panes, clients)),
             h.now.get(),
+            600,
         )
         .unwrap()
+        .0
         .into_iter()
         .map(|d| (d.session, d.state))
         .collect()
@@ -4771,6 +4985,11 @@ mod tests {
             window: None,
             enabled: true,
             state: state.to_owned(),
+            running: None,
+            pid: None,
+            activity_at: None,
+            health: None,
+            flag: None,
         };
         assert_eq!(miss_count(&[row(INDETERMINATE), row(OK)]), 1);
         let outcome = |state: &'static str| RowOutcome {
@@ -5078,6 +5297,11 @@ mod tests {
             window: None,
             enabled: true,
             state: state.to_owned(),
+            running: None,
+            pid: None,
+            activity_at: None,
+            health: None,
+            flag: None,
         };
         let rows = [row(NO_RC), row(OK), row("missing"), row(NO_RC)];
         assert_eq!((no_rc_count(&rows), miss_count(&rows)), (2, 1));

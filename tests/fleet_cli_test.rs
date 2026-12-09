@@ -1737,6 +1737,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
             "env": {},
             "enabled": false, "squad": null, "flagship": false, "state": "invalid",
             "reason": "launcher `zcode` is not in this machine's allowlist",
+            "actual": null,
         }])
     );
 
@@ -1767,6 +1768,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
             "name": "Bsr nuc", "start": "continue", "launcher": "claude", "args": [],
             "env": {},
             "enabled": true, "squad": null, "flagship": false, "state": "ok",
+            "actual": null,
         })
     );
     // set replaces the row whole: enabled again, and no flag or window left over
@@ -1920,6 +1922,7 @@ fn sessions_set_env_round_trips_and_a_repeated_key_is_refused() {
     assert_eq!(
         Value::Array(listed(&db.stub, &["fleet", "sessions", "--json"])),
         json!([{
+            "actual": null,
             "host": "gpu", "session": "bsrgpu", "dir": "~/b/x", "name": "Bsr gpu",
             "start": "continue", "launcher": "claude", "args": [],
             "env": {"CLAUDE_CONFIG_DIR": "~/.claude-work", "NO_COLOR": "1"},
@@ -2182,14 +2185,14 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
     assert_eq!(
         lines,
         [
-            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN STATE REASON",
-            "- gpu attach - - n ~/c/u claude [] {} 1 invalid cannot be read: start `attach` is unknown",
-            "- gpu evil - continue n ~/c/v claude [\"--dangerously-skip-permissions\",\"x\"] {} 1 invalid flag `--dangerously-skip-permissions` is not in this machine's allowlist",
-            "- gpu off - resume n ~/c/t claude [] {} 0 ok",
-            "- gpu path - continue n ~/c/z ./sh [] {} 0 invalid launcher must be a bare name of A-Z a-z 0-9 _ -",
-            "- nuc a:b - continue n ~/c/x claude [] {} 1 invalid session must be 1-64 of A-Z a-z 0-9 _ -",
-            "- nuc bsrnuc - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok",
-            "- nuc dash - continue -x ~/c/y claude [] {} 1 invalid name must not start with - (it would be read as a flag)",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN ROW REASON RUN PID ACTIVE HEALTH FLAG SNAP",
+            "- gpu attach - - n ~/c/u claude [] {} 1 invalid cannot be read: start `attach` is unknown - - - - - -",
+            "- gpu evil - continue n ~/c/v claude [\"--dangerously-skip-permissions\",\"x\"] {} 1 invalid flag `--dangerously-skip-permissions` is not in this machine's allowlist - - - - - -",
+            "- gpu off - resume n ~/c/t claude [] {} 0 ok - - - - - -",
+            "- gpu path - continue n ~/c/z ./sh [] {} 0 invalid launcher must be a bare name of A-Z a-z 0-9 _ - - - - - - -",
+            "- nuc a:b - continue n ~/c/x claude [] {} 1 invalid session must be 1-64 of A-Z a-z 0-9 _ - - - - - - -",
+            "- nuc bsrnuc - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok - - - - - -",
+            "- nuc dash - continue -x ~/c/y claude [] {} 1 invalid name must not start with - (it would be read as a flag) - - - - - -",
         ]
     );
     let v = listed(&db.stub, &["fleet", "sessions", "--json"]);
@@ -2238,6 +2241,7 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
             "host": "gpu", "session": "attach", "dir": "~/c/u", "name": "n", "launcher": "claude",
             "args": [], "env": {}, "enabled": true, "squad": null, "flagship": false, "state": "invalid",
             "reason": "cannot be read: start `attach` is unknown",
+            "actual": null,
         })
     );
     // the listing is read, never written: no INSERT, UPDATE or DELETE was sent
@@ -2260,6 +2264,203 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
         })
         .count();
     assert_eq!(writes, 0);
+}
+
+/// A host's snapshot row in `claudecat_fleet`, as that host would have pushed it at `at` minus
+/// `age` seconds: `desired` of its sessions, `undesired` of its claudes beyond the list.
+fn pushed_snapshot(
+    at: u64,
+    host: &str,
+    age: u64,
+    desired: Vec<claudecat::fleet_ensure::DesiredSession>,
+    undesired: Vec<claudecat::fleet_ensure::UndesiredSession>,
+) -> claudecat::fleet::FleetSnapshot {
+    let mut snap = assemble(
+        host,
+        "linux",
+        at - age,
+        Ok(new_status(0.5, 9000, 6.0, &[])),
+        Some(vec![]),
+    );
+    snap.desired_sessions = Some(desired);
+    snap.undesired_sessions = Some(undesired);
+    snap
+}
+
+#[test]
+fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_list() {
+    use claudecat::fleet::rfc3339_utc;
+    use claudecat::fleet_ensure::{DesiredSession, UndesiredSession};
+    let db = sqlited();
+    // one clock for the fixture and the assertions, so a second ticking between them cannot
+    // move a stamp
+    let at = now();
+    let set = |host: &str, session: &str, dir: &str, squad: &[&str]| {
+        let mut args = vec![
+            "fleet", "sessions", "set", host, session, "--dir", dir, "--name", "Bsr",
+        ];
+        args.extend_from_slice(squad);
+        let o = run(&db.stub, &args);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    };
+    set("gpu", "bsrgpu", "~/b/x", &[]);
+    set("nuc", "bsrnuc", "~/c/y", &["--squad", "bsr"]);
+    // gpu's claude runs, and a claude beyond the list runs there too; nuc's row has no claude
+    push_snapshot(
+        &db,
+        &pushed_snapshot(
+            at,
+            "gpu",
+            120,
+            vec![DesiredSession {
+                session: "bsrgpu".to_owned(),
+                window: None,
+                enabled: true,
+                state: "ok".to_owned(),
+                running: Some(true),
+                pid: Some(4242),
+                activity_at: Some(rfc3339_utc(at - 300)),
+                health: Some("busy".to_owned()),
+                flag: None,
+            }],
+            vec![UndesiredSession {
+                tmux: "stray".to_owned(),
+                pid: 9,
+                cwd: Some("/srv/stray".to_owned()),
+                running: true,
+                activity_at: Some(rfc3339_utc(at - 660)),
+                health: Some("compact-stuck".to_owned()),
+                flag: "running-not-desired".to_owned(),
+            }],
+        ),
+    );
+    push_snapshot(
+        &db,
+        &pushed_snapshot(
+            at,
+            "nuc",
+            120,
+            vec![DesiredSession {
+                session: "bsrnuc".to_owned(),
+                window: None,
+                enabled: true,
+                state: "ok".to_owned(),
+                running: Some(false),
+                pid: None,
+                activity_at: None,
+                health: None,
+                flag: Some("desired-not-running".to_owned()),
+            }],
+            vec![],
+        ),
+    );
+    // the table: the row's validity under ROW, the actual state after it, and the claude beyond
+    // the list as an extra line of its host
+    let o = run(&db.stub, &["fleet", "sessions"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
+        [
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN ROW REASON RUN PID ACTIVE HEALTH FLAG SNAP",
+            "bsr nuc bsrnuc - continue Bsr ~/c/y claude [] {} 1 ok no - - - desired-not-running 2m",
+            "- gpu bsrgpu - continue Bsr ~/b/x claude [] {} 1 ok yes 4242 5m busy - 2m",
+            "- gpu stray - - - /srv/stray - - - - - yes 9 11m compact-stuck running-not-desired 2m",
+        ]
+    );
+    // the JSON: each row gains `actual`, and the claude beyond the list has no row and no state
+    let o = run(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v.len(), 3);
+    let of = |session: &str| v.iter().find(|r| r["session"] == session).unwrap();
+    assert_eq!(
+        of("bsrnuc")["actual"],
+        json!({
+            "running": false, "flag": "desired-not-running",
+            "snapshot_at": rfc3339_utc(at - 120),
+        })
+    );
+    assert_eq!(
+        of("bsrgpu")["actual"],
+        json!({
+            "running": true, "pid": 4242, "activity_at": rfc3339_utc(at - 300),
+            "health": "busy", "snapshot_at": rfc3339_utc(at - 120),
+        })
+    );
+    let stray = of("stray");
+    assert_eq!(stray["state"], Value::Null);
+    assert_eq!(stray["host"], "gpu");
+    assert_eq!(stray["dir"], "/srv/stray");
+    assert_eq!(
+        stray["actual"],
+        json!({
+            "running": true, "pid": 9, "activity_at": rfc3339_utc(at - 660),
+            "health": "compact-stuck", "flag": "running-not-desired",
+            "snapshot_at": rfc3339_utc(at - 120),
+        })
+    );
+    // `--host` narrows the rows and the claudes beyond the list alike
+    let o = run(&db.stub, &["fleet", "sessions", "--host", "gpu", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v.iter().all(|r| r["host"] == "gpu"));
+    // a squad is a thing of rows: under `--squad` nothing beyond the list is listed
+    let o = run(&db.stub, &["fleet", "sessions", "--squad", "bsr", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0]["session"], "bsrnuc");
+}
+
+/// Put a snapshot row into the stub's `claudecat_fleet`, as that host pushed it.
+fn push_snapshot(db: &Sqlited, snap: &claudecat::fleet::FleetSnapshot) {
+    let payload = serde_json::to_string(snap).unwrap();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO claudecat_fleet (host, updated_at, payload) VALUES (?1, ?2, ?3)",
+            rusqlite::params![snap.host, snap.collected_at, payload],
+        )
+        .unwrap();
+}
+
+/// A snapshot table that cannot be read costs the actual columns and one line on stderr, never
+/// the listing or its exit code.
+#[test]
+fn sessions_listing_without_readable_snapshots_warns_once_and_shows_dashes() {
+    let db = faulty(|_, sql| {
+        (sql.starts_with("SELECT host, updated_at, payload FROM claudecat_fleet"))
+            .then(|| "cannot reach Turso".to_owned())
+    });
+    let o = run(
+        &db.stub,
+        &[
+            "fleet", "sessions", "set", "nuc", "bsrnuc", "--dir", "~/c/y", "--name", "Bsr",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let o = run(&db.stub, &["fleet", "sessions"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stderr).lines().collect::<Vec<_>>(),
+        ["fleet sessions: the snapshots cannot be read (fleet sessions: Turso statement failed: cannot reach Turso); what actually runs is not shown"]
+    );
+    assert_eq!(
+        text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
+        [
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN ROW REASON RUN PID ACTIVE HEALTH FLAG SNAP",
+            "- nuc bsrnuc - continue Bsr ~/c/y claude [] {} 1 ok - - - - - -",
+        ]
+    );
+    // the JSON rows are there, each told nothing of what runs
+    let o = run(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0]["actual"], Value::Null);
+    assert_eq!(v[0]["state"], "ok");
 }
 
 #[test]
@@ -2453,8 +2654,8 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
     assert_eq!(
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
-            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN STATE REASON",
-            "- nuc new - continue New ~/y claude [] {} 1 ok",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN ROW REASON RUN PID ACTIVE HEALTH FLAG SNAP",
+            "- nuc new - continue New ~/y claude [] {} 1 ok - - - - - -",
         ]
     );
     // without the old table nothing is said of it
@@ -2929,14 +3130,14 @@ fn on_its_own_host_two_rows_in_one_directory_are_both_invalid() {
         assert!(
             lines[line].contains(&format!(" {session} - continue "))
                 && lines[line].ends_with(&format!(
-                " invalid dir `{mine}` is already session `{other}`'s directory on this host {one}"
+                " invalid dir `{mine}` is already session `{other}`'s directory on this host {one} - - - - - -"
             )),
             "{}",
             lines[line]
         );
     }
     assert!(
-        lines[3].ends_with(" own - continue Own ~/own claude [] {} 1 ok"),
+        lines[3].ends_with(" own - continue Own ~/own claude [] {} 1 ok - - - - - -"),
         "{}",
         lines[3]
     );
@@ -7922,7 +8123,7 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
             .collect()
     };
     let calls = db.stub.requests.lock().unwrap().len() - first;
-    assert_eq!(calls, 6);
+    assert_eq!(calls, 7);
     assert_eq!(
         sqls(first),
         [
@@ -7946,6 +8147,15 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
     assert_eq!(
         sqls(first + 4),
         ["CREATE UNIQUE INDEX IF NOT EXISTS claudecat_fleet_sessions_v2_one_flagship ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1"]
+    );
+    // the row's own read, then the snapshots -- the same read `fleet` uses -- for the actual
+    // columns
+    assert_eq!(
+        sqls(first + 6),
+        [
+            claudecat::fleet_store::CREATE_SQL,
+            "SELECT host, updated_at, payload FROM claudecat_fleet ORDER BY host"
+        ]
     );
     // the old row: in no squad, not a flagship, and its env the column's default: {}
     assert_eq!(

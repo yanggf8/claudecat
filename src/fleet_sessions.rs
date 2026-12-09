@@ -4,8 +4,9 @@
 //! rules (3.1) and the reading machine's allowlist (4.6), and builds the line typed into a pane
 //! for it (4.4); nothing here starts or stops a session.
 use crate::fleet_allow::Allow;
-use crate::fleet_store::{execute, int_arg, text_arg, Http, Store};
-use crate::fleet_view::align;
+use crate::fleet_ensure::DesiredSession;
+use crate::fleet_store::{execute, int_arg, text_arg, Http, Row, Store};
+use crate::fleet_view::{align, format_age, parse_rfc3339_utc};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1588,47 +1589,205 @@ fn serialize_shown_env<S: serde::Serializer>(
     env.as_ref().map(shown_env).serialize(serializer)
 }
 
-/// The sessions table: SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN STATE
-/// REASON. SQUAD is the squad's name, with `*` on its flagship, or `-`. Every
-/// cell goes through `printable`, `args` and `env` as JSON included: JSON escapes C0 itself,
-/// and would let DEL and C1 through as they are.
-pub fn render_sessions_table(rows: &[Listed]) -> String {
-    const HEADER: [&str; 13] = [
+/// What a host's last snapshot said of one session's claude: the actual process state, as of
+/// `snapshot_at`. Every field but `snapshot_at` is `None` where that snapshot told nothing of
+/// it — a build older than the fields, or unreadable there.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ActualState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flag: Option<String>,
+    /// The snapshot's `updated_at`: the moment everything above was told at.
+    pub snapshot_at: String,
+}
+
+/// One line of the `fleet sessions` listing: a desired row and what its host's last snapshot
+/// said of the session that runs it — or, for a claude beyond the desired list, the snapshot's
+/// word of it alone (there is no row: `row` is `None`, and `session` is the claude's own tmux
+/// session).
+#[derive(Clone, Debug)]
+pub struct SessionsLine {
+    pub row: Option<Listed>,
+    /// Whose line it is: the row's host, or the host whose snapshot told of the claude.
+    pub host: String,
+    /// The tmux session the line is of: the row's session, or the claude's own.
+    pub session: String,
+    /// The directory: the row's `dir` as written, or the claude's cwd.
+    pub dir: Option<String>,
+    /// What the host's last snapshot said; `None` where it says nothing of this line — no
+    /// snapshot for the host, none told of its desired sessions, no word of this (session,
+    /// window), or the snapshot table could not be read at all.
+    pub actual: Option<ActualState>,
+}
+
+impl SessionsLine {
+    fn from_row(row: Listed, actual: Option<ActualState>) -> SessionsLine {
+        SessionsLine {
+            host: row.host.clone(),
+            session: row.session.clone(),
+            dir: row.dir.clone(),
+            row: Some(row),
+            actual,
+        }
+    }
+}
+
+/// Join each desired row with its host's latest snapshot (`claudecat_fleet`, the same read
+/// `fleet` uses) by (session, window), and collect the claudes the snapshots told of beyond the
+/// desired list. `snapshots` `None`: the snapshot table could not be read (the caller says so
+/// on stderr); nothing actual is then told. An undesired claude is a line of the host whose
+/// snapshot said it, in the snapshots' order (by host, then as that host told them).
+pub fn sessions_lines(
+    rows: &[Listed],
+    snapshots: Option<&[Row]>,
+) -> (Vec<SessionsLine>, Vec<SessionsLine>) {
+    // each host's snapshot: its moment, and its desired sessions by (session, window)
+    let mut told_at: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut told: BTreeMap<&str, BTreeMap<(&str, Option<&str>), &DesiredSession>> = BTreeMap::new();
+    if let Some(snapshots) = snapshots {
+        for row in snapshots {
+            let mut desired = BTreeMap::new();
+            for d in row.snapshot.desired_sessions.iter().flatten() {
+                desired.insert((d.session.as_str(), d.window.as_deref()), d);
+            }
+            told_at.insert(row.host.as_str(), row.updated_at.as_str());
+            told.insert(row.host.as_str(), desired);
+        }
+    }
+    let lines = rows
+        .iter()
+        .map(|r| {
+            let actual = told.get(r.host.as_str()).and_then(|desired| {
+                desired
+                    .get(&(r.session.as_str(), r.window.as_deref()))
+                    .map(|d| ActualState {
+                        running: d.running,
+                        pid: d.pid,
+                        activity_at: d.activity_at.clone(),
+                        health: d.health.clone(),
+                        flag: d.flag.clone(),
+                        snapshot_at: told_at[r.host.as_str()].to_owned(),
+                    })
+            });
+            SessionsLine::from_row(r.clone(), actual)
+        })
+        .collect();
+    let undesired = snapshots
+        .into_iter()
+        .flatten()
+        .flat_map(|row| {
+            row.snapshot
+                .undesired_sessions
+                .iter()
+                .flatten()
+                .map(|u| SessionsLine {
+                    row: None,
+                    host: row.host.clone(),
+                    session: u.tmux.clone(),
+                    dir: u.cwd.clone(),
+                    actual: Some(ActualState {
+                        running: Some(u.running),
+                        pid: Some(u.pid),
+                        activity_at: u.activity_at.clone(),
+                        health: u.health.clone(),
+                        flag: Some(u.flag.clone()),
+                        snapshot_at: row.updated_at.clone(),
+                    }),
+                })
+        })
+        .collect();
+    (lines, undesired)
+}
+
+/// The sessions table: SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN ROW REASON,
+/// then what the hosts' last snapshots said actually runs there: RUN PID ACTIVE HEALTH FLAG
+/// SNAP. ROW is the row's validity (`ok` or `invalid`; `-`: no row, a claude beyond the desired
+/// list). RUN is `yes` or `no`; ACTIVE and SNAP are ages; everything not told is `-`. Every
+/// cell goes through `printable`, `args` and `env` (masked, `shown_env`) as JSON included: JSON
+/// escapes C0 itself, and would let DEL and C1 through as they are.
+pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
+    const HEADER: [&str; 19] = [
         "SQUAD", "HOST", "SESSION", "WINDOW", "START", "NAME", "DIR", "LAUNCHER", "ARGS", "ENV",
-        "EN", "STATE", "REASON",
+        "EN", "ROW", "REASON", "RUN", "PID", "ACTIVE", "HEALTH", "FLAG", "SNAP",
     ];
+    let dash = || "-".to_owned();
     let cell = |v: &Option<String>| printable(v.as_deref().unwrap_or("-"));
+    let age = |at: Option<&str>| {
+        at.and_then(parse_rfc3339_utc)
+            .map(|t| format_age(now.saturating_sub(t)))
+            .unwrap_or_else(dash)
+    };
     let mut cells: Vec<Vec<String>> = vec![HEADER.map(str::to_owned).to_vec()];
-    for r in rows {
-        let squad = match &r.squad {
-            Some(squad) if r.flagship => format!("{}*", printable(squad)),
-            Some(squad) => printable(squad),
-            None => "-".to_owned(),
+    for line in lines {
+        let row = line.row.as_ref();
+        let actual = line.actual.as_ref();
+        let told = |what: &dyn Fn(&ActualState) -> Option<String>| {
+            actual
+                .and_then(what)
+                .map(|x| printable(&x))
+                .unwrap_or_else(dash)
         };
+        let squad = row
+            .and_then(|r| r.squad.as_ref().map(|s| (printable(s), r.flagship)))
+            .map(
+                |(squad, flagship)| {
+                    if flagship {
+                        format!("{squad}*")
+                    } else {
+                        squad
+                    }
+                },
+            )
+            .unwrap_or_else(dash);
         cells.push(vec![
             squad,
-            printable(&r.host),
-            printable(&r.session),
-            cell(&r.window),
-            r.start
+            printable(&line.host),
+            printable(&line.session),
+            row.map(|r| cell(&r.window)).unwrap_or_else(dash),
+            row.and_then(|r| r.start)
                 .map(|s| s.as_str().to_owned())
-                .unwrap_or_else(|| "-".to_owned()),
-            cell(&r.name),
-            cell(&r.dir),
-            cell(&r.launcher),
-            r.args
-                .as_ref()
-                .map(|a| printable(&serde_json::to_string(a).unwrap_or_default()))
-                .unwrap_or_else(|| "-".to_owned()),
-            r.env
-                .as_ref()
-                .map(|e| printable(&serde_json::to_string(&shown_env(e)).unwrap_or_default()))
-                .unwrap_or_else(|| "-".to_owned()),
-            r.enabled
+                .unwrap_or_else(dash),
+            row.map(|r| cell(&r.name)).unwrap_or_else(dash),
+            cell(&line.dir),
+            row.map(|r| cell(&r.launcher)).unwrap_or_else(dash),
+            row.map(|r| {
+                r.args
+                    .as_ref()
+                    .map(|a| printable(&serde_json::to_string(a).unwrap_or_default()))
+                    .unwrap_or_else(dash)
+            })
+            .unwrap_or_else(dash),
+            row.map(|r| {
+                r.env
+                    .as_ref()
+                    .map(|e| printable(&serde_json::to_string(&shown_env(e)).unwrap_or_default()))
+                    .unwrap_or_else(dash)
+            })
+            .unwrap_or_else(dash),
+            row.and_then(|r| r.enabled)
                 .map(|e| u8::from(e).to_string())
-                .unwrap_or_else(|| "-".to_owned()),
-            r.state.to_owned(),
-            r.reason.as_deref().map(printable).unwrap_or_default(),
+                .unwrap_or_else(dash),
+            row.map(|r| r.state.to_owned()).unwrap_or_else(dash),
+            row.and_then(|r| r.reason.as_deref().map(printable))
+                .unwrap_or_default(),
+            actual
+                .and_then(|a| a.running)
+                .map(|running| if running { "yes" } else { "no" }.to_owned())
+                .unwrap_or_else(dash),
+            actual
+                .and_then(|a| a.pid)
+                .map_or_else(dash, |pid| pid.to_string()),
+            age(actual.and_then(|a| a.activity_at.as_deref())),
+            told(&|a| a.health.clone()),
+            told(&|a| a.flag.clone()),
+            age(actual.map(|a| a.snapshot_at.as_str())),
         ]);
     }
     align(&cells)
@@ -1653,11 +1812,40 @@ pub fn render_hosts_table(rows: &[ListedHost]) -> String {
     align(&cells)
 }
 
-/// The rows as JSON, to be read by a person or a terminal: what `serde_json` writes for them,
-/// with every control character inside a string shown as `\u{…}`, as the table shows it. JSON's
-/// own escapes cover C0 only: DEL and C1 would otherwise reach the terminal as they are.
-pub fn render_sessions_json(rows: &[Listed]) -> String {
-    shown_json(rows)
+/// The lines as JSON, to be read by a person or a terminal: each row as it always was, with
+/// `actual` — what the host's last snapshot said of the session — or `null` where that snapshot
+/// says nothing of the line. A line beyond the desired list has no row: its `state` is `null`
+/// and `actual` carries `running-not-desired`. Every control character inside a string is shown
+/// as `\u{…}`, as the table shows it: JSON's own escapes cover C0 only, and would let DEL and
+/// C1 through as they are.
+pub fn render_sessions_json(lines: &[SessionsLine]) -> String {
+    let values: Vec<Value> = lines.iter().map(line_value).collect();
+    shown_json(&values)
+}
+
+/// One line as the JSON above writes it.
+fn line_value(line: &SessionsLine) -> Value {
+    let mut value = match &line.row {
+        Some(row) => serde_json::to_value(row).unwrap_or(Value::Null),
+        None => {
+            let mut value = json!({
+                "host": line.host,
+                "session": line.session,
+                "enabled": Value::Null,
+                "squad": Value::Null,
+                "flagship": false,
+                "state": Value::Null,
+            });
+            if let Some(dir) = &line.dir {
+                value["dir"] = json!(dir);
+            }
+            value
+        }
+    };
+    value["actual"] = line.actual.as_ref().map_or(Value::Null, |a| {
+        serde_json::to_value(a).unwrap_or(Value::Null)
+    });
+    value
 }
 
 /// The hosts as JSON, as `render_sessions_json` writes the sessions.
@@ -1723,6 +1911,7 @@ mod tests {
 
     use super::*;
     use crate::fleet_allow::{parse_allow, DEFAULT_LAUNCHER};
+    use crate::fleet_ensure::UndesiredSession;
     use std::fs;
     use std::process::Command;
 
@@ -3059,12 +3248,13 @@ mod tests {
                     .into(),
             ),
         };
-        // written out by hand: two spaces between columns, none after the last
+        // written out by hand: two spaces between columns, none after the last; the six
+        // columns of the actual state are all `-`, no snapshot having been read
         let lines = [
-            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  ENV        EN  STATE    REASON",
-            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    {}         1   ok",
-            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    {\"A\":\"x\"}  0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -",
-            "-      nuc   odd      -       -         -        -                     -         -     -          -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing",
+            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  ENV        EN  ROW      REASON                                                                                   RUN  PID  ACTIVE  HEALTH  FLAG  SNAP",
+            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    {}         1   ok                                                                                                -    -    -       -       -     -",
+            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    {\"A\":\"x\"}  0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -                                          -    -    -       -       -     -",
+            "-      nuc   odd      -       -         -        -                     -         -     -          -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing  -    -    -       -       -     -",
         ];
         let ok = Listed {
             squad: Some("bsr".into()),
@@ -3075,11 +3265,13 @@ mod tests {
             squad: Some("bsr".into()),
             ..invalid
         };
-        let table = render_sessions_table(&[ok, invalid, unreadable]);
-        assert_eq!(table, lines.join("\n") + "\n");
+        let (told, none) = sessions_lines(&[ok, invalid, unreadable], None);
+        assert!(none.is_empty());
+        let table = render_sessions_table(&told, LISTING_NOW);
+        assert_eq!(table.lines().collect::<Vec<_>>(), lines.to_vec(), "{table}");
         assert_eq!(
-            render_sessions_table(&[]),
-            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  ENV  EN  STATE  REASON\n"
+            render_sessions_table(&[], LISTING_NOW),
+            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  ENV  EN  ROW  REASON  RUN  PID  ACTIVE  HEALTH  FLAG  SNAP\n"
         );
         assert_eq!(render_hosts_table(&[]), "HOST  SSH  CAPS  STATE  REASON\n");
     }
@@ -3457,7 +3649,9 @@ mod tests {
             out[0].reason.as_deref(),
             Some("args value must not contain control characters")
         );
-        let table = render_sessions_table(&out);
+        let (lines, none) = sessions_lines(&out, None);
+        assert!(none.is_empty());
+        let table = render_sessions_table(&lines, LISTING_NOW);
         // JSON escapes C0 itself; DEL and C1 are written as the table writes them elsewhere
         assert!(
             table.contains(r#"["--remote-control","a\u0003b\u{7f}c\u{9b}d"]"#),
@@ -3470,12 +3664,17 @@ mod tests {
         );
         // the JSON shows every string through `printable` (a JSON reader gets the text
         // `a\u{3}b\u{7f}c\u{9b}d`), so its own text has each backslash escaped
-        let json_out = render_sessions_json(&out);
+        let json_out = render_sessions_json(&lines);
         assert!(json_out.contains(r"a\\u{3}b\\u{7f}c\\u{9b}d"), "{json_out}");
         assert_eq!(
             serde_json::from_str::<Value>(&json_out).unwrap()[4]["state"],
             json!("ok")
         );
+        // a row that is whole is shown as it is, its actual columns all `-`
+        assert!(table
+            .lines()
+            .map(squeeze)
+            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok - - - - - -"));
         for (what, text) in [("table", table), ("json", json_out)] {
             let raw = text
                 .chars()
@@ -3483,12 +3682,6 @@ mod tests {
                 .collect::<String>();
             assert!(raw.is_empty(), "{what}: {raw:?}");
         }
-        // a row that is whole is shown as it is
-        let squeeze = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(render_sessions_table(&out)
-            .lines()
-            .map(squeeze)
-            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok"));
     }
 
     #[test]
@@ -3679,11 +3872,14 @@ mod tests {
 
     #[test]
     fn the_sessions_json_has_squad_null_or_a_name_and_flagship_a_bool() {
-        let v: Value = serde_json::from_str(&render_sessions_json(&[
-            in_squad("nuc", "bsrnuc", Some("bsr"), true),
-            in_squad("gpu", "lone", None, false),
-        ]))
-        .unwrap();
+        let (lines, _) = sessions_lines(
+            &[
+                in_squad("nuc", "bsrnuc", Some("bsr"), true),
+                in_squad("gpu", "lone", None, false),
+            ],
+            None,
+        );
+        let v: Value = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
         assert_eq!(
             (v[0]["squad"].clone(), v[0]["flagship"].clone()),
             (json!("bsr"), json!(true))
@@ -3773,5 +3969,315 @@ mod tests {
         for db in [&old, &fresh] {
             db.execute_batch(CREATE_ONE_FLAGSHIP_INDEX_SQL).unwrap();
         }
+    }
+
+    // ---- the listing joined with the snapshots ----
+
+    const LISTING_NOW: u64 = 1_795_169_472; // 2026-11-20T10:11:12Z
+
+    /// A table line with its column padding reduced to one space, so cells compare as words.
+    fn squeeze(line: &str) -> String {
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// One row of the listing as Turso sends it, read through the rules: `ok` on this machine.
+    fn a_row(host: &str, session: &str, window: Option<&str>) -> Listed {
+        let r = base();
+        let cells = vec![
+            text(host),
+            text(session),
+            window.map(text).unwrap_or_else(|| json!({"type": "null"})),
+            text(&r.dir),
+            text(&r.name),
+            text(r.start.as_str()),
+            text(&r.launcher),
+            text(&serde_json::to_string(&r.args).unwrap()),
+            json!({"type":"integer","value":"1"}),
+            text(&r.updated_at),
+        ];
+        read_cells(
+            &[Value::Array(cells)],
+            &Allow::default(),
+            "/home/u",
+            Some("nuc"),
+        )
+        .into_iter()
+        .next()
+        .unwrap()
+    }
+
+    /// A host's snapshot row: pushed `age` seconds before LISTING_NOW, with `desired` told of
+    /// its sessions and `undesired` of its claudes beyond the list.
+    fn a_snapshot(
+        host: &str,
+        age: u64,
+        desired: Vec<DesiredSession>,
+        undesired: Vec<UndesiredSession>,
+    ) -> Row {
+        let mut snap = crate::fleet::assemble(
+            host,
+            "linux",
+            LISTING_NOW - age,
+            Ok(json!({"load_1m": 0.5})),
+            Some(vec![]),
+        );
+        snap.desired_sessions = Some(desired);
+        snap.undesired_sessions = Some(undesired);
+        Row {
+            host: host.to_owned(),
+            updated_at: snap.collected_at.clone(),
+            snapshot: snap,
+        }
+    }
+
+    fn desired(
+        session: &str,
+        window: Option<&str>,
+        running: Option<bool>,
+        health: Option<&str>,
+        flag: Option<&str>,
+    ) -> DesiredSession {
+        DesiredSession {
+            session: session.to_owned(),
+            window: window.map(str::to_owned),
+            enabled: true,
+            state: "ok".to_owned(),
+            running,
+            pid: running.filter(|r| *r).map(|_| 4242),
+            activity_at: running
+                .filter(|r| *r)
+                .map(|_| "2026-11-20T10:10:02Z".to_owned()),
+            health: health.map(str::to_owned),
+            flag: flag.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn rows_join_their_hosts_snapshots_by_session_and_window() {
+        let rows = vec![
+            a_row("nuc", "bsr", None),
+            a_row("nuc", "work", Some("claude")),
+            a_row("gpu", "bsr", None),
+        ];
+        let same_window = desired("work", Some("claude"), Some(true), Some("busy"), None);
+        let no_window_told = desired("bsr", None, Some(false), None, Some("desired-not-running"));
+        // a window the row does not name: no word of that (session, window)
+        let other_window = desired("bsr", Some("other"), Some(true), Some("busy"), None);
+        let snapshots = vec![
+            a_snapshot(
+                "nuc",
+                60,
+                vec![no_window_told, same_window, other_window],
+                vec![],
+            ),
+            // gpu told nothing of its desired sessions, but told of a claude beyond the list
+            a_snapshot(
+                "gpu",
+                3600,
+                vec![],
+                vec![UndesiredSession {
+                    tmux: "stray".to_owned(),
+                    pid: 9,
+                    cwd: Some("/home/u/stray".to_owned()),
+                    running: true,
+                    activity_at: Some("2026-11-20T10:00:00Z".to_owned()),
+                    health: Some("idle".to_owned()),
+                    flag: "running-not-desired".to_owned(),
+                }],
+            ),
+        ];
+        let (lines, undesired) = sessions_lines(&rows, Some(&snapshots));
+        assert_eq!(lines.len(), 3);
+        // (session, window) found: told, with the snapshot's own moment
+        assert_eq!(
+            (
+                lines[1].session.as_str(),
+                lines[1].actual.as_ref().and_then(|a| a.running),
+                lines[1].actual.as_ref().and_then(|a| a.pid),
+                lines[1].actual.as_ref().and_then(|a| a.flag.as_deref()),
+                lines[1]
+                    .actual
+                    .as_ref()
+                    .map(|a| a.snapshot_at.as_str())
+                    .unwrap_or_default(),
+            ),
+            ("work", Some(true), Some(4242), None, "2026-11-20T10:10:12Z",)
+        );
+        // a snapshot of a host that never pushed: nothing said of its rows
+        assert!(lines.iter().all(|l| l.host != "mac"));
+        // the snapshot table could not be read: nothing actual is told, and nothing beyond
+        let (blind, none) = sessions_lines(&rows, None);
+        assert_eq!(blind.len(), 3);
+        assert!(blind.iter().all(|l| l.actual.is_none()));
+        assert!(none.is_empty());
+        // a host that told nothing of its desired sessions says nothing of the rows either
+        let (told, _) = sessions_lines(
+            &[a_row("gpu", "bsr", None)],
+            Some(&[a_snapshot("gpu", 60, vec![], vec![])]),
+        );
+        assert!(told[0].actual.is_none());
+        // a snapshot of a build before the fields: told, but each field not
+        let old = DesiredSession {
+            session: "bsr".to_owned(),
+            window: None,
+            enabled: true,
+            state: "ok".to_owned(),
+            running: None,
+            pid: None,
+            activity_at: None,
+            health: None,
+            flag: None,
+        };
+        let (told, _) = sessions_lines(
+            &[a_row("nuc", "bsr", None)],
+            Some(&[a_snapshot("nuc", 60, vec![old], vec![])]),
+        );
+        let actual = told[0].actual.as_ref().unwrap();
+        assert_eq!(
+            (
+                actual.running,
+                actual.pid,
+                actual.activity_at.as_deref(),
+                actual.health.as_deref(),
+                actual.flag.as_deref(),
+                actual.snapshot_at.as_str()
+            ),
+            (None, None, None, None, None, "2026-11-20T10:10:12Z")
+        );
+        // the claudes beyond the list are lines of the host whose snapshot said them
+        assert_eq!(undesired.len(), 1);
+        assert_eq!(
+            (
+                undesired[0].row.is_none(),
+                undesired[0].host.as_str(),
+                undesired[0].session.as_str(),
+                undesired[0].dir.as_deref(),
+                undesired[0].actual.as_ref().and_then(|a| a.pid),
+                undesired[0].actual.as_ref().and_then(|a| a.flag.as_deref()),
+            ),
+            (
+                true,
+                "gpu",
+                "stray",
+                Some("/home/u/stray"),
+                Some(9),
+                Some("running-not-desired")
+            )
+        );
+        // a host with no snapshot row of its own says nothing of its rows, and none beyond
+        let (told, beyond) = sessions_lines(&[a_row("mac", "m", None)], Some(&snapshots));
+        assert!(told[0].actual.is_none());
+        assert_eq!(beyond.len(), 1, "only gpu's snapshot told of one");
+    }
+
+    #[test]
+    fn the_sessions_table_shows_the_actual_columns_and_row_for_validity() {
+        // a row told of its claude, one not told, and a claude beyond the desired list
+        let rows = vec![a_row("nuc", "bsr", None), a_row("gpu", "bsr", None)];
+        let snapshots = vec![
+            a_snapshot(
+                "nuc",
+                60,
+                vec![desired("bsr", None, Some(true), Some("busy"), None)],
+                vec![UndesiredSession {
+                    tmux: "stray".to_owned(),
+                    pid: 9,
+                    cwd: Some("/home/u/stray".to_owned()),
+                    running: true,
+                    activity_at: Some("2026-11-20T10:00:00Z".to_owned()),
+                    health: Some("compact-stuck".to_owned()),
+                    flag: "running-not-desired".to_owned(),
+                }],
+            ),
+            a_snapshot(
+                "gpu",
+                7200,
+                vec![desired(
+                    "bsr",
+                    None,
+                    Some(false),
+                    None,
+                    Some("desired-not-running"),
+                )],
+                vec![],
+            ),
+        ];
+        let (mut lines, undesired) = sessions_lines(&rows, Some(&snapshots));
+        lines.extend(undesired);
+        let out = render_sessions_table(&lines, LISTING_NOW);
+        let squeezed: Vec<String> = out.lines().map(squeeze).collect();
+        assert_eq!(
+            squeezed,
+            [
+                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN ROW REASON RUN PID ACTIVE HEALTH FLAG SNAP",
+                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok yes 4242 1m busy - 1m",
+                "- gpu bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok no - - - desired-not-running 2h",
+                "- nuc stray - - - /home/u/stray - - - - - yes 9 11m compact-stuck running-not-desired 1m",
+            ],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_sessions_table_without_snapshots_shows_dashes_for_all_it_cannot_tell() {
+        let rows = vec![a_row("nuc", "bsr", None)];
+        let (lines, undesired) = sessions_lines(&rows, None);
+        assert!(undesired.is_empty());
+        let out = render_sessions_table(&lines, LISTING_NOW);
+        let squeezed: Vec<String> = out.lines().map(squeeze).collect();
+        assert_eq!(
+            squeezed,
+            [
+                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN ROW REASON RUN PID ACTIVE HEALTH FLAG SNAP",
+                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok - - - - - -",
+            ],
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_json_gains_actual_and_a_claude_beyond_the_list_has_no_state() {
+        let rows = vec![a_row("nuc", "bsr", None), a_row("gpu", "bsr", None)];
+        let snapshots = vec![a_snapshot(
+            "nuc",
+            60,
+            vec![desired("bsr", None, Some(true), Some("api-error"), None)],
+            vec![UndesiredSession {
+                tmux: "stray".to_owned(),
+                pid: 9,
+                cwd: None,
+                running: true,
+                activity_at: None,
+                health: None,
+                flag: "running-not-desired".to_owned(),
+            }],
+        )];
+        let (mut lines, undesired) = sessions_lines(&rows, Some(&snapshots));
+        lines.extend(undesired);
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        assert_eq!(v.len(), 3);
+        // a row whose snapshot says nothing of it: null, not a guess
+        assert_eq!(v[1]["actual"], Value::Null);
+        assert_eq!(v[1]["state"], "ok");
+        // a row told: the actual object, every field it told
+        assert_eq!(
+            v[0]["actual"],
+            json!({
+                "running": true, "pid": 4242, "activity_at": "2026-11-20T10:10:02Z",
+                "health": "api-error", "snapshot_at": "2026-11-20T10:10:12Z",
+            }),
+            "the flag it did not tell is not written"
+        );
+        // a claude beyond the list: no row, no state, and its own word in actual
+        assert_eq!(v[2]["state"], Value::Null);
+        assert_eq!(v[2]["session"], "stray");
+        assert!(v[2].get("dir").is_none(), "its directory could not be read");
+        assert_eq!(
+            v[2]["actual"],
+            json!({
+                "running": true, "pid": 9, "flag": "running-not-desired",
+                "snapshot_at": "2026-11-20T10:10:12Z",
+            })
+        );
     }
 }
