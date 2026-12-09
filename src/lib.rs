@@ -13,6 +13,7 @@ pub mod fleet_store;
 pub mod fleet_tmux;
 pub mod fleet_tools;
 pub mod fleet_view;
+pub mod fleet_wake;
 pub mod gate;
 pub mod gate_cpu_busy;
 pub mod gate_stats;

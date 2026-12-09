@@ -625,6 +625,8 @@ pub fn classify(code: Option<i32>) -> &'static str {
         Some(2) => TOO_OLD,
         Some(3) => ATTENTION,
         Some(crate::fleet_ensure::NO_RC_EXIT) => NO_RC,
+        // a claude that could not be woken, or sits in a dialog: a person is to look at it
+        Some(crate::fleet_ensure::WAKE_EXIT) => ATTENTION,
         Some(127) => NOT_INSTALLED,
         Some(255) => UNREACHABLE,
         Some(_) | None => ERROR,
@@ -638,6 +640,9 @@ fn reason(result: &str, code: Option<i32>, timeout: Duration) -> String {
         .map(|c| format!("exit {c}"))
         .unwrap_or_else(|| "killed by a signal".to_owned());
     match result {
+        ATTENTION if code == Some(crate::fleet_ensure::WAKE_EXIT) => format!(
+            "ensure answered {exit}: a session could not be woken or sits in a dialog (`claudecat fleet sessions` shows it in WAKE)"
+        ),
         ATTENTION => format!("ensure answered {exit}: a session is busy or attended"),
         NO_RC => format!(
             "ensure answered {exit}: a session runs claude with remote control off (`claudecat fleet ensure --dry-run` there names it)"
@@ -2296,6 +2301,8 @@ mod tests {
             (Some(2), TOO_OLD),
             (Some(3), ATTENTION),
             (Some(4), NO_RC),
+            // a claude that could not be woken, or sits in a dialog
+            (Some(5), ATTENTION),
             (Some(127), NOT_INSTALLED),
             (Some(255), UNREACHABLE),
             (Some(9), ERROR),
@@ -2303,6 +2310,20 @@ mod tests {
         ] {
             assert_eq!(classify(code), result, "{code:?}");
         }
+        assert_eq!(crate::fleet_ensure::WAKE_EXIT, 5);
+        // attention for a wake says so, apart from the busy-or-attended attention, and each reason
+        // is the same from round to round
+        let timeout = std::time::Duration::from_secs(1);
+        let wake = reason(ATTENTION, Some(5), timeout);
+        assert_eq!(
+            wake,
+            "ensure answered exit 5: a session could not be woken or sits in a dialog (`claudecat fleet sessions` shows it in WAKE)"
+        );
+        assert_eq!(wake, reason(ATTENTION, Some(5), timeout));
+        assert_eq!(
+            reason(ATTENTION, Some(3), timeout),
+            "ensure answered exit 3: a session is busy or attended"
+        );
     }
 
     #[test]

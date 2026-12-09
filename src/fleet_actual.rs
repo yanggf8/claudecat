@@ -188,16 +188,18 @@ fn activity_at(file: &Value, transcript: Option<&Path>) -> Option<String> {
 /// assistant line says the API call failed). `None` where it cannot be told: no own file, a
 /// status this build does not know, a transcript that cannot be read, or a moment in it that
 /// cannot be read where the rule needs it.
+/// With it, for `compact-stuck` and `api-error`, the key of the episode (`Health::episode`).
 fn health(
     cwd: Option<&str>,
     config: &Path,
     file: &Value,
     now: u64,
     stuck_secs: u64,
-) -> Option<String> {
+) -> Option<Health> {
+    let plain = |name: &str| Some(Health::of(name));
     match file.get("status").and_then(Value::as_str) {
-        Some("busy") => return Some(BUSY.to_owned()),
-        Some("waiting") => return Some(DIALOG.to_owned()),
+        Some("busy") => return plain(BUSY),
+        Some("waiting") => return plain(DIALOG),
         Some("idle") => {}
         // any other status is a format this build does not know
         _ => return None,
@@ -207,8 +209,17 @@ fn health(
     let tail = transcript_tail(&transcript_path(config, cwd, session_id))?;
     // the last compaction and the last assistant message of the tail, each by its place in it;
     // a line that is not JSON (half a line, or worse) is skipped, and so is a sidechain's
-    let mut compact: Option<(usize, Option<u64>, bool)> = None;
-    let mut assistant: Option<(usize, bool)> = None;
+    let mut compact: Option<(usize, Option<u64>, bool, Option<String>)> = None;
+    let mut assistant: Option<(usize, bool, Option<String>)> = None;
+    // a line's own id, else (for a compaction only) the moment it says: what tells one episode
+    // from another
+    let uuid = |value: &Value| {
+        value
+            .get("uuid")
+            .and_then(Value::as_str)
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned)
+    };
     for (place, line) in tail.iter().enumerate() {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -229,30 +240,62 @@ fn health(
                 .and_then(|m| m.get("trigger"))
                 .and_then(Value::as_str)
                 == Some("manual");
-            compact = Some((place, at, manual));
+            let key = uuid(&value).or_else(|| {
+                value
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+            });
+            compact = Some((place, at, manual, key));
         } else if value.get("type").and_then(Value::as_str) == Some("assistant") {
             let failed = value.get("isApiErrorMessage") == Some(&Value::Bool(true));
-            assistant = Some((place, failed));
+            assistant = Some((place, failed, uuid(&value)));
         }
     }
-    if let Some((at, moment, manual)) = compact {
-        if assistant.is_none_or(|(place, _)| place < at) {
+    if let Some((at, moment, manual, key)) = compact {
+        if assistant.as_ref().is_none_or(|(place, ..)| *place < at) {
             if manual {
-                return Some(IDLE.to_owned());
+                return plain(IDLE);
             }
             // a compaction whose moment cannot be read cannot be told old: nothing is said
             let told = moment?;
             if now.saturating_sub(told) > stuck_secs {
-                return Some(COMPACT_STUCK.to_owned());
+                return Some(Health {
+                    name: COMPACT_STUCK.to_owned(),
+                    episode: key,
+                });
             }
             // a failed call before the compaction is behind it: not this session's state now
-            return Some(IDLE.to_owned());
+            return plain(IDLE);
         }
     }
     Some(match assistant {
-        Some((_, true)) => API_ERROR.to_owned(),
-        _ => IDLE.to_owned(),
+        Some((_, true, key)) => Health {
+            name: API_ERROR.to_owned(),
+            episode: key,
+        },
+        _ => Health::of(IDLE),
     })
+}
+
+/// The health of one claude, and which episode it is in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Health {
+    pub name: String,
+    /// For `compact-stuck`, the `uuid` of the compaction's line (its timestamp where it has no
+    /// uuid); for `api-error`, the `uuid` of the failed assistant line. What a wake counts its
+    /// tries under. `None` for any other health, and where the line has no key to give.
+    pub episode: Option<String>,
+}
+
+impl Health {
+    fn of(name: &str) -> Health {
+        Health {
+            name: name.to_owned(),
+            episode: None,
+        }
+    }
 }
 
 /// What Claude Code's own files say of one running claude.
@@ -260,6 +303,10 @@ fn health(
 pub struct ClaudeFiles {
     pub activity_at: Option<String>,
     pub health: Option<String>,
+    /// The episode of a `compact-stuck` or `api-error` health (`Health::episode`).
+    pub episode: Option<String>,
+    /// The claude's status in its own pid file, as it is written (`idle`, `busy`, `waiting`).
+    pub status: Option<String>,
 }
 
 /// What Claude Code's own files say of one running claude: when it was last active, and its
@@ -286,9 +333,15 @@ pub fn claude_files(
         .get("sessionId")
         .and_then(Value::as_str)
         .map(|id| transcript_path(&config, cwd.as_deref().unwrap_or_default(), id));
+    let told = health(cwd.as_deref(), &config, &file, now, stuck_secs);
     ClaudeFiles {
         activity_at: activity_at(&file, transcript.as_deref()),
-        health: health(cwd.as_deref(), &config, &file, now, stuck_secs),
+        episode: told.as_ref().and_then(|h| h.episode.clone()),
+        health: told.map(|h| h.name),
+        status: file
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }
 }
 
@@ -586,6 +639,85 @@ mod tests {
             &procs,
             7
         ));
+    }
+
+    #[test]
+    fn the_episode_of_a_stuck_claude_is_the_uuid_of_the_line_that_stopped_it() {
+        let (t, home) = home();
+        let pid = 7;
+        let cwd = "/home/yanggf/a/claudecat";
+        let procs = plain(one_claude(pid, cwd, None));
+        let of = |status: &str, lines: &[String]| {
+            pid_file(
+                &home,
+                pid,
+                json!({"status": status, "sessionId": "s1", "cwd": cwd}),
+            );
+            transcript(&home, cwd, "s1", lines, 0);
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK)
+        };
+        let compact = |fields: Value| {
+            let mut line = json!({
+                "type": "system", "subtype": "compact_boundary",
+                "timestamp": "2026-11-20T09:00:00.000Z",
+                "compactMetadata": {"trigger": "auto"}
+            });
+            for (k, v) in fields.as_object().unwrap() {
+                line[k] = v.clone();
+            }
+            said(line)
+        };
+        // compact-stuck: the compaction's uuid; without one, its timestamp
+        let told = of("idle", &[compact(json!({"uuid": "c-1"}))]);
+        assert_eq!(
+            (
+                told.health.as_deref(),
+                told.episode.as_deref(),
+                told.status.as_deref()
+            ),
+            (Some(COMPACT_STUCK), Some("c-1"), Some("idle"))
+        );
+        let told = of("idle", &[compact(json!({}))]);
+        assert_eq!(told.episode.as_deref(), Some("2026-11-20T09:00:00.000Z"));
+        // a second compaction is another episode
+        let told = of(
+            "idle",
+            &[
+                compact(json!({"uuid": "c-1"})),
+                compact(json!({"uuid": "c-2"})),
+            ],
+        );
+        assert_eq!(told.episode.as_deref(), Some("c-2"));
+        // api-error: the failed assistant line's uuid, and no timestamp stands in for it
+        let failed = |fields: Value| {
+            let mut line = json!({
+                "type": "assistant", "timestamp": "2026-11-20T10:00:00.000Z",
+                "isApiErrorMessage": true
+            });
+            for (k, v) in fields.as_object().unwrap() {
+                line[k] = v.clone();
+            }
+            said(line)
+        };
+        let told = of("idle", &[failed(json!({"uuid": "a-9"}))]);
+        assert_eq!(
+            (told.health.as_deref(), told.episode.as_deref()),
+            (Some(API_ERROR), Some("a-9"))
+        );
+        let told = of("idle", &[failed(json!({}))]);
+        assert_eq!(
+            (told.health.as_deref(), told.episode),
+            (Some(API_ERROR), None)
+        );
+        // any other health has no episode, an assistant line after the compaction ends it
+        let answered = said(json!({"type": "assistant", "uuid": "a-1"}));
+        let told = of("idle", &[compact(json!({"uuid": "c-1"})), answered]);
+        assert_eq!((told.health.as_deref(), told.episode), (Some(IDLE), None));
+        let told = of("busy", &[compact(json!({"uuid": "c-1"}))]);
+        assert_eq!((told.health.as_deref(), told.episode), (Some(BUSY), None));
+        let told = of("waiting", &[]);
+        assert_eq!((told.health.as_deref(), told.episode), (Some(DIALOG), None));
+        drop(t);
     }
 
     #[test]

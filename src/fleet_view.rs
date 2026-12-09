@@ -1055,6 +1055,7 @@ mod tests {
             pid: None,
             activity_at: None,
             health: None,
+            wake: None,
             flag: None,
         };
         let mut r = row("nuc", 0, Ok(status(None)));

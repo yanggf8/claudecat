@@ -307,9 +307,9 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 | 指令 | 做什麼 |
 |---|---|
-| `claudecat fleet sessions [set … \| rm …] [--host H] [--squad NAME] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--env KEY=VALUE]… [--disable] [--squad NAME [--flagship]]` 寫一列（`.` 是本機）。分隊與環境變數見下，實際狀態欄見「實際狀態」一節。launcher、旗標與環境變數只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
+| `claudecat fleet sessions [set … \| rm …] [--host H] [--squad NAME] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--env KEY=VALUE]… [--nudge TEXT] [--notify aib:BOARD:TO] [--disable] [--squad NAME [--flagship]]` 寫一列（`.` 是本機）。分隊與環境變數見下，實際狀態欄見「實際狀態」一節，`--nudge`／`--notify` 見「叫醒卡住的 session」一節。launcher、旗標與環境變數只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
 | `claudecat fleet hosts [set <host> <user@addr[:port]> [--cap NAME]... \| rm <host>] [--json]` | 各台怎麼連（`claudecat_fleet_hosts`），給另一台機器跑指令用。只接受 `user@host[:port]`，不接受 `local` |
-| `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`4` 有列是 `no-rc`（Claude 在跑但列上要求的 remote control 沒開；不打字補開）；`1` 有錯誤（failed、flapping、invalid、讀不到清單）。macOS 直接結束 |
+| `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`4` 有列是 `no-rc`（Claude 在跑但列上要求的 remote control 沒開；不打字補開）；`5` 有列叫不醒（`cannot-wake`）或對話框一直在（`dialog-stuck`），見「叫醒卡住的 session」；`1` 有錯誤（failed、flapping、invalid、讀不到清單）。macOS 直接結束 |
 | `claudecat fleet patrol` | 跑一輪巡檢（只有主巡檢機與備援巡檢機會做事，見下）。結束碼 `0` 沒有錯誤、`1` 有錯誤（busy 不算）或這一輪是備援接手 |
 | `claudecat fleet patrol show [--json]` | 主巡檢／備援是誰、`heartbeat_at` 與 `effective_at` 各多久以前；超過 30 分鐘標 WARNING（primary 兩個都看；備援的 `heartbeat_at` 一律看，`effective_at` 只在 primary 停擺或沒有 primary 時才看——待命時它本來就不會動）。`claudecat fleet` 的表格上方也各有一行 |
 | `claudecat fleet patrol assign --primary <host> --backup <host> [--skip-check]` | 指定主備兩台（`assigned_by` 記本機名）。拒絕：同一台、不在 hosts 表、是 macOS、或 `patrol check` 不過（兩台**各自**都要能通知）。`--skip-check` 留給「下指令的機器 ssh 不到那兩台」的情形：檢查是從**本機**測的，不是從主巡檢機測的 |
@@ -353,6 +353,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 - `pid`：找到的 claude 中最低的 pid。
 - `activity_at`：該 claude 最後活動時間（RFC 3339 UTC）＝其 pid 檔的 `statusUpdatedAt` 與 transcript 檔案 mtime 中較晚者。
 - `health`：busy／dialog／idle／compact-stuck／api-error（來源見下）；說不上來就是 None。
+- `wake`：叫醒的結果（`woken`／`cannot-wake`／`dialog-stuck`），來自 `fleet ensure` 寫在狀態檔的紀錄；沒有進行中的卡住或對話框就是 None。見「叫醒卡住的 session」。
 - `flag`：`desired-not-running`（列啟用、有效、卻沒有 claude）或 `running-not-desired`（列停用、claude 卻在那裡跑）；其餘 None。
 
 另有快照欄位 `undesired_sessions`：本機每個**在 tmux session 裡**、但沒有任何列以該 session 名的 claude（在純終端機裡跑的不算 fleet session；pane 說不出來的不列）。每項帶 tmux session 名、pid、cwd、activity_at、health 與 `flag: running-not-desired`。這些計算都在 `fleet push` 既有的 2 秒時限內完成（超過就整個不回報，不給半套猜測），不多連任何網路。
@@ -364,7 +365,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 - pane 下若有 claude 跑在另一個 claude 底下（session 把 `claude -p` 當工具跑），只看最外層那個：它才是這個 session 的 Claude；同層好幾個時 pid 取最低、health 不說。
 - `CLAUDECAT_STUCK_COMPACT_MIN`（分鐘，預設 10）：不是正整數時印一行 stderr 警告、照用 10，push 絕不為它失敗。
 
-**`fleet sessions` 表格**：標題 `STATE` 更名為 **`ROW`**（它說的是那一列的有效性；JSON 的鍵仍是 `state`）。`REASON` 之後新增六欄：
+**`fleet sessions` 表格**：標題 `STATE` 更名為 **`ROW`**（它說的是那一列的有效性；JSON 的鍵仍是 `state`）。`REASON` 之後新增七欄：
 
 | 欄 | 意義 |
 |---|---|
@@ -372,12 +373,54 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 | PID | claude 的 pid（多個取最低）；`-`＝沒有或說不上來 |
 | ACTIVE | `activity_at` 的年齡（`format_age`：`12s`/`5m`/`3h`/`2d`）；`-`＝說不上來 |
 | HEALTH | busy／dialog／idle／compact-stuck／api-error；`-`＝說不上來 |
+| WAKE | 叫醒的結果，卡住那一段（episode）持續期間才有：`woken`（已打過叫醒字句）／`cannot-wake`／`dialog-stuck`；`-`＝沒有（或那台的 binary 還沒有這個欄位） |
 | FLAG | `desired-not-running`／`running-not-desired`；`-`＝無 |
 | SNAP | 那台主機快照（`claudecat_fleet`，與 `fleet` 同一次讀取）的年齡 |
 
-連線方式：每列以（session, window）對到該主機**最新快照**裡的對應列；對不上（該台沒推過、快照沒回報期望清單、或沒有這個 (session, window)）就整個 actual 說不上來。`--json` 每列多 `actual` 物件 `{running, pid, activity_at, health, flag, snapshot_at}`（沒說的欄位省略），說不上來是 `null`。undesired 的 claude 以**額外的行**附在表尾（期望清單的欄位 `-`、ROW `-`、FLAG `running-not-desired`、SESSION 是它的 tmux session 名、DIR 是它的 cwd），遵守 `--host`，`--squad` 時不列出。快照表讀不到時：表格照印、六欄全 `-`、stderr 說一行、結束碼不變。
+連線方式：每列以（session, window）對到該主機**最新快照**裡的對應列；對不上（該台沒推過、快照沒回報期望清單、或沒有這個 (session, window)）就整個 actual 說不上來。`--json` 每列多 `actual` 物件 `{running, pid, activity_at, health, wake, flag, snapshot_at}`（沒說的欄位省略），說不上來是 `null`。undesired 的 claude 以**額外的行**附在表尾（期望清單的欄位 `-`、ROW `-`、FLAG `running-not-desired`、SESSION 是它的 tmux session 名、DIR 是它的 cwd），遵守 `--host`，`--squad` 時不列出。快照表讀不到時：表格照印、actual 那七欄全 `-`、stderr 說一行、結束碼不變。
 
 這一切都只描述**程序層**：在不在跑、最後什麼時候動、卡在哪。不評斷帳號或模型。
+
+### 叫醒卡住的 session（wake 與 notify）
+
+Claude 有時在 compaction 之後或 API 錯誤之後停在提示字元，沒人推它就不會動。`fleet ensure`（巡檢每 10 分鐘在每台跑一次）現在對本機每個**啟用且有效**、claude 在其中跑的列判斷一次，必要時打一行字叫醒它。只看程序層：用的是上一節的 health（Claude Code 自己的 pid 檔與 transcript 尾巴）；不讀 transcript 的內容、不讀 pane 畫面、不讀任何板子，也沒有角色的概念。
+
+**列上的兩個設定**（`fleet sessions set … [--nudge TEXT] [--notify aib:BOARD:TO]`；整列取代，不給就是 NULL）：
+
+- `--nudge TEXT`：叫醒時打的字句，1–500 個字元、不得含控制字元（換行也是；字句打完接一個 Enter，第二行會是第二則訊息）。NULL＝預設字句，一行：
+  `claudecat wake: this session stopped after a compaction or an API error. Continue the work in progress. This is a scheduled wake, not a reply from the user.`
+- `--notify aib:BOARD:TO`：叫不醒時由跑 ensure 的那台發到哪個板。BOARD 與 TO 各是 1–64 個 `A-Z a-z 0-9 . _ , -`（TO 可用逗號列好幾個收件人），且不以 `-` 開頭（`llm4cc` 會把它當旗標讀；比 `[A-Za-z0-9._,-]{1,64}` 多這一條）。NULL＝只寫 log。
+- 表格多 `NUDGE`（`default`／字句；讀不出來的列 `-`）與 `NOTIFY`（`-`＝只 log）兩欄，在 `ENV` 之後；`--json` 每列有 `nudge`、`notify`（NULL 是 `null`）。表上多 `nudge TEXT`、`notify TEXT` 兩欄（可為 NULL），舊表走 squad 同一條 ALTER 補上；`fleet ensure` 讀這兩欄，表上還沒有時它自己補（和 `env` 一樣）。
+
+**什麼時候叫醒**——health 是 `compact-stuck` 或 `api-error`（兩者都要求 pid 檔 `status` 是 `idle`），而且：
+
+- 沒有 client 連著並在 15 分鐘內打過字（同 attended 的規則）、session 沒被 `--hold`、pane 不在 copy-mode 也沒死；
+- 該 claude 是 pane 終端機的**前景**程序（`comm` 是 `claude`）——字一定落在它的提示字元，不會落進 shell 或別的程式；
+- 打字前再讀一次機器（先把次數寫進狀態檔、同步之後）：同一個 claude、同一個 health、同一個 episode，條件仍成立；
+- 打字那一刻 tmux 自己再守一次（`if-shell`，同 `fleet ensure` 起 session 時的 guard）：pane 還是讀到的那個 pane、不在 mode 裡、前景程序的名字還是 `claude`、session 沒有人連著並動過。
+
+任何一條不成立：不打字、**不計次**，log 寫 `skip:<原因>`（`not-idle`、`held`、`attended`、`no-single-pane`、`pane-busy`、`claude-not-in-foreground`、`guard`、`changed-before-keys`、`state-unwritable`、`clients-unreadable`）。字句是字面打進去（`send-keys -l`）再按 Enter，與起 session 的 `send` 同一條路。
+
+**episode 與次數**：一次停住是一個 episode，key 是讓它停住那一行的 `uuid`——`compact-stuck` 用 compaction 邊界行的 `uuid`（沒有就用它的 timestamp），`api-error` 用失敗的 assistant 行的 `uuid`（沒有 uuid 就沒有 key：不叫醒，log `skip:no-episode-key`）。每個 episode 最多叫醒 `CLAUDECAT_WAKE_MAX` 次（預設 3），兩次至少隔 `CLAUDECAT_WAKE_RETRY_MIN` 分鐘（預設 15）。次數與時間記在 ensure 狀態檔（每列一份，舊檔沒有這一段，讀成空的）。transcript 裡那一行之後出現 assistant 行（health 回到 `idle`）＝episode 結束，狀態清掉（log `recovered`）；`busy` 不算結束（它不說 transcript 的事），之後在同一行又停住，次數與間隔照舊算。用完次數、間隔也過了、還是停著＝`cannot-wake`。
+
+**對話框**：health 是 `dialog`（pid 檔 `waiting`）時**絕不打字**。連續 `CLAUDECAT_DIALOG_STUCK_MIN` 分鐘（預設 10；每輪 ensure 看一次，中間 health 變成別的就重新算）＝`dialog-stuck`。
+
+**環境變數**（都是正整數；不是的印一行 stderr、照用預設，ensure 絕不為它失敗）：`CLAUDECAT_WAKE_MAX`（3）、`CLAUDECAT_WAKE_RETRY_MIN`（15）、`CLAUDECAT_DIALOG_STUCK_MIN`（10）；compact-stuck 的年齡仍是 `CLAUDECAT_STUCK_COMPACT_MIN`（10）。
+
+**怎麼報**：每個決定在 ensure log（`fleet-ensure.log`，一行一個 JSON）寫一行 `{"ts","kind":"wake","session","health","episode","action"}`，action 是 `woken`、`skip:<原因>`、`skip:retry-in-N-min`、`cannot-wake`、`dialog-waiting:N-min`、`dialog-stuck`、`recovered`、`notified`、`notify-failed: …`。`fleet push` 的 `desired_sessions` 每列多 `wake`，`fleet sessions` 多 `WAKE` 欄（HEALTH 旁）。`cannot-wake` 或 `dialog-stuck` 的列讓 ensure 結束碼是 **5**，巡檢把那台記成 `attention`，原因固定（不含 session 名）：`ensure answered exit 5: a session could not be woken or sits in a dialog`。巡檢只看得到結束碼，所以原因帶不了 session 名與 health；哪一列看 `claudecat fleet sessions` 的 WAKE 欄，或看下面的板上訊息。
+
+**通知（notify）**：列上有 `notify` 時，跑 ensure 的那台對每個 episode（對話框是每一段）發**一則**固定句，之後只要還成立，至多每 60 分鐘再發一次：
+
+```
+llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<session>: <compact-stuck|api-error> not woken after N tries"
+llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<session>: dialog for N min"
+```
+
+句子只有主機、session、health、次數與分鐘；絕不含 transcript 或 pane 的內容。`llm4cc` 找不到、結束碼不是 0、或 30 秒沒結束：log `notify-failed`、下一輪再試，ensure 不因此失敗。systemd user unit 的 PATH 沒有 `~/.local/bin`，所以呼叫前先把 `~/.local/bin` 與 `~/.cargo/bin` 放到 PATH 前面。
+
+**沒有從 ap-compact-watch 接過來的**：它的 Monitor 檢查（`aib wait` 是否在跑、游標落後）、板子事件與心跳的叫醒、coordinator 缺席的警報、以 `claude agents --json` 找背景 session 再用臨時 `cw-wake-` tmux session `claude attach` 去叫醒的路徑（這裡只對本機 tmux session 裡、列所登記的 claude 打字），都還留在原專案。fleet 只接了「compaction／API 錯誤之後卡住的叫醒」與「對話框卡住的通知」。
+
+**專案怎麼關掉自己的 watcher**：先在該機把列設好（`fleet sessions set … --notify aib:<板>:<收件人>`），讓 `fleet sessions` 的 `HEALTH`／`WAKE` 欄對得上實際（例如刻意讓一個測試 session 停在 compaction 之後，看 ensure log 出現 `woken`、之後 `recovered`），再確認巡檢那台的 `fleet patrol show` 正常；確認後才把原專案 `ap-compact-watch` 的排程（compact 叫醒與 stuck-dialog 通知那兩段）停掉。兩邊同時開著時，兩邊各自打字，一個 episode 會被叫醒超過上限。
 
 ### 巡檢怎麼運作（設計 §5）
 
@@ -386,7 +429,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 - **一輪的內容**：對每台有 enabled 列的 host（最新快照說是 macOS 的跳過）跑 `fleet ensure`。目標是本機 → 以同一個 binary 起子程序，不經 ssh；否則以**參數陣列**（不經本機 shell）執行：
   `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 [-p <port>] -- <user>@<host> 'sh -c "exec \"$HOME/.cargo/bin/claudecat\" fleet ensure"'`。
   遠端指令是固定常數（不含任何 Turso 的資料）；hosts 表的列每次重新驗證，不能用的列只回報、絕不執行。每台總逾時 10 分鐘，逾時殺掉該子程序與它的 process group。整輪有預算 2 小時（`ROUND_BUDGET`；unit 的 `TimeoutStartSec=2h15m`）：用完後不再開始新的主機，還沒輪到的回報 `skipped`（原因 `round budget`）。
-- **結束碼分類**：`0` 正常；`3` busy／attended（attention，不算錯誤）；`4` `no-rc`（有 session 的 RC 沒開，算錯誤、會通知，第一輪就算）；`1` 錯誤；`2` 對方版本過舊、沒有 `ensure`；`127` 對方沒裝 claudecat；`255` unreachable（**連續 3 輪**才算錯誤）；逾時、不能用的列與 `skipped` 一律是錯誤。
+- **結束碼分類**：`0` 正常；`3` busy／attended（attention，不算錯誤）；`4` `no-rc`（有 session 的 RC 沒開，算錯誤、會通知，第一輪就算）；`5` 有 session 叫不醒或卡在對話框（attention，不算錯誤；原因固定是「ensure answered exit 5: a session could not be woken or sits in a dialog」，哪個 session 看 `claudecat fleet sessions` 的 WAKE 欄，或該列 `notify` 發到板上的訊息）；`1` 錯誤；`2` 對方版本過舊、沒有 `ensure`；`127` 對方沒裝 claudecat；`255` unreachable（**連續 3 輪**才算錯誤）；逾時、不能用的列與 `skipped` 一律是錯誤。
 - **心跳**：只能刷自己那一列（`WHERE role = ? AND host = <本機> AND generation = <本輪開始時讀到的世代>`）。`assign` 每次把 `generation` 加 1：被換下的機器刷不到，被換下又換回來的舊一輪也刷不到新指定的心跳。`effective_at` 只在這一輪至少連上一台**遠端**（ssh 的結束碼不是 255）時才動，在本機跑 ensure 不算，所以「連得到 Turso 但 ssh 全失敗」的 primary 30 分鐘後會被備援接手。`assign` 把兩個心跳都設為現在（新指定的寬限）。正確性不依賴「只有一台在巡檢」：兩台同時巡檢時，本機鎖讓多出的那份 ensure 直接結束。
 - **結果檔** `fleet-patrol-result.json`（資料目錄 `~/.local/share/claudecat/`，0600、整檔原子寫入）：`host`、`role`、`reason`（備援接手，或整輪讀不到角色表時）、`hosts[]`——每台的 `host`、`result`、`reason`、`consecutive`（連續幾輪同一結果）。不做事的輪次不寫。
 - **歷史與鎖**：`consecutive` 的來源是另一個檔 `fleet-patrol-history.json`（同樣 0600、原子寫入）：讀不到角色表而**不能開始**的一輪只寫結果檔（原因、沒有 `hosts`），不動歷史，所以 `unreachable` 的連續次數不會被歸零。同一台機器同一時間只跑一輪：資料目錄的 `fleet-patrol.lock`（flock），撞上的第二輪直接 exit 0 並說明。

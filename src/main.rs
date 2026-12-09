@@ -48,6 +48,8 @@ enum Commands {
     },
 }
 
+// The same as `Commands`: `sessions set` grew again (--nudge, --notify), and it is parsed once.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum FleetAction {
     /// Collect this machine's snapshot and upsert its row in Turso
@@ -151,6 +153,8 @@ enum FleetAction {
     },
 }
 
+// The same as `Commands`: `set` is the large variant, parsed once per run.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum SessionsAction {
     /// Create or replace one desired session (replacing every field of an existing row)
@@ -180,6 +184,12 @@ enum SessionsAction {
         /// One environment variable for the launcher with its value (`CLAUDE_CONFIG_DIR=~/.claude-work`), the first `=` splits; repeat for each. Carried on the next start only, and only a key of the allowlist of the machine that runs it
         #[arg(long, value_name = "KEY=VALUE")]
         env: Vec<String>,
+        /// The line typed to wake the session when it stops after a compaction or an API error (1-500 characters, no control character); without it the default line is typed
+        #[arg(long, allow_hyphen_values = true)]
+        nudge: Option<String>,
+        /// Where the host tells that it could not wake the session: `aib:BOARD:TO` (each 1-64 of A-Z a-z 0-9 . _ , -); without it the failure is only logged
+        #[arg(long, value_name = "aib:BOARD:TO")]
+        notify: Option<String>,
         /// Keep the row but do not start the session
         #[arg(long)]
         disable: bool,
@@ -410,6 +420,8 @@ fn main() {
                     launcher,
                     args,
                     env,
+                    nudge,
+                    notify,
                     disable,
                     squad,
                     flagship,
@@ -425,6 +437,8 @@ fn main() {
                     launcher,
                     args,
                     env,
+                    nudge,
+                    notify,
                     disable,
                     squad,
                     flagship,

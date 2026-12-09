@@ -22,19 +22,25 @@ pub const OLD_SESSIONS_TABLE: &str = "claudecat_fleet_sessions";
 /// One row per (host, session). "(host, dir) unique" is not a constraint here: it is on the
 /// expanded, canonicalized directory, which SQL cannot see; `dir_in_use` and `revalidate` hold it.
 ///
-/// `squad`, `flagship` and `env` came later: a table made before them gets them from
-/// `Store::sessions_ready`, which adds each one only where it is missing.
-pub const CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, squad TEXT, flagship INTEGER NOT NULL DEFAULT 0, env TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(host, session))";
+/// `squad`, `flagship`, `env`, `nudge` and `notify` came later: a table made before them gets
+/// them from `Store::sessions_ready`, which adds each one only where it is missing.
+pub const CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, squad TEXT, flagship INTEGER NOT NULL DEFAULT 0, env TEXT NOT NULL DEFAULT '{}', nudge TEXT, notify TEXT, PRIMARY KEY(host, session))";
 /// The columns added after the table was first made, each with what `ADD COLUMN` adds: in the
 /// order `CREATE_SESSIONS_SQL` has them, so a table migrated and a table made new are alike.
-const ADDED_COLUMNS: [(&str, &str); 3] = [
+const ADDED_COLUMNS: [(&str, &str); 5] = [
     ("squad", "squad TEXT"),
     ("flagship", "flagship INTEGER NOT NULL DEFAULT 0"),
     ("env", ENV_COLUMN_DEFINITION),
+    ("nudge", NUDGE_COLUMN_DEFINITION),
+    ("notify", NOTIFY_COLUMN_DEFINITION),
 ];
-/// The env column on its own: the one added column `fleet ensure` reads (the line it types
-/// carries the env), so `session_cells` adds it alone where `sessions_ready` would add all.
+/// The env, nudge and notify columns on their own: the added columns `fleet ensure` reads (the
+/// line it types carries the env; the wake types the nudge and posts to the notify), so
+/// `session_cells` adds them alone where `sessions_ready` would add all.
 const ENV_COLUMN_DEFINITION: &str = "env TEXT NOT NULL DEFAULT '{}'";
+/// NULL is the default nudge, and no notify is log only.
+const NUDGE_COLUMN_DEFINITION: &str = "nudge TEXT";
+const NOTIFY_COLUMN_DEFINITION: &str = "notify TEXT";
 /// The columns the sessions table has, by name: what `sessions_ready` adds to.
 pub const SESSION_COLUMNS_SQL: &str =
     "SELECT name FROM pragma_table_info('claudecat_fleet_sessions_v2')";
@@ -51,20 +57,22 @@ pub const DOUBLE_FLAGSHIPS_SQL: &str = "SELECT squad, host, session FROM claudec
 /// Writes the squad too. A binary from before squads lists its own columns and sets only those
 /// on a conflict, so its `set` of a row leaves the squad the row has (the same holds for a
 /// binary from before env, and the row's env).
-pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship, env) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship, env = excluded.env";
-/// What `fleet sessions` and `fleet` read: the rows with their env and squad. `fleet ensure`
-/// keeps reading `SESSION_CELLS_OF_HOST_SQL`, without the squad: a squad decides nothing there.
-/// The env sits at the cell after `updated_at`, where that reading has it too.
-pub const LIST_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, squad, flagship FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
-pub const LIST_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, squad, flagship FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
+pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship, env, nudge, notify) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship, env = excluded.env, nudge = excluded.nudge, notify = excluded.notify";
+/// What `fleet sessions` and `fleet` read: the rows with their env, nudge, notify and squad.
+/// `fleet ensure` keeps reading `SESSION_CELLS_OF_HOST_SQL`, without the squad: a squad decides
+/// nothing there. The env, nudge and notify sit at the cells after `updated_at`, where that
+/// reading has them too.
+pub const LIST_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, flagship FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
+pub const LIST_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, flagship FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 /// The flagship of a squad other than the row (host, session) itself.
 pub const FLAGSHIP_OF_SQUAD_SQL: &str = "SELECT host, session FROM claudecat_fleet_sessions_v2 WHERE squad = ? AND flagship = 1 AND NOT (host = ? AND session = ?) ORDER BY host, session LIMIT 1";
 pub const SELECT_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
 pub const SELECT_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 /// What `fleet ensure` keeps as its local copy (4.1 step 3): the columns of
-/// `SELECT_SESSIONS_OF_HOST_SQL` and the env at the cell after `updated_at`, where the listing
-/// reads it too, but neither the squad nor the flagship, which no line typed into a pane needs.
-pub const SESSION_CELLS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
+/// `SELECT_SESSIONS_OF_HOST_SQL` and the env, nudge and notify at the cells after `updated_at`,
+/// where the listing reads them too, but neither the squad nor the flagship, which no line typed
+/// into a pane needs.
+pub const SESSION_CELLS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 pub const DELETE_SESSION_SQL: &str =
     "DELETE FROM claudecat_fleet_sessions_v2 WHERE host = ? AND session = ?";
 /// Whether the retired table is still there. Its rows are not touched.
@@ -155,6 +163,12 @@ pub struct SessionRow {
     /// Environment variables the launcher runs with, by key: which may exist is the reading
     /// machine's allowlist, as the launcher is.
     pub env: BTreeMap<String, String>,
+    /// The line typed to wake the session stuck after a compaction or an API error; `None` is
+    /// the default (`DEFAULT_NUDGE`).
+    pub nudge: Option<String>,
+    /// Where the host that ran ensure tells that it cannot wake the session: `aib:<board>:<to>`;
+    /// `None` is the log only.
+    pub notify: Option<String>,
     pub enabled: bool,
     pub updated_at: String,
 }
@@ -186,6 +200,11 @@ pub struct Listed {
         serialize_with = "serialize_shown_env"
     )]
     pub env: Option<BTreeMap<String, String>>,
+    /// The nudge as read back: `None` is the default one (always in the JSON, as `null`) or a
+    /// cell that could not be read, which makes the row invalid.
+    pub nudge: Option<String>,
+    /// The notify as read back: `None` is the log only (always in the JSON, as `null`).
+    pub notify: Option<String>,
     pub enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
@@ -213,6 +232,8 @@ impl Listed {
             launcher: Some(row.launcher.clone()),
             args: Some(row.args.clone()),
             env: Some(row.env.clone()),
+            nudge: row.nudge.clone(),
+            notify: row.notify.clone(),
             enabled: Some(row.enabled),
             updated_at: Some(row.updated_at.clone()),
             squad: None,
@@ -244,6 +265,8 @@ impl Listed {
             launcher: self.launcher.clone()?,
             args: self.args.clone()?,
             env: self.env.clone()?,
+            nudge: self.nudge.clone(),
+            notify: self.notify.clone(),
             enabled: self.enabled?,
             updated_at: self.updated_at.clone()?,
         })
@@ -498,6 +521,14 @@ pub fn upsert_session_request(row: &SessionRow, membership: &Membership) -> Valu
                 .unwrap_or_else(|| json!({"type": "null"})),
             int_arg(i64::from(u8::from(membership.flagship))),
             text_arg(&serde_json::to_string(&row.env).unwrap_or_else(|_| "{}".into())),
+            row.nudge
+                .as_deref()
+                .map(text_arg)
+                .unwrap_or_else(|| json!({"type": "null"})),
+            row.notify
+                .as_deref()
+                .map(text_arg)
+                .unwrap_or_else(|| json!({"type": "null"})),
         ],
     }})
 }
@@ -608,9 +639,11 @@ pub(crate) fn rows_of(result: &Value) -> &[Value] {
 /// and `reason` saying what could not be read. Every text column must be a text cell, except
 /// that `window` may be SQL NULL (no window); `enabled` must be an integer 0 or 1; `env` (cell
 /// 10) must be a JSON object of string to string -- a cell that is not there is no env, the
-/// shape a local copy of `fleet ensure` from before env has. `squad` and `flagship` (cells 11
-/// and 12) are read when they are there and never make a row invalid: a squad that is not text
-/// is no squad, and a flagship that is not the integer 1 is none.
+/// shape a local copy of `fleet ensure` from before env has. `nudge` and `notify` (cells 11 and
+/// 12) may be SQL NULL or not there (the default nudge, the log only); a cell of another type
+/// makes the row invalid, and so does a text the rules of `check_row` refuse. `squad` and
+/// `flagship` (cells 13 and 14) are read when they are there and never make a row invalid: a
+/// squad that is not text is no squad, and a flagship that is not the integer 1 is none.
 fn read_session_row(row: &Value) -> Listed {
     const TEXT: [(usize, &str, bool); 9] = [
         (0, "host", false),
@@ -623,7 +656,7 @@ fn read_session_row(row: &Value) -> Listed {
         (7, "args", false),
         (9, "updated_at", false),
     ];
-    let cells: Vec<Cell> = (0..13).map(|i| cell(row, i)).collect();
+    let cells: Vec<Cell> = (0..15).map(|i| cell(row, i)).collect();
     let text = |i: usize| cells[i].text().map(str::to_owned);
     let start = text(5).and_then(|s| Start::parse(&s));
     let args = text(7).and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok());
@@ -663,6 +696,12 @@ fn read_session_row(row: &Value) -> Listed {
         Cell::Null => clauses.push("env is NULL".to_owned()),
         other => clauses.push(format!("env is not text ({})", other.kind().unwrap())),
     }
+    for (i, name) in [(11, "nudge"), (12, "notify")] {
+        match &cells[i] {
+            Cell::Text(_) | Cell::Null | Cell::Missing => {}
+            other => clauses.push(format!("{name} is not text ({})", other.kind().unwrap())),
+        }
+    }
     Listed {
         host: text(0).unwrap_or_default(),
         session: text(1).unwrap_or_default(),
@@ -673,10 +712,12 @@ fn read_session_row(row: &Value) -> Listed {
         launcher: text(6),
         args,
         env,
+        nudge: text(11),
+        notify: text(12),
         enabled,
         updated_at: text(9),
-        squad: text(11),
-        flagship: cells[12] == Cell::Integer(1),
+        squad: text(13),
+        flagship: cells[14] == Cell::Integer(1),
         state: "invalid",
         reason: (!clauses.is_empty()).then(|| format!("cannot be read: {}", clauses.join("; "))),
     }
@@ -916,13 +957,21 @@ impl<H: Http> Store<'_, H> {
 
     /// Host `host`'s rows as Turso sent them, cells and all: what `fleet ensure` keeps as its
     /// local copy (4.1 step 3). Reading them is `read_cells`, on that copy as on a reply. The
-    /// env column is added to a table that lacks it first: of the columns added after the
-    /// table was first made it is the one this flow reads (the line typed into a pane carries
-    /// the env), so an ensure must not fail because no `fleet sessions` has migrated the table
-    /// yet. The squad and the flagship it never reads are left to `sessions_ready`.
+    /// env, nudge and notify columns are added to a table that lacks them first: of the columns
+    /// added after the table was first made they are the ones this flow reads (the line typed
+    /// into a pane carries the env; the wake types the nudge and posts to the notify), so an
+    /// ensure must not fail because no `fleet sessions` has migrated the table yet. The squad
+    /// and the flagship it never reads are left to `sessions_ready`.
     pub fn session_cells(&self, host: &str) -> Result<Vec<Vec<Value>>, String> {
         let present = self.session_columns()?;
-        self.add_columns(&[("env", ENV_COLUMN_DEFINITION)], &present)?;
+        self.add_columns(
+            &[
+                ("env", ENV_COLUMN_DEFINITION),
+                ("nudge", NUDGE_COLUMN_DEFINITION),
+                ("notify", NOTIFY_COLUMN_DEFINITION),
+            ],
+            &present,
+        )?;
         let select = json!({"type": "execute", "stmt": {
             "sql": SESSION_CELLS_OF_HOST_SQL, "args": [text_arg(host)],
         }});
@@ -1200,11 +1249,56 @@ pub fn check_row(row: &SessionRow) -> Result<(), String> {
             "must be at most 1024 bytes",
         )?;
     }
+    if let Some(nudge) = &row.nudge {
+        check_nudge(nudge)?;
+    }
+    if let Some(notify) = &row.notify {
+        parse_notify(notify)?;
+    }
     rule(
         "updated_at",
         is_rfc3339_utc(&row.updated_at),
         "must be RFC 3339 UTC (2026-11-28T00:00:00Z)",
     )
+}
+
+/// What a row's nudge may be: 1-500 characters, none a control character (a newline is one: the
+/// line is typed, then Enter, and a second line would be a second message).
+pub const NUDGE_RULE: &str = "must be 1-500 characters";
+
+/// The nudge a row has when its `nudge` is NULL: typed, as one line, to wake a session stopped
+/// after a compaction or an API error.
+pub const DEFAULT_NUDGE: &str = "claudecat wake: this session stopped after a compaction or an API error. Continue the work in progress. This is a scheduled wake, not a reply from the user.";
+
+/// `nudge` held to its rule. `Err` names the rule it breaks.
+pub fn check_nudge(nudge: &str) -> Result<(), String> {
+    no_control("nudge", nudge)?;
+    if (1..=500).contains(&nudge.chars().count()) {
+        Ok(())
+    } else {
+        Err(format!("nudge {NUDGE_RULE}"))
+    }
+}
+
+/// What a row's notify may be: where a failed wake is told.
+pub const NOTIFY_RULE: &str = "must be aib:<board>:<to>, board and to each 1-64 of A-Z a-z 0-9 . _ , - and not starting with -";
+
+/// A notify, `aib:<board>:<to>`: the board and to, each `[A-Za-z0-9._,-]{1,64}`. `Err` says the
+/// rule; the text of a bad value is not echoed back (it is shown through `printable` where it is).
+pub fn parse_notify(notify: &str) -> Result<(String, String), String> {
+    // not starting with `-`: llm4cc would read it as a flag (as for a row's args values)
+    let word = |s: &str| {
+        (1..=64).contains(&s.len())
+            && !s.starts_with('-')
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b',' | b'-'))
+    };
+    match notify.split(':').collect::<Vec<_>>().as_slice() {
+        ["aib", board, to] if word(board) && word(to) => {
+            Ok(((*board).to_owned(), (*to).to_owned()))
+        }
+        _ => Err(format!("notify {NOTIFY_RULE}")),
+    }
 }
 
 fn no_control(what: &str, value: &str) -> Result<(), String> {
@@ -1602,6 +1696,11 @@ pub struct ActualState {
     pub activity_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
+    /// What the last wake of the session came to, while its episode lasts: `woken`,
+    /// `cannot-wake` or `dialog-stuck`; `None` where none lasts or the snapshot is from a build
+    /// before the wake.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flag: Option<String>,
     /// The snapshot's `updated_at`: the moment everything above was told at.
@@ -1672,6 +1771,7 @@ pub fn sessions_lines(
                         pid: d.pid,
                         activity_at: d.activity_at.clone(),
                         health: d.health.clone(),
+                        wake: d.wake.clone(),
                         flag: d.flag.clone(),
                         snapshot_at: told_at[r.host.as_str()].to_owned(),
                     })
@@ -1697,6 +1797,7 @@ pub fn sessions_lines(
                         pid: Some(u.pid),
                         activity_at: u.activity_at.clone(),
                         health: u.health.clone(),
+                        wake: None,
                         flag: Some(u.flag.clone()),
                         snapshot_at: row.updated_at.clone(),
                     }),
@@ -1706,16 +1807,18 @@ pub fn sessions_lines(
     (lines, undesired)
 }
 
-/// The sessions table: SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN ROW REASON,
-/// then what the hosts' last snapshots said actually runs there: RUN PID ACTIVE HEALTH FLAG
-/// SNAP. ROW is the row's validity (`ok` or `invalid`; `-`: no row, a claude beyond the desired
-/// list). RUN is `yes` or `no`; ACTIVE and SNAP are ages; everything not told is `-`. Every
+/// The sessions table: SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY EN
+/// ROW REASON, then what the hosts' last snapshots said actually runs there: RUN PID ACTIVE
+/// HEALTH WAKE FLAG SNAP. ROW is the row's validity (`ok` or `invalid`; `-`: no row, a claude
+/// beyond the desired list). NUDGE is `default` for a row with none of its own, NOTIFY `-` for
+/// the log only. RUN is `yes` or `no`; ACTIVE and SNAP are ages; everything not told is `-`. Every
 /// cell goes through `printable`, `args` and `env` (masked, `shown_env`) as JSON included: JSON
 /// escapes C0 itself, and would let DEL and C1 through as they are.
 pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
-    const HEADER: [&str; 19] = [
+    const HEADER: [&str; 22] = [
         "SQUAD", "HOST", "SESSION", "WINDOW", "START", "NAME", "DIR", "LAUNCHER", "ARGS", "ENV",
-        "EN", "ROW", "REASON", "RUN", "PID", "ACTIVE", "HEALTH", "FLAG", "SNAP",
+        "NUDGE", "NOTIFY", "EN", "ROW", "REASON", "RUN", "PID", "ACTIVE", "HEALTH", "WAKE", "FLAG",
+        "SNAP",
     ];
     let dash = || "-".to_owned();
     let cell = |v: &Option<String>| printable(v.as_deref().unwrap_or("-"));
@@ -1771,6 +1874,15 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
                     .unwrap_or_else(dash)
             })
             .unwrap_or_else(dash),
+            // a row that could not be read has no nudge to tell; one with none of its own has
+            // the default
+            row.map(|r| match (&r.nudge, r.state) {
+                (Some(nudge), _) => printable(nudge),
+                (None, "ok") => "default".to_owned(),
+                (None, _) => "-".to_owned(),
+            })
+            .unwrap_or_else(dash),
+            row.map(|r| cell(&r.notify)).unwrap_or_else(dash),
             row.and_then(|r| r.enabled)
                 .map(|e| u8::from(e).to_string())
                 .unwrap_or_else(dash),
@@ -1786,6 +1898,7 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
                 .map_or_else(dash, |pid| pid.to_string()),
             age(actual.and_then(|a| a.activity_at.as_deref())),
             told(&|a| a.health.clone()),
+            told(&|a| a.wake.clone()),
             told(&|a| a.flag.clone()),
             age(actual.map(|a| a.snapshot_at.as_str())),
         ]);
@@ -1832,6 +1945,8 @@ fn line_value(line: &SessionsLine) -> Value {
                 "host": line.host,
                 "session": line.session,
                 "enabled": Value::Null,
+                "nudge": Value::Null,
+                "notify": Value::Null,
                 "squad": Value::Null,
                 "flagship": false,
                 "state": Value::Null,
@@ -1927,6 +2042,8 @@ mod tests {
             launcher: "claude".into(),
             args: vec!["--remote-control".into(), "finance-engineering".into()],
             env: BTreeMap::new(),
+            nudge: None,
+            notify: None,
             enabled: true,
             updated_at: "2026-11-20T00:00:00Z".into(),
         }
@@ -2315,6 +2432,8 @@ mod tests {
             "enabled",
             "updated_at",
             "env",
+            "nudge",
+            "notify",
             "squad",
             "flagship",
         ]
@@ -2399,6 +2518,8 @@ mod tests {
             "enabled",
             "updated_at",
             "env",
+            "nudge",
+            "notify",
             "squad",
             "flagship",
         ]
@@ -2453,9 +2574,10 @@ mod tests {
         }
     }
 
-    /// `session_cells` on a table whose columns are `names`, with the env column to add first
-    /// (`add_env`): what was sent and read back.
-    fn cells_of(names: &[&str], row: Vec<Value>, add_env: bool) -> (Vec<String>, Vec<Vec<Value>>) {
+    /// `session_cells` on a table whose columns are `names`, with `alters` columns to add first
+    /// (the env, the nudge, the notify, in that order, as far as they are missing): what was sent
+    /// and read back.
+    fn cells_of(names: &[&str], row: Vec<Value>, alters: usize) -> (Vec<String>, Vec<Vec<Value>>) {
         let names: Vec<Value> = names.iter().map(|c| json!([text(c)])).collect();
         let mut replies = vec![
             // the table made and its columns read
@@ -2466,7 +2588,7 @@ mod tests {
             ]})
             .to_string(),
         ];
-        if add_env {
+        for _ in 0..alters {
             replies.push(
                 json!({"results": [
                     {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
@@ -2527,20 +2649,27 @@ mod tests {
             text("2026-11-28T00:00:00Z"),
             text("{\"CLAUDE_CONFIG_DIR\":\"~/.claude-work\"}"),
         ];
-        let (sent, cells) = cells_of(&old, row.clone(), true);
-        // the column is added before the read: this is the one added column `fleet ensure`
-        // reads, and an ensure must not fail because no `fleet sessions` has migrated the
-        // table yet
-        assert_eq!(sent.len(), 3, "{sent:?}");
+        let (sent, cells) = cells_of(&old, row.clone(), 3);
+        // the columns are added before the read, each in a call of its own: these are the added
+        // columns `fleet ensure` reads (the env, the nudge, the notify), and an ensure must not
+        // fail because no `fleet sessions` has migrated the table yet
+        assert_eq!(sent.len(), 5, "{sent:?}");
+        for (i, column) in ["env TEXT NOT NULL DEFAULT", "nudge TEXT", "notify TEXT"]
+            .iter()
+            .enumerate()
+        {
+            assert!(
+                sent[1 + i].contains(&format!(
+                    "ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN {column}"
+                )),
+                "{}",
+                sent[1 + i]
+            );
+        }
         assert!(
-            sent[1].contains("ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN env"),
+            sent[4].contains("SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify FROM"),
             "{}",
-            sent[1]
-        );
-        assert!(
-            sent[2].contains("SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env FROM"),
-            "{}",
-            sent[2]
+            sent[4]
         );
         assert_eq!(cells, vec![row.clone()]);
         // read back, the row carries its env
@@ -2570,12 +2699,29 @@ mod tests {
             "enabled",
             "updated_at",
             "env",
+            "nudge",
+            "notify",
             "squad",
             "flagship",
         ];
-        let (sent, _) = cells_of(&fresh, row, false);
+        let (sent, _) = cells_of(&fresh, row.clone(), 0);
         assert_eq!(sent.len(), 2, "{sent:?}");
         assert!(!sent.iter().any(|s| s.contains("ALTER")), "{sent:?}");
+        // a table of a build with the env and not the nudge and the notify: those two are added,
+        // each by itself, and the env is not
+        let env_only: Vec<&str> = fresh
+            .iter()
+            .copied()
+            .filter(|c| !matches!(*c, "nudge" | "notify"))
+            .collect();
+        let (sent, _) = cells_of(&env_only, row, 2);
+        assert_eq!(sent.len(), 4, "{sent:?}");
+        assert!(sent[1].contains("ADD COLUMN nudge TEXT"), "{}", sent[1]);
+        assert!(sent[2].contains("ADD COLUMN notify TEXT"), "{}", sent[2]);
+        assert!(
+            !sent.iter().any(|s| s.contains("ADD COLUMN env")),
+            "{sent:?}"
+        );
     }
 
     /// A launcher on PATH that prints its cwd and then its argv, one per line, and exits 1
@@ -3221,6 +3367,8 @@ mod tests {
             launcher: Some("./sh".into()),
             args: Some(vec![]),
             env: Some(BTreeMap::from([("A".to_owned(), "x".to_owned())])),
+            nudge: None,
+            notify: None,
             enabled: Some(false),
             updated_at: Some("2026-11-28T00:00:00Z".into()),
             squad: None,
@@ -3238,6 +3386,8 @@ mod tests {
             launcher: None,
             args: None,
             env: None,
+            nudge: None,
+            notify: None,
             enabled: None,
             updated_at: None,
             squad: None,
@@ -3248,13 +3398,14 @@ mod tests {
                     .into(),
             ),
         };
-        // written out by hand: two spaces between columns, none after the last; the six
-        // columns of the actual state are all `-`, no snapshot having been read
+        // written out by hand: two spaces between columns, none after the last; the seven
+        // columns of the actual state are all `-`, no snapshot having been read. A row that was
+        // read has the nudge `default` where it has none of its own; one that was not, `-`
         let lines = [
-            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  ENV        EN  ROW      REASON                                                                                   RUN  PID  ACTIVE  HEALTH  FLAG  SNAP",
-            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    {}         1   ok                                                                                                -    -    -       -       -     -",
-            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    {\"A\":\"x\"}  0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -                                          -    -    -       -       -     -",
-            "-      nuc   odd      -       -         -        -                     -         -     -          -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing  -    -    -       -       -     -",
+            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  ENV        NUDGE    NOTIFY  EN  ROW      REASON                                                                                   RUN  PID  ACTIVE  HEALTH  WAKE  FLAG  SNAP",
+            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    {}         default  -       1   ok                                                                                                -    -    -       -       -     -     -",
+            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    {\"A\":\"x\"}  -        -       0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -                                          -    -    -       -       -     -     -",
+            "-      nuc   odd      -       -         -        -                     -         -     -          -        -       -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing  -    -    -       -       -     -     -",
         ];
         let ok = Listed {
             squad: Some("bsr".into()),
@@ -3271,7 +3422,7 @@ mod tests {
         assert_eq!(table.lines().collect::<Vec<_>>(), lines.to_vec(), "{table}");
         assert_eq!(
             render_sessions_table(&[], LISTING_NOW),
-            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  ENV  EN  ROW  REASON  RUN  PID  ACTIVE  HEALTH  FLAG  SNAP\n"
+            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  ENV  NUDGE  NOTIFY  EN  ROW  REASON  RUN  PID  ACTIVE  HEALTH  WAKE  FLAG  SNAP\n"
         );
         assert_eq!(render_hosts_table(&[]), "HOST  SSH  CAPS  STATE  REASON\n");
     }
@@ -3305,7 +3456,7 @@ mod tests {
                 "host": "nuc", "session": "bsrnuc",
                 "dir": "~/c/agent-portal-tpm", "name": "Bsr nuc", "start": "continue",
                 "launcher": "claude", "args": ["--remote-control", "finance-engineering"],
-                "env": {}, "squad": null, "flagship": false,
+                "env": {}, "nudge": null, "notify": null, "squad": null, "flagship": false,
                 "enabled": true, "updated_at": "2026-11-20T00:00:00Z", "state": "invalid",
             })
         );
@@ -3674,7 +3825,7 @@ mod tests {
         assert!(table
             .lines()
             .map(squeeze)
-            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok - - - - - -"));
+            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - 1 ok - - - - - - -"));
         for (what, text) in [("table", table), ("json", json_out)] {
             let raw = text
                 .chars()
@@ -3811,13 +3962,15 @@ mod tests {
     }
 
     #[test]
-    fn env_squad_and_flagship_are_read_from_the_three_cells_after_updated_at() {
-        // the cells after `updated_at`: env first (where the listing and the local copy of
-        // `fleet ensure` both read it), then the squad and the flagship, which only the
-        // listing sends
+    fn env_nudge_notify_squad_and_flagship_are_read_from_the_five_cells_after_updated_at() {
+        // the cells after `updated_at`: env, nudge and notify first (where the listing and the
+        // local copy of `fleet ensure` both read them), then the squad and the flagship, which
+        // only the listing sends
         let with = |env: Value, squad: Value, flagship: Value| {
             read("bsrnuc", move |c| {
                 c.push(env);
+                c.push(json!({"type":"null"}));
+                c.push(json!({"type":"null"}));
                 c.push(squad);
                 c.push(flagship);
             })
@@ -3831,9 +3984,13 @@ mod tests {
         assert_eq!((r.squad.as_deref(), r.flagship), (Some("bsr"), false));
         let r = with(no_env(), json!({"type":"null"}), zero);
         assert_eq!((r.squad.as_deref(), r.flagship), (None, false));
-        // the local copy `fleet ensure` keeps has eleven cells: the env, no squad, and the row
-        // as it was
-        let r = read("bsrnuc", |c| c.push(text("{\"A\":\"x\"}")));
+        // the local copy `fleet ensure` keeps has thirteen cells: the env, the nudge and the
+        // notify, no squad, and the row as it was
+        let r = read("bsrnuc", |c| {
+            c.push(text("{\"A\":\"x\"}"));
+            c.push(json!({"type":"null"}));
+            c.push(json!({"type":"null"}));
+        });
         assert_eq!(
             (
                 r.env.as_ref().map(|e| e.len()),
@@ -4048,6 +4205,7 @@ mod tests {
                 .filter(|r| *r)
                 .map(|_| "2026-11-20T10:10:02Z".to_owned()),
             health: health.map(str::to_owned),
+            wake: None,
             flag: flag.map(str::to_owned),
         }
     }
@@ -4126,6 +4284,7 @@ mod tests {
             pid: None,
             activity_at: None,
             health: None,
+            wake: None,
             flag: None,
         };
         let (told, _) = sessions_lines(
@@ -4209,10 +4368,10 @@ mod tests {
         assert_eq!(
             squeezed,
             [
-                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN ROW REASON RUN PID ACTIVE HEALTH FLAG SNAP",
-                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok yes 4242 1m busy - 1m",
-                "- gpu bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok no - - - desired-not-running 2h",
-                "- nuc stray - - - /home/u/stray - - - - - yes 9 11m compact-stuck running-not-desired 1m",
+                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
+                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - 1 ok yes 4242 1m busy - - 1m",
+                "- gpu bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - 1 ok no - - - - desired-not-running 2h",
+                "- nuc stray - - - /home/u/stray - - - - - - - yes 9 11m compact-stuck - running-not-desired 1m",
             ],
             "{out}"
         );
@@ -4228,8 +4387,8 @@ mod tests {
         assert_eq!(
             squeezed,
             [
-                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN ROW REASON RUN PID ACTIVE HEALTH FLAG SNAP",
-                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok - - - - - -",
+                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
+                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - 1 ok - - - - - - -",
             ],
             "{out}"
         );
@@ -4279,5 +4438,242 @@ mod tests {
                 "snapshot_at": "2026-11-20T10:10:12Z",
             })
         );
+    }
+
+    // ---- nudge and notify ----------------------------------------------------------------
+
+    #[test]
+    fn a_nudge_is_one_to_500_characters_with_no_control_character() {
+        let with = |nudge: &str| {
+            check_row(&SessionRow {
+                nudge: Some(nudge.to_owned()),
+                ..base()
+            })
+        };
+        assert_eq!(with("continue"), Ok(()));
+        assert_eq!(with(&"x".repeat(500)), Ok(()));
+        // 500 characters, not bytes
+        assert_eq!(with(&"é".repeat(500)), Ok(()));
+        assert_eq!(
+            with(""),
+            Err(format!("nudge {NUDGE_RULE}")),
+            "an empty nudge is none"
+        );
+        assert_eq!(with(&"x".repeat(501)), Err(format!("nudge {NUDGE_RULE}")));
+        for bad in ["a\nb", "a\rb", "a\u{3}b", "a\u{7f}b", "a\u{9b}b", "\n"] {
+            assert_eq!(
+                with(bad),
+                Err("nudge must not contain control characters".to_owned()),
+                "{bad:?}"
+            );
+        }
+        // no nudge is the default, and the default itself is a nudge the rule accepts
+        assert_eq!(check_row(&base()), Ok(()));
+        assert_eq!(check_nudge(DEFAULT_NUDGE), Ok(()));
+        assert!(!DEFAULT_NUDGE.contains('\n'));
+    }
+
+    #[test]
+    fn a_notify_is_aib_board_to_with_each_part_of_the_name_alphabet() {
+        let with = |n: &str| {
+            check_row(&SessionRow {
+                notify: Some(n.to_owned()),
+                ..base()
+            })
+        };
+        for good in [
+            "aib:claude-code:NUC",
+            "aib:agent-portal-tpm:thinkpad,mgpu",
+            "aib:a.b_c:D-1",
+            &format!("aib:{}:{}", "b".repeat(64), "t".repeat(64)),
+        ] {
+            assert_eq!(with(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "",
+            "aib",
+            "aib:board",
+            "aib:board:",
+            "aib::to",
+            "aib:board:to:more",
+            "AIB:board:to",
+            "http:board:to",
+            "aib:bo ard:to",
+            "aib:board:to\n",
+            "aib:board:t\u{3}o",
+            "aib:bo/ard:to",
+            "aib:bo;ard:to",
+            "aib:-board:to",
+            "aib:board:-to",
+            &format!("aib:{}:to", "b".repeat(65)),
+            &format!("aib:board:{}", "t".repeat(65)),
+        ] {
+            assert_eq!(with(bad), Err(format!("notify {NOTIFY_RULE}")), "{bad:?}");
+        }
+        assert_eq!(
+            parse_notify("aib:claude-code:NUC,mgpu"),
+            Ok(("claude-code".to_owned(), "NUC,mgpu".to_owned()))
+        );
+    }
+
+    #[test]
+    fn nudge_and_notify_are_read_from_cells_11_and_12_and_null_or_missing_is_none() {
+        let with = |nudge: Value, notify: Value| {
+            read("bsrnuc", move |c| {
+                c.push(text("{}"));
+                c.push(nudge);
+                c.push(notify);
+            })
+        };
+        let null = || json!({"type":"null"});
+        let r = with(text("keep going"), text("aib:claude-code:NUC"));
+        assert_eq!(
+            (r.nudge.as_deref(), r.notify.as_deref(), r.reason.as_deref()),
+            (Some("keep going"), Some("aib:claude-code:NUC"), None)
+        );
+        let r = with(null(), null());
+        assert_eq!((r.nudge, r.notify, r.reason), (None, None, None));
+        // a copy of a build before them: no such cells, and the row as it was
+        let r = read("bsrnuc", |_| {});
+        assert_eq!((r.nudge, r.notify, r.reason), (None, None, None));
+        // a cell of another type: the row cannot be read
+        let r = with(json!({"type":"integer","value":"1"}), null());
+        assert_eq!(
+            r.reason.as_deref(),
+            Some("cannot be read: nudge is not text (integer)")
+        );
+        let r = with(null(), json!({"type":"blob","base64":"AA=="}));
+        assert_eq!(
+            r.reason.as_deref(),
+            Some("cannot be read: notify is not text (blob)")
+        );
+        // a text the rules refuse is refused again on the read, so a row written by hand is
+        // never acted on: the reason names the field
+        for (nudge, notify, said) in [
+            (
+                text("a\nb"),
+                null(),
+                "nudge must not contain control characters",
+            ),
+            (text(""), null(), "nudge must be 1-500 characters"),
+            (null(), text("aib:x"), "notify must be aib:<board>:<to>"),
+        ] {
+            let out = revalidate(
+                vec![with(nudge, notify)],
+                &Allow::default(),
+                "/home/u",
+                Some("nuc"),
+            );
+            assert_eq!(out[0].state, "invalid");
+            assert!(
+                out[0].reason.as_deref().unwrap_or("").contains(said),
+                "{:?}",
+                out[0].reason
+            );
+            assert!(out[0].row().is_none());
+        }
+        // a good one reaches the row to act on
+        let out = revalidate(
+            vec![with(text("go on"), text("aib:claude-code:NUC"))],
+            &Allow::default(),
+            "/home/u",
+            Some("nuc"),
+        );
+        let row = out[0].row().expect("ok");
+        assert_eq!(
+            (row.nudge.as_deref(), row.notify.as_deref()),
+            (Some("go on"), Some("aib:claude-code:NUC"))
+        );
+    }
+
+    #[test]
+    fn the_upsert_writes_nudge_and_notify_as_text_or_null() {
+        let membership = Membership {
+            squad: None,
+            flagship: false,
+        };
+        let args = |row: &SessionRow| {
+            upsert_session_request(row, &membership)["stmt"]["args"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let plain = args(&base());
+        assert_eq!(plain.len(), 15);
+        assert_eq!(
+            (&plain[13], &plain[14]),
+            (&json!({"type":"null"}), &json!({"type":"null"}))
+        );
+        let set = args(&SessionRow {
+            nudge: Some("go on".into()),
+            notify: Some("aib:b:t".into()),
+            ..base()
+        });
+        assert_eq!(set[13], text("go on"));
+        assert_eq!(set[14], text("aib:b:t"));
+        // the columns are in the table of a new database, in the migration, and in the writes,
+        // in one order
+        assert!(CREATE_SESSIONS_SQL
+            .contains("env TEXT NOT NULL DEFAULT '{}', nudge TEXT, notify TEXT,"));
+        assert_eq!(
+            ADDED_COLUMNS.map(|(name, _)| name),
+            ["squad", "flagship", "env", "nudge", "notify"]
+        );
+        assert!(UPSERT_SESSION_SQL.contains("flagship, env, nudge, notify) VALUES"));
+        assert!(UPSERT_SESSION_SQL.contains("nudge = excluded.nudge, notify = excluded.notify"));
+    }
+
+    #[test]
+    fn the_table_and_the_json_show_nudge_notify_and_wake() {
+        let row = |nudge: Option<&str>, notify: Option<&str>| Listed {
+            state: "ok",
+            ..Listed::from_row(&SessionRow {
+                nudge: nudge.map(str::to_owned),
+                notify: notify.map(str::to_owned),
+                ..base()
+            })
+        };
+        let rows = vec![
+            Listed {
+                session: "a".into(),
+                ..row(None, None)
+            },
+            Listed {
+                session: "b".into(),
+                ..row(Some("go on"), Some("aib:claude-code:NUC"))
+            },
+            Listed {
+                session: "c".into(),
+                ..row(Some("tab\there"), None)
+            },
+        ];
+        let mut told = desired("a", None, Some(true), Some("compact-stuck"), None);
+        told.wake = Some("cannot-wake".to_owned());
+        let snapshots = vec![a_snapshot("nuc", 60, vec![told], vec![])];
+        let (lines, _) = sessions_lines(&rows, Some(&snapshots));
+        let out = render_sessions_table(&lines, LISTING_NOW);
+        let squeezed: Vec<String> = out.lines().map(squeeze).collect();
+        assert!(squeezed[0].contains("ENV NUDGE NOTIFY EN ROW"), "{out}");
+        assert!(squeezed[0].contains("HEALTH WAKE FLAG SNAP"), "{out}");
+        // NUDGE: `default` for none, the text otherwise (shown through `printable`); NOTIFY `-`
+        assert!(
+            squeezed[1].contains(" {} default - 1 ok yes 4242 1m compact-stuck cannot-wake - 1m"),
+            "{out}"
+        );
+        assert!(
+            squeezed[2].contains(" {} go on aib:claude-code:NUC 1 ok - "),
+            "{out}"
+        );
+        assert!(squeezed[3].contains(" {} tab\\u{9}here - 1 ok "), "{out}");
+        // the JSON: nudge and notify as given, null for none; wake in `actual`
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        assert_eq!(
+            (&v[0]["nudge"], &v[0]["notify"]),
+            (&Value::Null, &Value::Null)
+        );
+        assert_eq!(v[1]["nudge"], "go on");
+        assert_eq!(v[1]["notify"], "aib:claude-code:NUC");
+        assert_eq!(v[0]["actual"]["wake"], "cannot-wake");
+        assert!(v[1]["actual"].is_null());
     }
 }

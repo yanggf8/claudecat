@@ -173,6 +173,10 @@ pub struct Env<'a> {
     pub keys: Option<&'a dyn Fn()>,
     /// Says a line to the person.
     pub say: &'a dyn Fn(&str),
+    /// The numbers of the wake (`fleet_wake`).
+    pub wake: crate::fleet_wake::WakeConfig,
+    /// Where a notice of a row that cannot be woken is posted.
+    pub board: &'a dyn crate::fleet_wake::Board,
 }
 
 pub const OK: &str = "ok";
@@ -217,18 +221,34 @@ pub struct RowOutcome {
     /// The attempt was written down before the keys (`typed` is then false only when tmux's own
     /// guard said no).
     pub attempted: bool,
+    /// What the wake of the row's stopped claude has come to while its episode lasts (`woken`,
+    /// `cannot-wake`, `dialog-stuck`); `None` where none lasts.
+    pub wake: Option<&'static str>,
 }
+
+/// The exit code of an ensure whose finding is a Claude that stopped and was not woken in as many
+/// tries as there are, or a dialog that stays on its screen (`wake`): what a person has to do
+/// something about. Below `4` and above `3`; the patrol tells of it as `attention`.
+pub const WAKE_EXIT: i32 = 5;
 
 /// 4.1 step 8: `0` all ok, started or held; `3` what needs a person but is no error (busy,
 /// attended, running elsewhere, indeterminate, untrusted); `1` failed, flapping, invalid, or
 /// missing for an hour. `4` (4.8): a Claude runs without the remote control its row asks for;
-/// above `3`, since the patrol tells of it, below `1`.
+/// above `3`, since the patrol tells of it, below `1`. `5`: a Claude that cannot be woken or sits
+/// in a dialog (`WAKE_EXIT`), below `4` and above `3`.
 pub fn exit_code(rows: &[RowOutcome]) -> i32 {
     let any = |states: &[&'static str]| rows.iter().any(|r| states.contains(&r.state));
     if rows.iter().any(|r| r.long_missing) || any(&[FAILED, FLAPPING, INVALID]) {
         1
     } else if any(&[NO_RC]) {
         NO_RC_EXIT
+    } else if rows.iter().any(|r| {
+        matches!(
+            r.wake,
+            Some(crate::fleet_wake::CANNOT_WAKE | crate::fleet_wake::DIALOG_STUCK)
+        )
+    }) {
+        WAKE_EXIT
     } else if any(&[BUSY, ATTENDED, ELSEWHERE, INDETERMINATE, UNTRUSTED]) {
         3
     } else {
@@ -254,6 +274,13 @@ pub struct RowState {
     pub last_at: Option<u64>,
     /// When the row was first seen without its Claude; None while it has it.
     pub missing_since: Option<u64>,
+    /// The episode and the dialog of the row's stopped claude (`fleet_wake`); a file from
+    /// before the wake has none.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::fleet_wake::WakeState::is_empty"
+    )]
+    pub wake: crate::fleet_wake::WakeState,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,6 +683,10 @@ pub struct DesiredSession {
     /// claude there; `None` where none runs, several run, or it cannot be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
+    /// What the wake of the claude there has come to while its episode lasts: `woken`,
+    /// `cannot-wake` or `dialog-stuck`; `None` where none lasts (or a build before the wake).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<String>,
     /// `desired-not-running` (enabled, valid, no claude below the panes) or
     /// `running-not-desired` (the row is disabled but a claude runs there); `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1005,6 +1036,7 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         long_missing: false,
         typed: false,
         attempted: false,
+        wake: None,
     };
     let Some(row) = listed.row() else {
         outcome.detail = printable(
@@ -1046,6 +1078,10 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
     if settled(&mut outcome, &judged) {
         if outcome.state == OK {
             remote_control_now(env, &row, &mut outcome);
+        }
+        // a Claude that stopped is woken, or said not to be wakeable; a dry run types nothing
+        if matches!(judged, Judged::ClaudeHere) && row.enabled && !env.dry_run {
+            crate::fleet_wake::wake_row(env, state, &row, &mut outcome);
         }
         return outcome;
     }
@@ -1812,6 +1848,21 @@ pub fn desired_sessions(
                 ),
                 None => (None, None, None, None, None),
             };
+            // what the last ensure made of the stopped claude there, while its episode lasts
+            let wake = row
+                .as_ref()
+                .filter(|row| row.enabled && running == Some(true))
+                .and_then(|row| {
+                    state
+                        .rows
+                        .get(&StateFile::key(
+                            &row.session,
+                            row.window.as_deref(),
+                            &row.updated_at,
+                        ))
+                        .and_then(|e| e.wake.label())
+                })
+                .map(str::to_owned);
             DesiredSession {
                 session: l.session.clone(),
                 window: l.window.clone(),
@@ -1821,6 +1872,7 @@ pub fn desired_sessions(
                 pid,
                 activity_at,
                 health,
+                wake,
                 flag: flag.map(str::to_owned),
             }
         })
@@ -1955,6 +2007,9 @@ pub struct Seams {
     pub runtime_root: Option<PathBuf>,
     pub now: Option<u64>,
     pub confirm_timeout: Option<Duration>,
+    /// Stands in for the `llm4cc` that posts a notice: a program of the tests, so that none
+    /// reaches a board.
+    pub llm4cc: Option<PathBuf>,
 }
 
 impl Seams {
@@ -1966,6 +2021,7 @@ impl Seams {
             (self.runtime_root.is_some(), "CLAUDECAT_RUNTIME_ROOT"),
             (self.now.is_some(), "--now"),
             (self.confirm_timeout.is_some(), "--confirm-timeout-secs"),
+            (self.llm4cc.is_some(), "CLAUDECAT_LLM4CC"),
         ] {
             if on {
                 all.push(name);
@@ -2002,6 +2058,9 @@ pub fn seams(get: &dyn Fn(&str) -> Option<String>, args: &EnsureArgs) -> Result<
     seams.runtime_root = get("CLAUDECAT_RUNTIME_ROOT").map(PathBuf::from);
     seams.now = args.now;
     seams.confirm_timeout = args.confirm_timeout;
+    seams.llm4cc = get("CLAUDECAT_LLM4CC")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
     Ok(seams)
 }
 
@@ -2084,6 +2143,16 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
         scope: scope.as_ref(),
         child: ChildWatch::new(),
     };
+    let board = crate::fleet_wake::Llm4cc {
+        program: seams
+            .llm4cc
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(crate::fleet_wake::LLM4CC)),
+        search: vec![
+            PathBuf::from(&home).join(".local/bin"),
+            PathBuf::from(&home).join(".cargo/bin"),
+        ],
+    };
     let env = Env {
         os: std::env::consts::OS,
         boot: args.boot,
@@ -2105,6 +2174,10 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
         push: Some(&|| crate::fleet_cmd::push(crate::fleet_cmd::DEFAULT_TIMEOUT_SECS)),
         keys: Some(&crate::fleet_keys::after_ensure),
         say: &|line| println!("{line}"),
+        wake: crate::fleet_wake::WakeConfig::from_env(&|k| std::env::var(k).ok(), &|line| {
+            eprintln!("{line}")
+        }),
+        board: &board,
     };
     run(&env)
 }
@@ -2728,6 +2801,28 @@ mod tests {
         systemd: FakeSystemd,
         clock: FakeClock,
         runtime: RefCell<String>,
+        /// What the notices of the wake were posted as: (board, to, author, body).
+        posts: RefCell<Vec<(String, String, String, String)>>,
+        /// The next posts fail (llm4cc missing or failing).
+        post_fails: Cell<bool>,
+        wake_config: Cell<crate::fleet_wake::WakeConfig>,
+    }
+
+    struct FakeBoard<'a>(&'a H);
+
+    impl crate::fleet_wake::Board for FakeBoard<'_> {
+        fn post(&self, board: &str, to: &str, author: &str, body: &str) -> Result<(), String> {
+            if self.0.post_fails.get() {
+                return Err("llm4cc cannot be run: not found".to_owned());
+            }
+            self.0.posts.borrow_mut().push((
+                board.to_owned(),
+                to.to_owned(),
+                author.to_owned(),
+                body.to_owned(),
+            ));
+            Ok(())
+        }
     }
 
     impl H {
@@ -2761,6 +2856,9 @@ mod tests {
                 },
                 clock: FakeClock(Cell::new(0)),
                 runtime: RefCell::new("run".to_owned()),
+                posts: RefCell::new(Vec::new()),
+                post_fails: Cell::new(false),
+                wake_config: Cell::new(crate::fleet_wake::WakeConfig::default()),
             }
         }
 
@@ -2882,6 +2980,8 @@ mod tests {
                 }),
                 keys: Some(&|| self.keyed.borrow_mut().push(self.pushes.get())),
                 say: &|l| said.borrow_mut().push(l.to_owned()),
+                wake: self.wake_config.get(),
+                board: &FakeBoard(self),
             };
             // a crash is a panic where the keys go, caught as a crash leaves nothing to clean up
             let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&env))) {
@@ -4240,6 +4340,7 @@ mod tests {
             long_missing: long,
             typed: false,
             attempted: false,
+            wake: None,
         };
         assert_eq!(exit_code(&[]), 0);
         assert_eq!(
@@ -4698,6 +4799,7 @@ mod tests {
                     "CLAUDECAT_TEST_SEAMS" => gate?.to_owned(),
                     "CLAUDECAT_TMUX_SOCKET_NAME" => socket.to_owned(),
                     "CLAUDECAT_RUNTIME_ROOT" => "/tmp/run".to_owned(),
+                    "CLAUDECAT_LLM4CC" => "/tmp/fake-llm4cc".to_owned(),
                     _ => return None,
                 })
             }
@@ -4728,13 +4830,16 @@ mod tests {
                 Some(Duration::from_secs(1))
             )
         );
+        // the llm4cc that posts is the tests' own too, and only behind the gate
+        assert_eq!(s.llm4cc.as_deref(), Some(Path::new("/tmp/fake-llm4cc")));
         assert_eq!(
             s.active(),
             [
                 "CLAUDECAT_TMUX_SOCKET_NAME",
                 "CLAUDECAT_RUNTIME_ROOT",
                 "--now",
-                "--confirm-timeout-secs"
+                "--confirm-timeout-secs",
+                "CLAUDECAT_LLM4CC"
             ]
         );
         assert_eq!(s.socket_args(), ["-L", "claudecat-test-1"]);
@@ -4754,6 +4859,7 @@ mod tests {
             seams(&get(Some("1"), ""), &EnsureArgs::default()).unwrap(),
             Seams {
                 runtime_root: Some(PathBuf::from("/tmp/run")),
+                llm4cc: Some(PathBuf::from("/tmp/fake-llm4cc")),
                 ..Seams::default()
             }
         );
@@ -4989,6 +5095,7 @@ mod tests {
             pid: None,
             activity_at: None,
             health: None,
+            wake: None,
             flag: None,
         };
         assert_eq!(miss_count(&[row(INDETERMINATE), row(OK)]), 1);
@@ -5000,6 +5107,7 @@ mod tests {
             long_missing: false,
             typed: false,
             attempted: false,
+            wake: None,
         };
         assert_eq!(exit_code(&[outcome(INDETERMINATE), outcome(OK)]), 3);
         // the session's own claude, in a directory that cannot be read, is claude here
@@ -5036,6 +5144,7 @@ mod tests {
                     last_at: Some(h.now.get() - 60),
                     missing_since: None,
                     attempting: Some(h.now.get() - 30),
+                    wake: Default::default(),
                 },
             )]
             .into(),
@@ -5281,6 +5390,7 @@ mod tests {
             long_missing,
             typed: false,
             attempted: false,
+            wake: None,
         };
         assert_eq!(exit_code(&[outcome(NO_RC, false), outcome(OK, false)]), 4);
         assert_eq!(
@@ -5301,6 +5411,7 @@ mod tests {
             pid: None,
             activity_at: None,
             health: None,
+            wake: None,
             flag: None,
         };
         let rows = [row(NO_RC), row(OK), row("missing"), row(NO_RC)];
@@ -5351,5 +5462,723 @@ mod tests {
             "--name".into(),
             "--remote-control".into()
         ]));
+    }
+
+    // ---- the wake of a Claude that stopped (`fleet_wake`) ---------------------------------
+
+    use crate::fleet_sessions::DEFAULT_NUDGE;
+    use crate::fleet_wake::{WakeConfig, CANNOT_WAKE, DIALOG_STUCK, WOKEN};
+
+    /// The row `session` of this host with a nudge and a notify of its own, or none.
+    fn wake_cells(session: &str, nudge: Option<&str>, notify: Option<&str>) -> Vec<Value> {
+        let mut c = cells(session, &format!("~/{session}"));
+        c.push(text("{}"));
+        c.push(nudge.map_or(json!({"type": "null"}), text));
+        c.push(notify.map_or(json!({"type": "null"}), text));
+        c
+    }
+
+    fn compact_line(h: &H, uuid: &str, minutes_ago: u64) -> Value {
+        json!({
+            "type": "system", "subtype": "compact_boundary", "uuid": uuid,
+            "timestamp": rfc3339_utc(h.now.get() - minutes_ago * 60),
+            "compactMetadata": {"trigger": "auto"}
+        })
+    }
+
+    fn api_error_line(uuid: &str) -> Value {
+        json!({"type": "assistant", "uuid": uuid, "isApiErrorMessage": true,
+               "message": {"content": [{"type": "text", "text": "SECRET-TRANSCRIPT-TEXT"}]}})
+    }
+
+    fn answer_line(uuid: &str) -> Value {
+        json!({"type": "assistant", "uuid": uuid})
+    }
+
+    /// Claude Code's pid file of `pid` and the transcript of its conversation, under the home.
+    fn claude_files(h: &H, pid: u32, status: &str, cwd: &str, lines: &[Value]) {
+        let claude = Path::new(&h.home()).join(".claude");
+        fs::create_dir_all(claude.join("sessions")).unwrap();
+        fs::write(
+            claude.join(format!("sessions/{pid}.json")),
+            json!({"pid": pid, "sessionId": "s1", "cwd": cwd, "status": status}).to_string(),
+        )
+        .unwrap();
+        let slug: String = cwd
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let dir = claude.join("projects").join(slug);
+        fs::create_dir_all(&dir).unwrap();
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        fs::write(dir.join("s1.jsonl"), text).unwrap();
+    }
+
+    /// A session with a claude in it, the pid file saying `status` and the transcript `lines`:
+    /// its pane's pid, its claude's pid and its pane's id.
+    fn stuck_session(h: &H, session: &str, status: &str, lines: &[Value]) -> (u32, u32, String) {
+        let dir = format!("{}/{session}", h.home());
+        let pane = h.w.pane(session, "0", "zsh", Some(&dir));
+        let claude = h.w.prog(pane, "claude", Some(&dir));
+        claude_files(h, claude, status, &dir, lines);
+        // what is sent is typed into the pane and nothing starts there
+        h.w.never_spawns.set(true);
+        let id = h.w.panes.borrow().last().unwrap().pane_id.clone();
+        (pane, claude, id)
+    }
+
+    /// One ensure with the row; the log lines of the wake so far.
+    fn wake_run(h: &H, row: Vec<Value>) -> (i32, Vec<String>) {
+        h.push(vec![row]);
+        h.run(&Opts::default())
+    }
+
+    fn wake_log(h: &H) -> Vec<Value> {
+        fs::read_to_string(h.paths(&Opts::default()).log())
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["kind"] == "wake")
+            .collect()
+    }
+
+    /// The `action` of each wake line, in order.
+    fn wake_actions(h: &H) -> Vec<String> {
+        wake_log(h)
+            .iter()
+            .map(|v| v["action"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn wake_state(h: &H) -> crate::fleet_wake::WakeState {
+        StateFile::read(&h.paths(&Opts::default()).state())
+            .and_then(|s| s.rows.values().next().map(|e| e.wake.clone()))
+            .unwrap_or_default()
+    }
+
+    /// What `fleet push` would report of the row `bsr` now.
+    fn reported(h: &H) -> DesiredSession {
+        let paths = h.paths(&Opts::default());
+        let (panes, clients) = (h.w.panes.borrow().clone(), h.w.clients.borrow().clone());
+        desired_sessions(
+            &paths.cache(),
+            &paths.state(),
+            &paths.claude_sessions,
+            &Allow::default(),
+            &h.home(),
+            Some("me"),
+            &FakeProc(Rc::clone(&h.w)),
+            Ok((panes, clients)),
+            h.now.get(),
+            600,
+        )
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|d| d.session == "bsr")
+        .unwrap()
+    }
+
+    fn minutes(h: &H, n: u64) {
+        h.now.set(h.now.get() + n * 60);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_stopped_after_a_compaction_is_woken_with_the_default_nudge() {
+        let h = H::new();
+        let (pane_pid, _, pane_id) = stuck_session(&h, "bsr", "idle", &[]);
+        claude_files(
+            &h,
+            h.w.claude_pids()[0],
+            "idle",
+            &format!("{}/bsr", h.home()),
+            &[compact_line(&h, "c-1", 60)],
+        );
+        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(code, 0, "{said:?}");
+        // typed literally, once, into the pane of that claude; tmux's guard names claude
+        assert_eq!(h.w.sent(), [(pane_id.clone(), DEFAULT_NUDGE.to_owned())]);
+        let guards = h.w.guards();
+        assert_eq!(guards.len(), 1);
+        assert_eq!(
+            (guards[0].0.as_str(), guards[0].1, guards[0].3.as_str()),
+            (pane_id.as_str(), pane_pid, "claude")
+        );
+        assert!(guards[0].2 <= h.now.get() - 15 * 60 + 5, "{guards:?}");
+        assert!(!DEFAULT_NUDGE.contains('\n'));
+        // the log: row, health, episode key, action
+        let log = wake_log(&h);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert_eq!(
+            (
+                log[0]["session"].as_str(),
+                log[0]["health"].as_str(),
+                log[0]["episode"].as_str(),
+                log[0]["action"].as_str()
+            ),
+            (Some("bsr"), Some("compact-stuck"), Some("c-1"), Some(WOKEN))
+        );
+        assert!(
+            said.iter().any(|l| l.contains("wake compact-stuck: woken")),
+            "{said:?}"
+        );
+        // kept per row, and told by the report
+        let w = wake_state(&h);
+        let ep = w.episode.as_ref().unwrap();
+        assert_eq!((ep.key.as_str(), ep.wakes, ep.gave_up), ("c-1", 1, false));
+        let told = reported(&h);
+        assert_eq!(told.wake.as_deref(), Some(WOKEN));
+        assert_eq!(told.health.as_deref(), Some("compact-stuck"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_stopped_on_an_api_error_is_woken_with_the_rows_own_nudge() {
+        let h = H::new();
+        let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[api_error_line("a-7")]);
+        let (code, said) = wake_run(&h, wake_cells("bsr", Some("go on, please"), None));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent(), [(pane_id, "go on, please".to_owned())]);
+        let log = wake_log(&h);
+        assert_eq!(
+            (
+                log[0]["health"].as_str(),
+                log[0]["episode"].as_str(),
+                log[0]["action"].as_str()
+            ),
+            (Some("api-error"), Some("a-7"), Some(WOKEN))
+        );
+        // nothing of the transcript is in the log, the report or the state
+        let every = format!(
+            "{}{said:?}{}",
+            fs::read_to_string(h.paths(&Opts::default()).log()).unwrap(),
+            fs::read_to_string(h.paths(&Opts::default()).state()).unwrap()
+        );
+        assert!(!every.contains("SECRET-TRANSCRIPT-TEXT"), "{every}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_is_typed_unless_claude_is_idle_unattended_unheld_and_in_the_foreground() {
+        type Setup = fn(&H, u32);
+        let cases: Vec<(&str, Setup, &str)> = vec![
+            // a claude at work is not stopped
+            (
+                "busy",
+                |h, claude| {
+                    claude_files(
+                        h,
+                        claude,
+                        "busy",
+                        &format!("{}/bsr", h.home()),
+                        &[compact_line(h, "c-1", 60)],
+                    )
+                },
+                "",
+            ),
+            // a person typed in the session within the quarter of an hour
+            (
+                "attended",
+                |h, _| h.w.client("bsr", h.now.get() - 60),
+                "skip:attended",
+            ),
+            // held
+            (
+                "held",
+                |h, _| h.w.flag("bsr", |p| p.held = true),
+                "skip:held",
+            ),
+            // the pane is in copy-mode
+            (
+                "pane mode",
+                |h, _| h.w.flag("bsr", |p| p.in_mode = true),
+                "skip:pane-busy",
+            ),
+            // something else is in the foreground of the pane's terminal
+            (
+                "not in front",
+                |h, claude| {
+                    let pid = h.w.job(claude, "vim");
+                    h.w.procs.borrow_mut().procs.get_mut(&claude).unwrap().tpgid = Some(pid);
+                },
+                "skip:claude-not-in-foreground",
+            ),
+            // tmux's own guard says no at the instant of the keys
+            ("tmux guard", |h, _| h.w.refuse_once.set(true), "skip:guard"),
+        ];
+        for (what, setup, action) in cases {
+            let h = H::new();
+            let (_, claude, _) = stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+            setup(&h, claude);
+            let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+            assert!(h.w.sent().is_empty(), "{what}: {said:?}");
+            let expected: Vec<&str> = if action.is_empty() {
+                vec![]
+            } else {
+                vec![action]
+            };
+            assert_eq!(wake_actions(&h), expected, "{what}: {said:?}");
+            // a skip is no count
+            let tries = wake_state(&h).episode.map_or(0, |e| e.wakes);
+            assert_eq!(tries, 0, "{what}");
+            assert_ne!(code, crate::fleet_ensure::WAKE_EXIT, "{what}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_disabled_row_and_a_dry_run_are_never_woken() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        let off = with(
+            wake_cells("bsr", None, None),
+            8,
+            json!({"type": "integer", "value": "0"}),
+        );
+        let (_, said) = wake_run(&h, off.clone());
+        assert!(h.w.sent().is_empty() && wake_log(&h).is_empty(), "{said:?}");
+        // `--include-disabled` is for starting: a disabled row is not woken then either
+        h.push(vec![off]);
+        h.run(&Opts {
+            include_disabled: true,
+            ..Opts::default()
+        });
+        assert!(h.w.sent().is_empty() && wake_log(&h).is_empty());
+        // a dry run types nothing and writes nothing of the wake (with a server up, it reads the
+        // panes and sees the claude there: it is the dry run that keeps it from the wake)
+        h.w.server.set(true);
+        h.push(vec![wake_cells("bsr", None, None)]);
+        let (_, said) = h.run(&Opts {
+            dry_run: true,
+            ..Opts::default()
+        });
+        assert!(h.w.sent().is_empty() && wake_log(&h).is_empty(), "{said:?}");
+        assert_eq!(wake_state(&h), Default::default());
+        // an enabled row is woken
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.sent().len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stopped_claude_with_no_key_to_count_its_wakes_under_is_not_woken() {
+        let h = H::new();
+        // an API error line without a uuid has nothing to tell one stop from the next
+        stuck_session(
+            &h,
+            "bsr",
+            "idle",
+            &[json!({"type": "assistant", "isApiErrorMessage": true})],
+        );
+        let (_, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert!(h.w.sent().is_empty(), "{said:?}");
+        assert_eq!(wake_actions(&h), ["skip:no-episode-key"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wakes_are_spaced_by_the_retry_interval_and_end_in_cannot_wake_at_the_max() {
+        let h = H::new();
+        let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        let row = || wake_cells("bsr", None, None);
+        assert_eq!(wake_run(&h, row()).0, 0);
+        assert_eq!(h.w.sent().len(), 1);
+        // ten minutes later: too soon, and not a count
+        minutes(&h, 10);
+        let (code, _) = wake_run(&h, row());
+        assert_eq!((code, h.w.sent().len()), (0, 1));
+        assert_eq!(wake_actions(&h).last().unwrap(), "skip:retry-in-5-min");
+        // fifteen minutes after the first: the second wake
+        minutes(&h, 5);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 2);
+        minutes(&h, 15);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 3);
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 3);
+        // the max is used: within the interval nothing is concluded; after it, still stopped is
+        // `cannot-wake`, which a person has to look at (exit 5), and nothing more is typed
+        minutes(&h, 14);
+        let (code, _) = wake_run(&h, row());
+        assert_eq!((code, h.w.sent().len()), (0, 3));
+        assert_eq!(wake_actions(&h).last().unwrap(), "skip:retry-in-1-min");
+        assert_eq!(reported(&h).wake.as_deref(), Some(WOKEN));
+        minutes(&h, 1);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, crate::fleet_ensure::WAKE_EXIT, "{said:?}");
+        assert_eq!(h.w.sent().len(), 3);
+        assert_eq!(wake_actions(&h).last().unwrap(), CANNOT_WAKE);
+        assert_eq!(reported(&h).wake.as_deref(), Some(CANNOT_WAKE));
+        assert!(h
+            .w
+            .sent()
+            .iter()
+            .all(|(id, line)| *id == pane_id && line == DEFAULT_NUDGE));
+        // and it stays so, round after round, until the claude answers
+        minutes(&h, 10);
+        let (code, _) = wake_run(&h, row());
+        assert_eq!(
+            (code, h.w.sent().len()),
+            (crate::fleet_ensure::WAKE_EXIT, 3)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_max_and_the_interval_come_from_the_wake_config() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        h.wake_config.set(WakeConfig {
+            max_wakes: 1,
+            retry_secs: 120,
+            ..WakeConfig::default()
+        });
+        wake_run(&h, wake_cells("bsr", None, None));
+        minutes(&h, 1);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.sent().len(), 1);
+        minutes(&h, 1);
+        let (code, _) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(
+            (code, h.w.sent().len()),
+            (crate::fleet_ensure::WAKE_EXIT, 1)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_episode_is_over_when_the_claude_answers_and_a_new_stop_is_a_new_count() {
+        let h = H::new();
+        let (_, claude, _) = stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        let cwd = format!("{}/bsr", h.home());
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+        // an assistant line after the compaction: nothing is stuck, and the episode is gone
+        minutes(&h, 1);
+        claude_files(
+            &h,
+            claude,
+            "idle",
+            &cwd,
+            &[compact_line(&h, "c-1", 60), answer_line("a-1")],
+        );
+        let (code, _) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(code, 0);
+        assert_eq!(wake_state(&h), Default::default(), "the state is cleared");
+        assert_eq!(wake_actions(&h).last().unwrap(), "recovered");
+        assert_eq!(reported(&h).wake, None);
+        // a compaction again, a new stop: woken at once, without waiting out the old interval
+        minutes(&h, 1);
+        claude_files(
+            &h,
+            claude,
+            "idle",
+            &cwd,
+            &[
+                compact_line(&h, "c-1", 60),
+                answer_line("a-1"),
+                compact_line(&h, "c-2", 30),
+            ],
+        );
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.sent().len(), 2);
+        let ep = wake_state(&h).episode.unwrap();
+        assert_eq!((ep.key.as_str(), ep.wakes), ("c-2", 1));
+        // an api error is an episode of its own key
+        minutes(&h, 20);
+        claude_files(
+            &h,
+            claude,
+            "idle",
+            &cwd,
+            &[answer_line("a-1"), api_error_line("a-2")],
+        );
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.sent().len(), 3);
+        let ep = wake_state(&h).episode.unwrap();
+        assert_eq!(
+            (ep.key.as_str(), ep.health.as_str(), ep.wakes),
+            ("a-2", "api-error", 1)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_at_work_between_wakes_keeps_its_episode() {
+        // busy is no word of the transcript: the episode stays, and the interval with it
+        let h = H::new();
+        let (_, claude, _) = stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        let cwd = format!("{}/bsr", h.home());
+        wake_run(&h, wake_cells("bsr", None, None));
+        minutes(&h, 1);
+        claude_files(&h, claude, "busy", &cwd, &[compact_line(&h, "c-1", 60)]);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+        assert_eq!(reported(&h).wake.as_deref(), Some(WOKEN));
+        minutes(&h, 1);
+        claude_files(&h, claude, "idle", &cwd, &[compact_line(&h, "c-1", 60)]);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(
+            h.w.sent().len(),
+            1,
+            "stopped again at the same line, within the interval"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dialog_is_never_typed_into_and_after_the_minutes_it_is_dialog_stuck() {
+        let h = H::new();
+        let (_, claude, _) = stuck_session(&h, "bsr", "waiting", &[compact_line(&h, "c-1", 60)]);
+        let cwd = format!("{}/bsr", h.home());
+        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(wake_actions(&h), ["dialog-waiting:0-min"]);
+        minutes(&h, 9);
+        assert_eq!(wake_run(&h, wake_cells("bsr", None, None)).0, 0);
+        assert_eq!(reported(&h).wake, None);
+        minutes(&h, 1);
+        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(code, crate::fleet_ensure::WAKE_EXIT, "{said:?}");
+        assert_eq!(wake_actions(&h).last().unwrap(), DIALOG_STUCK);
+        assert_eq!(reported(&h).wake.as_deref(), Some(DIALOG_STUCK));
+        assert!(said.iter().any(|l| l.contains("dialog-stuck")), "{said:?}");
+        assert!(h.w.sent().is_empty(), "never typed into a dialog");
+        // the dialog is gone: nothing is stuck
+        minutes(&h, 1);
+        claude_files(&h, claude, "busy", &cwd, &[]);
+        assert_eq!(wake_run(&h, wake_cells("bsr", None, None)).0, 0);
+        assert_eq!(reported(&h).wake, None);
+        // a dialog that was answered between two rounds does not add up: the minutes are of one
+        // dialog on end
+        minutes(&h, 5);
+        claude_files(&h, claude, "waiting", &cwd, &[]);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(wake_actions(&h).last().unwrap(), "dialog-waiting:0-min");
+        assert!(h.w.sent().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_dialog_minutes_come_from_the_wake_config() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "waiting", &[]);
+        h.wake_config.set(WakeConfig {
+            dialog_secs: 60,
+            ..WakeConfig::default()
+        });
+        wake_run(&h, wake_cells("bsr", None, None));
+        minutes(&h, 1);
+        let (code, _) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(code, crate::fleet_ensure::WAKE_EXIT);
+    }
+
+    const NOTIFY: &str = "aib:claude-code:NUC";
+
+    /// Rounds until `cannot-wake`: the wake config has one try, two minutes apart.
+    fn until_cannot_wake(h: &H, row: impl Fn() -> Vec<Value>) {
+        h.wake_config.set(WakeConfig {
+            max_wakes: 1,
+            retry_secs: 120,
+            ..WakeConfig::default()
+        });
+        wake_run(h, row());
+        minutes(h, 2);
+        assert_eq!(wake_run(h, row()).0, crate::fleet_ensure::WAKE_EXIT);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_board_is_told_once_per_episode_in_fixed_words_and_again_after_an_hour() {
+        let h = H::new();
+        let (_, claude, _) = stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        let cwd = format!("{}/bsr", h.home());
+        let row = || wake_cells("bsr", None, Some(NOTIFY));
+        until_cannot_wake(&h, row);
+        assert_eq!(
+            h.posts.borrow().clone(),
+            [(
+                "claude-code".to_owned(),
+                "NUC".to_owned(),
+                "claudecat@me".to_owned(),
+                "me/bsr: compact-stuck not woken after 1 tries".to_owned()
+            )]
+        );
+        // the same episode, round after round: not again
+        for _ in 0..5 {
+            minutes(&h, 10);
+            wake_run(&h, row());
+        }
+        assert_eq!(h.posts.borrow().len(), 1);
+        // an hour after the post it is still so: told again, once
+        minutes(&h, 10);
+        wake_run(&h, row());
+        assert_eq!(h.posts.borrow().len(), 2, "{:?}", wake_actions(&h));
+        wake_run(&h, row());
+        assert_eq!(h.posts.borrow().len(), 2);
+        // a new episode is told at once (the one before it answered, so it had ended)
+        minutes(&h, 1);
+        claude_files(
+            &h,
+            claude,
+            "idle",
+            &cwd,
+            &[compact_line(&h, "c-1", 60), answer_line("a-1")],
+        );
+        wake_run(&h, row());
+        claude_files(
+            &h,
+            claude,
+            "idle",
+            &cwd,
+            &[answer_line("a-1"), api_error_line("a-5")],
+        );
+        minutes(&h, 1);
+        wake_run(&h, row());
+        minutes(&h, 3);
+        wake_run(&h, row());
+        let posts = h.posts.borrow().clone();
+        assert_eq!(posts.len(), 3, "{posts:?}");
+        assert_eq!(posts[2].3, "me/bsr: api-error not woken after 1 tries");
+        // the words hold the host, the session, the health and a count: nothing of the
+        // transcript
+        assert!(posts
+            .iter()
+            .all(|p| !p.3.contains("SECRET-TRANSCRIPT-TEXT")));
+        let lines: Vec<String> = wake_actions(&h);
+        assert!(lines.iter().any(|a| a == "notified"), "{lines:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_board_is_told_of_a_dialog_that_stays_with_the_minutes() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "waiting", &[]);
+        let row = || wake_cells("bsr", None, Some("aib:b:t1,t2"));
+        wake_run(&h, row());
+        minutes(&h, 12);
+        wake_run(&h, row());
+        assert_eq!(
+            h.posts.borrow().clone(),
+            [(
+                "b".to_owned(),
+                "t1,t2".to_owned(),
+                "claudecat@me".to_owned(),
+                "me/bsr: dialog for 12 min".to_owned()
+            )]
+        );
+        minutes(&h, 5);
+        wake_run(&h, row());
+        assert_eq!(h.posts.borrow().len(), 1);
+        minutes(&h, 56);
+        wake_run(&h, row());
+        assert_eq!(h.posts.borrow().len(), 2);
+        assert!(h.w.sent().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_row_without_notify_only_logs() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        until_cannot_wake(&h, || wake_cells("bsr", None, None));
+        assert!(h.posts.borrow().is_empty());
+        assert_eq!(wake_actions(&h).last().unwrap(), CANNOT_WAKE);
+        assert!(!wake_actions(&h).iter().any(|a| a == "notified"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_post_that_fails_is_logged_tried_again_next_round_and_never_fails_ensure() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        h.post_fails.set(true);
+        let row = || wake_cells("bsr", None, Some(NOTIFY));
+        until_cannot_wake(&h, row);
+        assert!(h.posts.borrow().is_empty());
+        let failed: Vec<String> = wake_actions(&h)
+            .into_iter()
+            .filter(|a| a.starts_with("notify-failed"))
+            .collect();
+        assert_eq!(failed, ["notify-failed: llm4cc cannot be run: not found"]);
+        // the exit code is the wake's, not a failure of the post: ensure itself did not fail
+        minutes(&h, 1);
+        h.post_fails.set(false);
+        let (code, _) = wake_run(&h, row());
+        assert_eq!(code, crate::fleet_ensure::WAKE_EXIT);
+        assert_eq!(
+            h.posts.borrow().len(),
+            1,
+            "tried again at the next round, and posted"
+        );
+        minutes(&h, 1);
+        wake_run(&h, row());
+        assert_eq!(h.posts.borrow().len(), 1);
+    }
+
+    #[test]
+    fn the_wake_is_a_state_of_the_row_that_old_files_do_not_have() {
+        // a state file from before the wake loads, its rows as they were
+        let old = r#"{"boot":"b","rows":{"k":{"failures":1,"started":[5],"last_result":"ok","last_at":9,"missing_since":null}}}"#;
+        let state: StateFile = serde_json::from_str(old).unwrap();
+        let row = &state.rows["k"];
+        assert_eq!((row.failures, row.wake.is_empty()), (1, true));
+        // and a row with no wake does not write one
+        assert!(!serde_json::to_string(&state).unwrap().contains("wake"));
+        // an episode and a dialog survive the file
+        let mut state = state;
+        state.rows.get_mut("k").unwrap().wake = crate::fleet_wake::WakeState {
+            episode: Some(crate::fleet_wake::Episode {
+                key: "u".into(),
+                health: "api-error".into(),
+                wakes: 2,
+                last_wake_at: Some(7),
+                gave_up: false,
+                notified_at: None,
+            }),
+            dialog: Some(crate::fleet_wake::Dialog {
+                since: 3,
+                stuck: true,
+                notified_at: Some(4),
+            }),
+        };
+        let back: StateFile =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert_eq!(back, state);
+        assert_eq!(back.rows["k"].wake.label(), Some(DIALOG_STUCK));
+    }
+
+    #[test]
+    fn a_cannot_wake_or_dialog_stuck_row_is_exit_5_between_attention_and_no_rc() {
+        let row = |state: &'static str, wake: Option<&'static str>| RowOutcome {
+            session: "bsr".to_owned(),
+            window: None,
+            state,
+            detail: String::new(),
+            long_missing: false,
+            typed: false,
+            attempted: false,
+            wake,
+        };
+        assert_eq!(WAKE_EXIT, 5);
+        assert_eq!(
+            exit_code(&[row(OK, Some(WOKEN))]),
+            0,
+            "a woken row is no finding"
+        );
+        assert_eq!(exit_code(&[row(OK, Some(CANNOT_WAKE))]), WAKE_EXIT);
+        assert_eq!(
+            exit_code(&[row(OK, Some(DIALOG_STUCK)), row(BUSY, None)]),
+            WAKE_EXIT
+        );
+        assert_eq!(
+            exit_code(&[row(OK, Some(CANNOT_WAKE)), row(NO_RC, None)]),
+            NO_RC_EXIT
+        );
+        assert_eq!(
+            exit_code(&[row(OK, Some(CANNOT_WAKE)), row(FAILED, None)]),
+            1
+        );
     }
 }

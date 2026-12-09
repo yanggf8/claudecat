@@ -1625,6 +1625,95 @@ mod tests {
         ok()
     }
 
+    /// The wake types into a pane whose foreground is Claude, not a shell: the guard names
+    /// `claude`, which tmux reads from /proc on Linux, and is refused for any other name. A
+    /// program called `claude` (a copy of `cat`, which writes what it is typed to a file) stands
+    /// in for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_a_private_socket_the_guard_types_into_a_pane_whose_foreground_is_claude() {
+        let t = tempfile::tempdir().unwrap();
+        let Some((_server, tmux)) = private(&t.path().join("home")) else {
+            eprintln!("SKIP: tmux is not installed");
+            return;
+        };
+        tmux.start_session("probe", t.path().join("home/w").to_str().unwrap())
+            .unwrap();
+        let panes = tmux.panes().unwrap();
+        let pane = panes.iter().find(|p| p.session == "probe").unwrap().clone();
+        let bin = t.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let (claude, out) = (bin.join("claude"), t.path().join("said"));
+        let cat = Command::new("sh")
+            .args(["-c", "command -v cat"])
+            .output()
+            .unwrap();
+        let cat = String::from_utf8(cat.stdout).unwrap();
+        let shell = pane_comm(pane.pane_pid).unwrap();
+        assert!(wait_idle(pane.pane_pid));
+        let start = format!(
+            "cp {} {} && {} > {}",
+            crate::fleet_sessions::quote(cat.trim()),
+            crate::fleet_sessions::quote(claude.to_str().unwrap()),
+            crate::fleet_sessions::quote(claude.to_str().unwrap()),
+            crate::fleet_sessions::quote(out.to_str().unwrap())
+        );
+        let shell_guard = Guard {
+            pane_pid: pane.pane_pid,
+            idle_since: u64::MAX,
+            comm: shell,
+        };
+        assert_eq!(
+            tmux.send(&pane.pane_id, &start, &shell_guard),
+            Ok(Sent::Typed)
+        );
+        // tmux's word for what is in front of the pane is `claude`
+        assert!(
+            wait_until(|| tmux
+                .checked(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    &pane.pane_id,
+                    "#{pane_current_command}"
+                ])
+                .is_ok_and(|c| c.trim() == "claude")),
+            "tmux does not name the foreground program claude"
+        );
+        // the guard of the shell no longer holds: the keys would land in a program that is not
+        // the shell the line was written for
+        assert_eq!(
+            tmux.send(&pane.pane_id, "must not be typed", &shell_guard),
+            Ok(Sent::Refused)
+        );
+        let claude_guard = Guard {
+            pane_pid: pane.pane_pid,
+            idle_since: u64::MAX,
+            comm: "claude".to_owned(),
+        };
+        // a pane that was made anew since the reading is another pane
+        let moved = Guard {
+            pane_pid: pane.pane_pid + 1,
+            ..claude_guard.clone()
+        };
+        assert_eq!(
+            tmux.send(&pane.pane_id, "must not be typed", &moved),
+            Ok(Sent::Refused)
+        );
+        // the line, literally (`;` and `$` are nothing to tmux), then Enter
+        let nudge = "claudecat wake: go on; $HOME `x` 'q' #{pane_id}. Not a reply.";
+        assert_eq!(
+            tmux.send(&pane.pane_id, nudge, &claude_guard),
+            Ok(Sent::Typed)
+        );
+        let want = format!("{nudge}\n");
+        assert!(
+            wait_until(|| fs::read_to_string(&out).is_ok_and(|t| t == want)),
+            "{:?}",
+            fs::read_to_string(&out)
+        );
+    }
+
     #[test]
     fn on_a_private_socket_a_session_is_started_listed_typed_into_and_held() {
         let t = tempfile::tempdir().unwrap();
