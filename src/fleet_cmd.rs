@@ -92,7 +92,8 @@ fn fleet_squads() -> Vec<crate::fleet_sessions::Squad> {
 /// was; the squads are in the table's lines only, and in `fleet sessions --json`.
 pub fn show(json: bool) -> i32 {
     let rows = match summaries() {
-        Ok(r) => r,
+        Ok(r) if r.is_empty() => r,
+        Ok(r) => with_nicks(r),
         Err(e) => return fail(&e),
     };
     if json {
@@ -128,6 +129,80 @@ pub fn show(json: bool) -> i32 {
         print!("{}", render_table(&rows));
     }
     0
+}
+
+/// `rows` with each host's nickname. Nicknames that cannot be read are said on stderr and are no
+/// reason to hide the hosts: the rows then have none.
+fn with_nicks(mut rows: Vec<Summary>) -> Vec<Summary> {
+    match with_store("nick", |s| s.list_nicks()) {
+        Ok(mut nicks) => {
+            for r in &mut rows {
+                r.nick = nicks.remove(&r.host);
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "fleet: the nicknames cannot be read: {e}"
+            );
+        }
+    }
+    rows
+}
+
+/// Every host's nickname: a table, or JSON (`[{"host", "nick"}]`).
+pub fn nick_cmd(json: bool) -> i32 {
+    let nicks = match with_store("nick", |s| s.list_nicks()) {
+        Ok(n) => n,
+        Err(e) => return fail(&e),
+    };
+    if json {
+        let rows: Vec<_> = nicks
+            .iter()
+            .map(|(host, nick)| serde_json::json!({"host": host, "nick": nick}))
+            .collect();
+        println!("{}", crate::fleet_sessions::shown_json(&rows));
+    } else if nicks.is_empty() {
+        return fail(
+            "fleet nick: none recorded; add one with `claudecat fleet nick set <host> <nick>`",
+        );
+    } else {
+        let mut cells = vec![vec!["HOST".to_owned(), "NICK".to_owned()]];
+        cells.extend(nicks.iter().map(|(h, n)| vec![printable(h), printable(n)]));
+        print!("{}", crate::fleet_view::align(&cells));
+    }
+    0
+}
+
+/// Give a host a nickname.
+pub fn nick_set(host: &str, nick: &str) -> i32 {
+    let what = "nick set";
+    let host = match crate::fleet_nicks::check_nick(nick).and_then(|()| host_arg(host)) {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    if let Err(e) = with_store(what, |s| s.set_nick(&host, nick, &now())) {
+        return fail(&e);
+    }
+    println!("saved: {host} nick={nick}");
+    0
+}
+
+/// Take a host's nickname away.
+pub fn nick_rm(host: &str) -> i32 {
+    let what = "nick rm";
+    let host = match host_arg(host) {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    match with_store(what, |s| s.remove_nick(&host)) {
+        Ok(true) => {
+            println!("removed: {host}");
+            0
+        }
+        Ok(false) => fail(&format!("fleet {what}: {host} has no nickname")),
+        Err(e) => fail(&e),
+    }
 }
 
 /// What `fleet pick` is to find room for, and the notice `--kind` earns when it is given. `--kind`

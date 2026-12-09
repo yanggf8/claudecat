@@ -799,7 +799,7 @@ pub fn check_caps(caps: &[String]) -> Result<(), String> {
 }
 
 /// Rows a statement changed. A reply without the count cannot say whether a row existed.
-fn affected_rows(result: &Value) -> Result<u64, String> {
+pub(crate) fn affected_rows(result: &Value) -> Result<u64, String> {
     let v = &result["response"]["result"]["affected_row_count"];
     v.as_u64()
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))

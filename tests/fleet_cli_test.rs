@@ -765,8 +765,8 @@ fn an_idle_machine_does_not_report_that_nothing_runs() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let out = text(&o.stdout);
     let cells: Vec<&str> = out.lines().nth(1).unwrap().split_whitespace().collect();
-    assert_eq!(cells[..2], ["quiet", "IDLE"], "{out}");
-    assert_eq!(cells[10..12], ["-", "-"], "{out}");
+    assert_eq!(cells[..3], ["quiet", "-", "IDLE"], "{out}");
+    assert_eq!(cells[11..13], ["-", "-"], "{out}");
 }
 
 /// The reservations of a row are kept until the reporting machine's own warm-up window has
@@ -876,8 +876,8 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
     assert_eq!(
         lines[0],
         [
-            "HOST", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED",
-            "WARM", "RUN", "COMP", "SESS", "MISS", "NORC", "BUILD",
+            "HOST", "NICK", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB",
+            "BLOCKED", "WARM", "RUN", "COMP", "SESS", "MISS", "NORC", "BUILD",
         ],
         "{out}"
     );
@@ -887,7 +887,7 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
     // The age is 10s or 11s, by when the clock last turned over: not what this is about.
     let row = |i: usize| {
         let mut cells = lines[i].clone();
-        cells.remove(2);
+        cells.remove(3);
         cells
     };
     // A build with capacity: headroom after the reservations (none here), who is warming up, the
@@ -896,6 +896,7 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
         row(1),
         [
             "gpu",
+            "-",
             "ok",
             "6",
             "7.8",
@@ -920,6 +921,7 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
         row(2),
         [
             "nuc",
+            "-",
             "ok",
             "6",
             "7.8",
@@ -942,6 +944,7 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
         row(3),
         [
             "old",
+            "-",
             "IDLE",
             "6",
             "7.8",
@@ -961,7 +964,7 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
     );
     assert_eq!(
         row(4),
-        ["mac", "UNKNOWN", "-", "-", "-", "-", "-", "-", "-", "-", "-", "0", "-", "-", b],
+        ["mac", "-", "UNKNOWN", "-", "-", "-", "-", "-", "-", "-", "-", "-", "0", "-", "-", b],
         "{out}"
     );
     assert!(lines[5][0].starts_with('*'), "{out}");
@@ -2787,6 +2790,42 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
     );
     let o = run(&clean.stub, &["fleet", "sessions"]);
     assert_eq!(text(&o.stderr), "");
+}
+
+/// A nickname is shown beside its host in the `fleet` table and JSON, the table lined up by
+/// terminal width (a CJK character takes two columns); a host without one shows a dash.
+#[test]
+fn nick_is_set_listed_shown_in_the_table_and_removed() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_row(&db, "gpu", 60, Ok(new_status(0.5, 9000, 6.0, &[])));
+    put_row(&db, "nuc", 60, Ok(new_status(0.5, 9000, 6.0, &[])));
+    let o = run(&db.stub, &["fleet", "nick", "set", "gpu", "珠機"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    for bad in ["", "珠 機", "一二三四五六七八九十一二三四五六七"] {
+        let o = run(&db.stub, &["fleet", "nick", "set", "gpu", bad]);
+        assert_eq!(o.status.code(), Some(1), "{bad:?}");
+    }
+    let listed = json_of(&db.stub, &["fleet", "nick", "--json"]);
+    assert_eq!(listed, json!([{"host": "gpu", "nick": "珠機"}]));
+    let o = run(&db.stub, &["fleet"]);
+    let out = text(&o.stdout);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("HOST  NICK  STATE"), "{out}");
+    assert!(lines[1].starts_with("gpu   珠機  ok"), "{out}");
+    assert!(lines[2].starts_with("nuc   -     ok"), "{out}");
+    let v = json_of(&db.stub, &["fleet", "--json"]);
+    assert_eq!(v[0]["nick"], "珠機");
+    assert!(v[1].get("nick").is_none(), "{}", v[1]);
+    assert_eq!(
+        run(&db.stub, &["fleet", "nick", "rm", "gpu"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        run(&db.stub, &["fleet", "nick", "rm", "gpu"]).status.code(),
+        Some(1)
+    );
+    assert_eq!(run(&db.stub, &["fleet", "nick"]).status.code(), Some(1));
 }
 
 #[cfg(target_os = "linux")]

@@ -1,4 +1,5 @@
 //! Reading fleet rows: per-host summary, the human table, and `pick` ordering.
+use crate::fleet_nicks::{display_width, pad};
 use crate::fleet_store::Row;
 use serde::Serialize;
 
@@ -72,6 +73,10 @@ pub struct Summary {
     /// where the row told nothing of them, which is not written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<crate::fleet_tools::Tools>,
+    /// What people call the machine (`fleet nick`): None where it has no nickname, or the
+    /// nicknames could not be read; not written then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nick: Option<String>,
 }
 
 /// The BUILD cell: the commit's first 7 hex, `-dirty` kept, `unknown` as it is; a dash where the
@@ -440,6 +445,7 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
             .as_deref()
             .map(crate::fleet_ensure::no_rc_count),
         tools: snap.tools.clone(),
+        nick: None,
     }
 }
 
@@ -448,14 +454,20 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
 pub(crate) fn align(cells: &[Vec<String>]) -> String {
     let n = cells.first().map_or(0, Vec::len);
     let widths: Vec<usize> = (0..n)
-        .map(|i| cells.iter().map(|c| c[i].len()).max().unwrap_or(0))
+        .map(|i| {
+            cells
+                .iter()
+                .map(|c| display_width(&c[i]))
+                .max()
+                .unwrap_or(0)
+        })
         .collect();
     cells
         .iter()
         .map(|c| {
             c.iter()
                 .zip(&widths)
-                .map(|(v, w)| format!("{v:<w$}"))
+                .map(|(v, w)| pad(v, *w))
                 .collect::<Vec<_>>()
                 .join("  ")
                 .trim_end()
@@ -471,12 +483,13 @@ pub(crate) fn align(cells: &[Vec<String>]) -> String {
 /// machine told of them; NORC those whose Claude runs with remote control off (4.8). RUN counts the `gate run` jobs and COMP the compiler processes, each on
 /// its own; a dash says the row cannot tell, which is the case for every idle row. Idle rows show
 /// the last reported load and memory, marked as old values. BUILD is the commit the machine's
-/// binary was built from (`short_build`), as of its last report.
+/// binary was built from (`short_build`), as of its last report. NICK is the machine's nickname
+/// (`fleet nick`), a dash where it has none; columns are lined up by terminal width.
 pub fn render_table(rows: &[Summary]) -> String {
-    const COLUMNS: usize = 16;
+    const COLUMNS: usize = 17;
     let mut cells: Vec<[String; COLUMNS]> = vec![[
-        "HOST", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED", "WARM",
-        "RUN", "COMP", "SESS", "MISS", "NORC", "BUILD",
+        "HOST", "NICK", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED",
+        "WARM", "RUN", "COMP", "SESS", "MISS", "NORC", "BUILD",
     ]
     .map(str::to_owned)];
     let dash = || "-".to_owned();
@@ -486,6 +499,7 @@ pub fn render_table(rows: &[Summary]) -> String {
         let old = if r.state == State::Idle { "*" } else { "" };
         cells.push([
             r.host.clone(),
+            r.nick.clone().unwrap_or_else(dash),
             match r.state {
                 State::Ok => "ok",
                 State::Idle => "IDLE",
@@ -525,17 +539,19 @@ pub fn render_table(rows: &[Summary]) -> String {
         ]);
     }
     let widths: Vec<usize> = (0..COLUMNS)
-        .map(|i| cells.iter().map(|c| c[i].len()).max().unwrap_or(0))
+        .map(|i| {
+            cells
+                .iter()
+                .map(|c| display_width(&c[i]))
+                .max()
+                .unwrap_or(0)
+        })
         .collect();
     let footnote = rows.iter().any(|r| r.state == State::Idle);
     let mut out = cells
         .iter()
         .map(|c| {
-            let line: Vec<String> = c
-                .iter()
-                .zip(&widths)
-                .map(|(v, w)| format!("{v:<w$}"))
-                .collect();
+            let line: Vec<String> = c.iter().zip(&widths).map(|(v, w)| pad(v, *w)).collect();
             line.join("  ").trim_end().to_owned()
         })
         .collect::<Vec<_>>()
@@ -1210,7 +1226,7 @@ mod tests {
         // And a dash, not 0, in the table.
         let out = render_table(std::slice::from_ref(&s));
         let cells: Vec<&str> = out.lines().nth(1).unwrap().split_whitespace().collect();
-        assert_eq!(cells[10..12], ["-", "-"], "{out}");
+        assert_eq!(cells[11..13], ["-", "-"], "{out}");
         assert_eq!(s.warming, Some(0));
         assert_eq!(s.sessions_busy, 0);
         assert_eq!(s.sessions_total, 3);
@@ -1273,8 +1289,8 @@ mod tests {
         assert_eq!(
             lines[0],
             [
-                "HOST", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB", "BLOCKED",
-                "WARM", "RUN", "COMP", "SESS", "MISS", "NORC", "BUILD",
+                "HOST", "NICK", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB",
+                "BLOCKED", "WARM", "RUN", "COMP", "SESS", "MISS", "NORC", "BUILD",
             ]
         );
         // A build with capacity: 6 - 0.5 - 2.0 cores left, 5120 - 1536 MB free, three runs
@@ -1284,6 +1300,7 @@ mod tests {
             lines[1],
             [
                 "nuc",
+                "-",
                 "ok",
                 "12s",
                 "6",
@@ -1307,6 +1324,7 @@ mod tests {
             lines[2],
             [
                 "mgpu",
+                "-",
                 "ok",
                 "12s",
                 "6",
@@ -1330,6 +1348,7 @@ mod tests {
             lines[3],
             [
                 "gpu",
+                "-",
                 "IDLE",
                 "6m",
                 "6",
@@ -1352,6 +1371,7 @@ mod tests {
             lines[4],
             [
                 "a1",
+                "-",
                 "ok",
                 "12s",
                 "6",
@@ -1372,8 +1392,8 @@ mod tests {
         assert_eq!(
             lines[5],
             [
-                "mac", "UNKNOWN", "5s", "-", "-", "-", "-", "-", "-", "-", "-", "-", "3", "-", "-",
-                b
+                "mac", "-", "UNKNOWN", "5s", "-", "-", "-", "-", "-", "-", "-", "-", "-", "3", "-",
+                "-", b
             ]
         );
         assert!(lines[6][0].starts_with('*'), "{out}");
@@ -1429,7 +1449,7 @@ mod tests {
         ]);
         for line in out.lines().skip(1) {
             let cells: Vec<&str> = line.split_whitespace().collect();
-            assert_eq!(cells[6], "0.00", "{out}");
+            assert_eq!(cells[7], "0.00", "{out}");
         }
         // A reported negative zero is 0 as well: `0.0` in JSON, `0.00` in the table.
         let mut hair = capacity(5.9, 4000, 0.0, 0, json!([]));
@@ -1441,7 +1461,7 @@ mod tests {
         );
         let out = render_table(std::slice::from_ref(&hair));
         let cells: Vec<&str> = out.lines().nth(1).unwrap().split_whitespace().collect();
-        assert_eq!(cells[6], "0.00", "{out}");
+        assert_eq!(cells[7], "0.00", "{out}");
     }
 
     /// 4.5: a report older than the warm-up window has outlived its reservations. None is
@@ -1471,7 +1491,7 @@ mod tests {
         // The table shows the same.
         let out = render_table(&[stale]);
         let cells: Vec<&str> = out.lines().nth(1).unwrap().split_whitespace().collect();
-        assert_eq!(cells[6..10], ["5.00", "8.8", "-", "0"], "{out}");
+        assert_eq!(cells[7..11], ["5.00", "8.8", "-", "0"], "{out}");
     }
 
     /// A report inside the warm-up window still has its reservations: they are subtracted from the
@@ -1618,8 +1638,8 @@ mod tests {
                 .map(str::to_owned)
                 .collect()
         };
-        assert_eq!(cells(&long)[6..10], ["3.00", "4.8", "-", "1"]);
-        assert_eq!(cells(&short)[6..10], ["5.00", "8.8", "-", "0"]);
+        assert_eq!(cells(&long)[7..11], ["3.00", "4.8", "-", "1"]);
+        assert_eq!(cells(&short)[7..11], ["5.00", "8.8", "-", "0"]);
     }
 
     /// A `load` in a stale row's `blocked` that only the reservations caused, the measured load
