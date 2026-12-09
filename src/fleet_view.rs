@@ -926,6 +926,11 @@ mod tests {
             window: None,
             enabled: true,
             state: state.to_owned(),
+            running: None,
+            pid: None,
+            activity_at: None,
+            health: None,
+            flag: None,
         };
         let mut r = row("nuc", 0, Ok(status(None)));
         r.snapshot.desired_sessions = Some(vec![

@@ -2,7 +2,9 @@
 //! dispatch work. Holds the same data as `status --json` plus the running Claude Code sessions.
 //! Nothing secret is collected: no environment, no command-line arguments, no file contents. The
 //! tools report (`fleet_tools`) collects version first-lines and login bool/expiry dates only,
-//! never credential values.
+//! never credential values. The one exception an environment ever sees is the desired-sessions
+//! report, which reads each claude's own `CLAUDE_CONFIG_DIR` (to find its own file under it);
+//! that value itself never leaves the machine.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -44,6 +46,11 @@ pub struct FleetSnapshot {
     /// which the table shows as `-`, never as 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_sessions: Option<Vec<DesiredSession>>,
+    /// The claudes of this uid inside tmux sessions no row of this host names, as the same
+    /// reading told them: what runs beyond the desired list. None wherever `desired_sessions`
+    /// is None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undesired_sessions: Option<Vec<UndesiredSession>>,
     /// Why `desired_sessions` is None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_sessions_error: Option<String>,
@@ -317,7 +324,7 @@ pub fn scan_sessions(root: &Path, uid: u32, sample_ms: u64) -> Vec<Session> {
         .collect()
 }
 
-use crate::fleet_ensure::DesiredSession;
+use crate::fleet_ensure::{DesiredSession, UndesiredSession};
 
 /// Put a snapshot together from its parts; `sessions` None means scanning is unsupported here.
 pub fn assemble(
@@ -342,6 +349,7 @@ pub fn assemble(
         sessions_unsupported: sessions.is_none(),
         sessions: sessions.unwrap_or_default(),
         desired_sessions: None,
+        undesired_sessions: None,
         desired_sessions_error: None,
         tools: None,
     }
@@ -389,7 +397,7 @@ pub fn collect() -> FleetSnapshot {
     } else {
         None
     };
-    let (desired_sessions, desired_sessions_error) = desired();
+    let (desired_sessions, undesired_sessions, desired_sessions_error) = desired();
     // A fixture's `/proc` describes no machine, so its tools -- the developer's own binaries and
     // config files -- are not told either; there is no Linux-only gate here, as macOS hosts report
     // their tools too.
@@ -400,6 +408,7 @@ pub fn collect() -> FleetSnapshot {
     };
     FleetSnapshot {
         desired_sessions,
+        undesired_sessions,
         desired_sessions_error,
         tools,
         ..assemble(
@@ -416,19 +425,27 @@ pub fn collect() -> FleetSnapshot {
 /// two seconds. Nothing is told where there is nothing to tell it from: a fixture's `/proc`
 /// describes no machine, and a machine that never ran ensure has no copy -- and asks tmux
 /// nothing.
-fn desired() -> (Option<Vec<DesiredSession>>, Option<String>) {
+fn desired() -> (
+    Option<Vec<DesiredSession>>,
+    Option<Vec<UndesiredSession>>,
+    Option<String>,
+) {
     if std::env::var_os("CLAUDECAT_PROC_ROOT").is_some() {
-        return (None, None);
+        return (None, None, None);
     }
     if !cfg!(target_os = "linux") {
-        return (None, Some("no process tree to read on this OS".to_owned()));
+        return (
+            None,
+            None,
+            Some("no process tree to read on this OS".to_owned()),
+        );
     }
     match crate::fleet_ensure::collect_desired(
         crate::fleet_ensure::test_socket(),
         Duration::from_secs(2),
     ) {
-        Ok(rows) => (Some(rows), None),
-        Err(e) => (None, Some(e)),
+        Ok((rows, undesired)) => (Some(rows), Some(undesired), None),
+        Err(e) => (None, None, Some(e)),
     }
 }
 
@@ -471,6 +488,8 @@ mod tests {
         let payload = r#"{"host":"h","os":"linux","collected_at":"2026-11-20T10:11:12Z","claudecat_version":"2.1.0","sessions":[]}"#;
         let snap: FleetSnapshot = serde_json::from_str(payload).unwrap();
         assert!(snap.desired_sessions.is_none() && snap.desired_sessions_error.is_none());
+        // the claudes beyond the desired list are told by the same reading or not at all
+        assert!(snap.undesired_sessions.is_none());
         // a build before the commit was carried tells none
         assert!(snap.build.is_none());
         // and nothing of tools, which a build before it told no more than it told of sessions
@@ -478,12 +497,28 @@ mod tests {
         // not told is not written, and 0 told is not the same as not told
         let told = FleetSnapshot {
             desired_sessions: Some(Vec::new()),
+            undesired_sessions: Some(Vec::new()),
             ..snap
         };
         let v = serde_json::to_value(&told).unwrap();
         assert!(v.get("desired_sessions_error").is_none());
         assert_eq!(v["desired_sessions"], serde_json::json!([]));
+        assert_eq!(v["undesired_sessions"], serde_json::json!([]));
         assert!(v.get("tools").is_none(), "{v}");
+        // a desired row of a build before the actual fields still reads, each of them not told
+        let with_row = FleetSnapshot {
+            desired_sessions: Some(vec![serde_json::from_str(
+                r#"{"session":"bsr","enabled":true,"state":"ok"}"#,
+            )
+            .unwrap()]),
+            ..told
+        };
+        let v = serde_json::to_value(&with_row).unwrap();
+        assert_eq!(
+            v["desired_sessions"][0],
+            serde_json::json!({"session": "bsr", "enabled": true, "state": "ok"}),
+            "the fields a build before it does not know are not written"
+        );
     }
 
     #[test]

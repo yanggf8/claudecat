@@ -143,6 +143,15 @@ impl ProcSnapshot {
 /// anything is typed into it, and that judgement must not be an older one.
 pub trait ProcTree {
     fn snapshot(&self) -> ProcSnapshot;
+
+    /// A claude process's `CLAUDE_CONFIG_DIR`, from its environment where the machine lets that
+    /// be read (`/proc/<pid>/environ`, this uid's own to open): only that one variable is ever
+    /// looked for, and only an absolute path counts. `None` where it cannot be read — another
+    /// OS, another user, unreadable — and the process's own file is then looked for under
+    /// `~/.claude`, with the own-file check deciding whether what is found is that process's.
+    fn claude_config_dir(&self, _pid: u32) -> Option<String> {
+        None
+    }
 }
 
 /// `/proc` (or a directory laid out like it) of one uid. Reads `comm`, `stat`, the directory's
@@ -212,6 +221,24 @@ impl ProcTree for ProcFs {
             );
         }
         ProcSnapshot { procs, ppids }
+    }
+
+    fn claude_config_dir(&self, pid: u32) -> Option<String> {
+        let dir = self.root.join(pid.to_string());
+        if fs::metadata(&dir).map(|m| m.uid()).ok() != Some(self.uid) {
+            return None;
+        }
+        let environ = fs::read(dir.join("environ")).ok()?;
+        environ
+            .split(|byte| *byte == 0)
+            .filter(|entry| !entry.is_empty())
+            .find_map(|entry| {
+                std::str::from_utf8(entry)
+                    .ok()?
+                    .strip_prefix("CLAUDE_CONFIG_DIR=")
+                    .filter(|dir| dir.starts_with('/'))
+                    .map(str::to_owned)
+            })
     }
 }
 
@@ -654,6 +681,55 @@ mod tests {
         assert!(!s.procs.contains_key(&999));
         // another uid's processes are not read
         assert!(ProcFs { root, uid: uid + 1 }.snapshot().procs.is_empty());
+    }
+
+    #[test]
+    fn the_config_dir_is_read_from_the_claudes_environment_and_only_that() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("proc");
+        let own = t.path().join("own");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&own).unwrap();
+        // an environment with more in it than the one variable looked for
+        entry(&root, 20, "claude", 1, 20, 20, Some(&own), "claude");
+        fs::write(
+            root.join("20/environ"),
+            format!(
+                "ANTHROPIC_API_KEY=SECRET-ENV\0CLAUDE_CONFIG_DIR={}\0SHELL=/bin/zsh\0",
+                own.display()
+            ),
+        )
+        .unwrap();
+        // no CLAUDE_CONFIG_DIR at all, and a relative one
+        entry(&root, 21, "claude", 1, 21, 21, Some(&own), "claude");
+        fs::write(root.join("21/environ"), "HOME=/h\0").unwrap();
+        entry(&root, 22, "claude", 1, 22, 22, Some(&own), "claude");
+        fs::write(root.join("22/environ"), "CLAUDE_CONFIG_DIR=relative\0").unwrap();
+        // nothing to read
+        entry(&root, 23, "claude", 1, 23, 23, Some(&own), "claude");
+        let uid = fs::metadata(&root).unwrap().uid();
+        let procs = ProcFs { root, uid };
+        assert_eq!(
+            procs.claude_config_dir(20).as_deref(),
+            Some(own.to_string_lossy().as_ref()),
+            "the one variable, and only it"
+        );
+        assert_eq!(
+            procs.claude_config_dir(21),
+            None,
+            "the environment has none"
+        );
+        assert_eq!(procs.claude_config_dir(22), None, "a relative path is none");
+        assert_eq!(procs.claude_config_dir(23), None, "nothing to read");
+        // another user's process is not read at all
+        assert_eq!(
+            ProcFs {
+                root: t.path().join("proc"),
+                uid: uid + 1
+            }
+            .claude_config_dir(20),
+            None
+        );
     }
 
     #[test]

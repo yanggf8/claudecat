@@ -2,8 +2,8 @@
 use crate::fleet_allow::{allow_path, load_allow, Allow};
 use crate::fleet_sessions::{
     check_key, check_row, check_ssh, doubled_flagships, printable, render_hosts_json,
-    render_hosts_table, render_sessions_json, render_sessions_table, squad_lines, squads, Doubled,
-    HostRow, Membership, SessionRow, Start, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
+    render_hosts_table, render_sessions_json, render_sessions_table, sessions_lines, squad_lines,
+    squads, Doubled, HostRow, Membership, SessionRow, Start, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
 };
 use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
 use crate::fleet_view::{pick, render_table, render_tools_table, summarize, Need, Pool, Summary};
@@ -244,7 +244,10 @@ fn allow(home: &str) -> Result<Allow, String> {
 
 /// Every desired session, or only one host's, or one squad's: a table, or JSON, in squad order.
 /// Every row is checked again against this machine's allowlist; one that fails is listed as
-/// `invalid` with the reason.
+/// `invalid` with the reason. Each row is joined with its host's latest snapshot
+/// (`claudecat_fleet`, the same read `fleet` uses), so the actual process state of the session
+/// stands next to the desired one; the claudes the snapshots told of beyond the desired list
+/// are appended as extra lines, and obey `--host` while `--squad` leaves them out.
 pub fn sessions_cmd(host: Option<String>, squad: Option<String>, json: bool) -> i32 {
     let what = "sessions";
     let host = match host.map(|h| host_arg(&h)).transpose() {
@@ -273,15 +276,38 @@ pub fn sessions_cmd(host: Option<String>, squad: Option<String>, json: bool) -> 
             "fleet sessions: the old table `{OLD_SESSIONS_TABLE}` is still there; it is neither read nor written -- drop it once you have checked its rows"
         );
     }
+    // each host's latest snapshot, the same read `fleet` uses: what actually runs where the
+    // rows ask for it. A table that cannot be read costs the actual columns and one line on
+    // stderr, never the listing.
+    let snapshots = match with_store(what, |s| s.list()) {
+        Ok(rows) => Some(rows),
+        Err(e) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "fleet sessions: the snapshots cannot be read ({e}); what actually runs is not shown"
+            );
+            None
+        }
+    };
+    let now = crate::gate::unix_now();
+    let (mut lines, mut undesired) = sessions_lines(&rows, snapshots.as_deref());
+    // the claudes beyond the desired list obey --host; a squad is a thing of rows, and they are
+    // none of any squad's
+    if squad.is_none() {
+        if let Some(host) = &host {
+            undesired.retain(|l| &l.host == host);
+        }
+        lines.extend(undesired);
+    }
     if json {
-        println!("{}", render_sessions_json(&rows));
-    } else if rows.is_empty() {
+        println!("{}", render_sessions_json(&lines));
+    } else if lines.is_empty() {
         let _ = writeln!(
             std::io::stderr(),
             "fleet sessions: none recorded; add one with `claudecat fleet sessions set <host> <session> --dir D --name N`"
         );
     } else {
-        print!("{}", render_sessions_table(&rows));
+        print!("{}", render_sessions_table(&lines, now));
     }
     0
 }

@@ -1,0 +1,1050 @@
+//! The actual state of a fleet session's claude — what runs there now, as this machine can tell
+//! from the process tree and Claude Code's own files — which `fleet push` reports next to the
+//! desired state. Process level only: nothing here judges an account or a model.
+//!
+//! Claude Code keeps one file per running process, `<config>/sessions/<pid>.json` (`config` is
+//! the process's `CLAUDE_CONFIG_DIR` when that is an absolute path, else `~/.claude`), and one
+//! transcript per conversation, `<config>/projects/<slug>/<sessionId>.jsonl`. Both are Claude
+//! Code's own internal format: anything unreadable or unknown means "cannot tell" — never a
+//! guess. A file is a process's own only when its `pid` is that pid and, where both are known,
+//! its `procStart` is the process's start (4.8's rule, reused here).
+use crate::fleet::{rfc3339_utc, tmux_session_for};
+use crate::fleet_ensure::{UndesiredSession, RUNNING_NOT_DESIRED};
+use crate::fleet_proc::{ProcSnapshot, ProcTree};
+use crate::fleet_tmux::Pane;
+use crate::fleet_view::parse_rfc3339_utc;
+use serde_json::Value;
+use std::fs;
+use std::io::{Read, Seek};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// The env var that says how many minutes an idle claude whose last compaction has no assistant
+/// line after it counts as stuck (`compact-stuck`). A value that is not a positive whole number
+/// is ignored with one line on stderr and the default used: a push never fails for it.
+pub const STUCK_COMPACT_MIN_ENV: &str = "CLAUDECAT_STUCK_COMPACT_MIN";
+/// The default of `STUCK_COMPACT_MIN_ENV`, in minutes.
+pub const STUCK_COMPACT_MIN_DEFAULT: u64 = 10;
+
+/// How much of a transcript is read, at most: its last bytes, where the lines the health of an
+/// idle claude is read from are.
+pub const TRANSCRIPT_TAIL: u64 = 256 * 1024;
+
+/// The health of a claude, as the report tells it.
+pub const BUSY: &str = "busy";
+/// A dialog or a menu is on screen (the pid file's `waiting`).
+pub const DIALOG: &str = "dialog";
+pub const IDLE: &str = "idle";
+/// Idle, and its last compaction has no assistant line after it and is older than
+/// `CLAUDECAT_STUCK_COMPACT_MIN` minutes: the conversation stopped at the compaction.
+pub const COMPACT_STUCK: &str = "compact-stuck";
+/// Idle, and its last assistant line says the API call failed.
+pub const API_ERROR: &str = "api-error";
+
+/// `CLAUDECAT_STUCK_COMPACT_MIN` in minutes: the default where it is not set, and where it is
+/// set to anything but a positive whole number, that value is ignored after `warn` says one
+/// line and the default is used — the report never fails for it.
+pub fn stuck_compact_minutes(get: &dyn Fn(&str) -> Option<String>, warn: &dyn Fn(&str)) -> u64 {
+    let Some(said) = get(STUCK_COMPACT_MIN_ENV) else {
+        return STUCK_COMPACT_MIN_DEFAULT;
+    };
+    match said.parse::<u64>() {
+        Ok(minutes) if minutes > 0 => minutes,
+        _ => {
+            warn(&format!(
+                "fleet push: {STUCK_COMPACT_MIN_ENV} is `{said}`, not a positive number of minutes: ignored, using {STUCK_COMPACT_MIN_DEFAULT}"
+            ));
+            STUCK_COMPACT_MIN_DEFAULT
+        }
+    }
+}
+
+/// Whether `file` — the JSON of a `<pid>.json` — is really the claude `pid`'s own: its `pid` is
+/// that pid and, where both its `procStart` and the process's start (the 22nd field of its
+/// `/proc/<pid>/stat`) are known, they are equal. A file an earlier process of the same pid
+/// left is no answer. 4.8's rule, told here of any such file.
+pub fn is_own_pid_file(file: &Value, procs: &ProcSnapshot, pid: u32) -> bool {
+    if file.get("pid").and_then(Value::as_u64) != Some(u64::from(pid)) {
+        return false;
+    }
+    let said_start = file.get("procStart").and_then(|v| match v {
+        Value::String(s) => s.parse::<u64>().ok(),
+        other => other.as_u64(),
+    });
+    let start = procs.procs.get(&pid).and_then(|p| p.start);
+    !matches!((said_start, start), (Some(said), Some(start)) if said != start)
+}
+
+/// One claude's own pid file: its JSON, and the config directory it was found in (the
+/// transcript is looked for under the same one). `None` when no file of that pid is there, it
+/// cannot be read as JSON, or it is not that process's own. The config directory is the
+/// process's own `CLAUDE_CONFIG_DIR` where that can be read and is absolute, else `~/.claude`.
+fn own_pid_file(
+    tree: &dyn ProcTree,
+    procs: &ProcSnapshot,
+    home: &str,
+    pid: u32,
+) -> Option<(PathBuf, Value)> {
+    let config = tree
+        .claude_config_dir(pid)
+        .filter(|dir| dir.starts_with('/'))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(home).join(".claude"));
+    let file = fs::read_to_string(config.join("sessions").join(format!("{pid}.json")))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())?;
+    is_own_pid_file(&file, procs, pid).then_some((config, file))
+}
+
+/// The transcript of the conversation a claude runs:
+/// `<config>/projects/<slug>/<sessionId>.jsonl`, where `slug` is its cwd with every character
+/// that is not ASCII alphanumeric replaced by `-` (`/home/yanggf/a/claudecat` is
+/// `-home-yanggf-a-claudecat`).
+fn transcript_path(config: &Path, cwd: &str, session_id: &str) -> PathBuf {
+    let slug: String = cwd
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    config
+        .join("projects")
+        .join(slug)
+        .join(format!("{session_id}.jsonl"))
+}
+
+/// The last `TRANSCRIPT_TAIL` bytes of a transcript, as lines. A transcript that is not there
+/// is an empty tail (nothing has been written to read); one that is there and cannot be read
+/// is `None` — cannot tell. Where the read starts past the beginning, the first line is
+/// dropped: it may be half of one.
+fn transcript_tail(path: &Path) -> Option<Vec<String>> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(TRANSCRIPT_TAIL);
+    file.seek(std::io::SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(TRANSCRIPT_TAIL)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let mut lines: Vec<String> = String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    if start > 0 {
+        lines.remove(0);
+    }
+    Some(lines)
+}
+
+/// A moment as Claude Code writes it in its files — RFC 3339 UTC, maybe with a fraction of
+/// seconds (`2026-12-09T01:02:03.456Z`) — as seconds since the epoch; `None` for anything else.
+fn parse_iso_utc(s: &str) -> Option<u64> {
+    match s.split_once('.') {
+        Some((head, fraction)) => {
+            let fraction = fraction.strip_suffix('Z')?;
+            (!fraction.is_empty() && fraction.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| parse_rfc3339_utc(&format!("{head}Z")))
+                .flatten()
+        }
+        None => parse_rfc3339_utc(s),
+    }
+}
+
+/// When one claude was last active: the later of its pid file's `statusUpdatedAt` (epoch
+/// milliseconds; `updatedAt` stands in where the file has only that) and its transcript's
+/// modification time, as RFC 3339 UTC. `None` where neither can be told.
+fn activity_at(file: &Value, transcript: Option<&Path>) -> Option<String> {
+    let told = file
+        .get("statusUpdatedAt")
+        .and_then(Value::as_u64)
+        .or_else(|| file.get("updatedAt").and_then(Value::as_u64))
+        .map(|ms| ms / 1000);
+    let written = transcript.and_then(|path| {
+        fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+            .map(|since| since.as_secs())
+    });
+    match (told, written) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (told, written) => told.or(written),
+    }
+    .map(rfc3339_utc)
+}
+
+/// The health of one claude, from its own pid file (`config` is where that file was found; its
+/// transcript is under the same one, its cwd `cwd`): `busy`, `dialog` (a dialog or menu on
+/// screen), `idle`, `compact-stuck` (idle, the last compaction in its transcript has no
+/// assistant line after it, and is older than `stuck_secs`), or `api-error` (idle, and the last
+/// assistant line says the API call failed). `None` where it cannot be told: no own file, a
+/// status this build does not know, a transcript that cannot be read, or a moment in it that
+/// cannot be read where the rule needs it.
+fn health(
+    cwd: Option<&str>,
+    config: &Path,
+    file: &Value,
+    now: u64,
+    stuck_secs: u64,
+) -> Option<String> {
+    match file.get("status").and_then(Value::as_str) {
+        Some("busy") => return Some(BUSY.to_owned()),
+        Some("waiting") => return Some(DIALOG.to_owned()),
+        Some("idle") => {}
+        // any other status is a format this build does not know
+        _ => return None,
+    }
+    let session_id = file.get("sessionId").and_then(Value::as_str)?;
+    let cwd = cwd?;
+    let tail = transcript_tail(&transcript_path(config, cwd, session_id))?;
+    // the last compaction and the last assistant message of the tail, each by its place in it;
+    // a line that is not JSON (half a line, or worse) is skipped, and so is a sidechain's
+    let mut compact: Option<(usize, Option<u64>)> = None;
+    let mut assistant: Option<(usize, bool)> = None;
+    for (place, line) in tail.iter().enumerate() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("isSidechain") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        if value.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
+            let at = value
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(parse_iso_utc);
+            compact = Some((place, at));
+        } else if value.get("type").and_then(Value::as_str) == Some("assistant") {
+            let failed = value.get("isApiErrorMessage") == Some(&Value::Bool(true));
+            assistant = Some((place, failed));
+        }
+    }
+    if let Some((at, moment)) = compact {
+        if assistant.is_none_or(|(place, _)| place < at) {
+            // a compaction whose moment cannot be read cannot be told old: nothing is said
+            let told = moment?;
+            if now.saturating_sub(told) > stuck_secs {
+                return Some(COMPACT_STUCK.to_owned());
+            }
+        }
+    }
+    Some(match assistant {
+        Some((_, true)) => API_ERROR.to_owned(),
+        _ => IDLE.to_owned(),
+    })
+}
+
+/// What Claude Code's own files say of one running claude.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClaudeFiles {
+    pub activity_at: Option<String>,
+    pub health: Option<String>,
+}
+
+/// What Claude Code's own files say of one running claude: when it was last active, and its
+/// health. Both `None` where nothing could be told of it (no file of its own, or none that can
+/// be read).
+pub fn claude_files(
+    tree: &dyn ProcTree,
+    procs: &ProcSnapshot,
+    home: &str,
+    pid: u32,
+    now: u64,
+    stuck_secs: u64,
+) -> ClaudeFiles {
+    let Some((config, file)) = own_pid_file(tree, procs, home, pid) else {
+        return ClaudeFiles::default();
+    };
+    // where the claude runs: its own file's word, else the process tree's
+    let cwd = file
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| procs.procs.get(&pid).and_then(|p| p.cwd.clone()));
+    let transcript = file
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(|id| transcript_path(&config, cwd.as_deref().unwrap_or_default(), id));
+    ClaudeFiles {
+        activity_at: activity_at(&file, transcript.as_deref()),
+        health: health(cwd.as_deref(), &config, &file, now, stuck_secs),
+    }
+}
+
+/// The claudes below any of `pane_pids`, lowest pid first, each once: the same processes
+/// `judge` counts as a row's Claude (claude below any pane of the session, however deep).
+pub fn claudes_below(procs: &ProcSnapshot, pane_pids: &[u32]) -> Vec<u32> {
+    let mut claudes: Vec<u32> = pane_pids
+        .iter()
+        .flat_map(|pid| procs.below(*pid))
+        .filter(|p| procs.comm(*p).is_some_and(crate::fleet::is_claude_comm))
+        .collect();
+    claudes.sort_unstable();
+    claudes.dedup();
+    claudes
+}
+
+/// What actually runs below one session's panes, as this machine can tell it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Actual {
+    pub running: bool,
+    /// The lowest pid of the claudes there; `None` when none runs.
+    pub pid: Option<u32>,
+    /// When the claude there was last active — the latest moment, where several run.
+    pub activity_at: Option<String>,
+    /// The health of the claude there. `None` where none runs, where several run (which one's
+    /// health is the session's cannot be told), or where it cannot be told.
+    pub health: Option<String>,
+}
+
+/// What actually runs below `pane_pids` — the panes of one row's session — and what Claude
+/// Code's own files say of it, as of `now` (`stuck_secs` is the compact-stuck age).
+pub fn actual(
+    tree: &dyn ProcTree,
+    procs: &ProcSnapshot,
+    home: &str,
+    pane_pids: &[u32],
+    now: u64,
+    stuck_secs: u64,
+) -> Actual {
+    let files = |pid: u32| claude_files(tree, procs, home, pid, now, stuck_secs);
+    match claudes_below(procs, pane_pids).as_slice() {
+        [] => Actual::default(),
+        [one] => {
+            let files = files(*one);
+            Actual {
+                running: true,
+                pid: Some(*one),
+                activity_at: files.activity_at,
+                health: files.health,
+            }
+        }
+        // the latest activity of them all; their pids tell them apart, and no one health of
+        // them is the session's
+        many => {
+            let mut activity_at: Option<String> = None;
+            for pid in many {
+                if let Some(at) = files(*pid).activity_at {
+                    activity_at = Some(match activity_at {
+                        // RFC 3339 UTC, whole seconds, compares by time as it does by text
+                        Some(earlier) => earlier.max(at),
+                        None => at,
+                    });
+                }
+            }
+            Actual {
+                running: true,
+                pid: Some(many[0]),
+                activity_at,
+                health: None,
+            }
+        }
+    }
+}
+
+/// The claude processes of this uid that run inside tmux sessions no row of this host names
+/// (`named`): what runs beyond the desired list. A claude below no pane — one in a plain
+/// terminal — is no fleet session and never listed; a process whose pane cannot be told is
+/// never listed either.
+pub fn undesired(
+    tree: &dyn ProcTree,
+    procs: &ProcSnapshot,
+    panes: &[Pane],
+    named: &[String],
+    home: &str,
+    now: u64,
+    stuck_secs: u64,
+) -> Vec<UndesiredSession> {
+    let pane_list: Vec<(u32, String)> = panes
+        .iter()
+        .map(|p| (p.pane_pid, p.session.clone()))
+        .collect();
+    procs
+        .claudes()
+        .into_iter()
+        .filter_map(|(pid, cwd)| {
+            let tmux = tmux_session_for(pid, &procs.ppids, &pane_list)?;
+            if named.contains(&tmux) {
+                return None;
+            }
+            let files = claude_files(tree, procs, home, pid, now, stuck_secs);
+            Some(UndesiredSession {
+                tmux,
+                pid,
+                cwd: (cwd != "?").then_some(cwd),
+                running: true,
+                activity_at: files.activity_at,
+                health: files.health,
+                flag: RUNNING_NOT_DESIRED.to_owned(),
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fleet_proc::{Fixed, Proc};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
+    use std::time::Duration;
+
+    const NOW: u64 = 1_795_169_472; // 2026-11-20T10:11:12Z
+    const STUCK: u64 = 10 * 60;
+
+    /// A snapshot of one claude `pid` in `cwd`, started at `start` when that is told.
+    fn one_claude(pid: u32, cwd: &str, start: Option<u64>) -> ProcSnapshot {
+        ProcSnapshot {
+            procs: BTreeMap::from([(
+                pid,
+                Proc {
+                    comm: "claude".to_owned(),
+                    pgid: pid,
+                    tpgid: Some(pid),
+                    cwd: Some(cwd.to_owned()),
+                    default_socket_tmux: false,
+                    start,
+                },
+            )]),
+            ppids: BTreeMap::from([(pid, 1)]),
+        }
+    }
+
+    /// A tree that says nothing of any config directory: the file is looked for under
+    /// `~/.claude`, and the own-file check decides.
+    fn plain(snapshot: ProcSnapshot) -> Fixed {
+        Fixed(snapshot)
+    }
+
+    /// A tree that says each pid's `CLAUDE_CONFIG_DIR` besides the snapshot.
+    struct WithConfig {
+        snapshot: Fixed,
+        dirs: BTreeMap<u32, String>,
+    }
+
+    impl ProcTree for WithConfig {
+        fn snapshot(&self) -> ProcSnapshot {
+            self.snapshot.snapshot()
+        }
+
+        fn claude_config_dir(&self, pid: u32) -> Option<String> {
+            self.dirs.get(&pid).cloned()
+        }
+    }
+
+    /// A home of its own, with `<home>/.claude/sessions` already there.
+    fn home() -> (tempfile::TempDir, String) {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join(".claude/sessions")).unwrap();
+        let home = t.path().to_string_lossy().into_owned();
+        (t, home)
+    }
+
+    /// Claude Code's file of `pid` under `~/.claude`, as `fields` say (its `pid` filled in
+    /// where the fields do not name one: a test may name another, to see it refused).
+    fn pid_file(home: &str, pid: u32, fields: Value) {
+        let mut body = fields;
+        if body.get("pid").is_none() {
+            body["pid"] = json!(pid);
+        }
+        fs::write(
+            Path::new(home).join(format!(".claude/sessions/{pid}.json")),
+            body.to_string(),
+        )
+        .unwrap();
+    }
+
+    /// One line of a transcript, as `fields` say.
+    fn said(fields: Value) -> String {
+        fields.to_string()
+    }
+
+    /// `<home>/.claude/projects/<slug>/<session_id>.jsonl` holding `lines`, its modification
+    /// time set to `mtime` (epoch seconds).
+    fn transcript(home: &str, cwd: &str, session_id: &str, lines: &[String], mtime: u64) {
+        let slug: String = cwd
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let path = Path::new(home)
+            .join(".claude/projects")
+            .join(slug)
+            .join(format!("{session_id}.jsonl"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
+        fs::File::options()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mtime))
+            .unwrap();
+    }
+
+    #[test]
+    fn stuck_compact_minutes_is_the_default_a_number_or_a_warning() {
+        let warnings = std::cell::RefCell::new(Vec::new());
+        let warn = |line: &str| warnings.borrow_mut().push(line.to_owned());
+        // not set: the default, silently
+        assert_eq!(
+            stuck_compact_minutes(&|_| None, &warn),
+            STUCK_COMPACT_MIN_DEFAULT
+        );
+        assert!(warnings.borrow().is_empty());
+        // a positive number of minutes
+        assert_eq!(stuck_compact_minutes(&|_| Some("25".to_owned()), &warn), 25);
+        assert!(warnings.borrow().is_empty());
+        // anything else: one line each, and the default — the report never fails for it
+        for bad in ["x", "0", "-3", "1.5", ""] {
+            assert_eq!(
+                stuck_compact_minutes(&|_| Some(bad.to_owned()), &warn),
+                STUCK_COMPACT_MIN_DEFAULT,
+                "{bad:?}"
+            );
+        }
+        let lines = warnings.borrow().clone();
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        for bad in ["x", "0", "-3", "1.5", ""] {
+            assert!(
+                lines.iter().any(|l| l.contains(&format!(
+                    "{STUCK_COMPACT_MIN_ENV} is `{bad}`, not a positive number of minutes"
+                ))),
+                "{bad:?}: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pid_file_is_the_claudes_own_by_pid_and_proc_start() {
+        let procs = one_claude(7, "/w", Some(1234));
+        // its own pid, and a start that agrees — however the file writes it
+        assert!(is_own_pid_file(
+            &json!({"pid": 7, "procStart": 1234}),
+            &procs,
+            7
+        ));
+        assert!(is_own_pid_file(
+            &json!({"pid": 7, "procStart": "1234"}),
+            &procs,
+            7
+        ));
+        // where either side tells no start, the pid alone decides
+        assert!(is_own_pid_file(&json!({"pid": 7}), &procs, 7));
+        assert!(is_own_pid_file(
+            &json!({"pid": 7, "procStart": 1234}),
+            &one_claude(7, "/w", None),
+            7
+        ));
+        // another pid, or a file an earlier process of this pid left
+        assert!(!is_own_pid_file(&json!({"pid": 8}), &procs, 7));
+        assert!(!is_own_pid_file(
+            &json!({"pid": 7, "procStart": 99}),
+            &procs,
+            7
+        ));
+        assert!(!is_own_pid_file(
+            &json!({"pid": 7, "procStart": "99"}),
+            &procs,
+            7
+        ));
+    }
+
+    #[test]
+    fn health_comes_from_the_own_pid_file_and_the_transcript_tail() {
+        let (t, home) = home();
+        let pid = 7;
+        let cwd = "/home/yanggf/a/claudecat";
+        let procs = plain(one_claude(pid, cwd, None));
+        let assistant = |at: &str, failed: bool| {
+            said(json!({"type": "assistant", "timestamp": at, "isApiErrorMessage": failed}))
+        };
+        let compact = |at: &str| said(json!({"subtype": "compact_boundary", "timestamp": at}));
+        let sidechain = |fields: Value| {
+            let mut fields = fields;
+            fields["isSidechain"] = json!(true);
+            said(fields)
+        };
+        let of = |fields: Value, lines: &[String]| {
+            pid_file(&home, pid, fields);
+            transcript(&home, cwd, "s1", lines, 0);
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK)
+        };
+        let base = || json!({"status": "idle", "sessionId": "s1", "cwd": cwd});
+        // busy and waiting need no transcript; a status this build does not know tells nothing
+        assert_eq!(
+            of(json!({"status": "busy"}), &[]).health.as_deref(),
+            Some(BUSY)
+        );
+        assert_eq!(
+            of(json!({"status": "waiting"}), &[]).health.as_deref(),
+            Some(DIALOG)
+        );
+        assert_eq!(
+            of(
+                json!({"status": "shell", "sessionId": "s1", "cwd": cwd}),
+                &[]
+            )
+            .health,
+            None,
+            "the pid file's own `shell` status is not one this build knows"
+        );
+        // idle, and nothing wrong in the transcript
+        assert_eq!(
+            of(base(), &[assistant("2026-11-20T10:11:00.000Z", false)])
+                .health
+                .as_deref(),
+            Some(IDLE)
+        );
+        // the last compaction has no assistant line after it and is older than the minutes:
+        // 11 minutes before NOW says stuck, exactly 10 does not
+        assert_eq!(
+            of(base(), &[compact("2026-11-20T09:00:00.000Z")])
+                .health
+                .as_deref(),
+            Some(COMPACT_STUCK)
+        );
+        assert_eq!(
+            of(base(), &[compact("2026-11-20T10:01:12.000Z")])
+                .health
+                .as_deref(),
+            Some(IDLE),
+            "exactly 10 minutes old is not older than 10 minutes"
+        );
+        // an assistant line after the compaction cancels it
+        assert_eq!(
+            of(
+                base(),
+                &[
+                    compact("2026-11-20T09:00:00.000Z"),
+                    assistant("2026-11-20T10:11:00.000Z", false)
+                ]
+            )
+            .health
+            .as_deref(),
+            Some(IDLE)
+        );
+        // the last assistant line says the API call failed
+        assert_eq!(
+            of(
+                base(),
+                &[
+                    assistant("2026-11-20T10:10:00.000Z", false),
+                    assistant("2026-11-20T10:11:00.000Z", true)
+                ]
+            )
+            .health
+            .as_deref(),
+            Some(API_ERROR)
+        );
+        // sidechain lines are not the conversation's
+        assert_eq!(
+            of(
+                base(),
+                &[
+                    compact("2026-11-20T09:00:00.000Z"),
+                    sidechain(
+                        json!({"type": "assistant", "timestamp": "2026-11-20T10:11:00.000Z"})
+                    ),
+                ]
+            )
+            .health
+            .as_deref(),
+            Some(COMPACT_STUCK),
+            "a sidechain assistant after the compaction is no answer"
+        );
+        assert_eq!(
+            of(
+                base(),
+                &[sidechain(
+                    json!({"type": "assistant", "timestamp": "2026-11-20T10:11:00.000Z",
+                                   "isApiErrorMessage": true})
+                )]
+            )
+            .health
+            .as_deref(),
+            Some(IDLE),
+            "a sidechain API failure is not the conversation's"
+        );
+        // a compaction whose moment cannot be read: stuck cannot be told from not
+        assert_eq!(
+            of(base(), &[said(json!({"subtype": "compact_boundary"}))]).health,
+            None
+        );
+        // a line that is not JSON is skipped, not fatal
+        assert_eq!(
+            of(
+                base(),
+                &["nonsense".to_owned(), compact("2026-11-20T09:00:00.000Z")]
+            )
+            .health
+            .as_deref(),
+            Some(COMPACT_STUCK)
+        );
+        // no transcript at all: nothing has been written, so nothing is wrong
+        pid_file(&home, pid, base());
+        fs::remove_file(
+            Path::new(&home)
+                .join(".claude/projects/-home-yanggf-a-claudecat")
+                .join("s1.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK)
+                .health
+                .as_deref(),
+            Some(IDLE)
+        );
+        // no own file at all: nothing told
+        fs::remove_file(Path::new(&home).join(format!(".claude/sessions/{pid}.json"))).unwrap();
+        assert_eq!(
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK),
+            ClaudeFiles::default()
+        );
+        drop(t);
+    }
+
+    #[test]
+    fn the_own_file_rule_decides_whose_file_it_is() {
+        let (t, home) = home();
+        let pid = 7;
+        let cwd = "/w";
+        let procs = plain(one_claude(pid, cwd, Some(1234)));
+        let busy = |extra: Value| {
+            let mut fields = json!({"status": "busy", "statusUpdatedAt": 1_795_169_400_000_u64});
+            if let Value::Object(more) = extra {
+                for (k, v) in more {
+                    fields[k] = v;
+                }
+            }
+            fields
+        };
+        // a file that names another pid
+        pid_file(&home, pid, busy(json!({"pid": 8})));
+        assert_eq!(
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK),
+            ClaudeFiles::default(),
+            "the file names another pid"
+        );
+        // a file an earlier process of this pid left
+        pid_file(&home, pid, busy(json!({"procStart": 99})));
+        assert_eq!(
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK),
+            ClaudeFiles::default(),
+            "the file names an earlier start"
+        );
+        // this one's own
+        pid_file(&home, pid, busy(json!({"procStart": 1234})));
+        assert_eq!(
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK)
+                .activity_at
+                .as_deref(),
+            Some("2026-11-20T10:10:00Z")
+        );
+        drop(t);
+    }
+
+    #[test]
+    fn activity_is_the_later_of_the_pid_files_word_and_the_transcripts_mtime() {
+        let (t, home) = home();
+        let pid = 7;
+        let cwd = "/w";
+        let procs = plain(one_claude(pid, cwd, None));
+        let of = |status_at: Value, mtime: u64| {
+            pid_file(
+                &home,
+                pid,
+                json!({"status": "busy", "sessionId": "s1", "cwd": cwd, "statusUpdatedAt": status_at}),
+            );
+            transcript(&home, cwd, "s1", &[], mtime);
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK).activity_at
+        };
+        // the file's word is later
+        assert_eq!(
+            of(json!(1_795_169_400_000_u64), 1_795_160_000).as_deref(),
+            Some("2026-11-20T10:10:00Z")
+        );
+        // the transcript's mtime is later
+        assert_eq!(
+            of(json!(1_795_160_000_000_u64), 1_795_169_400).as_deref(),
+            Some("2026-11-20T10:10:00Z")
+        );
+        // `updatedAt` stands in where the file has only that
+        pid_file(
+            &home,
+            pid,
+            json!({"status": "busy", "sessionId": "s1", "cwd": cwd,
+                   "updatedAt": 1_795_169_400_000_u64}),
+        );
+        transcript(&home, cwd, "s1", &[], 0);
+        assert_eq!(
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK)
+                .activity_at
+                .as_deref(),
+            Some("2026-11-20T10:10:00Z"),
+            "updatedAt alone is told"
+        );
+        // neither: nothing told (no timestamps in the file, no transcript written at all)
+        pid_file(
+            &home,
+            pid,
+            json!({"status": "busy", "sessionId": "s1", "cwd": cwd}),
+        );
+        fs::remove_file(
+            Path::new(&home)
+                .join(".claude/projects/-w")
+                .join("s1.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK).activity_at,
+            None
+        );
+        drop(t);
+    }
+
+    #[test]
+    fn only_the_last_256k_of_a_transcript_is_read_and_a_partial_first_line_dropped() {
+        let (t, home) = home();
+        let pid = 7;
+        let cwd = "/w";
+        let procs = plain(one_claude(pid, cwd, None));
+        // a transcript past 256 KiB: an assistant line whose API call failed at the head, a
+        // compaction at the tail. Read whole it would say `api-error` (that assistant is the
+        // last one); read as its tail it says `compact-stuck`.
+        let padding = said(json!({"type": "user", "message": "x".repeat(600)}));
+        let head = said(
+            json!({"type": "assistant", "timestamp": "2026-11-20T09:00:00.000Z",
+                               "isApiErrorMessage": true}),
+        );
+        let count = (usize::try_from(TRANSCRIPT_TAIL).unwrap() / (padding.len() + 1)) + 4;
+        let mut lines = vec![head];
+        lines.extend(std::iter::repeat_n(padding, count));
+        lines.push(said(
+            json!({"subtype": "compact_boundary", "timestamp": "2026-11-20T09:00:00.000Z"}),
+        ));
+        assert!(
+            lines.iter().map(|l| l.len() + 1).sum::<usize>()
+                > usize::try_from(TRANSCRIPT_TAIL).unwrap(),
+            "the fixture is longer than the tail"
+        );
+        pid_file(
+            &home,
+            pid,
+            json!({"status": "idle", "sessionId": "s1", "cwd": cwd}),
+        );
+        transcript(&home, cwd, "s1", &lines, 0);
+        assert_eq!(
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK)
+                .health
+                .as_deref(),
+            Some(COMPACT_STUCK),
+            "the assistant line at the head is outside the tail"
+        );
+        drop(t);
+    }
+
+    #[test]
+    fn the_config_dir_is_the_claudes_own_when_absolute_else_the_homes() {
+        let (t, home) = home();
+        let pid = 7;
+        let cwd = "/w";
+        // its own config directory, absolute: the file is found there
+        let own = t.path().join("own-config");
+        fs::create_dir_all(own.join("sessions")).unwrap();
+        fs::write(
+            own.join("sessions/7.json"),
+            json!({"pid": 7, "status": "busy", "statusUpdatedAt": 1_795_169_400_000_u64})
+                .to_string(),
+        )
+        .unwrap();
+        let absolute = WithConfig {
+            snapshot: Fixed(one_claude(pid, cwd, None)),
+            dirs: BTreeMap::from([(pid, own.to_string_lossy().into_owned())]),
+        };
+        assert_eq!(
+            claude_files(&absolute, &absolute.snapshot(), &home, pid, NOW, STUCK)
+                .health
+                .as_deref(),
+            Some(BUSY)
+        );
+        // the same value but relative: `~/.claude` it is
+        fs::write(
+            Path::new(&home).join(".claude/sessions/7.json"),
+            json!({"pid": 7, "status": "waiting"}).to_string(),
+        )
+        .unwrap();
+        let relative = WithConfig {
+            dirs: BTreeMap::from([(pid, "relative".to_owned())]),
+            ..absolute
+        };
+        assert_eq!(
+            claude_files(&relative, &relative.snapshot(), &home, pid, NOW, STUCK)
+                .health
+                .as_deref(),
+            Some(DIALOG)
+        );
+        // nothing told of it: `~/.claude` again, and nothing is there
+        fs::remove_file(Path::new(&home).join(".claude/sessions/7.json")).unwrap();
+        let none = WithConfig {
+            dirs: BTreeMap::new(),
+            ..relative
+        };
+        assert_eq!(
+            claude_files(&none, &none.snapshot(), &home, pid, NOW, STUCK),
+            ClaudeFiles::default()
+        );
+        drop(t);
+    }
+
+    /// A snapshot with the given processes in it, ppids straight up to pid 1.
+    fn world(rows: &[(u32, u32, &str, Option<&str>)]) -> ProcSnapshot {
+        let mut procs = ProcSnapshot::default();
+        for &(pid, ppid, comm, cwd) in rows {
+            procs.ppids.insert(pid, ppid);
+            procs.procs.insert(
+                pid,
+                Proc {
+                    comm: comm.to_owned(),
+                    pgid: pid,
+                    tpgid: Some(pid),
+                    cwd: cwd.map(str::to_owned),
+                    default_socket_tmux: false,
+                    start: None,
+                },
+            );
+        }
+        procs
+    }
+
+    #[test]
+    fn actual_tells_what_runs_below_the_panes_and_of_several_only_their_activity() {
+        let (t, home) = home();
+        let procs = world(&[
+            (10, 1, "zsh", None),
+            (30, 10, "claude", Some("/a")),
+            (31, 10, "claude", Some("/b")),
+            (32, 10, "node", None),
+        ]);
+        let procs_told = plain(procs.clone());
+        pid_file(
+            &home,
+            30,
+            json!({"pid": 30, "status": "busy", "statusUpdatedAt": 1_795_169_400_000_u64}),
+        );
+        pid_file(
+            &home,
+            31,
+            json!({"pid": 31, "status": "waiting", "statusUpdatedAt": 1_795_160_000_000_u64}),
+        );
+        // two claudes below one pane: running, the lowest pid, the latest activity, no health
+        let told = actual(&procs_told, &procs, &home, &[10], NOW, STUCK);
+        assert!(told.running);
+        assert_eq!(told.pid, Some(30));
+        assert_eq!(told.activity_at.as_deref(), Some("2026-11-20T10:10:00Z"));
+        assert!(
+            told.health.is_none(),
+            "which claude's health is the session's cannot be told"
+        );
+        // the pane's own process is the claude: still found, and alone its health is told
+        let alone = world(&[(40, 1, "claude", Some("/c"))]);
+        pid_file(
+            &home,
+            40,
+            json!({"pid": 40, "status": "idle", "sessionId": "s", "cwd": "/c"}),
+        );
+        let told = actual(&plain(alone.clone()), &alone, &home, &[40], NOW, STUCK);
+        assert_eq!(
+            (told.running, told.pid, told.health.as_deref()),
+            (true, Some(40), Some(IDLE)),
+            "no transcript written: nothing is wrong"
+        );
+        // nothing below but a shell
+        let empty = world(&[(50, 1, "bash", None)]);
+        assert_eq!(
+            actual(&plain(empty.clone()), &empty, &home, &[50], NOW, STUCK),
+            Actual::default()
+        );
+        drop(t);
+    }
+
+    /// A pane whose process is `pane_pid`, in tmux session `session`.
+    fn pane_of(session: &str, pane_pid: u32) -> Pane {
+        Pane {
+            session: session.to_owned(),
+            session_id: format!("${pane_pid}"),
+            window_id: format!("@{pane_pid}"),
+            pane_id: format!("%{pane_pid}"),
+            pane_pid,
+            in_mode: false,
+            dead: false,
+            attached: 0,
+            held: false,
+            window_index: 0,
+            active: true,
+            window: "0".to_owned(),
+        }
+    }
+
+    #[test]
+    fn undesired_are_the_claudes_of_tmux_sessions_no_row_names() {
+        let (t, home) = home();
+        let procs = world(&[
+            (10, 1, "zsh", None), // the pane of session `stray`
+            (11, 10, "claude", Some("/stray")),
+            (12, 1, "zsh", None), // the pane of session `bsr`: a row names it
+            (13, 12, "claude", Some("/bsr")),
+            (14, 1, "claude", Some("/plain")), // below no pane at all
+            (15, 1, "zsh", None),              // the pane of session `dark`
+            (16, 15, "claude", None),          // its directory cannot be read
+        ]);
+        let panes = [
+            pane_of("stray", 10),
+            pane_of("bsr", 12),
+            pane_of("dark", 15),
+        ];
+        pid_file(
+            &home,
+            11,
+            json!({"pid": 11, "status": "busy", "statusUpdatedAt": 1_795_169_400_000_u64}),
+        );
+        let named = vec!["bsr".to_owned()];
+        let found = undesired(
+            &plain(procs.clone()),
+            &procs,
+            &panes,
+            &named,
+            &home,
+            NOW,
+            STUCK,
+        );
+        assert_eq!(
+            found,
+            vec![
+                UndesiredSession {
+                    tmux: "stray".to_owned(),
+                    pid: 11,
+                    cwd: Some("/stray".to_owned()),
+                    running: true,
+                    activity_at: Some("2026-11-20T10:10:00Z".to_owned()),
+                    health: Some(BUSY.to_owned()),
+                    flag: RUNNING_NOT_DESIRED.to_owned(),
+                },
+                UndesiredSession {
+                    tmux: "dark".to_owned(),
+                    pid: 16,
+                    cwd: None,
+                    running: true,
+                    activity_at: None,
+                    health: None,
+                    flag: RUNNING_NOT_DESIRED.to_owned(),
+                },
+            ],
+            "the claude of the named session and the one below no pane are not findings"
+        );
+        drop(t);
+    }
+}
