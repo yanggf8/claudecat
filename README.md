@@ -360,7 +360,8 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 **health 的來源**（都是 Claude Code 的內部檔案，讀不到或不認得的格式一律「不說」，絕不猜）：
 
 - 每個執行中的 claude 一份 `<設定目錄>/sessions/<pid>.json`。設定目錄＝該程序自己的 `CLAUDE_CONFIG_DIR`（絕對路徑才算；Linux 上從 `/proc/<pid>/environ` 讀這一個變數——這是快照唯一碰環境變數的地方，值本身不外送——讀不到就用 `~/.claude`）。檔內 `pid` 相符、且 `procStart` 與程序實際啟動時間（兩邊都知道時）相符，才算這個程序的檔（4.8 的同一條規則）。
-- 檔內 `status`：`busy`→busy；`waiting`（畫面上有對話框或選單）→dialog；`idle`→再讀 transcript：`<設定目錄>/projects/<slug>/<sessionId>.jsonl`，`slug` 是 cwd 裡每個**不是** ASCII 英數字的字元換成 `-`（`/home/yanggf/a/claudecat`→`-home-yanggf-a-claudecat`），只讀**最後 256 KiB**，`isSidechain` 行略過——最後一個 `compact_boundary` 之後沒有 assistant 行、且它超過 `CLAUDECAT_STUCK_COMPACT_MIN` 分鐘→compact-stuck；否則最後一個 assistant 行有 `isApiErrorMessage:true`→api-error；再否則 idle。其他 status 值→不說。
+- 檔內 `status`：`busy`→busy；`waiting`（畫面上有對話框或選單）→dialog；`idle`→再讀 transcript：`<設定目錄>/projects/<slug>/<sessionId>.jsonl`，`slug` 是 cwd 裡每個**不是** ASCII 英數字的字元換成 `-`（`/home/yanggf/a/claudecat`→`-home-yanggf-a-claudecat`），只讀**最後 256 KiB**，`isSidechain` 行略過——最後一個 `compact_boundary` 之後沒有 assistant 行、且它超過 `CLAUDECAT_STUCK_COMPACT_MIN` 分鐘→compact-stuck（`compactMetadata.trigger` 是 `manual` 的——有人下了 `/compact`——停在提示字元本來就對，算 idle）；該 compaction 之前的失敗呼叫已過去，不算 api-error；否則最後一個 assistant 行有 `isApiErrorMessage:true`→api-error；再否則 idle。tail 只剩一行（單一訊息比 256 KiB 還長）→不說。其他 status 值→不說。
+- pane 下若有 claude 跑在另一個 claude 底下（session 把 `claude -p` 當工具跑），只看最外層那個：它才是這個 session 的 Claude；同層好幾個時 pid 取最低、health 不說。
 - `CLAUDECAT_STUCK_COMPACT_MIN`（分鐘，預設 10）：不是正整數時印一行 stderr 警告、照用 10，push 絕不為它失敗。
 
 **`fleet sessions` 表格**：標題 `STATE` 更名為 **`ROW`**（它說的是那一列的有效性；JSON 的鍵仍是 `state`）。`REASON` 之後新增六欄：

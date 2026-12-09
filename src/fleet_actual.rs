@@ -134,6 +134,11 @@ fn transcript_tail(path: &Path) -> Option<Vec<String>> {
         .map(str::to_owned)
         .collect();
     if start > 0 {
+        // the first line may be half of one; a tail that is all one line (or was cut short by a
+        // file truncated under us) tells nothing -- cannot tell, not "nothing written"
+        if lines.len() < 2 {
+            return None;
+        }
         lines.remove(0);
     }
     Some(lines)
@@ -202,7 +207,7 @@ fn health(
     let tail = transcript_tail(&transcript_path(config, cwd, session_id))?;
     // the last compaction and the last assistant message of the tail, each by its place in it;
     // a line that is not JSON (half a line, or worse) is skipped, and so is a sidechain's
-    let mut compact: Option<(usize, Option<u64>)> = None;
+    let mut compact: Option<(usize, Option<u64>, bool)> = None;
     let mut assistant: Option<(usize, bool)> = None;
     for (place, line) in tail.iter().enumerate() {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -216,19 +221,32 @@ fn health(
                 .get("timestamp")
                 .and_then(Value::as_str)
                 .and_then(parse_iso_utc);
-            compact = Some((place, at));
+            // a compaction a person asked for (`/compact`) leaves Claude at its prompt by
+            // design: nobody is to be woken for it. Only an automatic one (or one whose trigger
+            // is not told) can leave a session stopped.
+            let manual = value
+                .get("compactMetadata")
+                .and_then(|m| m.get("trigger"))
+                .and_then(Value::as_str)
+                == Some("manual");
+            compact = Some((place, at, manual));
         } else if value.get("type").and_then(Value::as_str) == Some("assistant") {
             let failed = value.get("isApiErrorMessage") == Some(&Value::Bool(true));
             assistant = Some((place, failed));
         }
     }
-    if let Some((at, moment)) = compact {
+    if let Some((at, moment, manual)) = compact {
         if assistant.is_none_or(|(place, _)| place < at) {
+            if manual {
+                return Some(IDLE.to_owned());
+            }
             // a compaction whose moment cannot be read cannot be told old: nothing is said
             let told = moment?;
             if now.saturating_sub(told) > stuck_secs {
                 return Some(COMPACT_STUCK.to_owned());
             }
+            // a failed call before the compaction is behind it: not this session's state now
+            return Some(IDLE.to_owned());
         }
     }
     Some(match assistant {
@@ -287,6 +305,20 @@ pub fn claudes_below(procs: &ProcSnapshot, pane_pids: &[u32]) -> Vec<u32> {
     claudes
 }
 
+/// Of `claudes`, those no other of them runs below: the session's own Claude, not one it started
+/// (a `claude -p` it runs as a tool) -- whose health is not the session's.
+pub fn outermost(procs: &ProcSnapshot, claudes: &[u32]) -> Vec<u32> {
+    claudes
+        .iter()
+        .copied()
+        .filter(|pid| {
+            !claudes
+                .iter()
+                .any(|other| other != pid && procs.is_below(*pid, *other))
+        })
+        .collect()
+}
+
 /// What actually runs below one session's panes, as this machine can tell it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Actual {
@@ -311,7 +343,7 @@ pub fn actual(
     stuck_secs: u64,
 ) -> Actual {
     let files = |pid: u32| claude_files(tree, procs, home, pid, now, stuck_secs);
-    match claudes_below(procs, pane_pids).as_slice() {
+    match outermost(procs, &claudes_below(procs, pane_pids)).as_slice() {
         [] => Actual::default(),
         [one] => {
             let files = files(*one);
@@ -362,9 +394,12 @@ pub fn undesired(
         .iter()
         .map(|p| (p.pane_pid, p.session.clone()))
         .collect();
+    let all: Vec<u32> = procs.claudes().iter().map(|(pid, _)| *pid).collect();
+    let outer = outermost(procs, &all);
     procs
         .claudes()
         .into_iter()
+        .filter(|(pid, _)| outer.contains(pid))
         .filter_map(|(pid, cwd)| {
             let tmux = tmux_session_for(pid, &procs.ppids, &pane_list)?;
             if named.contains(&tmux) {
@@ -674,6 +709,50 @@ mod tests {
             of(base(), &[said(json!({"subtype": "compact_boundary"}))]).health,
             None
         );
+        // a compaction a person asked for leaves Claude at its prompt by design: idle, however
+        // old; an automatic one (or one that does not say) is judged by its age
+        let compact_by = |at: &str, trigger: &str| {
+            said(json!({"subtype": "compact_boundary", "timestamp": at,
+                        "compactMetadata": {"trigger": trigger}}))
+        };
+        assert_eq!(
+            of(base(), &[compact_by("2026-11-20T09:00:00.000Z", "manual")])
+                .health
+                .as_deref(),
+            Some(IDLE)
+        );
+        assert_eq!(
+            of(base(), &[compact_by("2026-11-20T09:00:00.000Z", "auto")])
+                .health
+                .as_deref(),
+            Some(COMPACT_STUCK)
+        );
+        // a failed call before a compaction is behind it: a recent compaction is idle, not
+        // api-error, and an old one is stuck
+        assert_eq!(
+            of(
+                base(),
+                &[
+                    assistant("2026-11-20T10:00:00.000Z", true),
+                    compact("2026-11-20T10:10:00.000Z")
+                ]
+            )
+            .health
+            .as_deref(),
+            Some(IDLE)
+        );
+        assert_eq!(
+            of(
+                base(),
+                &[
+                    assistant("2026-11-20T08:00:00.000Z", true),
+                    compact("2026-11-20T09:00:00.000Z")
+                ]
+            )
+            .health
+            .as_deref(),
+            Some(COMPACT_STUCK)
+        );
         // a line that is not JSON is skipped, not fatal
         assert_eq!(
             of(
@@ -844,6 +923,14 @@ mod tests {
             Some(COMPACT_STUCK),
             "the assistant line at the head is outside the tail"
         );
+        // a tail that is all one line (one message longer than the tail) tells nothing: cannot
+        // tell, never `idle`
+        let giant = said(json!({"type": "user", "message": "x".repeat(300 * 1024)}));
+        transcript(&home, cwd, "s1", &[giant], 0);
+        assert_eq!(
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK).health,
+            None
+        );
         drop(t);
     }
 
@@ -939,6 +1026,19 @@ mod tests {
             &home,
             31,
             json!({"pid": 31, "status": "waiting", "statusUpdatedAt": 1_795_160_000_000_u64}),
+        );
+        // a claude the session's Claude started (a `claude -p` it runs as a tool) is not the
+        // session's: the outer one's health is told
+        let nested = world(&[
+            (10, 1, "zsh", None),
+            (30, 10, "claude", Some("/a")),
+            (35, 30, "claude", Some("/a")),
+        ]);
+        let told = actual(&plain(nested.clone()), &nested, &home, &[10], NOW, STUCK);
+        assert_eq!(
+            (told.pid, told.health.as_deref()),
+            (Some(30), Some(BUSY)),
+            "the outer claude is the session's"
         );
         // two claudes below one pane: running, the lowest pid, the latest activity, no health
         let told = actual(&procs_told, &procs, &home, &[10], NOW, STUCK);
