@@ -628,7 +628,12 @@ pub fn normalize_checkout(dir: &str, home: Option<&std::path::Path>) -> Result<S
     {
         return Err("checkout must be ~/... or an absolute path under HOME".into());
     }
-    Ok(format!("~/{}", relative.display()))
+    // Rebuilt from its parts, as the scan writes it: `~/c/repo/` and `~/c//repo` name `~/c/repo`.
+    let parts: Vec<String> = relative
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Ok(format!("~/{}", parts.join("/")))
 }
 
 /// Record how a host is reached: `user@host[:port]`.
@@ -754,6 +759,18 @@ mod checkout_argument_tests {
             normalize_checkout("/home/test/c/repo", Some(home)).unwrap(),
             "~/c/repo"
         );
+        for spelled in [
+            "~/c/repo/",
+            "~/c//repo",
+            "/home/test/c/repo/",
+            "/home/test//c/repo",
+        ] {
+            assert_eq!(
+                normalize_checkout(spelled, Some(home)).unwrap(),
+                "~/c/repo",
+                "{spelled}"
+            );
+        }
         for bad in [
             "repo",
             "/home/tester/repo",

@@ -438,7 +438,10 @@ pub fn collect() -> FleetSnapshot {
         desired_sessions,
         desired_sessions_error,
         tools,
-        checkouts: std::env::var_os("HOME").and_then(|h| scan_checkouts(Path::new(&h))),
+        // a HOME that is not absolute would scan below the current directory: none told
+        checkouts: std::env::var_os("HOME")
+            .filter(|h| Path::new(h).is_absolute())
+            .and_then(|h| scan_checkouts(Path::new(&h))),
         ..assemble(
             &host,
             std::env::consts::OS,
