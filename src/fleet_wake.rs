@@ -458,7 +458,12 @@ fn stuck(
     let config = env.wake;
     let wake = &mut state.rows.entry(key.to_owned()).or_default().wake;
     wake.dialog = None;
-    if wake.episode.as_ref().is_none_or(|e| e.key != episode_key) {
+    // A compaction is a new episode when a new one comes (the claude went on and stopped again).
+    // A failed call is not: a wake makes the claude call again, and while the API is down each
+    // try writes a new failed line under a new uuid -- the episode is the same outage, counted
+    // on, until the claude is idle with nothing wrong (`recovered`).
+    let same = |e: &Episode| e.health == health && (health == API_ERROR || e.key == episode_key);
+    if wake.episode.as_ref().is_none_or(|e| !same(e)) {
         wake.episode = Some(Episode {
             key: episode_key.clone(),
             health: health.to_owned(),

@@ -5826,6 +5826,36 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn an_api_outage_that_fails_each_wake_anew_is_one_episode_and_ends_in_cannot_wake() {
+        let h = H::new();
+        let (_, claude, _) = stuck_session(&h, "bsr", "idle", &[api_error_line("e-1")]);
+        let dir = format!("{}/bsr", h.home());
+        let row = || wake_cells("bsr", None, None);
+        assert_eq!(wake_run(&h, row()).0, 0);
+        assert_eq!(h.w.sent().len(), 1);
+        // each wake makes the claude call again, and the call fails again: a new line, a new uuid
+        for (n, uuid) in ["e-2", "e-3"].iter().enumerate() {
+            claude_files(&h, claude, "idle", &dir, &[api_error_line(uuid)]);
+            minutes(&h, 15);
+            wake_run(&h, row());
+            assert_eq!(h.w.sent().len(), n + 2);
+        }
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 3);
+        claude_files(&h, claude, "idle", &dir, &[api_error_line("e-4")]);
+        minutes(&h, 15);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, crate::fleet_ensure::WAKE_EXIT, "{said:?}");
+        assert_eq!(h.w.sent().len(), 3, "nothing typed past the max");
+        assert_eq!(wake_actions(&h).last().unwrap(), CANNOT_WAKE);
+        // and once the claude is idle with nothing wrong, the episode is over
+        claude_files(&h, claude, "idle", &dir, &[answer_line("a-1")]);
+        minutes(&h, 1);
+        assert_eq!(wake_run(&h, row()).0, 0);
+        assert!(wake_state(&h).episode.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn the_max_and_the_interval_come_from_the_wake_config() {
         let h = H::new();
         stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
