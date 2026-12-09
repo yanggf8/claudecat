@@ -5929,6 +5929,21 @@ mod tests {
         let ep = wake_state(&h).episode.unwrap();
         assert_eq!((ep.wakes, ep.gave_up), (1, false));
         assert!(wake_actions(&h).contains(&"claude-restarted".to_owned()));
+        // the identity is written now, and the same claude is not taken for a new one again:
+        // the count goes on (a reset every round would nudge without end)
+        assert!(ep.claude.is_some());
+        for wakes in 2..=3 {
+            minutes(&h, 15);
+            wake_run(&h, wake_cells("bsr", None, None));
+            assert_eq!(wake_state(&h).episode.unwrap().wakes, wakes);
+        }
+        assert_eq!(
+            wake_actions(&h)
+                .iter()
+                .filter(|a| *a == "claude-restarted")
+                .count(),
+            1
+        );
     }
 
     #[cfg(target_os = "linux")]
