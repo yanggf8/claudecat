@@ -171,7 +171,7 @@ pub fn allow_path(home: &str) -> PathBuf {
 /// `LD_*` and `DYLD_*` a library the loader injects, `TMUX` the server a pane talks to, and
 /// `PATH`, `HOME`, `SHELL`, `USER` and `LOGNAME` who and where it runs as), so allowing one
 /// hands whoever picks the row the machine, not a session (4.5).
-const REFUSED_ENV_KEYS: [&str; 11] = [
+const REFUSED_ENV_KEYS: [&str; 12] = [
     "PATH",
     "HOME",
     "SHELL",
@@ -183,6 +183,8 @@ const REFUSED_ENV_KEYS: [&str; 11] = [
     "PROMPT_COMMAND",
     "PS4",
     "TMUX",
+    // zsh reads its startup files from here: a row would choose what the shell runs
+    "ZDOTDIR",
 ];
 
 /// Whether `key` is one of the env keys no allowlist may hold.
@@ -949,6 +951,7 @@ mod tests {
             "PROMPT_COMMAND",
             "PS4",
             "TMUX",
+            "ZDOTDIR",
             "LD_PRELOAD",
             "LD_LIBRARY_PATH",
             "DYLD_INSERT_LIBRARIES",

@@ -1063,9 +1063,13 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
             Judged::Start(None) => "a session or window that would be created".to_owned(),
             _ => unreachable!("a judgement that is not a start was settled above"),
         };
-        outcome.detail = printable(&format!(
-            "would type into {session_there}: {command}{noted}"
-        ));
+        // the line as it is shown: env values of KEY/TOKEN/SECRET names masked (`shown_env`)
+        let shown = SessionRow {
+            env: crate::fleet_sessions::shown_env(&row.env),
+            ..row.clone()
+        };
+        let shown = pane_command(Shell::Bash, &shown, &env.home).unwrap_or_default();
+        outcome.detail = printable(&format!("would type into {session_there}: {shown}{noted}"));
         return outcome;
     }
     // 5.2: the session, then the window, when they are not there

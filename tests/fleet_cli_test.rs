@@ -3767,6 +3767,42 @@ fn ensure_starts_a_row_with_its_env_before_the_launcher() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_dry_run_says_the_line_with_the_values_of_secret_env_names_masked() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, "/bin/sh");
+    let allow = rig.path_of(".config/claudecat/fleet-allow.toml");
+    std::fs::write(
+        &allow,
+        "launchers = [\"claude\"]\n[env]\nGH_TOKEN = \"[a-z0-9-]+\"\nCLAUDE_CONFIG_DIR = \"~/\\\\.claude-[a-z]+\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&allow, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    exec(
+        &rig.db,
+        &format!(
+            "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship, env) VALUES ({}, 'bsr', NULL, '~/w', 'Bsr nuc', 'new', 'claude', '[]', 1, '2026-11-29T00:00:00Z', NULL, 0, {})",
+            sql_text(&this_host()),
+            sql_text("{\"CLAUDE_CONFIG_DIR\":\"~/.claude-work\",\"GH_TOKEN\":\"ghp-very-secret\"}")
+        ),
+    );
+    let (code, said, err) = rig.ensure(&["--dry-run"]);
+    assert_eq!(code, 0, "{said:?} {err}");
+    let all = format!("{said:?}{err}");
+    assert!(!all.contains("ghp-very-secret"), "{all}");
+    let line = line_of(&said, "bsr");
+    assert!(line.contains("GH_TOKEN=***"), "{line}");
+    assert!(line.contains(".claude-work"), "{line}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn ensure_waits_for_a_login_shell_that_still_runs_what_it_runs_on_start() {
     let Some(tmux) = real_tmux() else {
         eprintln!("SKIP: tmux is not installed");

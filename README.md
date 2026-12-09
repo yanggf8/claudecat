@@ -323,7 +323,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
   CLAUDE_CONFIG_DIR = "~/\\.claude-[a-z]+"
   ```
 
-- **永遠不允許的 key**：`PATH`、`HOME`、`SHELL`、`USER`、`LOGNAME`、`IFS`、`ENV`、`BASH_ENV`、`PROMPT_COMMAND`、`PS4`、`TMUX`，以及 `LD_`、`DYLD_` 開頭的每一個——它們決定的是這台機器怎麼跑程式，不是這個 session。把其中任何一個寫進 `[env]`，整個白名單檔案就是錯誤（該機一台都不送鍵），不是靜默忽略。
+- **永遠不允許的 key**：`PATH`、`HOME`、`SHELL`、`USER`、`LOGNAME`、`IFS`、`ENV`、`BASH_ENV`、`PROMPT_COMMAND`、`PS4`、`TMUX`、`ZDOTDIR`，以及 `LD_`、`DYLD_` 開頭的每一個——它們決定的是這台機器怎麼跑程式，不是這個 session。把其中任何一個寫進 `[env]`，整個白名單檔案就是錯誤（該機一台都不送鍵），不是靜默忽略。
 - **執行**：ensure 打進 pane 的行是 `cd -- '<dir>' && env 'KEY=VALUE' … '<launcher>' …`（key 排序；每個 KEY=VALUE 是一個 `quote()` 過的字；`--continue` 的兩次呼叫都帶）。值開頭 `~/`（或正好 `~`）以**打字那台**的 home 展開，與 `dir` 同一套；`~other` 照寫。空的 env：整行與沒有這個功能前逐位元組相同。
 - **下次啟動才生效**：改 env 不會重啟、也不會打字進在跑的 session——ensure 本來就只補缺的，不動在跑的。
 - **顯示**：`fleet sessions` 表格多一個 `ENV` 欄（ARGS 之後；緊湊 JSON，讀不到 `-`、空的 `{}`）；`--json` 每列有 `env`。key 名稱含 `KEY`、`TOKEN` 或 `SECRET` 的值在表格、`--json` 與 `set` 的 `saved:` 行都顯示成 `***`（存的與打進 pane 的仍是原值）。

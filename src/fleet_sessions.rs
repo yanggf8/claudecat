@@ -1509,7 +1509,9 @@ pub const MASKED: &str = "***";
 pub fn shown_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     env.iter()
         .map(|(key, value)| {
-            let secret = ["KEY", "TOKEN", "SECRET"].iter().any(|w| key.contains(w));
+            // any case: a row whose key is not of the allowed shape is listed too, as invalid
+            let upper = key.to_ascii_uppercase();
+            let secret = ["KEY", "TOKEN", "SECRET"].iter().any(|w| upper.contains(w));
             let value = if secret {
                 MASKED.to_owned()
             } else {
@@ -1629,13 +1631,14 @@ mod tests {
             ("ANTHROPIC_API_KEY", "sk-abc"),
             ("GH_TOKEN", "ghp-x"),
             ("MY_SECRET_DIR", "/s"),
+            ("api_key", "sk-lower"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
         let shown = shown_env(&env);
         assert_eq!(shown["CLAUDE_CONFIG_DIR"], "~/.claude-work");
-        for key in ["ANTHROPIC_API_KEY", "GH_TOKEN", "MY_SECRET_DIR"] {
+        for key in ["ANTHROPIC_API_KEY", "GH_TOKEN", "MY_SECRET_DIR", "api_key"] {
             assert_eq!(shown[key], MASKED, "{key}");
         }
         let json = serde_json::to_string(&serialize_probe(Some(env))).unwrap();
