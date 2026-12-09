@@ -222,7 +222,7 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 
 | 欄位 | 意義 |
 |---|---|
-| HOST、STATE、AGE | 主機、狀態（`ok`／`IDLE`／`UNKNOWN`）、資料年齡 |
+| HOST、NICK、STATE、AGE | 主機、小名（`fleet nick` 設的，沒設是 `-`；中日韓字以兩格寬對齊）、狀態（`ok`／`IDLE`／`UNKNOWN`）、資料年齡 |
 | CPUS、MEM_GB | CPU 數、記憶體總量（GB） |
 | LOAD | `load_1m/max_load` |
 | HEADROOM | 負載餘裕（核，不小於 0）。近似值：Linux 的 load 含 D 狀態，WSL2 看不到 Windows 主機的負載；macOS 的 `load_1m` 是忙碌核心數的一分鐘平均（見「管理」的門檻） |
@@ -242,7 +242,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 名額不再是任何地方的判斷依據，表裡也沒有這一欄。`fleet --json` 每台一個物件，欄位是 `host`、`os`、`state`、
 `updated_at`、`age_secs`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、`load_headroom`、`mem_available_mb`、
 `mem_headroom_mb`、`blocked`、`warming`、`holders`、`compiling`、`sessions_busy`、`sessions_total`、`sessions_unsupported`，
-有回報期望清單時另有 `desired_missing`、`desired_no_rc`（MISS、NORC）；`build` 是 BUILD 的完整值，舊版的列是 `null`。
+有小名時另有 `nick`；有回報期望清單時另有 `desired_missing`、`desired_no_rc`（MISS、NORC）；`build` 是 BUILD 的完整值，舊版的列是 `null`。
 有回報工具時另有 `tools`，裡面是 `codex`、`turso`、`wrangler` 三項，各有 `version`（原始第一行）、`logged_in`、`login_expires_at`，回報不到的欄位省略、找不到該工具的機器是 `null`；`fleet tools --json` 的陣列與 `fleet --json` 相同，只是這一欄的用法一樣。
 `holders`、`compiling` 是上面 RUN、COMP 的兩個數；說不上來時是 `null`（`IDLE` 的列、沒有該欄位的舊版列），不是 0。
 `fleet pick --json` 每筆有 `host`、`load_headroom`、`mem_headroom_mb`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、
@@ -309,6 +309,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 |---|---|
 | `claudecat fleet sessions [set … \| rm …] [--host H] [--squad NAME] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--env KEY=VALUE]… [--nudge TEXT] [--notify aib:BOARD:TO] [--disable] [--squad NAME [--flagship]]` 寫一列（`.` 是本機）。分隊與環境變數見下，實際狀態欄見「實際狀態」一節，`--nudge`／`--notify` 見「叫醒卡住的 session」一節。launcher、旗標與環境變數只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
 | `claudecat fleet hosts [set <host> <user@addr[:port]> [--cap NAME]... \| rm <host>] [--json]` | 各台怎麼連（`claudecat_fleet_hosts`），給另一台機器跑指令用。只接受 `user@host[:port]`，不接受 `local` |
+| `claudecat fleet nick [set <host> <nick> \| rm <host>] [--json]` | 各台的小名（`claudecat_fleet_nicks`），顯示在 `fleet` 表的 NICK 欄與 `fleet --json` 的 `nick`。只是稱呼，主機名在其他地方都不變；1–16 字、不含空白與控制字元；`.` 是本機。小名讀不到時 `fleet` 照樣列出各台，stderr 印一行警告 |
 | `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`4` 有列是 `no-rc`（Claude 在跑但列上要求的 remote control 沒開；不打字補開）；`5` 有列叫不醒（`cannot-wake`）或對話框一直在（`dialog-stuck`），見「叫醒卡住的 session」；`1` 有錯誤（failed、flapping、invalid、讀不到清單）。macOS 直接結束 |
 | `claudecat fleet patrol` | 跑一輪巡檢（只有主巡檢機與備援巡檢機會做事，見下）。結束碼 `0` 沒有錯誤、`1` 有錯誤（busy 不算）或這一輪是備援接手 |
 | `claudecat fleet patrol show [--json]` | 主巡檢／備援是誰、`heartbeat_at` 與 `effective_at` 各多久以前；超過 30 分鐘標 WARNING（primary 兩個都看；備援的 `heartbeat_at` 一律看，`effective_at` 只在 primary 停擺或沒有 primary 時才看——待命時它本來就不會動）。`claudecat fleet` 的表格上方也各有一行 |

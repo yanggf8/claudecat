@@ -143,6 +143,13 @@ enum FleetAction {
         #[arg(long)]
         json: bool,
     },
+    /// What people call each machine: a nickname, shown beside its name in the `fleet` table
+    Nick {
+        #[command(subcommand)]
+        action: Option<NickAction>,
+        #[arg(long)]
+        json: bool,
+    },
     /// The codex, turso and wrangler versions each machine reports, and whether it is logged in
     Tools {
         /// Only this host's tools (`.` is this machine)
@@ -226,6 +233,19 @@ enum KeysAction {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum NickAction {
+    /// Give a host a nickname, replacing the one it had
+    Set {
+        /// Host name (`.` is this machine)
+        host: String,
+        /// The nickname (1-16 characters, no whitespace)
+        nick: String,
+    },
+    /// Take a host's nickname away
+    Rm { host: String },
 }
 
 #[derive(Subcommand)]
@@ -497,6 +517,13 @@ fn main() {
                     claudecat::fleet_cmd::hosts_set(&host, &ssh, cap)
                 }
                 Some(HostsAction::Rm { host }) => claudecat::fleet_cmd::hosts_rm(&host),
+            },
+            Some(FleetAction::Nick { action, json }) => match action {
+                None => claudecat::fleet_cmd::nick_cmd(json),
+                Some(NickAction::Set { host, nick }) => {
+                    claudecat::fleet_cmd::nick_set(&host, &nick)
+                }
+                Some(NickAction::Rm { host }) => claudecat::fleet_cmd::nick_rm(&host),
             },
             Some(FleetAction::Tools { host, json }) => claudecat::fleet_cmd::tools_cmd(host, json),
         }),
