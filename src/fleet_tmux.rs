@@ -207,7 +207,10 @@ pub fn guard_condition(guard: &Guard) -> String {
             "#{{||:{},#{{&&:{},#{{<=:#{{session_activity}},{}}}}}}}",
             same("session_attached", "0"),
             // an activity that cannot be read is not an old one: without this term an empty
-            // one compared as 0 and let the keys go into an attached session
+            // one compared as 0 and let the keys go into an attached session. The wake's own
+            // presses do not move it: `session_activity` does not change on `send-keys` or on
+            // the pane's output, only `window_activity` does (measured on a real tmux), so the
+            // guard does not refuse the second press of a wake after its first
             "#{!=:#{session_activity},}",
             // tmux counts in signed 64 bits: a moment beyond them is any moment at all
             i64::try_from(guard.idle_since).unwrap_or(i64::MAX / 2)

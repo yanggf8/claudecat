@@ -48,6 +48,9 @@ pub const DIALOG_STUCK: &str = "dialog-stuck";
 /// The nudge was typed and Enter pressed 1 + `ENTER_RETRIES` times, and it is still in the input
 /// box. It counts as a wake; the next round finds one copy there and presses Enter only.
 pub const NOT_SUBMITTED: &str = "not-submitted";
+/// Between two presses of one wake the claude was no longer idle (a dialog), or the box was not
+/// what the step expects.
+const CHANGED_MID_WAKE: &str = "skip:changed-mid-wake";
 
 /// The waits of the wake: after typing, before the box is read (Claude Code has to have taken the
 /// keys in); between two readings of the screen after an Enter; how many readings that is
@@ -56,9 +59,11 @@ pub const NOT_SUBMITTED: &str = "not-submitted";
 const SETTLE: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_secs(1);
 const CONFIRM_POLLS: u32 = 10;
+/// After a `C-u`, before the box is read: Claude Code has to have redrawn it.
+const SETTLE_KEY: Duration = Duration::from_millis(300);
 const ENTER_RETRIES: u32 = 2;
-/// What Claude Code shows while it works; its presence anywhere on the screen means the nudge
-/// was taken.
+/// What Claude Code shows while it works; its presence in the footer just below the input box
+/// means the nudge was taken.
 const WORKING: &str = "esc to interrupt";
 
 /// How long an `llm4cc` post may take before it is given up (and tried again next round).
@@ -152,6 +157,10 @@ pub struct Episode {
     /// from before this has none, which is a different claude.
     #[serde(default)]
     pub claude: Option<ClaudeId>,
+    /// How the last wake that was counted ended, when it ended in one of `woken` or
+    /// `not-submitted` (a wake that stopped half way says nothing): what the WAKE column shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
 }
 
 /// A dialog on the screen, since when.
@@ -184,14 +193,19 @@ impl WakeState {
     }
 
     /// What the row's wake is as of now, while an episode lasts: `dialog-stuck`, `cannot-wake`,
-    /// `woken` (a wake was typed and the episode is not over), or none.
+    /// `not-submitted` (the last wake was typed and not taken), `woken` (a wake was typed and the
+    /// episode is not over), or none.
     pub fn label(&self) -> Option<&'static str> {
         if self.dialog.as_ref().is_some_and(|d| d.stuck) {
             Some(DIALOG_STUCK)
         } else if self.episode.as_ref().is_some_and(|e| e.gave_up) {
             Some(CANNOT_WAKE)
         } else if self.episode.as_ref().is_some_and(|e| e.wakes > 0) {
-            Some(WOKEN)
+            let not_submitted = self
+                .episode
+                .as_ref()
+                .is_some_and(|e| e.last.as_deref() == Some(NOT_SUBMITTED));
+            Some(if not_submitted { NOT_SUBMITTED } else { WOKEN })
         } else {
             None
         }
@@ -540,6 +554,7 @@ fn stuck(
             gave_up: false,
             notified_at: None,
             claude: Some(*claude),
+            last: None,
         });
     }
     let episode = wake.episode.as_mut().expect("set above");
@@ -582,7 +597,15 @@ fn stuck(
         log.line(Some(&episode_key), &action);
         return action;
     }
-    let action = match type_nudge(
+    let counted = |state: &StateFile| {
+        state
+            .rows
+            .get(key)
+            .and_then(|e| e.wake.episode.as_ref())
+            .map_or(0, |e| e.wakes)
+    };
+    let before = counted(state);
+    let done = type_nudge(
         env,
         state,
         key,
@@ -591,7 +614,18 @@ fn stuck(
         session_panes,
         pid,
         &episode_key,
-    ) {
+    );
+    // how a wake that was counted ended; one that was not leaves what the last one said
+    if counted(state) != before {
+        if let Some(e) = state
+            .rows
+            .get_mut(key)
+            .and_then(|e| e.wake.episode.as_mut())
+        {
+            e.last = done.as_ref().ok().map(|d| (*d).to_owned());
+        }
+    }
+    let action = match done {
         Ok(done) => done.to_owned(),
         Err(why) => why,
     };
@@ -687,7 +721,7 @@ fn type_nudge(
         comm,
     };
     let nudge = row.nudge.as_deref().unwrap_or(DEFAULT_NUDGE);
-    match submit_nudge(env, &pane.pane_id, nudge, &guard) {
+    match submit_nudge(env, &pane.pane_id, pid, nudge, &guard) {
         Ok(done) => Ok(done),
         Err(stop) => {
             if stop.revert {
@@ -712,7 +746,7 @@ pub(crate) struct Screen {
     /// The box's input, one trimmed line each with the empty ones left out; `None` where no box
     /// can be found (no two rules, `─` at the start of a line and no `❯` in it, with a `❯` line between them) -- not an empty one.
     pub(crate) input: Option<Vec<String>>,
-    /// `esc to interrupt` is on the screen: Claude is working on something.
+    /// `esc to interrupt` is in the footer just below the box: Claude is working on something.
     pub(crate) working: bool,
 }
 
@@ -746,7 +780,10 @@ impl Screen {
 /// The text of `line` that is plain input, and the whole of it: what an escape sequence says is
 /// not input is the grey placeholder (dim, or a colour of its own) and the cursor (inverse video).
 /// Claude Code draws what is typed in the default colour, so a character is input only while no
-/// SGR of those is on. Each pair is a character and whether it is input.
+/// SGR of those is on. Each pair is a character and whether it is input. Escape sequences are
+/// skipped as ECMA-48 has them: a CSI up to its final byte (0x40-0x7E), an OSC up to BEL or
+/// `ESC \`, any other escape with its intermediate bytes (0x20-0x2F) and one final one; the
+/// arguments of an extended colour (`38;5;n`, `38;2;r;g;b`, and the `48` ones) are no SGR codes.
 fn styled(line: &str) -> Vec<(char, bool)> {
     let (mut dim, mut colour, mut inverse) = (false, false, false);
     let mut out = Vec::new();
@@ -756,10 +793,32 @@ fn styled(line: &str) -> Vec<(char, bool)> {
             out.push((c, !dim && !colour && !inverse));
             continue;
         }
-        if chars.peek() != Some(&'[') {
-            // another escape: the character after it goes with it
-            chars.next();
-            continue;
+        match chars.peek() {
+            Some(']') => {
+                chars.next();
+                while let Some(c) = chars.next() {
+                    if c == '\u{7}' {
+                        break;
+                    }
+                    if c == '\u{1b}' {
+                        // `ESC \` ends it; an escape of anything else is left to be read
+                        if chars.peek() == Some(&'\\') {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            Some('[') => {}
+            _ => {
+                while chars
+                    .next_if(|c| ('\u{20}'..='\u{2f}').contains(c))
+                    .is_some()
+                {}
+                chars.next();
+                continue;
+            }
         }
         chars.next();
         let mut params = String::new();
@@ -774,7 +833,7 @@ fn styled(line: &str) -> Vec<(char, bool)> {
         if last != Some('m') {
             continue;
         }
-        let mut codes = params.split(';').peekable();
+        let mut codes = params.split(';');
         while let Some(code) = codes.next() {
             let n = code.split(':').next().unwrap_or("");
             match n.parse::<u32>().unwrap_or(0) {
@@ -785,11 +844,16 @@ fn styled(line: &str) -> Vec<(char, bool)> {
                 27 => inverse = false,
                 39 => colour = false,
                 30..=37 | 90..=97 => colour = true,
-                38 => {
-                    colour = true;
+                extended @ (38 | 48) => {
+                    colour |= extended == 38;
                     // `38;5;n` and `38;2;r;g;b` carry their numbers in the next parameters
+                    // (the colon form carries them in this one)
                     if !code.contains(':') {
-                        let skip = if codes.peek() == Some(&"5") { 2 } else { 4 };
+                        let skip = match codes.next() {
+                            Some("5") => 1,
+                            Some("2") => 3,
+                            _ => 0,
+                        };
                         for _ in 0..skip {
                             codes.next();
                         }
@@ -804,67 +868,104 @@ fn styled(line: &str) -> Vec<(char, bool)> {
 
 /// How many `─` a line starts with to be a rule of the input box.
 const RULE_MIN: usize = 6;
+/// The lines just below the box's bottom rule: a dialog's footer is there, and so is the
+/// footer line a working Claude Code says `esc to interrupt` in.
+const FOOTER_LINES: usize = 3;
+/// The prompt of the input box at the start of its first line: `❯` and a no-break space. The
+/// selection lists of Claude Code's dialogs are indented and have `❯` and a plain space.
+const PROMPT: [char; 2] = ['\u{276f}', '\u{a0}'];
+
+/// Whether `line` is a line of a menu, which an input box has none of: a numbered choice, or
+/// the footer that says how to answer a dialog.
+fn menu_line(line: &str) -> bool {
+    let t = line.trim();
+    let digits = t.chars().take_while(char::is_ascii_digit).count();
+    (digits > 0 && t[digits..].starts_with('.'))
+        || t.contains("Enter to confirm")
+        || t.contains("Esc to cancel")
+}
 
 /// The screen as `Screen`: the input box is between the last two rules of `─` of the capture,
-/// its first line after a `❯` and the others as they are.
+/// its first line at column 0 (after the escape sequences) `❯` and a no-break space and the
+/// others as they are. A screen with a menu in the box or just below it is a dialog, not a box:
+/// unreadable, whatever its active item's colour makes of it.
 pub(crate) fn parse_screen(capture: &str) -> Screen {
     let lines: Vec<Vec<(char, bool)>> = capture.lines().map(styled).collect();
     let text = |l: &[(char, bool)]| l.iter().map(|(c, _)| *c).collect::<String>();
     let plain: Vec<String> = lines.iter().map(|l| text(l)).collect();
-    let working = plain.iter().any(|l| l.contains(WORKING));
     // a rule may carry a label (the session's name) in it, so it is a run of `─` at its start
     let is_rule = |l: &String| {
         let t = l.trim();
         !t.contains('\u{276f}') && t.chars().take_while(|&c| c == '\u{2500}').count() >= RULE_MIN
     };
     let rules: Vec<usize> = (0..plain.len()).filter(|&i| is_rule(&plain[i])).collect();
-    let input = match rules.as_slice() {
-        [.., top, bottom]
-            if plain[top + 1..*bottom]
-                .first()
-                .is_some_and(|l| l.trim_start().starts_with('\u{276f}')) =>
-        {
-            let mut found = Vec::new();
-            for (i, l) in (top + 1..*bottom).zip(&lines[top + 1..*bottom]) {
-                let from = if i == top + 1 {
-                    l.iter()
-                        .position(|(c, _)| *c == '\u{276f}')
-                        .map_or(0, |p| p + 1)
-                } else {
-                    0
-                };
-                let typed: String = l[from..]
-                    .iter()
-                    .filter(|(_, p)| *p)
-                    .map(|(c, _)| *c)
-                    .collect();
-                if !typed.trim().is_empty() {
-                    found.push(typed.trim().to_owned());
-                }
-            }
-            Some(found)
-        }
-        _ => None,
+    let none = Screen {
+        input: None,
+        working: false,
     };
-    Screen { input, working }
+    let [.., top, bottom] = rules.as_slice() else {
+        return none;
+    };
+    let (top, bottom) = (*top, *bottom);
+    let inside = &lines[top + 1..bottom];
+    // `bottom` is a rule after `top`, so the box may have no line at all
+    let prompt_at_column_0 = inside
+        .first()
+        .is_some_and(|l| l.iter().map(|(c, _)| *c).take(2).eq(PROMPT));
+    let below = bottom + 1..plain.len().min(bottom + 1 + FOOTER_LINES);
+    // the first line is looked at as it is and without its prompt: `❯ 1. Yes` is a choice
+    let unprompted: String = plain[top + 1].chars().skip(PROMPT.len()).collect();
+    let menu =
+        menu_line(&unprompted) || (top + 1..bottom).chain(below).any(|i| menu_line(&plain[i]));
+    if !prompt_at_column_0 || menu {
+        return none;
+    }
+    let mut input = Vec::new();
+    for (i, l) in (top + 1..bottom).zip(inside) {
+        let from = if i == top + 1 { PROMPT.len() } else { 0 };
+        let typed: String = l[from..]
+            .iter()
+            .filter(|(_, p)| *p)
+            .map(|(c, _)| *c)
+            .collect();
+        if !typed.trim().is_empty() {
+            input.push(typed.trim().to_owned());
+        }
+    }
+    // `esc to interrupt` is in the footer just below the box's bottom rule; above the top rule
+    // the same words are transcript text
+    let working = plain[bottom + 1..plain.len().min(bottom + 1 + FOOTER_LINES)]
+        .iter()
+        .any(|l| l.contains(WORKING));
+    Screen {
+        input: Some(input),
+        working,
+    }
 }
 
 /// The nudge into the input box of the claude's pane, and submitted (the ticket's steps):
-/// 1. the box is read: unreadable or a person's draft is a skip, with no key pressed; one copy
-///    of the nudge is what an earlier wake typed and did not submit (Enter only); several copies
-///    are cleared with `C-u`, which takes the text of the line the cursor is on, and on an empty
-///    line joins it to the one above: `n` lines take `2n - 1` presses, so at most `2n + 1` are
-///    pressed, the box read after each and the clearing stopped once it is empty; an empty box
-///    is typed into;
+/// 1. the box is read, with the claude's status: unreadable, a person's draft, or a claude no
+///    longer idle is a skip, with no key pressed; one copy of the nudge is what an earlier wake
+///    typed and did not submit (Enter only); several copies are cleared with `C-u`, which takes
+///    the text of the line the cursor is on, and on an empty line joins it to the one above: `n`
+///    lines take `2n - 1` presses, so at most `2n + 1` are pressed, `SETTLE_KEY` waited and the
+///    box read after each, and the clearing stopped once it is empty; an empty box is typed into;
 /// 2. the nudge is typed alone, `SETTLE` is waited and the box must hold it;
 /// 3. Enter is pressed as a press of its own, and the screen is read every `POLL`, up to
 ///    `CONFIRM_POLLS` times, for the box empty or `esc to interrupt`; if not, Enter again, up to
 ///    `ENTER_RETRIES` times more, and never a retyping.
 ///
-/// Every press is its own tmux run under tmux's own guard. `Ok`: `woken`, or `not-submitted`.
+/// Every press is its own tmux run under tmux's own guard, and the reading before it -- the
+/// first one for the first press, the one after the press before for the rest -- is of the
+/// claude's pid file as well as of the box: the claude is still idle (a dialog is `waiting`) and
+/// the box is as the step expects -- copies of the nudge before a `C-u`, empty before the
+/// typing, exactly one copy before an Enter. A draft at any point stops the wake and is never
+/// touched; anything else that changed is `skip:changed-mid-wake`, counted when a key had gone.
+/// `Ok`: `woken`, or `not-submitted`.
 fn submit_nudge(
     env: &Env,
     pane_id: &str,
+    pid: u32,
     nudge: &str,
     guard: &Guard,
 ) -> Result<&'static str, Stop> {
@@ -884,14 +985,26 @@ fn submit_nudge(
             revert: false,
         }),
     };
+    // the box, and the claude's status in its pid file read at the same moment
     let read = || {
-        env.tmux
+        let screen = env
+            .tmux
             .capture(pane_id)
             .map(|c| parse_screen(&c))
             .map_err(|e| Stop {
                 action: format!("skip:send-failed ({e})"),
                 revert: false,
-            })
+            })?;
+        let procs = env.procs.snapshot();
+        let files = claude_files(
+            env.procs,
+            &procs,
+            &env.home,
+            pid,
+            env.clock.now(),
+            env.wake.stuck_secs,
+        );
+        Ok((screen, files.status))
     };
     let stop = |action: &str, went: bool| Stop {
         action: action.to_owned(),
@@ -902,9 +1015,25 @@ fn submit_nudge(
         Ok(c) => parse_screen(&c),
         Err(_) => return Err(stop("skip:input-unreadable", went)),
     };
+    // the claude's status at the same moment, the same reader `can_type` uses: this reading is
+    // the one before the first press, as every later reading is the one before the press after it
+    let first_status = {
+        let procs = env.procs.snapshot();
+        claude_files(
+            env.procs,
+            &procs,
+            &env.home,
+            pid,
+            env.clock.now(),
+            env.wake.stuck_secs,
+        )
+        .status
+    };
     match first.held(nudge) {
         None => return Err(stop("skip:input-unreadable", went)),
         Some(Held::Draft) => return Err(stop("skip:input-has-draft", went)),
+        // a dialog came up between the reading before the keys and this one: no key has gone
+        _ if first_status.as_deref() != Some(IDLE) => return Err(stop(CHANGED_MID_WAKE, went)),
         Some(Held::Nudges(1)) => {}
         held => {
             if let Some(Held::Nudges(_)) = held {
@@ -912,13 +1041,17 @@ fn submit_nudge(
                 let mut cleared = false;
                 for _ in 0..2 * lines + 1 {
                     press(Keys::ClearLine, &mut went)?;
-                    match read()?.held(nudge) {
+                    env.clock.sleep(SETTLE_KEY);
+                    let (screen, status) = read()?;
+                    match screen.held(nudge) {
                         None => return Err(stop("skip:input-unreadable", went)),
-                        Some(Held::Empty) => {
+                        Some(Held::Draft) => return Err(stop("skip:input-has-draft", went)),
+                        Some(Held::Empty) if status.as_deref() == Some(IDLE) => {
                             cleared = true;
                             break;
                         }
-                        Some(_) => {}
+                        Some(Held::Nudges(_)) if status.as_deref() == Some(IDLE) => {}
+                        Some(_) => return Err(stop(CHANGED_MID_WAKE, went)),
                     }
                 }
                 if !cleared {
@@ -927,19 +1060,40 @@ fn submit_nudge(
             }
             press(Keys::Literal(nudge), &mut went)?;
             env.clock.sleep(SETTLE);
-            if read()?.held(nudge) != Some(Held::Nudges(1)) {
-                return Err(stop("skip:typed-not-seen", went));
+            let (screen, status) = read()?;
+            match screen.held(nudge) {
+                Some(Held::Draft) => return Err(stop("skip:input-has-draft", went)),
+                _ if status.as_deref() != Some(IDLE) => return Err(stop(CHANGED_MID_WAKE, went)),
+                Some(Held::Nudges(1)) => {}
+                _ => return Err(stop("skip:typed-not-seen", went)),
             }
         }
     }
-    for _ in 0..=ENTER_RETRIES {
+    for retry in 0..=ENTER_RETRIES {
         press(Keys::Enter, &mut went)?;
+        let mut last = None;
         for _ in 0..CONFIRM_POLLS {
             env.clock.sleep(POLL);
-            let screen = read()?;
+            let (screen, status) = read()?;
+            if screen.held(nudge) == Some(Held::Draft) {
+                return Err(stop("skip:input-has-draft", went));
+            }
+            // a dialog (`waiting`) is not a nudge taken, whatever the box looks like
+            if !matches!(status.as_deref(), Some(IDLE | BUSY)) {
+                return Err(stop(CHANGED_MID_WAKE, went));
+            }
             if screen.working || screen.input.as_ref().is_some_and(Vec::is_empty) {
                 return Ok(WOKEN);
             }
+            last = Some((screen, status));
+        }
+        if retry == ENTER_RETRIES {
+            break;
+        }
+        // the next Enter only into the box and the claude the last Enter went into
+        let again = last.expect("CONFIRM_POLLS is not 0");
+        if again.1.as_deref() != Some(IDLE) || again.0.held(nudge) != Some(Held::Nudges(1)) {
+            return Err(stop(CHANGED_MID_WAKE, went));
         }
     }
     Ok(NOT_SUBMITTED)
@@ -962,6 +1116,14 @@ mod tests {
         )
     }
 
+    /// A box with the footer of a working Claude just below its bottom rule.
+    fn boxed_working(inside: &str) -> String {
+        let rule = "\u{2500}".repeat(40);
+        format!(
+            "{rule}\n{inside}\n{rule}\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle) \u{b7} esc to interrupt \u{b7} \u{2026}\n"
+        )
+    }
+
     fn input_of(screen: &str) -> Option<Vec<String>> {
         parse_screen(screen).input
     }
@@ -970,32 +1132,40 @@ mod tests {
     fn the_input_box_is_read_between_the_last_two_rules() {
         // the ticket's example: a line and a continuation line, indent and prompt not input
         assert_eq!(
-            input_of(&boxed("\u{276f} some text\n  second line")),
+            input_of(&boxed("\u{276f}\u{a0}some text\n  second line")),
             Some(vec!["some text".to_owned(), "second line".to_owned()])
         );
         // no `❯` line, one rule, no rule at all: no box, which is not an empty box
         assert_eq!(input_of(&boxed("  1. Yes")), None);
-        assert_eq!(input_of("\u{2500}\u{2500}\u{2500}\n\u{276f} x\n"), None);
+        assert_eq!(
+            input_of("\u{2500}\u{2500}\u{2500}\n\u{276f}\u{a0}x\n"),
+            None
+        );
         assert_eq!(input_of(""), None);
         // an earlier box higher up the screen is not the one
-        let two = format!("{}{}", boxed("\u{276f} old"), boxed("\u{276f} new"));
+        let two = format!(
+            "{}{}",
+            boxed("\u{276f}\u{a0}old"),
+            boxed("\u{276f}\u{a0}new")
+        );
         assert_eq!(input_of(&two), Some(vec!["new".to_owned()]));
         assert!(!parse_screen(&two).working);
-        assert!(parse_screen("\u{273b} Working (esc to interrupt)\n").working);
+        // `esc to interrupt` is read where the box is, and only in the footer below it
+        assert!(parse_screen(&boxed_working("\u{276f}\u{a0}")).working);
     }
 
     #[test]
     fn the_grey_placeholder_and_the_cursor_are_not_input_but_default_coloured_text_is() {
         let empty = [
-            "\u{276f} ".to_owned(),
+            "\u{276f}\u{a0}".to_owned(),
             // dim, its first character under the cursor
-            "\u{276f} \u{1b}[7mT\u{1b}[0m\u{1b}[2mry \"fix lint errors\"\u{1b}[0m".to_owned(),
-            "\u{276f} \u{1b}[2mTry something\u{1b}[22m".to_owned(),
+            "\u{276f}\u{a0}\u{1b}[7mT\u{1b}[0m\u{1b}[2mry \"fix lint errors\"\u{1b}[0m".to_owned(),
+            "\u{276f}\u{a0}\u{1b}[2mTry something\u{1b}[22m".to_owned(),
             // a colour of its own: 256-colour, true colour, the 16 and the bright ones
-            "\u{276f} \u{1b}[38;5;244mTry something\u{1b}[39m".to_owned(),
-            "\u{276f} \u{1b}[38;2;136;136;136mTry something\u{1b}[0m".to_owned(),
-            "\u{276f} \u{1b}[90mTry something\u{1b}[0m".to_owned(),
-            "\u{1b}[35m\u{276f}\u{1b}[0m \u{1b}[2mTry something\u{1b}[0m".to_owned(),
+            "\u{276f}\u{a0}\u{1b}[38;5;244mTry something\u{1b}[39m".to_owned(),
+            "\u{276f}\u{a0}\u{1b}[38;2;136;136;136mTry something\u{1b}[0m".to_owned(),
+            "\u{276f}\u{a0}\u{1b}[90mTry something\u{1b}[0m".to_owned(),
+            "\u{1b}[35m\u{276f}\u{1b}[0m\u{a0}\u{1b}[2mTry something\u{1b}[0m".to_owned(),
         ];
         for inside in &empty {
             assert_eq!(input_of(&boxed(inside)), Some(vec![]), "{inside:?}");
@@ -1003,24 +1173,136 @@ mod tests {
         // typed text, the cursor after it, the prompt coloured
         assert_eq!(
             input_of(&boxed(
-                "\u{1b}[35m\u{276f}\u{1b}[0m hello \u{1b}[7m \u{1b}[0m"
+                "\u{1b}[35m\u{276f}\u{1b}[0m\u{a0}hello \u{1b}[7m \u{1b}[0m"
             )),
             Some(vec!["hello".to_owned()])
         );
         // the 38;5 parameters are not read as colours on their own: 7 after them is inverse
         assert_eq!(
-            input_of(&boxed("\u{276f} \u{1b}[38;5;7mx\u{1b}[0my")),
+            input_of(&boxed("\u{276f}\u{a0}\u{1b}[38;5;7mx\u{1b}[0my")),
             Some(vec!["y".to_owned()])
         );
     }
 
+    #[test]
+    fn a_dialog_is_not_a_box_even_when_its_active_item_is_coloured() {
+        let rule = "\u{2500}".repeat(40);
+        let screens = [
+            // a selection list between the rules, the active item coloured: its `❯` is not at
+            // column 0 followed by a no-break space, and it is a numbered choice
+            format!("{rule}\n\u{1b}[36m\u{276f} 1. Yes\u{1b}[0m\n  2. No\n{rule}\n"),
+            format!(
+                "{rule}\n \u{276f} No, exit\n{rule}\n  Enter to confirm \u{b7} Esc to cancel\n"
+            ),
+            // the prompt alone is not enough: a numbered choice inside the rules, a footer below
+            format!("{rule}\n\u{276f}\u{a0}1. Yes\n  2. No\n{rule}\n"),
+            format!("{rule}\n\u{276f}\u{a0}\n  2. No\n{rule}\n"),
+            format!("{rule}\n\u{276f}\u{a0}\n{rule}\n  Enter to confirm\n"),
+            format!("{rule}\n\u{276f}\u{a0}\n{rule}\n\n\n  Esc to cancel\n"),
+        ];
+        for screen in &screens {
+            assert_eq!(input_of(screen), None, "{screen:?}");
+        }
+        // the same prompt with a plain space is no box; with a no-break space it is one, and so
+        // is one with a footer more than three lines below
+        assert_eq!(input_of(&format!("{rule}\n\u{276f} \n{rule}\n")), None);
+        assert_eq!(
+            input_of(&format!(
+                "{rule}\n\u{276f}\u{a0}\n{rule}\n\n\n\nEnter to confirm\n"
+            )),
+            Some(vec![])
+        );
+        // an indented `❯` is not at column 0, whatever escapes come before it
+        assert_eq!(
+            input_of(&format!("{rule}\n\u{1b}[39m  \u{276f}\u{a0}x\n{rule}\n")),
+            None
+        );
+    }
+
+    #[test]
+    fn escape_sequences_are_skipped_whole_and_a_cursor_is_not_input() {
+        let read = |line: &str| input_of(&boxed(line));
+        // the 48 series carry numbers that are no SGR codes: 7 in them is not the cursor
+        assert_eq!(
+            read("\u{276f}\u{a0}\u{1b}[48;5;7mx\u{1b}[0my"),
+            Some(vec!["xy".to_owned()])
+        );
+        assert_eq!(
+            read("\u{276f}\u{a0}\u{1b}[48;2;7;7;7mx\u{1b}[0my"),
+            Some(vec!["xy".to_owned()])
+        );
+        assert_eq!(
+            read("\u{276f}\u{a0}\u{1b}[38;2;7;2;2mx\u{1b}[39my"),
+            Some(vec!["y".to_owned()])
+        );
+        // a 48 one does not make the text after it grey
+        assert_eq!(
+            read("\u{276f}\u{a0}\u{1b}[48;5;244;2mx"),
+            Some(vec![]),
+            "the 2 after it is dim"
+        );
+        // an OSC, up to BEL or to `ESC \`, is not text; another escape is its final byte long
+        assert_eq!(
+            read("\u{276f}\u{a0}\u{1b}]0;a title\u{7}abc"),
+            Some(vec!["abc".to_owned()])
+        );
+        assert_eq!(
+            read("\u{276f}\u{a0}\u{1b}]8;;http://x\u{1b}\\abc\u{1b}]8;;\u{1b}\\"),
+            Some(vec!["abc".to_owned()])
+        );
+        assert_eq!(
+            read("\u{276f}\u{a0}\u{1b}(Babc\u{1b}[2Kd"),
+            Some(vec!["abcd".to_owned()])
+        );
+        // the cursor after typed text is not input (and its space is no text), a cursor over a
+        // character of the text is that character left out
+        assert_eq!(
+            read("\u{276f}\u{a0}abc\u{1b}[7m \u{1b}[0m"),
+            Some(vec!["abc".to_owned()])
+        );
+        assert_eq!(read("\u{276f}\u{a0}\u{1b}[7m \u{1b}[0m"), Some(vec![]));
+        assert_eq!(
+            read("\u{276f}\u{a0}abc\u{1b}[7md\u{1b}[27m"),
+            Some(vec!["abc".to_owned()])
+        );
+    }
+
+    #[test]
+    fn esc_to_interrupt_counts_in_the_footer_below_the_box_only() {
+        let rule = "\u{2500}".repeat(40);
+        let box_ = format!("{rule}\n\u{276f}\u{a0}\n{rule}\n");
+        // up to three lines below the bottom rule
+        for gap in 0..3 {
+            let screen = format!("{box_}{}esc to interrupt\n", "\n".repeat(gap));
+            assert!(parse_screen(&screen).working, "gap {gap}");
+        }
+        // four lines below the bottom rule: not
+        let far = format!("{box_}{}esc to interrupt\n", "\n".repeat(3));
+        assert!(!parse_screen(&far).working);
+        // above the top rule is transcript text, at any distance
+        for gap in 0..5 {
+            let screen = format!("esc to interrupt\n{}{box_}", "\n".repeat(gap));
+            assert!(!parse_screen(&screen).working, "gap {gap}");
+        }
+        let said = format!("said: esc to interrupt\n{}{box_}", "\n".repeat(4));
+        assert!(!parse_screen(&said).working);
+        // where no box can be found there is nothing to say it of
+        assert!(!parse_screen("\u{273b} Working (esc to interrupt)\n").working);
+    }
+
     /// A capture as Claude Code draws it (`capture-pane -p -e`): the top rule is labelled with
     /// the session's name in grey, its colour reset at the start of the next line, the prompt is
-    /// `❯` and a no-break space.
-    fn real_shape(prompt_line: &str, above: &str) -> String {
+    /// `❯` and a no-break space; below the bottom rule the footer, which says `esc to interrupt`
+    /// while Claude works.
+    fn real_shape(prompt_line: &str, working: bool) -> String {
         let bar = "\u{2500}".repeat(30);
+        let footer = if working {
+            "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle) \u{b7} esc to interrupt \u{b7} \u{2026}"
+        } else {
+            "  \u{23f5}\u{23f5} auto mode on"
+        };
         format!(
-            "\u{273b} Worked for 4s\n{above}\u{1b}[38;5;244m{bar} catgpu \u{2500}\u{2500}\n\u{1b}[39m{prompt_line}\n{bar}\n  \u{23f5}\u{23f5} auto mode on\n"
+            "\u{273b} Worked for 4s\n\u{1b}[38;5;244m{bar} catgpu \u{2500}\u{2500}\n\u{1b}[39m{prompt_line}\n{bar}\n{footer}\n"
         )
     }
 
@@ -1030,32 +1312,29 @@ mod tests {
         // a dim suggestion is empty
         let dim = real_shape(
             "\u{276f}\u{a0}\u{1b}[2mTry \"fix lint errors\"\u{1b}[22m",
-            "",
+            false,
         );
         assert_eq!(input_of(&dim), Some(vec![]));
         // default-colour text is a draft
-        let draft = real_shape("\u{276f}\u{a0}my own words", "");
+        let draft = real_shape("\u{276f}\u{a0}my own words", false);
         assert_eq!(input_of(&draft), Some(vec!["my own words".to_owned()]));
         assert_eq!(parse_screen(&draft).held(nudge), Some(Held::Draft));
         // the nudge, one copy
-        let one = real_shape(&format!("\u{276f}\u{a0}{nudge}"), "");
+        let one = real_shape(&format!("\u{276f}\u{a0}{nudge}"), false);
         assert_eq!(parse_screen(&one).held(nudge), Some(Held::Nudges(1)));
-        // working
-        let busy = real_shape(
-            "\u{276f}\u{a0}",
-            "\u{273b} Working\u{2026} (esc to interrupt)\n",
-        );
+        // working: the footer below the box says so
+        let busy = real_shape("\u{276f}\u{a0}", true);
         assert!(parse_screen(&busy).working);
         assert_eq!(input_of(&busy), Some(vec![]));
         assert!(!parse_screen(&dim).working);
         // a `❯` line with a run of `─` at its start is not a rule; a short run is not either
         let fake = format!(
-            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500} \u{276f} x\n\u{276f} y\n{}\n",
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500} \u{276f}\u{a0}x\n\u{276f}\u{a0}y\n{}\n",
             "\u{2500}".repeat(9)
         );
         assert_eq!(input_of(&fake), None);
         let short = format!(
-            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500} x\n\u{276f} y\n{}\n",
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500} x\n\u{276f}\u{a0}y\n{}\n",
             "\u{2500}".repeat(9)
         );
         assert_eq!(input_of(&short), None);
@@ -1065,30 +1344,30 @@ mod tests {
     fn a_box_holds_the_nudge_a_number_of_times_or_a_draft() {
         let nudge = "continue the work in progress, please";
         let held = |inside: &str| parse_screen(&boxed(inside)).held(nudge);
-        assert_eq!(held("\u{276f} "), Some(Held::Empty));
+        assert_eq!(held("\u{276f}\u{a0}"), Some(Held::Empty));
         assert_eq!(
-            held("\u{276f}   continue the work in progress, please "),
+            held("\u{276f}\u{a0}  continue the work in progress, please "),
             Some(Held::Nudges(1))
         );
         assert_eq!(
-            held("\u{276f} continue the work in progress, please\n  continue the work in progress, please"),
+            held("\u{276f}\u{a0}continue the work in progress, please\n  continue the work in progress, please"),
             Some(Held::Nudges(2))
         );
         // wrapped by the box's width: still one copy
         assert_eq!(
-            held("\u{276f} continue the work in\n  progress, please"),
+            held("\u{276f}\u{a0}continue the work in\n  progress, please"),
             Some(Held::Nudges(1))
         );
-        assert_eq!(held("\u{276f} continue"), Some(Held::Draft));
-        assert_eq!(held("\u{276f} hello"), Some(Held::Draft));
+        assert_eq!(held("\u{276f}\u{a0}continue"), Some(Held::Draft));
+        assert_eq!(held("\u{276f}\u{a0}hello"), Some(Held::Draft));
         assert_eq!(
-            held("\u{276f} continue the work in progress, please and more"),
+            held("\u{276f}\u{a0}continue the work in progress, please and more"),
             Some(Held::Draft)
         );
         assert_eq!(parse_screen("nothing").held(nudge), None);
         // a row whose nudge is nothing holds no copies of it
         assert_eq!(
-            parse_screen(&boxed("\u{276f} hello")).held(""),
+            parse_screen(&boxed("\u{276f}\u{a0}hello")).held(""),
             Some(Held::Draft)
         );
     }
@@ -1162,6 +1441,7 @@ mod tests {
             gave_up: false,
             notified_at: None,
             claude: None,
+            last: None,
         });
         assert_eq!(
             w.label(),
@@ -1169,6 +1449,11 @@ mod tests {
             "an episode nobody was woken for says nothing"
         );
         w.episode.as_mut().unwrap().wakes = 1;
+        assert_eq!(w.label(), Some(WOKEN));
+        // the last wake was typed and not taken
+        w.episode.as_mut().unwrap().last = Some(NOT_SUBMITTED.to_owned());
+        assert_eq!(w.label(), Some(NOT_SUBMITTED));
+        w.episode.as_mut().unwrap().last = Some(WOKEN.to_owned());
         assert_eq!(w.label(), Some(WOKEN));
         w.episode.as_mut().unwrap().gave_up = true;
         assert_eq!(w.label(), Some(CANNOT_WAKE));

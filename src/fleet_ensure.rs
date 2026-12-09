@@ -2249,6 +2249,9 @@ mod tests {
             .unwrap_or_else(|| panic!("{who} was not reported: {said:?}"))
     }
 
+    /// A change run into the world of a test once a press or a reading of its number was taken.
+    type Changes = Vec<(usize, Box<dyn Fn(&W)>)>;
+
     /// tmux and the processes as one world: what one does, the other shows.
     struct W {
         panes: RefCell<Vec<Pane>>,
@@ -2292,7 +2295,7 @@ mod tests {
         /// a line, a literal press types onto the last line (separate presses join on one line);
         /// `C-u` clears the text of the last line, and on an empty last line removes that line (as measured on a
         /// real Claude Code, so `n` lines take `2n - 1` presses); an Enter that is a press
-        /// of its own submits it. `esc to interrupt` is on the screen once it was.
+        /// of its own submits it. `esc to interrupt` is in the screen's footer once it was.
         input: RefCell<Vec<String>>,
         working: Cell<bool>,
         /// The presses of `send_keys`, in order: `C-u`, `type <text>`, `Enter`.
@@ -2308,6 +2311,12 @@ mod tests {
         /// Every capture from this number on (from 0) fails; `captures` counts them.
         capture_fails_from: Cell<Option<usize>>,
         captures: Cell<usize>,
+        /// Run once the press with this number (from 0) was taken: the world changes between
+        /// two presses.
+        after_press: RefCell<Changes>,
+        /// Run once the reading with this number (from 0) is taken, before its screen is drawn:
+        /// the world changes between two readings.
+        at_capture: RefCell<Changes>,
     }
 
     impl W {
@@ -2345,12 +2354,15 @@ mod tests {
                 refuse_press: Cell::new(None),
                 capture_fails_from: Cell::new(None),
                 captures: Cell::new(0),
+                after_press: RefCell::new(Vec::new()),
+                at_capture: RefCell::new(Vec::new()),
             }
         }
 
         /// The screen of Claude Code as `capture-pane -p -e` gives it: the rules of the box, a
         /// `❯` first line, an indent for the others; the grey placeholder (dim, its first
-        /// character under the cursor in inverse) where the box is empty.
+        /// character under the cursor in inverse) where the box is empty; below the bottom rule
+        /// the footer, which says `esc to interrupt` while Claude works.
         fn screen_text(&self) -> String {
             if let Some(s) = self.screen.borrow().as_ref() {
                 return s.clone();
@@ -2360,9 +2372,6 @@ mod tests {
             // the next line, as Claude Code draws it
             let top = format!("{rule} catgpu \u{2500}\u{2500}");
             let mut out = String::from("\u{273b} Worked for 4s\n");
-            if self.working.get() {
-                out.push_str("\u{273b} Working\u{2026} (esc to interrupt)\n");
-            }
             out.push_str(&format!("\n\u{1b}[38;5;244m{top}\n"));
             let input = self.input.borrow();
             if input.is_empty() {
@@ -2379,9 +2388,13 @@ mod tests {
                 out.push_str(line);
                 out.push('\n');
             }
-            out.push_str(&format!(
-                "{rule}\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\n"
-            ));
+            // the footer just below the bottom rule is where a working Claude says it works
+            let footer = if self.working.get() {
+                "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle) \u{b7} esc to interrupt \u{b7} \u{2026}\n"
+            } else {
+                "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\n"
+            };
+            out.push_str(&format!("{rule}\n{footer}"));
             out
         }
 
@@ -2778,6 +2791,11 @@ mod tests {
                 }
             };
             self.0.keys.borrow_mut().push(name);
+            for (n, change) in self.0.after_press.borrow().iter() {
+                if *n == number {
+                    change(&self.0);
+                }
+            }
             Ok(Sent::Typed)
         }
 
@@ -2791,6 +2809,11 @@ mod tests {
                 .is_some_and(|from| n >= from)
             {
                 return Err("capture-pane failed".to_owned());
+            }
+            for (i, change) in self.0.at_capture.borrow().iter() {
+                if *i == n {
+                    change(&self.0);
+                }
             }
             Ok(self.0.screen_text())
         }
@@ -2894,7 +2917,8 @@ mod tests {
         }
     }
 
-    struct FakeClock(Cell<u64>);
+    /// The moment, and each wait asked for.
+    struct FakeClock(Cell<u64>, RefCell<Vec<Duration>>);
 
     impl Clock for FakeClock {
         fn now(&self) -> u64 {
@@ -2902,6 +2926,7 @@ mod tests {
         }
 
         fn sleep(&self, d: Duration) {
+            self.1.borrow_mut().push(d);
             self.0.set(self.0.get() + d.as_secs().max(1));
         }
     }
@@ -2994,7 +3019,7 @@ mod tests {
                     active_after: Cell::new(1),
                     polls: Cell::new(0),
                 },
-                clock: FakeClock(Cell::new(0)),
+                clock: FakeClock(Cell::new(0), RefCell::new(Vec::new())),
                 runtime: RefCell::new("run".to_owned()),
                 posts: RefCell::new(Vec::new()),
                 post_fails: Cell::new(false),
@@ -6139,6 +6164,203 @@ mod tests {
         assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
     }
 
+    /// Claude Code's pid file of `pid` says `status` from now on.
+    #[cfg(target_os = "linux")]
+    fn set_status(home: &str, pid: u32, status: &str) {
+        let cwd = format!("{home}/bsr");
+        fs::write(
+            Path::new(home).join(format!(".claude/sessions/{pid}.json")),
+            json!({"pid": pid, "sessionId": "s1", "cwd": cwd, "status": status}).to_string(),
+        )
+        .unwrap();
+    }
+
+    /// After the press `n` the world is changed by `change`.
+    #[cfg(target_os = "linux")]
+    fn after_press(h: &H, n: usize, change: impl Fn(&W) + 'static) {
+        h.w.after_press.borrow_mut().push((n, Box::new(change)));
+    }
+
+    /// Before the reading `n` (from 0) the world is changed by `change`.
+    #[cfg(target_os = "linux")]
+    fn at_capture(h: &H, n: usize, change: impl Fn(&W) + 'static) {
+        h.w.at_capture.borrow_mut().push((n, Box::new(change)));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn draft_appears(w: &W) {
+        *w.input.borrow_mut() = vec!["SECRET-DRAFT-OF-A-PERSON".to_owned()];
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dialog_at_the_first_reading_presses_no_key_at_all() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        // the box is fine to type into; the claude behind it has a dialog by the time the wake
+        // looks at it -- after the reading before the keys, before the first press
+        let (pid, dir) = (h.w.claude_pids()[0], h.home());
+        at_capture(&h, 0, move |_| set_status(&dir, pid, "waiting"));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
+        assert_eq!(wake_actions(&h), ["skip:changed-mid-wake"]);
+        // no key had gone: the wake is not counted
+        assert_eq!(wake_state(&h).episode.map_or(0, |e| e.wakes), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_draft_that_appears_while_the_box_is_cleared_stops_the_wake_with_no_more_presses() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        *h.w.input.borrow_mut() = vec![DEFAULT_NUDGE.to_owned(); 3];
+        after_press(&h, 1, draft_appears);
+        let (_, said) = wake_run(&h, wake_cells("bsr", None, None));
+        // two C-u, the second one is where the person began typing: nothing after it
+        assert_eq!(h.w.keys(), ["C-u", "C-u"], "{said:?}");
+        assert_eq!(wake_actions(&h), ["skip:input-has-draft"]);
+        assert_eq!(*h.w.input.borrow(), ["SECRET-DRAFT-OF-A-PERSON"]);
+        // keys had gone: the wake is counted
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+        let log = fs::read_to_string(h.paths(&Opts::default()).log()).unwrap();
+        assert!(!log.contains("SECRET-DRAFT"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dialog_while_the_box_is_cleared_or_typed_into_stops_the_wake() {
+        let home = |h: &H| h.home();
+        // cleared: the status goes `waiting` after the first C-u
+        let h = H::new();
+        stuck_for_submit(&h);
+        *h.w.input.borrow_mut() = vec![DEFAULT_NUDGE.to_owned(); 3];
+        let (pid, dir) = (h.w.claude_pids()[0], home(&h));
+        after_press(&h, 0, move |_| set_status(&dir, pid, "waiting"));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), ["C-u"]);
+        assert_eq!(wake_actions(&h), ["skip:changed-mid-wake"]);
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+        // typed: no Enter into it
+        let h = H::new();
+        stuck_for_submit(&h);
+        let (pid, dir) = (h.w.claude_pids()[0], home(&h));
+        after_press(&h, 0, move |_| set_status(&dir, pid, "waiting"));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE)]);
+        assert_eq!(wake_actions(&h), ["skip:changed-mid-wake"]);
+        // a box that holds the copy and a dialog's footer is no box to press Enter into
+        let h = H::new();
+        stuck_for_submit(&h);
+        after_press(&h, 0, |w| {
+            *w.screen.borrow_mut() = Some(format!(
+                "{0}\n\u{276f}\u{a0}{DEFAULT_NUDGE}\n{0}\n  Enter to confirm\n",
+                "\u{2500}".repeat(40)
+            ));
+        });
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE)]);
+        assert_eq!(wake_actions(&h), ["skip:typed-not-seen"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_draft_or_a_dialog_while_the_enter_is_confirmed_gets_no_second_enter() {
+        // a draft
+        let h = H::new();
+        stuck_for_submit(&h);
+        h.w.swallow_enter.set(true);
+        after_press(&h, 1, draft_appears);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE), "Enter".to_owned()]);
+        assert_eq!(wake_actions(&h), ["skip:input-has-draft"]);
+        assert_eq!(*h.w.input.borrow(), ["SECRET-DRAFT-OF-A-PERSON"]);
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+        // a dialog (the claude's status is `waiting`), the box still as it was
+        let h = H::new();
+        stuck_for_submit(&h);
+        h.w.swallow_enter.set(true);
+        let (pid, dir) = (h.w.claude_pids()[0], h.home());
+        after_press(&h, 1, move |_| set_status(&dir, pid, "waiting"));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE), "Enter".to_owned()]);
+        assert_eq!(wake_actions(&h), ["skip:changed-mid-wake"]);
+        // the box gone for a dialog on the screen, status unchanged: unreadable is not the one
+        // copy the next Enter wants
+        let h = H::new();
+        stuck_for_submit(&h);
+        h.w.swallow_enter.set(true);
+        after_press(&h, 1, |w| {
+            *w.screen.borrow_mut() = Some(format!(
+                "{0}\n \u{276f} No, exit\n{0}\n  Enter to confirm \u{b7} Esc to cancel\n",
+                "\u{2500}".repeat(40)
+            ));
+        });
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE), "Enter".to_owned()]);
+        assert_eq!(wake_actions(&h), ["skip:changed-mid-wake"]);
+        // the box empty and the status `waiting` is not a nudge taken
+        let h = H::new();
+        stuck_for_submit(&h);
+        let (pid, dir) = (h.w.claude_pids()[0], h.home());
+        after_press(&h, 1, move |_| set_status(&dir, pid, "waiting"));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(wake_actions(&h), ["skip:changed-mid-wake"]);
+        // the claude working after the Enter is the nudge taken, not a change
+        let h = H::new();
+        stuck_for_submit(&h);
+        h.w.enter_works_on_screen.set(true);
+        let (pid, dir) = (h.w.claude_pids()[0], h.home());
+        after_press(&h, 1, move |_| set_status(&dir, pid, "busy"));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(wake_actions(&h), [WOKEN]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_c_u_is_followed_by_a_settle_of_300_ms_before_the_box_is_read() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        *h.w.input.borrow_mut() = vec![DEFAULT_NUDGE.to_owned(); 2];
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys().iter().filter(|k| *k == "C-u").count(), 3);
+        let slept = h.clock.1.borrow().clone();
+        let settle = Duration::from_millis(300);
+        assert_eq!(
+            slept.iter().filter(|d| **d == settle).count(),
+            3,
+            "{slept:?}"
+        );
+        // and the reading is after the wait: the capture after a C-u comes after its sleep
+        assert_eq!(slept[..3], [settle; 3], "{slept:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wake_that_was_not_submitted_is_shown_as_not_submitted_until_one_is() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        h.w.swallow_enter.set(true);
+        let (_, _) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(
+            wake_state(&h).label(),
+            Some(crate::fleet_wake::NOT_SUBMITTED)
+        );
+        assert_eq!(
+            reported(&h).wake.as_deref(),
+            Some(crate::fleet_wake::NOT_SUBMITTED)
+        );
+        // the file keeps it
+        assert_eq!(
+            wake_state(&h).episode.unwrap().last.as_deref(),
+            Some(crate::fleet_wake::NOT_SUBMITTED)
+        );
+        // the next one is taken: woken
+        h.w.swallow_enter.set(false);
+        minutes(&h, 16);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(wake_state(&h).label(), Some(WOKEN));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_disabled_row_and_a_dry_run_are_never_woken() {
@@ -6674,6 +6896,7 @@ mod tests {
                     pid: 5,
                     start: Some(6),
                 }),
+                last: Some(crate::fleet_wake::NOT_SUBMITTED.into()),
             }),
             dialog: Some(crate::fleet_wake::Dialog {
                 since: 3,
