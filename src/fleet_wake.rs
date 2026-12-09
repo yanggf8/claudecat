@@ -1,7 +1,10 @@
 //! `fleet ensure` wakes a session whose claude stopped after a compaction or an API error, and
 //! says when it cannot. Process level only: the pane's claude is judged by Claude Code's own
-//! files (`fleet_actual`), a wake is one line typed into its pane and the Enter after it, and
-//! nothing here reads a transcript's text, a pane's screen or a board.
+//! files (`fleet_actual`), a wake is one line typed into its pane and then, as a press of its
+//! own, the Enter after it (`submit_nudge`: Claude Code takes text and Enter in one burst for a
+//! paste and swallows the Enter). The only screen read is the input box and the words `esc to
+//! interrupt`, to see what is typed there and whether it was submitted; nothing here reads a
+//! transcript's text or a board.
 //!
 //! Per row, per episode — one stop of one conversation, told by the `uuid` of the line that
 //! stopped it — the wake is tried at most `CLAUDECAT_WAKE_MAX` times, `CLAUDECAT_WAKE_RETRY_MIN`
@@ -18,7 +21,7 @@ use crate::fleet_actual::{
 use crate::fleet_ensure::{append_log, Env, RowOutcome, StateFile};
 use crate::fleet_proc::ProcSnapshot;
 use crate::fleet_sessions::{parse_notify, printable, SessionRow, DEFAULT_NUDGE};
-use crate::fleet_tmux::{Guard, Pane, Sent};
+use crate::fleet_tmux::{Guard, Keys, Pane, Sent};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
@@ -42,6 +45,21 @@ pub const NOTIFY_REPEAT_MIN: u64 = 60;
 pub const WOKEN: &str = "woken";
 pub const CANNOT_WAKE: &str = "cannot-wake";
 pub const DIALOG_STUCK: &str = "dialog-stuck";
+/// The nudge was typed and Enter pressed 1 + `ENTER_RETRIES` times, and it is still in the input
+/// box. It counts as a wake; the next round finds one copy there and presses Enter only.
+pub const NOT_SUBMITTED: &str = "not-submitted";
+
+/// The waits of the wake: after typing, before the box is read (Claude Code has to have taken the
+/// keys in); between two readings of the screen after an Enter; how many readings that is
+/// (`CONFIRM_POLLS` x `POLL` = 10 s); and how many more Enters, and never a retyping, after the
+/// first when the box does not empty.
+const SETTLE: Duration = Duration::from_secs(1);
+const POLL: Duration = Duration::from_secs(1);
+const CONFIRM_POLLS: u32 = 10;
+const ENTER_RETRIES: u32 = 2;
+/// What Claude Code shows while it works; its presence anywhere on the screen means the nudge
+/// was taken.
+const WORKING: &str = "esc to interrupt";
 
 /// How long an `llm4cc` post may take before it is given up (and tried again next round).
 const POST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -574,18 +592,18 @@ fn stuck(
         pid,
         &episode_key,
     ) {
-        Ok(()) => WOKEN.to_owned(),
+        Ok(done) => done.to_owned(),
         Err(why) => why,
     };
     log.line(Some(&episode_key), &action);
     action
 }
 
-/// Type the nudge into the pane of the claude `pid` and press Enter: the count and the moment
+/// Type the nudge into the pane of the claude `pid` and submit it: the count and the moment
 /// written down first (a run that stops between the keys and its end does not lose them), the
 /// machine read once more after that, and tmux's own guard at the instant of the keys. `Err`:
 /// the reason nothing was typed (a skip, and no count) or that it is not known whether the keys
-/// went (counted).
+/// went (counted). `Ok`: `woken`, or `not-submitted` (counted).
 #[allow(clippy::too_many_arguments)]
 fn type_nudge(
     env: &Env,
@@ -596,7 +614,7 @@ fn type_nudge(
     session_panes: &[&Pane],
     pid: u32,
     episode_key: &str,
-) -> Result<(), String> {
+) -> Result<&'static str, String> {
     let now = env.clock.now();
     let procs = env.procs.snapshot();
     can_type(env, session_panes, &procs, pid, files)?;
@@ -669,15 +687,262 @@ fn type_nudge(
         comm,
     };
     let nudge = row.nudge.as_deref().unwrap_or(DEFAULT_NUDGE);
-    match env.tmux.send(&pane.pane_id, nudge, &guard) {
-        Ok(Sent::Typed) => Ok(()),
-        Ok(Sent::Refused) => {
-            revert(state);
-            Err("skip:guard".to_owned())
+    match submit_nudge(env, &pane.pane_id, nudge, &guard) {
+        Ok(done) => Ok(done),
+        Err(stop) => {
+            if stop.revert {
+                revert(state);
+            }
+            Err(stop.action)
         }
-        // whether the keys went is not known: it stays counted
-        Err(e) => Err(format!("skip:send-failed ({e})")),
     }
+}
+
+/// Why `submit_nudge` stopped: the action to log, and whether the wake is not counted (no key
+/// had gone, and nothing is not known about that).
+struct Stop {
+    action: String,
+    revert: bool,
+}
+
+/// What the input box of Claude Code and the screen around it show, read from a capture with its
+/// escape sequences (`Tmux::capture`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Screen {
+    /// The box's input, one trimmed line each with the empty ones left out; `None` where no box
+    /// can be found (no two rules, `─` at the start of a line and no `❯` in it, with a `❯` line between them) -- not an empty one.
+    pub(crate) input: Option<Vec<String>>,
+    /// `esc to interrupt` is on the screen: Claude is working on something.
+    pub(crate) working: bool,
+}
+
+/// What an input box holds, against the nudge of the row.
+#[derive(Debug, PartialEq, Eq)]
+enum Held {
+    Empty,
+    /// This many copies of the nudge and nothing else.
+    Nudges(usize),
+    /// Anything else: a person's text.
+    Draft,
+}
+
+impl Screen {
+    fn held(&self, nudge: &str) -> Option<Held> {
+        let input = self.input.as_ref()?;
+        if input.is_empty() {
+            return Some(Held::Empty);
+        }
+        // a nudge longer than the box is wide is wrapped on screen, so lines are compared with
+        // their whitespace left out
+        let flat = |s: &str| s.split_whitespace().collect::<String>();
+        let (had, one) = (flat(&input.join(" ")), flat(nudge));
+        Some(match had.len().checked_div(one.len()) {
+            Some(n) if n > 0 && had == one.repeat(n) => Held::Nudges(n),
+            _ => Held::Draft,
+        })
+    }
+}
+
+/// The text of `line` that is plain input, and the whole of it: what an escape sequence says is
+/// not input is the grey placeholder (dim, or a colour of its own) and the cursor (inverse video).
+/// Claude Code draws what is typed in the default colour, so a character is input only while no
+/// SGR of those is on. Each pair is a character and whether it is input.
+fn styled(line: &str) -> Vec<(char, bool)> {
+    let (mut dim, mut colour, mut inverse) = (false, false, false);
+    let mut out = Vec::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push((c, !dim && !colour && !inverse));
+            continue;
+        }
+        if chars.peek() != Some(&'[') {
+            // another escape: the character after it goes with it
+            chars.next();
+            continue;
+        }
+        chars.next();
+        let mut params = String::new();
+        let mut last = None;
+        for c in chars.by_ref() {
+            if ('\u{40}'..='\u{7e}').contains(&c) {
+                last = Some(c);
+                break;
+            }
+            params.push(c);
+        }
+        if last != Some('m') {
+            continue;
+        }
+        let mut codes = params.split(';').peekable();
+        while let Some(code) = codes.next() {
+            let n = code.split(':').next().unwrap_or("");
+            match n.parse::<u32>().unwrap_or(0) {
+                0 => (dim, colour, inverse) = (false, false, false),
+                2 => dim = true,
+                22 => dim = false,
+                7 => inverse = true,
+                27 => inverse = false,
+                39 => colour = false,
+                30..=37 | 90..=97 => colour = true,
+                38 => {
+                    colour = true;
+                    // `38;5;n` and `38;2;r;g;b` carry their numbers in the next parameters
+                    if !code.contains(':') {
+                        let skip = if codes.peek() == Some(&"5") { 2 } else { 4 };
+                        for _ in 0..skip {
+                            codes.next();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// How many `─` a line starts with to be a rule of the input box.
+const RULE_MIN: usize = 6;
+
+/// The screen as `Screen`: the input box is between the last two rules of `─` of the capture,
+/// its first line after a `❯` and the others as they are.
+pub(crate) fn parse_screen(capture: &str) -> Screen {
+    let lines: Vec<Vec<(char, bool)>> = capture.lines().map(styled).collect();
+    let text = |l: &[(char, bool)]| l.iter().map(|(c, _)| *c).collect::<String>();
+    let plain: Vec<String> = lines.iter().map(|l| text(l)).collect();
+    let working = plain.iter().any(|l| l.contains(WORKING));
+    // a rule may carry a label (the session's name) in it, so it is a run of `─` at its start
+    let is_rule = |l: &String| {
+        let t = l.trim();
+        !t.contains('\u{276f}') && t.chars().take_while(|&c| c == '\u{2500}').count() >= RULE_MIN
+    };
+    let rules: Vec<usize> = (0..plain.len()).filter(|&i| is_rule(&plain[i])).collect();
+    let input = match rules.as_slice() {
+        [.., top, bottom]
+            if plain[top + 1..*bottom]
+                .first()
+                .is_some_and(|l| l.trim_start().starts_with('\u{276f}')) =>
+        {
+            let mut found = Vec::new();
+            for (i, l) in (top + 1..*bottom).zip(&lines[top + 1..*bottom]) {
+                let from = if i == top + 1 {
+                    l.iter()
+                        .position(|(c, _)| *c == '\u{276f}')
+                        .map_or(0, |p| p + 1)
+                } else {
+                    0
+                };
+                let typed: String = l[from..]
+                    .iter()
+                    .filter(|(_, p)| *p)
+                    .map(|(c, _)| *c)
+                    .collect();
+                if !typed.trim().is_empty() {
+                    found.push(typed.trim().to_owned());
+                }
+            }
+            Some(found)
+        }
+        _ => None,
+    };
+    Screen { input, working }
+}
+
+/// The nudge into the input box of the claude's pane, and submitted (the ticket's steps):
+/// 1. the box is read: unreadable or a person's draft is a skip, with no key pressed; one copy
+///    of the nudge is what an earlier wake typed and did not submit (Enter only); several copies
+///    are cleared with `C-u`, which takes the text of the line the cursor is on, and on an empty
+///    line joins it to the one above: `n` lines take `2n - 1` presses, so at most `2n + 1` are
+///    pressed, the box read after each and the clearing stopped once it is empty; an empty box
+///    is typed into;
+/// 2. the nudge is typed alone, `SETTLE` is waited and the box must hold it;
+/// 3. Enter is pressed as a press of its own, and the screen is read every `POLL`, up to
+///    `CONFIRM_POLLS` times, for the box empty or `esc to interrupt`; if not, Enter again, up to
+///    `ENTER_RETRIES` times more, and never a retyping.
+///
+/// Every press is its own tmux run under tmux's own guard. `Ok`: `woken`, or `not-submitted`.
+fn submit_nudge(
+    env: &Env,
+    pane_id: &str,
+    nudge: &str,
+    guard: &Guard,
+) -> Result<&'static str, Stop> {
+    let mut went = false;
+    let press = |keys: Keys, went: &mut bool| match env.tmux.send_keys(pane_id, keys, guard) {
+        Ok(Sent::Typed) => {
+            *went = true;
+            Ok(())
+        }
+        Ok(Sent::Refused) => Err(Stop {
+            action: "skip:guard".to_owned(),
+            revert: !*went,
+        }),
+        // whether the keys went is not known: it stays counted
+        Err(e) => Err(Stop {
+            action: format!("skip:send-failed ({e})"),
+            revert: false,
+        }),
+    };
+    let read = || {
+        env.tmux
+            .capture(pane_id)
+            .map(|c| parse_screen(&c))
+            .map_err(|e| Stop {
+                action: format!("skip:send-failed ({e})"),
+                revert: false,
+            })
+    };
+    let stop = |action: &str, went: bool| Stop {
+        action: action.to_owned(),
+        revert: !went,
+    };
+    // nothing has gone yet: a capture that fails here is not a wake that was tried
+    let first = match env.tmux.capture(pane_id) {
+        Ok(c) => parse_screen(&c),
+        Err(_) => return Err(stop("skip:input-unreadable", went)),
+    };
+    match first.held(nudge) {
+        None => return Err(stop("skip:input-unreadable", went)),
+        Some(Held::Draft) => return Err(stop("skip:input-has-draft", went)),
+        Some(Held::Nudges(1)) => {}
+        held => {
+            if let Some(Held::Nudges(_)) = held {
+                let lines = first.input.as_ref().map_or(0, Vec::len);
+                let mut cleared = false;
+                for _ in 0..2 * lines + 1 {
+                    press(Keys::ClearLine, &mut went)?;
+                    match read()?.held(nudge) {
+                        None => return Err(stop("skip:input-unreadable", went)),
+                        Some(Held::Empty) => {
+                            cleared = true;
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if !cleared {
+                    return Err(stop("skip:input-not-cleared", went));
+                }
+            }
+            press(Keys::Literal(nudge), &mut went)?;
+            env.clock.sleep(SETTLE);
+            if read()?.held(nudge) != Some(Held::Nudges(1)) {
+                return Err(stop("skip:typed-not-seen", went));
+            }
+        }
+    }
+    for _ in 0..=ENTER_RETRIES {
+        press(Keys::Enter, &mut went)?;
+        for _ in 0..CONFIRM_POLLS {
+            env.clock.sleep(POLL);
+            let screen = read()?;
+            if screen.working || screen.input.as_ref().is_some_and(Vec::is_empty) {
+                return Ok(WOKEN);
+            }
+        }
+    }
+    Ok(NOT_SUBMITTED)
 }
 
 /// The program `Llm4cc` runs where no test says otherwise.
@@ -689,6 +954,144 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::fs;
+
+    fn boxed(inside: &str) -> String {
+        let rule = "\u{2500}".repeat(40);
+        format!(
+            "\u{273b} Worked for 4s \u{b7} done 3:54 PM\n\n{rule}\n{inside}\n{rule}\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\n"
+        )
+    }
+
+    fn input_of(screen: &str) -> Option<Vec<String>> {
+        parse_screen(screen).input
+    }
+
+    #[test]
+    fn the_input_box_is_read_between_the_last_two_rules() {
+        // the ticket's example: a line and a continuation line, indent and prompt not input
+        assert_eq!(
+            input_of(&boxed("\u{276f} some text\n  second line")),
+            Some(vec!["some text".to_owned(), "second line".to_owned()])
+        );
+        // no `❯` line, one rule, no rule at all: no box, which is not an empty box
+        assert_eq!(input_of(&boxed("  1. Yes")), None);
+        assert_eq!(input_of("\u{2500}\u{2500}\u{2500}\n\u{276f} x\n"), None);
+        assert_eq!(input_of(""), None);
+        // an earlier box higher up the screen is not the one
+        let two = format!("{}{}", boxed("\u{276f} old"), boxed("\u{276f} new"));
+        assert_eq!(input_of(&two), Some(vec!["new".to_owned()]));
+        assert!(!parse_screen(&two).working);
+        assert!(parse_screen("\u{273b} Working (esc to interrupt)\n").working);
+    }
+
+    #[test]
+    fn the_grey_placeholder_and_the_cursor_are_not_input_but_default_coloured_text_is() {
+        let empty = [
+            "\u{276f} ".to_owned(),
+            // dim, its first character under the cursor
+            "\u{276f} \u{1b}[7mT\u{1b}[0m\u{1b}[2mry \"fix lint errors\"\u{1b}[0m".to_owned(),
+            "\u{276f} \u{1b}[2mTry something\u{1b}[22m".to_owned(),
+            // a colour of its own: 256-colour, true colour, the 16 and the bright ones
+            "\u{276f} \u{1b}[38;5;244mTry something\u{1b}[39m".to_owned(),
+            "\u{276f} \u{1b}[38;2;136;136;136mTry something\u{1b}[0m".to_owned(),
+            "\u{276f} \u{1b}[90mTry something\u{1b}[0m".to_owned(),
+            "\u{1b}[35m\u{276f}\u{1b}[0m \u{1b}[2mTry something\u{1b}[0m".to_owned(),
+        ];
+        for inside in &empty {
+            assert_eq!(input_of(&boxed(inside)), Some(vec![]), "{inside:?}");
+        }
+        // typed text, the cursor after it, the prompt coloured
+        assert_eq!(
+            input_of(&boxed(
+                "\u{1b}[35m\u{276f}\u{1b}[0m hello \u{1b}[7m \u{1b}[0m"
+            )),
+            Some(vec!["hello".to_owned()])
+        );
+        // the 38;5 parameters are not read as colours on their own: 7 after them is inverse
+        assert_eq!(
+            input_of(&boxed("\u{276f} \u{1b}[38;5;7mx\u{1b}[0my")),
+            Some(vec!["y".to_owned()])
+        );
+    }
+
+    /// A capture as Claude Code draws it (`capture-pane -p -e`): the top rule is labelled with
+    /// the session's name in grey, its colour reset at the start of the next line, the prompt is
+    /// `❯` and a no-break space.
+    fn real_shape(prompt_line: &str, above: &str) -> String {
+        let bar = "\u{2500}".repeat(30);
+        format!(
+            "\u{273b} Worked for 4s\n{above}\u{1b}[38;5;244m{bar} catgpu \u{2500}\u{2500}\n\u{1b}[39m{prompt_line}\n{bar}\n  \u{23f5}\u{23f5} auto mode on\n"
+        )
+    }
+
+    #[test]
+    fn a_labelled_top_rule_and_a_no_break_space_after_the_prompt_are_read() {
+        let nudge = "continue the work in progress, please";
+        // a dim suggestion is empty
+        let dim = real_shape(
+            "\u{276f}\u{a0}\u{1b}[2mTry \"fix lint errors\"\u{1b}[22m",
+            "",
+        );
+        assert_eq!(input_of(&dim), Some(vec![]));
+        // default-colour text is a draft
+        let draft = real_shape("\u{276f}\u{a0}my own words", "");
+        assert_eq!(input_of(&draft), Some(vec!["my own words".to_owned()]));
+        assert_eq!(parse_screen(&draft).held(nudge), Some(Held::Draft));
+        // the nudge, one copy
+        let one = real_shape(&format!("\u{276f}\u{a0}{nudge}"), "");
+        assert_eq!(parse_screen(&one).held(nudge), Some(Held::Nudges(1)));
+        // working
+        let busy = real_shape(
+            "\u{276f}\u{a0}",
+            "\u{273b} Working\u{2026} (esc to interrupt)\n",
+        );
+        assert!(parse_screen(&busy).working);
+        assert_eq!(input_of(&busy), Some(vec![]));
+        assert!(!parse_screen(&dim).working);
+        // a `❯` line with a run of `─` at its start is not a rule; a short run is not either
+        let fake = format!(
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500} \u{276f} x\n\u{276f} y\n{}\n",
+            "\u{2500}".repeat(9)
+        );
+        assert_eq!(input_of(&fake), None);
+        let short = format!(
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500} x\n\u{276f} y\n{}\n",
+            "\u{2500}".repeat(9)
+        );
+        assert_eq!(input_of(&short), None);
+    }
+
+    #[test]
+    fn a_box_holds_the_nudge_a_number_of_times_or_a_draft() {
+        let nudge = "continue the work in progress, please";
+        let held = |inside: &str| parse_screen(&boxed(inside)).held(nudge);
+        assert_eq!(held("\u{276f} "), Some(Held::Empty));
+        assert_eq!(
+            held("\u{276f}   continue the work in progress, please "),
+            Some(Held::Nudges(1))
+        );
+        assert_eq!(
+            held("\u{276f} continue the work in progress, please\n  continue the work in progress, please"),
+            Some(Held::Nudges(2))
+        );
+        // wrapped by the box's width: still one copy
+        assert_eq!(
+            held("\u{276f} continue the work in\n  progress, please"),
+            Some(Held::Nudges(1))
+        );
+        assert_eq!(held("\u{276f} continue"), Some(Held::Draft));
+        assert_eq!(held("\u{276f} hello"), Some(Held::Draft));
+        assert_eq!(
+            held("\u{276f} continue the work in progress, please and more"),
+            Some(Held::Draft)
+        );
+        assert_eq!(parse_screen("nothing").held(nudge), None);
+        // a row whose nudge is nothing holds no copies of it
+        assert_eq!(
+            parse_screen(&boxed("\u{276f} hello")).held(""),
+            Some(Held::Draft)
+        );
+    }
 
     #[test]
     fn the_config_is_three_wakes_fifteen_minutes_apart_and_ten_minutes_of_dialog() {

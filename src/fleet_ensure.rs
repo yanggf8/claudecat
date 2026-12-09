@@ -2191,6 +2191,7 @@ mod tests {
     use super::*;
     use crate::fleet_proc::Proc;
     use crate::fleet_sessions::{pane_command, read_cells, SessionRow, Shell};
+    use crate::fleet_tmux::Keys;
     use serde_json::json;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
@@ -2287,6 +2288,26 @@ mod tests {
         crash: Cell<bool>,
         /// For each reading of the tree, whether an attempt was on disk as it was read.
         readings: RefCell<Vec<bool>>,
+        /// The input box of Claude Code the fake models, one entry per line: `send` pushes
+        /// a line, a literal press types onto the last line (separate presses join on one line);
+        /// `C-u` clears the text of the last line, and on an empty last line removes that line (as measured on a
+        /// real Claude Code, so `n` lines take `2n - 1` presses); an Enter that is a press
+        /// of its own submits it. `esc to interrupt` is on the screen once it was.
+        input: RefCell<Vec<String>>,
+        working: Cell<bool>,
+        /// The presses of `send_keys`, in order: `C-u`, `type <text>`, `Enter`.
+        keys: RefCell<Vec<String>>,
+        /// The Enter of a press does nothing (Claude never takes it).
+        swallow_enter: Cell<bool>,
+        /// An Enter does not empty the box but `esc to interrupt` shows.
+        enter_works_on_screen: Cell<bool>,
+        /// The screen is this, whatever the box holds.
+        screen: RefCell<Option<String>>,
+        /// The press with this number (from 0) is refused by the guard.
+        refuse_press: Cell<Option<usize>>,
+        /// Every capture from this number on (from 0) fails; `captures` counts them.
+        capture_fails_from: Cell<Option<usize>>,
+        captures: Cell<usize>,
     }
 
     impl W {
@@ -2315,7 +2336,57 @@ mod tests {
                 state_path: RefCell::new(None),
                 crash: Cell::new(false),
                 readings: RefCell::new(Vec::new()),
+                input: RefCell::new(Vec::new()),
+                working: Cell::new(false),
+                keys: RefCell::new(Vec::new()),
+                swallow_enter: Cell::new(false),
+                enter_works_on_screen: Cell::new(false),
+                screen: RefCell::new(None),
+                refuse_press: Cell::new(None),
+                capture_fails_from: Cell::new(None),
+                captures: Cell::new(0),
             }
+        }
+
+        /// The screen of Claude Code as `capture-pane -p -e` gives it: the rules of the box, a
+        /// `❯` first line, an indent for the others; the grey placeholder (dim, its first
+        /// character under the cursor in inverse) where the box is empty.
+        fn screen_text(&self) -> String {
+            if let Some(s) = self.screen.borrow().as_ref() {
+                return s.clone();
+            }
+            let rule = "\u{2500}".repeat(40);
+            // the top rule carries the session's name in grey, its colour reset at the start of
+            // the next line, as Claude Code draws it
+            let top = format!("{rule} catgpu \u{2500}\u{2500}");
+            let mut out = String::from("\u{273b} Worked for 4s\n");
+            if self.working.get() {
+                out.push_str("\u{273b} Working\u{2026} (esc to interrupt)\n");
+            }
+            out.push_str(&format!("\n\u{1b}[38;5;244m{top}\n"));
+            let input = self.input.borrow();
+            if input.is_empty() {
+                out.push_str(
+                    "\u{1b}[39m\u{276f}\u{a0}\u{1b}[7mT\u{1b}[0m\u{1b}[2mry \"fix lint errors\"\u{1b}[0m\n",
+                );
+            }
+            for (i, line) in input.iter().enumerate() {
+                out.push_str(if i == 0 {
+                    "\u{1b}[39m\u{276f}\u{a0}"
+                } else {
+                    "  "
+                });
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "{rule}\n  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\n"
+            ));
+            out
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.keys.borrow().clone()
         }
 
         fn id(&self) -> u32 {
@@ -2629,6 +2700,9 @@ mod tests {
                 .sent
                 .borrow_mut()
                 .push((pane_id.to_owned(), line.to_owned()));
+            // text and Enter in one burst are a paste to Claude Code: the Enter is swallowed and
+            // the line stays in the input box, unsent
+            self.0.input.borrow_mut().push(line.to_owned());
             let pid = self
                 .0
                 .panes
@@ -2653,6 +2727,72 @@ mod tests {
                 self.0.prog(pid, "claude", cwd.as_deref());
             }
             Ok(Sent::Typed)
+        }
+
+        fn send_keys(&self, pane_id: &str, keys: Keys, guard: &Guard) -> Result<Sent, String> {
+            self.0
+                .calls
+                .borrow_mut()
+                .push(format!("send-keys {pane_id}"));
+            self.0.guards.borrow_mut().push((
+                pane_id.to_owned(),
+                guard.pane_pid,
+                guard.idle_since,
+                guard.comm.clone(),
+            ));
+            let number = self.0.keys.borrow().len();
+            if self.0.refuse_once.replace(false) || self.0.refuse_press.get() == Some(number) {
+                return Ok(Sent::Refused);
+            }
+            let name = match keys {
+                Keys::ClearLine => {
+                    let mut input = self.0.input.borrow_mut();
+                    match input.last_mut() {
+                        Some(last) if !last.trim().is_empty() => last.clear(),
+                        Some(_) => {
+                            input.pop();
+                        }
+                        None => {}
+                    }
+                    "C-u".to_owned()
+                }
+                Keys::Literal(text) => {
+                    self.0
+                        .sent
+                        .borrow_mut()
+                        .push((pane_id.to_owned(), text.to_owned()));
+                    let mut input = self.0.input.borrow_mut();
+                    match input.last_mut() {
+                        Some(last) => last.push_str(text),
+                        None => input.push(text.to_owned()),
+                    }
+                    format!("type {text}")
+                }
+                Keys::Enter => {
+                    if self.0.enter_works_on_screen.get() {
+                        self.0.working.set(true);
+                    } else if !self.0.swallow_enter.get() {
+                        self.0.input.borrow_mut().clear();
+                    }
+                    "Enter".to_owned()
+                }
+            };
+            self.0.keys.borrow_mut().push(name);
+            Ok(Sent::Typed)
+        }
+
+        fn capture(&self, _pane_id: &str) -> Result<String, String> {
+            self.0.calls.borrow_mut().push("capture".to_owned());
+            let n = self.0.captures.replace(self.0.captures.get() + 1);
+            if self
+                .0
+                .capture_fails_from
+                .get()
+                .is_some_and(|from| n >= from)
+            {
+                return Err("capture-pane failed".to_owned());
+            }
+            Ok(self.0.screen_text())
         }
 
         fn set_hold(&self, session_id: &str, on: bool) -> Result<(), String> {
@@ -5600,12 +5740,19 @@ mod tests {
         assert_eq!(code, 0, "{said:?}");
         // typed literally, once, into the pane of that claude; tmux's guard names claude
         assert_eq!(h.w.sent(), [(pane_id.clone(), DEFAULT_NUDGE.to_owned())]);
-        let guards = h.w.guards();
-        assert_eq!(guards.len(), 1);
+        // the text and the Enter are two presses, each under the guard
         assert_eq!(
-            (guards[0].0.as_str(), guards[0].1, guards[0].3.as_str()),
-            (pane_id.as_str(), pane_pid, "claude")
+            h.w.keys(),
+            [format!("type {DEFAULT_NUDGE}"), "Enter".to_owned()]
         );
+        let guards = h.w.guards();
+        assert_eq!(guards.len(), 2);
+        for g in &guards {
+            assert_eq!(
+                (g.0.as_str(), g.1, g.3.as_str()),
+                (pane_id.as_str(), pane_pid, "claude")
+            );
+        }
         assert!(guards[0].2 <= h.now.get() - 15 * 60 + 5, "{guards:?}");
         assert!(!DEFAULT_NUDGE.contains('\n'));
         // the log: row, health, episode key, action
@@ -5725,6 +5872,271 @@ mod tests {
             assert_eq!(tries, 0, "{what}");
             assert_ne!(code, crate::fleet_ensure::WAKE_EXIT, "{what}");
         }
+    }
+
+    /// A stuck session with the default row, ready for one wake; its pane's id.
+    #[cfg(target_os = "linux")]
+    fn stuck_for_submit(h: &H) -> String {
+        stuck_session(h, "bsr", "idle", &[compact_line(h, "c-1", 60)]).2
+    }
+
+    #[cfg(target_os = "linux")]
+    fn typed(text: &str) -> String {
+        format!("type {text}")
+    }
+
+    /// The fake models Claude Code: a line and its Enter in one burst (what `send` does) are a
+    /// paste whose Enter is swallowed, so the line stays in the box. This is what went wrong:
+    /// the old wake typed this way, three times, and the box held three lines.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_old_burst_leaves_the_nudge_in_the_box_unsent() {
+        let h = H::new();
+        let pane_id = stuck_for_submit(&h);
+        let tmux = FakeTmux(Rc::clone(&h.w));
+        let guard = Guard {
+            pane_pid: h.w.pane_pid(&pane_id),
+            idle_since: 0,
+            comm: "claude".to_owned(),
+        };
+        for _ in 0..3 {
+            assert_eq!(tmux.send(&pane_id, DEFAULT_NUDGE, &guard), Ok(Sent::Typed));
+        }
+        assert_eq!(*h.w.input.borrow(), vec![DEFAULT_NUDGE.to_owned(); 3]);
+        assert_eq!(
+            tmux.capture(&pane_id)
+                .unwrap()
+                .matches(DEFAULT_NUDGE)
+                .count(),
+            3
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_empty_box_is_typed_into_and_the_enter_is_a_press_of_its_own() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(code, 0, "{said:?}");
+        // no clear: the box was empty (its placeholder is not input)
+        assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE), "Enter".to_owned()]);
+        assert!(h.w.input.borrow().is_empty());
+        assert_eq!(wake_actions(&h), [WOKEN]);
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn three_stacked_copies_are_cleared_and_the_nudge_is_typed_once() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        *h.w.input.borrow_mut() = vec![format!("  {DEFAULT_NUDGE} "); 3];
+        let (_, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(
+            h.w.keys(),
+            [
+                vec!["C-u".to_owned(); 5],
+                vec![typed(DEFAULT_NUDGE), "Enter".to_owned()]
+            ]
+            .concat(),
+            "{said:?}"
+        );
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(wake_actions(&h), [WOKEN]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn three_copies_typed_on_one_line_are_cleared_with_one_press_and_typed_once() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        // separate typings without an Enter join on one line
+        *h.w.input.borrow_mut() = vec![DEFAULT_NUDGE.repeat(3)];
+        let (_, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(
+            h.w.keys(),
+            ["C-u".to_owned(), typed(DEFAULT_NUDGE), "Enter".to_owned()],
+            "{said:?}"
+        );
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(wake_actions(&h), [WOKEN]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_copy_left_by_an_earlier_round_is_submitted_with_the_enter_alone() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        *h.w.input.borrow_mut() = vec![DEFAULT_NUDGE.to_owned()];
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), ["Enter".to_owned()]);
+        assert!(h.w.sent().is_empty(), "typed another copy");
+        assert_eq!(wake_actions(&h), [WOKEN]);
+        // it is a wake that is counted
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_draft_of_a_person_is_never_touched_counted_or_written_down() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        *h.w.input.borrow_mut() = vec!["SECRET-DRAFT-OF-A-PERSON".to_owned()];
+        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        assert_eq!(wake_actions(&h), ["skip:input-has-draft"]);
+        assert_eq!(wake_state(&h).episode.map_or(0, |e| e.wakes), 0);
+        assert_ne!(code, crate::fleet_ensure::WAKE_EXIT);
+        // the draft is in no file of ensure (log, state), and not in what it said
+        let paths = h.paths(&Opts::default());
+        for file in [paths.log(), paths.state()] {
+            let text = fs::read_to_string(&file).unwrap_or_default();
+            assert!(!text.contains("SECRET-DRAFT"), "{file:?}");
+        }
+        assert!(said.iter().all(|l| !l.contains("SECRET-DRAFT")), "{said:?}");
+        // a draft that holds the nudge and more is a draft as well
+        let h = H::new();
+        stuck_for_submit(&h);
+        *h.w.input.borrow_mut() = vec![format!("{DEFAULT_NUDGE} and more")];
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(wake_actions(&h), ["skip:input-has-draft"]);
+        assert!(h.w.keys().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_screen_with_no_box_is_skipped_unread_and_uncounted() {
+        for screen in [
+            "just some text\n".to_owned(),
+            // the rules are there, the `❯` line is not: a dialog
+            format!("{0}\n  1. Yes\n{0}\n", "\u{2500}".repeat(20)),
+            String::new(),
+        ] {
+            let h = H::new();
+            stuck_for_submit(&h);
+            *h.w.screen.borrow_mut() = Some(screen.clone());
+            wake_run(&h, wake_cells("bsr", None, None));
+            assert!(h.w.keys().is_empty(), "{screen:?}");
+            assert_eq!(wake_actions(&h), ["skip:input-unreadable"], "{screen:?}");
+            assert_eq!(wake_state(&h).episode.map_or(0, |e| e.wakes), 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_capture_that_fails_before_any_key_is_uncounted_and_after_keys_is_counted() {
+        // step 1's read fails: no key has gone, so the wake is not counted
+        let h = H::new();
+        stuck_for_submit(&h);
+        h.w.capture_fails_from.set(Some(0));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert!(h.w.keys().is_empty());
+        assert_eq!(wake_actions(&h), ["skip:input-unreadable"]);
+        assert_eq!(wake_state(&h).episode.map_or(0, |e| e.wakes), 0);
+        // the read after the typing fails: keys went, the wake stays counted
+        let h = H::new();
+        stuck_for_submit(&h);
+        h.w.capture_fails_from.set(Some(1));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE)]);
+        assert!(wake_actions(&h)[0].starts_with("skip:send-failed"));
+        assert_eq!(wake_state(&h).episode.map_or(0, |e| e.wakes), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_enter_never_taken_is_pressed_three_times_never_retyped_and_not_submitted() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        h.w.swallow_enter.set(true);
+        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(
+            h.w.keys(),
+            [
+                typed(DEFAULT_NUDGE),
+                "Enter".to_owned(),
+                "Enter".to_owned(),
+                "Enter".to_owned()
+            ],
+            "{said:?}"
+        );
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(wake_actions(&h), [crate::fleet_wake::NOT_SUBMITTED]);
+        // a wake, and counted
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+        assert_ne!(code, crate::fleet_ensure::WAKE_EXIT);
+        // the next round, after the interval, finds one copy and presses Enter only
+        h.w.swallow_enter.set(false);
+        minutes(&h, 16);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.sent().len(), 1, "retyped");
+        assert_eq!(h.w.keys().last().map(String::as_str), Some("Enter"));
+        assert_eq!(wake_actions(&h), [crate::fleet_wake::NOT_SUBMITTED, WOKEN]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn esc_to_interrupt_on_the_screen_is_a_submitted_nudge() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        // the box still holds the line (the screen is not redrawn yet) but Claude works
+        h.w.enter_works_on_screen.set(true);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE), "Enter".to_owned()]);
+        assert_eq!(wake_actions(&h), [WOKEN]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_nudge_that_is_not_seen_after_typing_is_counted() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        // typed, and the box shows something else (a screen that does not change)
+        *h.w.screen.borrow_mut() = Some(h.w.screen_text());
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE)]);
+        assert_eq!(wake_actions(&h), ["skip:typed-not-seen"]);
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_box_that_will_not_clear_is_counted_after_twice_the_lines_plus_one_presses() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        // the screen never changes: three copies, always
+        let stuck = {
+            *h.w.input.borrow_mut() = vec![DEFAULT_NUDGE.to_owned(); 3];
+            h.w.screen_text()
+        };
+        h.w.input.borrow_mut().clear();
+        *h.w.screen.borrow_mut() = Some(stuck);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), vec!["C-u".to_owned(); 7]);
+        assert_eq!(wake_actions(&h), ["skip:input-not-cleared"]);
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_guard_that_refuses_midway_stops_the_wake_and_keeps_the_count() {
+        // refused at the first press: nothing went, no count
+        let h = H::new();
+        stuck_for_submit(&h);
+        h.w.refuse_press.set(Some(0));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert!(h.w.keys().is_empty());
+        assert_eq!(wake_actions(&h), ["skip:guard"]);
+        assert_eq!(wake_state(&h).episode.map_or(0, |e| e.wakes), 0);
+        // refused at the Enter: the text went, so the wake is counted; nothing more is pressed
+        let h = H::new();
+        stuck_for_submit(&h);
+        h.w.refuse_press.set(Some(1));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE)]);
+        assert_eq!(wake_actions(&h), ["skip:guard"]);
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
     }
 
     #[cfg(target_os = "linux")]

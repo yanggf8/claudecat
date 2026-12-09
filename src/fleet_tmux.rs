@@ -171,6 +171,18 @@ pub enum Sent {
     Refused,
 }
 
+/// One key press of the wake (`Tmux::send_keys`), each its own tmux run: Claude Code takes
+/// text and an Enter that arrive in one burst for a paste and swallows the Enter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keys<'a> {
+    /// `C-u`: clears the line of the input box the cursor is on.
+    ClearLine,
+    /// `-l -- <text>`: the text as typed, with no Enter.
+    Literal(&'a str),
+    /// `Enter`, alone.
+    Enter,
+}
+
 /// What the one command says on each side of the guard.
 pub const TYPED: &str = "claudecat-typed";
 pub const REFUSED: &str = "claudecat-refused";
@@ -231,6 +243,12 @@ pub trait Tmux {
     /// `send-keys -t <%id> -l -- '<line>'`, then `Enter`, in one tmux command that tmux runs
     /// only while `guard` holds at that instant. `Ok(Refused)`: nothing was typed.
     fn send(&self, pane_id: &str, line: &str, guard: &Guard) -> Result<Sent, String>;
+    /// One press of `keys` in the pane, in one tmux command that tmux runs only while `guard`
+    /// holds at that instant (as `send`). `Ok(Refused)`: nothing was pressed.
+    fn send_keys(&self, pane_id: &str, keys: Keys, guard: &Guard) -> Result<Sent, String>;
+    /// `capture-pane -p -e -t <pane>`: the screen as text, with the escape sequences that say
+    /// what is dim or coloured (the input box's placeholder is grey).
+    fn capture(&self, pane_id: &str) -> Result<String, String>;
     /// Set or unset `@claudecat-hold` on a session.
     fn set_hold(&self, session_id: &str, on: bool) -> Result<(), String>;
     fn kill_session(&self, session: &str) -> Result<(), String>;
@@ -801,6 +819,36 @@ impl Tmux for RealTmux<'_> {
                 printable(other)
             )),
         }
+    }
+
+    fn send_keys(&self, pane_id: &str, keys: Keys, guard: &Guard) -> Result<Sent, String> {
+        // as `send`: tmux's own guard at the instant of the keys, the text one word of the command
+        let press = match keys {
+            Keys::ClearLine => format!("send-keys -t {pane_id} C-u"),
+            Keys::Literal(text) => format!("send-keys -t {pane_id} -l -- {}", tmux_quote(text)),
+            Keys::Enter => format!("send-keys -t {pane_id} Enter"),
+        };
+        let said = self.checked(&[
+            "if-shell",
+            "-F",
+            "-t",
+            pane_id,
+            &guard_condition(guard),
+            &format!("{press} ; display-message -p {TYPED}"),
+            &format!("display-message -p {REFUSED}"),
+        ])?;
+        match said.trim() {
+            TYPED => Ok(Sent::Typed),
+            REFUSED => Ok(Sent::Refused),
+            other => Err(format!(
+                "tmux did not say whether the keys went: {}",
+                printable(other)
+            )),
+        }
+    }
+
+    fn capture(&self, pane_id: &str) -> Result<String, String> {
+        self.checked(&["capture-pane", "-p", "-e", "-t", pane_id])
     }
 
     fn set_hold(&self, session_id: &str, on: bool) -> Result<(), String> {
@@ -1740,6 +1788,147 @@ mod tests {
             "{:?}",
             fs::read_to_string(&out)
         );
+    }
+
+    /// The wake's presses and its reading of the input box, through a real tmux: a stand-in for
+    /// Claude Code (a copy of python3 called `claude`, on a raw terminal) draws a screen like
+    /// Claude Code's -- the rules, `❯`, the grey placeholder with the cursor over its first
+    /// character -- and takes `C-u` and Enter as keys. `capture-pane -e` has to carry what tells
+    /// the placeholder from typed text.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_a_private_socket_the_input_box_is_read_cleared_typed_into_and_submitted_in_presses() {
+        let t = tempfile::tempdir().unwrap();
+        let Some((_server, tmux)) = private(&t.path().join("home")) else {
+            eprintln!("SKIP: tmux is not installed");
+            return;
+        };
+        tmux.start_session("probe", t.path().join("home/w").to_str().unwrap())
+            .unwrap();
+        let panes = tmux.panes().unwrap();
+        let pane = panes.iter().find(|p| p.session == "probe").unwrap().clone();
+        let python = Command::new("sh")
+            .args(["-c", "command -v python3"])
+            .output()
+            .unwrap();
+        let python = String::from_utf8(python.stdout).unwrap();
+        if python.trim().is_empty() {
+            eprintln!("SKIP: python3 is not installed");
+            return;
+        }
+        let python = fs::canonicalize(python.trim()).unwrap();
+        let bin = t.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let (claude, out) = (bin.join("claude"), t.path().join("submitted"));
+        let script_path = t.path().join("box.py");
+        fs::write(
+            &script_path,
+            r#"import os, sys, tty
+tty.setraw(0)
+lines = ['']
+def draw():
+    rule = '─' * 40
+    o = '\x1b[2J\x1b[H✻ Worked for 4s\r\n\r\n\x1b[38;5;244m' + '─' * 30 + ' catgpu ──\r\n'
+    if lines == ['']:
+        o += '\x1b[39m❯\u00a0\x1b[7mT\x1b[0m\x1b[2mry "fix lint errors"\x1b[0m\r\n'
+    else:
+        for i, l in enumerate(lines):
+            o += ('\x1b[39m❯\u00a0' if i == 0 else '  ') + l + '\r\n'
+    o += rule + '\r\n  ⏵⏵ auto mode on (shift+tab to cycle)\r\n'
+    sys.stdout.write(o)
+    sys.stdout.flush()
+draw()
+while True:
+    for ch in os.read(0, 1024).decode():
+        if ch == '\r':
+            open(sys.argv[1], 'a').write('\n'.join(lines) + '\n')
+            lines = ['']
+        elif ch == '\x15':
+            lines.pop()
+            if not lines:
+                lines = ['']
+        else:
+            lines[-1] += ch
+    draw()
+"#,
+        )
+        .unwrap();
+        let shell = pane_comm(pane.pane_pid).unwrap();
+        assert!(wait_idle(pane.pane_pid));
+        let start = format!(
+            "cp {} {} && PATH={}:\"$PATH\" && claude -u {} {}",
+            crate::fleet_sessions::quote(python.to_str().unwrap()),
+            crate::fleet_sessions::quote(claude.to_str().unwrap()),
+            crate::fleet_sessions::quote(bin.to_str().unwrap()),
+            crate::fleet_sessions::quote(script_path.to_str().unwrap()),
+            crate::fleet_sessions::quote(out.to_str().unwrap())
+        );
+        let shell_guard = Guard {
+            pane_pid: pane.pane_pid,
+            idle_since: u64::MAX,
+            comm: shell,
+        };
+        assert_eq!(
+            tmux.send(&pane.pane_id, &start, &shell_guard),
+            Ok(Sent::Typed)
+        );
+        let claude_guard = Guard {
+            pane_pid: pane.pane_pid,
+            idle_since: u64::MAX,
+            comm: "claude".to_owned(),
+        };
+        let input = || {
+            tmux.capture(&pane.pane_id)
+                .ok()
+                .and_then(|c| crate::fleet_wake::parse_screen(&c).input)
+        };
+        // the empty box: its grey placeholder is not input
+        assert!(
+            wait_until(|| input() == Some(vec![])),
+            "{:?}",
+            tmux.capture(&pane.pane_id)
+        );
+        // a press that the guard refuses types nothing
+        let refused = Guard {
+            pane_pid: pane.pane_pid + 1,
+            ..claude_guard.clone()
+        };
+        assert_eq!(
+            tmux.send_keys(&pane.pane_id, Keys::Literal("nope"), &refused),
+            Ok(Sent::Refused)
+        );
+        // text alone, as typed (`;`, `$`, quotes are nothing to tmux): in the box, not submitted
+        let nudge = "go on; $HOME 'q' #{pane_id}";
+        assert_eq!(
+            tmux.send_keys(&pane.pane_id, Keys::Literal(nudge), &claude_guard),
+            Ok(Sent::Typed)
+        );
+        assert!(
+            wait_until(|| input() == Some(vec![nudge.to_owned()])),
+            "{:?}",
+            tmux.capture(&pane.pane_id)
+        );
+        assert!(!out.exists(), "submitted without an Enter");
+        // C-u takes it away, and the box is read as empty again
+        assert_eq!(
+            tmux.send_keys(&pane.pane_id, Keys::ClearLine, &claude_guard),
+            Ok(Sent::Typed)
+        );
+        assert!(wait_until(|| input() == Some(vec![])));
+        // typed again and Enter as a press of its own: submitted, the box empty
+        for keys in [Keys::Literal(nudge), Keys::Enter] {
+            assert_eq!(
+                tmux.send_keys(&pane.pane_id, keys, &claude_guard),
+                Ok(Sent::Typed)
+            );
+        }
+        let want = format!("{nudge}\n");
+        assert!(
+            wait_until(|| fs::read_to_string(&out).is_ok_and(|t| t == want)),
+            "{:?}",
+            fs::read_to_string(&out)
+        );
+        assert!(wait_until(|| input() == Some(vec![])));
     }
 
     #[test]
