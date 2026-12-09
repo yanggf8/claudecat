@@ -1644,22 +1644,36 @@ mod tests {
         let bin = t.path().join("bin");
         fs::create_dir(&bin).unwrap();
         let (claude, out) = (bin.join("claude"), t.path().join("said"));
-        let cat = Command::new("sh")
-            .args(["-c", "command -v cat"])
+        // a copy of python3 stands in: it runs the script it is given whatever it is called (a
+        // copy of `cat` does not where coreutils is one program that goes by its name, as on
+        // Ubuntu 26.04), and writes each line typed to it to `said`
+        let python = Command::new("sh")
+            .args(["-c", "command -v python3"])
             .output()
             .unwrap();
-        let cat = String::from_utf8(cat.stdout).unwrap();
+        let python = String::from_utf8(python.stdout).unwrap();
+        if python.trim().is_empty() {
+            eprintln!("SKIP: python3 is not installed");
+            return;
+        }
+        let python = fs::canonicalize(python.trim()).unwrap();
         let shell = pane_comm(pane.pane_pid).unwrap();
         assert!(wait_idle(pane.pane_pid));
+        let script = format!(
+            "import sys\nf = open({:?}, 'a')\nfor l in sys.stdin:\n    f.write(l)\n    f.flush()\n",
+            out.to_str().unwrap()
+        );
+        let script_path = t.path().join("echo.py");
+        fs::write(&script_path, script).unwrap();
         // started by its name, as a launcher is: tmux 3.4 names the foreground program by its
         // argv[0], so a path there would be the name tmux says. PATH is set by itself first:
         // dash looks a command up by the PATH it has, not by one assigned in front of it
         let start = format!(
-            "cp {} {} && PATH={}:\"$PATH\" && claude > {}",
-            crate::fleet_sessions::quote(cat.trim()),
+            "cp {} {} && PATH={}:\"$PATH\" && claude -u {}",
+            crate::fleet_sessions::quote(python.to_str().unwrap()),
             crate::fleet_sessions::quote(claude.to_str().unwrap()),
             crate::fleet_sessions::quote(bin.to_str().unwrap()),
-            crate::fleet_sessions::quote(out.to_str().unwrap())
+            crate::fleet_sessions::quote(script_path.to_str().unwrap())
         );
         let shell_guard = Guard {
             pane_pid: pane.pane_pid,
