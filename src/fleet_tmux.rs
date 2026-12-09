@@ -1652,9 +1652,10 @@ mod tests {
         let shell = pane_comm(pane.pane_pid).unwrap();
         assert!(wait_idle(pane.pane_pid));
         // started by its name, as a launcher is: tmux 3.4 names the foreground program by its
-        // argv[0], so a path there would be the name tmux says
+        // argv[0], so a path there would be the name tmux says. PATH is set by itself first:
+        // dash looks a command up by the PATH it has, not by one assigned in front of it
         let start = format!(
-            "cp {} {} && PATH={}:\"$PATH\" claude > {}",
+            "cp {} {} && PATH={}:\"$PATH\" && claude > {}",
             crate::fleet_sessions::quote(cat.trim()),
             crate::fleet_sessions::quote(claude.to_str().unwrap()),
             crate::fleet_sessions::quote(bin.to_str().unwrap()),
