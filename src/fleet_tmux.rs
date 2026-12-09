@@ -1682,8 +1682,9 @@ mod tests {
         };
         assert!(
             wait_until(|| said().is_ok_and(|c| c.split(' ').next() == Some("claude"))),
-            "tmux does not name the foreground program claude: it says {:?}; the processes: {}",
+            "tmux does not name the foreground program claude: it says {:?}; the screen: {:?}; the processes: {}",
             said(),
+            tmux.checked(&["capture-pane", "-p", "-t", &pane.pane_id]),
             String::from_utf8_lossy(
                 &Command::new("ps")
                     .args(["-o", "pid,ppid,pgid,tpgid,comm,args", "-g"])
