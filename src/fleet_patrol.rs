@@ -28,10 +28,11 @@ pub const SELECT_PATROL_SQL: &str = "SELECT role, host, heartbeat_at, CAST(strft
 /// time is bound.
 pub const ASSIGN_SQL: &str = "INSERT INTO claudecat_fleet_patrol (role, host, heartbeat_at, effective_at, assigned_by, assigned_at, generation) VALUES ('primary', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), 0), ('backup', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), 0) ON CONFLICT(role) DO UPDATE SET host = excluded.host, heartbeat_at = excluded.heartbeat_at, effective_at = excluded.effective_at, assigned_by = excluded.assigned_by, assigned_at = excluded.assigned_at, generation = claudecat_fleet_patrol.generation + 1";
 /// The end of a round of the machine that holds `role`, and of a backup's standing by. Args: 1
-/// when this round reached a remote host (then `effective_at` moves too; a backup that stands by
-/// reached none, so only its heartbeat moves), the role, the host, the generation the round began
-/// under. A machine that was replaced in its role meanwhile, or replaced and given the role back
-/// as a new assignment, matches no row and refreshes nothing. No time is bound.
+/// when this round is effective -- it reached a remote host, or attempted no remote at all
+/// (then `effective_at` moves too; a backup that stands by is not effective, so only its
+/// heartbeat moves), the role, the host, the generation the round began under. A machine
+/// that was replaced in its role meanwhile, or replaced and given the role back as a new
+/// assignment, matches no row and refreshes nothing. No time is bound.
 pub const HEARTBEAT_SQL: &str = "UPDATE claudecat_fleet_patrol SET heartbeat_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'), effective_at = CASE WHEN ? = 1 THEN strftime('%Y-%m-%dT%H:%M:%SZ','now') ELSE effective_at END WHERE role = ? AND host = ? AND generation = ?";
 /// The hosts that have something to patrol: at least one enabled session row.
 pub const SELECT_ENABLED_HOSTS_SQL: &str =
@@ -318,6 +319,10 @@ pub struct Round {
     /// A remote host was reached: ssh ended by exiting with a code of its own, which 255 is not.
     /// Ensure run on this machine does not count (5.1).
     pub reached: bool,
+    /// A remote host was attempted this round: ssh was run for it, would have been run had
+    /// the budget lasted, or its row cannot be used. A silent host is not attempted, and
+    /// ensure run on this machine is not a remote attempt.
+    pub attempted_remote: bool,
 }
 
 pub struct RoundEnv<'a> {
@@ -500,11 +505,11 @@ impl<H: Http> Store<'_, H> {
         role: Role,
         host: &str,
         generation: i64,
-        reached: bool,
+        effective: bool,
     ) -> Result<u64, String> {
         self.ensure_patrol_table()?;
         let update = json!({"type": "execute", "stmt": {"sql": HEARTBEAT_SQL,
-            "args": [int_arg(i64::from(u8::from(reached))), text_arg(role.as_str()), text_arg(host), int_arg(generation)]}});
+            "args": [int_arg(i64::from(u8::from(effective))), text_arg(role.as_str()), text_arg(host), int_arg(generation)]}});
         let results = self.pipeline(vec![execute(CREATE_PATROL_SQL), update])?;
         let count = &results[1]["response"]["result"]["affected_row_count"];
         count
@@ -553,8 +558,9 @@ pub fn decide(rows: &[PatrolRow], me: &str) -> Result<Decision, String> {
             "this machine is neither the primary nor the backup: nothing to do".to_owned(),
         ));
     }
-    // The backup looks at the primary's last round that got something done, not at its
-    // heartbeat: a primary that reaches Turso but no host is stalled all the same.
+    // The backup looks at the primary's last effective round, not at its heartbeat: a
+    // primary that reaches Turso but attempts a remote and reaches none is stalled all the
+    // same (one that attempts no remote at all, every other host being silent, is effective).
     let takeover = match of(Role::Primary) {
         None => Some((TAKEOVER, None)),
         Some(primary) => {
@@ -800,6 +806,9 @@ pub fn run_round(env: &RoundEnv) -> Round {
         let (outcome, local) = match &target.call {
             // said why, and not run
             Err(why) => {
+                // a row that cannot be used: a remote that was to be attempted (`plan`
+                // makes this only for another machine), so the round is not effective
+                round.attempted_remote = true;
                 round.hosts.push(HostResult {
                     host: target.host.clone(),
                     result: INVALID.to_owned(),
@@ -808,8 +817,9 @@ pub fn run_round(env: &RoundEnv) -> Round {
                 });
                 continue;
             }
-            // silent: not reached, by design, budget or none; counted like any other result
-            // so the rounds of silence in a row are told, but never an error (see `is_error`)
+            // silent: not reached and not attempted, by design, budget or none; counted like
+            // any other result so the rounds of silence in a row are told, but never an error
+            // (see `is_error`)
             Ok(Call::Silent(why)) => {
                 round.hosts.push(HostResult {
                     host: target.host.clone(),
@@ -821,6 +831,11 @@ pub fn run_round(env: &RoundEnv) -> Round {
             }
             // the round's budget is spent: not started, and said so
             Ok(_) if env.clock.elapsed() >= env.budget => {
+                // past the budget a remote was still attempted this round -- and not
+                // reached, so the round is not effective; this machine is not a remote
+                if matches!(&target.call, Ok(Call::Ssh(_))) {
+                    round.attempted_remote = true;
+                }
                 round.hosts.push(HostResult {
                     host: target.host.clone(),
                     result: SKIPPED.to_owned(),
@@ -848,7 +863,10 @@ pub fn run_round(env: &RoundEnv) -> Round {
                     true,
                 ),
             },
-            Ok(Call::Ssh(argv)) => (env.runner.ssh(&env.ssh, argv, env.timeout), false),
+            Ok(Call::Ssh(argv)) => {
+                round.attempted_remote = true;
+                (env.runner.ssh(&env.ssh, argv, env.timeout), false)
+            }
         };
         let (result, why) = match &outcome {
             Outcome::NotRun(why) => (ERROR, why.clone()),
@@ -911,8 +929,9 @@ fn primary_row(rows: &[PatrolRow]) -> Option<&PatrolRow> {
 /// `effective_at` moves only when it takes over: behind a primary whose last effective round is
 /// within the limit that clock is old and well, so it is told and not judged. While the backup is
 /// the one meant to patrol -- the primary's last effective round is past the limit, or there is no
-/// primary -- both its clocks are judged: one that took over and reaches nothing is stalled all
-/// the same. The heartbeat of a role is judged whatever the other role says.
+/// primary -- both its clocks are judged: one that took over, attempted remotes and reached
+/// none of them is stalled all the same. The heartbeat of a role is judged whatever the other
+/// role says.
 fn stale_clocks(r: &PatrolRow, primary: Option<&PatrolRow>) -> [bool; 2] {
     let the_backup_is_to_patrol = primary.is_none_or(|p| is_stale(p.effective_age));
     [
@@ -1451,8 +1470,12 @@ pub fn cmd_run() -> i32 {
             "fleet patrol: the history file cannot be written: {e}"
         ));
     }
-    // the end of the round: only a round that reached a remote host is effective
-    if let Err(reason) = write_heartbeat(&store, role, &me, generation, round.reached) {
+    // the end of the round: effective when it reached a remote host, or when it attempted
+    // no remote at all (every other host silent, or none) -- there was nothing more to
+    // reach. A remote attempted and not reached (ssh 255, an unusable row, past the
+    // budget) keeps the round not effective.
+    let effective = round.reached || !round.attempted_remote;
+    if let Err(reason) = write_heartbeat(&store, role, &me, generation, effective) {
         return fail(&format!("fleet patrol: {reason}"));
     }
     code
@@ -1468,9 +1491,9 @@ fn write_heartbeat<H: Http>(
     role: Role,
     me: &str,
     generation: i64,
-    reached: bool,
+    effective: bool,
 ) -> Result<(), String> {
-    match store.patrol_heartbeat(role, me, generation, reached) {
+    match store.patrol_heartbeat(role, me, generation, effective) {
         Ok(1) => Ok(()),
         Ok(_) => {
             eprintln!(
@@ -3881,6 +3904,153 @@ mod tests {
         assert!(done.reached, "the fresh host answered");
         assert!(!is_error(SILENT, said("old").consecutive));
         assert_eq!(exit_code(None, &done.hosts), 0, "silent is not an error");
+    }
+
+    /// A round is effective when it reached a remote (as before), and also when it attempted
+    /// no remote at all (this machine and silent hosts only, or no hosts at all): there was
+    /// nothing more for it to reach, so the backup must not take over for it. A remote that
+    /// was attempted and not reached (ssh 255 here) keeps the round not effective.
+    #[test]
+    fn a_round_with_no_remote_attempted_is_effective_but_one_that_tried_and_failed_is_not() {
+        let target = |host: &str, call: Result<Call, String>| Target {
+            host: host.into(),
+            call,
+        };
+        let silent = |host: &str| {
+            target(
+                host,
+                Ok(Call::Silent(
+                    "no report: not patrolled until it reports again \
+                     (CLAUDECAT_PATROL_SILENT_DAYS=2)"
+                        .into(),
+                )),
+            )
+        };
+        let me = || target("me", Ok(Call::Local));
+        let nuc = || target("nuc", Ok(Call::Ssh(vec!["nuc.local".to_owned()])));
+        let run = |targets: Vec<Target>, ends: &[(&str, Outcome)]| {
+            let tape = Tape::default();
+            let fake = Fake::new(&tape, Outcome::Exited(Some(0)), ends);
+            let done = run_round(&RoundEnv {
+                targets,
+                previous: vec![],
+                runner: &fake,
+                ssh: PathBuf::from("ssh"),
+                claudecat: Ok(PathBuf::from("/here/claudecat")),
+                timeout: Duration::from_secs(1),
+                clock: &FakeClock::default(),
+                budget: ROUND_BUDGET,
+            });
+            let ran = tape.0.borrow().clone();
+            (done, ran)
+        };
+        // The heartbeat a round ends with, as `patrol` writes it: the effective flag in
+        // `written`, and where `effective_at` was left.
+        let db = Sqlite::new();
+        db.store().assign_patrol("nuc", "gpu", "i5").unwrap();
+        let heartbeat = |done: &Round| {
+            db.stamp(
+                "UPDATE claudecat_fleet_patrol SET heartbeat_at = '2000-01-01T00:00:00Z', \
+                 effective_at = '2000-01-01T00:00:00Z'",
+            );
+            let effective = done.reached || !done.attempted_remote;
+            write_heartbeat(&db.store(), Role::Primary, "nuc", 0, effective).unwrap();
+            let bound = written(&db)
+                .into_iter()
+                .find(|(sql, _)| sql.starts_with("UPDATE claudecat_fleet_patrol"))
+                .unwrap()
+                .1;
+            (effective, bound[0].clone(), db.role("primary").unwrap().1)
+        };
+
+        // This machine and silent remotes only: nothing was attempted, so the round is
+        // effective though it reached no remote, and the heartbeat says 1.
+        let (done, ran) = run(vec![me(), silent("old")], &[]);
+        assert_eq!(ran.len(), 1, "only this machine ran: {ran:?}");
+        assert!(!done.reached && !done.attempted_remote, "{done:?}");
+        let (effective, bound, at) = heartbeat(&done);
+        assert!(
+            effective && bound == "1" && at != "2000-01-01T00:00:00Z",
+            "effective {effective}, bound {bound}, effective_at {at}"
+        );
+        // No hosts at all: no remote was attempted either.
+        let (done, _) = run(vec![], &[]);
+        assert!(!done.reached && !done.attempted_remote, "{done:?}");
+        assert!(done.reached || !done.attempted_remote);
+
+        // A silent remote and one ssh could not reach (255): a remote was attempted and
+        // reached none, so the round is not effective and the heartbeat says 0.
+        let (done, _) = run(
+            vec![me(), silent("old"), nuc()],
+            &[("nuc.local", Outcome::Exited(Some(255)))],
+        );
+        assert!(!done.reached && done.attempted_remote, "{done:?}");
+        assert_eq!(
+            heartbeat(&done),
+            (false, "0".to_owned(), "2000-01-01T00:00:00Z".to_owned())
+        );
+
+        // A reached remote is effective as before.
+        let (done, _) = run(vec![me(), nuc()], &[]);
+        assert!(done.reached && done.attempted_remote, "{done:?}");
+        let (effective, bound, at) = heartbeat(&done);
+        assert!(
+            effective && bound == "1" && at != "2000-01-01T00:00:00Z",
+            "effective {effective}, bound {bound}, effective_at {at}"
+        );
+    }
+
+    /// A silent host is `silent` by design, before the budget is ever asked: with the
+    /// round's budget already spent it stays `silent`, not `skipped`.
+    #[test]
+    fn a_silent_host_stays_silent_not_skipped_when_the_budget_is_spent() {
+        let tape = Tape::default();
+        let clock = FakeClock(Cell::new(Duration::from_secs(10)));
+        let done = run_round(&RoundEnv {
+            targets: vec![
+                Target {
+                    host: "old".into(),
+                    call: Ok(Call::Silent(
+                        "no report: not patrolled until it reports again \
+                         (CLAUDECAT_PATROL_SILENT_DAYS=2)"
+                            .into(),
+                    )),
+                },
+                Target {
+                    host: "nuc".into(),
+                    call: Ok(Call::Ssh(vec!["nuc.local".to_owned()])),
+                },
+            ],
+            previous: vec![],
+            runner: &Fake::new(&tape, Outcome::Exited(Some(0)), &[]),
+            ssh: PathBuf::from("ssh"),
+            claudecat: Ok(PathBuf::from("/here/claudecat")),
+            timeout: Duration::from_secs(1),
+            clock: &clock,
+            budget: Duration::from_secs(1),
+        });
+        assert!(tape.0.borrow().is_empty(), "nothing was started");
+        let said = |host: &str| {
+            done.hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap_or_else(|| panic!("{host} was not reported: {:?}", done.hosts))
+        };
+        assert_eq!(
+            (said("old").result.as_str(), said("old").reason.as_str()),
+            (
+                SILENT,
+                "no report: not patrolled until it reports again \
+                 (CLAUDECAT_PATROL_SILENT_DAYS=2)"
+            )
+        );
+        assert_eq!(
+            (said("nuc").result.as_str(), said("nuc").reason.as_str()),
+            (SKIPPED, BUDGET_SPENT),
+            "a remote past the budget was attempted and not reached"
+        );
+        assert!(done.attempted_remote, "{done:?}");
+        assert!(!(done.reached || !done.attempted_remote), "{done:?}");
     }
 
     /// What says the key is there, as a shell would read the line: one table for this machine's
