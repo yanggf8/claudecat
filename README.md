@@ -302,13 +302,32 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 | 指令 | 做什麼 |
 |---|---|
-| `claudecat fleet sessions [set … \| rm …] [--host H] [--squad NAME] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--disable] [--squad NAME [--flagship]]` 寫一列（`.` 是本機）。分隊見下。launcher 與旗標只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
+| `claudecat fleet sessions [set … \| rm …] [--host H] [--squad NAME] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--env KEY=VALUE]… [--disable] [--squad NAME [--flagship]]` 寫一列（`.` 是本機）。分隊與環境變數見下。launcher、旗標與環境變數只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
 | `claudecat fleet hosts [set <host> <user@addr[:port]> \| rm <host>] [--json]` | 各台怎麼連（`claudecat_fleet_hosts`），給另一台機器跑指令用。只接受 `user@host[:port]`，不接受 `local` |
 | `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`4` 有列是 `no-rc`（Claude 在跑但列上要求的 remote control 沒開；不打字補開）；`1` 有錯誤（failed、flapping、invalid、讀不到清單）。macOS 直接結束 |
 | `claudecat fleet patrol` | 跑一輪巡檢（只有主巡檢機與備援巡檢機會做事，見下）。結束碼 `0` 沒有錯誤、`1` 有錯誤（busy 不算）或這一輪是備援接手 |
 | `claudecat fleet patrol show [--json]` | 主巡檢／備援是誰、`heartbeat_at` 與 `effective_at` 各多久以前；超過 30 分鐘標 WARNING（primary 兩個都看；備援的 `heartbeat_at` 一律看，`effective_at` 只在 primary 停擺或沒有 primary 時才看——待命時它本來就不會動）。`claudecat fleet` 的表格上方也各有一行 |
 | `claudecat fleet patrol assign --primary <host> --backup <host> [--skip-check]` | 指定主備兩台（`assigned_by` 記本機名）。拒絕：同一台、不在 hosts 表、是 macOS、或 `patrol check` 不過（兩台**各自**都要能通知）。`--skip-check` 留給「下指令的機器 ssh 不到那兩台」的情形：檢查是從**本機**測的，不是從主巡檢機測的 |
 | `claudecat fleet patrol check [--host H]` | 對 hosts 表每台（或只對 `--host` 那台）以 BatchMode ssh 執行一個固定常數指令，只看結束碼（`0` 通了且能通知、`10` 那台沒有通知 unit、`11` 那台沒有 `AI_BOARD_KEY`、`255` ssh 不到）。查的是**那一台**上的 `~/.config/systemd/user/claudecat-fleet-patrol-notify.service` 與 `~/.secrets` 裡的 `AI_BOARD_KEY`；本機不 ssh，改在 Rust 裡查同樣兩樣。值不會印出、遠端的輸出一律丟棄，只回報在不在 |
+
+### 啟動環境變數（`--env` 與 `[env]` 白名單）
+
+重開的 session 必須走註冊的 launcher，而有的 session 要帶環境變數跑（例如 `CLAUDE_CONFIG_DIR=~/.claude-work`）。用哪個值是協調者的決定；fleet 只儲存、檢查、執行。偵測在跑的程序是否真帶著登記的 env，不在這個範圍（那是另一個工具的事）。
+
+- **寫入**：`fleet sessions set … --env KEY=VALUE`（可重複；第一個 `=` 分隔 key 與值；同一 key 給兩次是錯誤，exit 1、不送任何東西）。key 必須 `^[A-Z_][A-Z0-9_]{0,63}$`，值不得含控制字元、至多 1024 位元組。與 `--arg` 一樣 `set` 整列取代：**不給 `--env` 就是清空**（`{}`）。
+- **白名單（打字那台機器上的安全邊界）**：fleet-allow.toml 可加一個 `[env]` 表，KEY → 值的 pattern，與旗標同一種整串比對。**預設（沒有檔、或沒有 `[env]`）一律不允許任何 env key**——列上有白名單外的 key、或值不合 pattern，就 `invalid` 並指名那個 key。pattern 對**照寫的值**比對（`~/x` 不先展開）。例：
+
+  ```toml
+  launchers = ["claude"]
+  [env]
+  CLAUDE_CONFIG_DIR = "~/\\.claude-[a-z]+"
+  ```
+
+- **永遠不允許的 key**：`PATH`、`HOME`、`SHELL`、`USER`、`LOGNAME`、`IFS`、`ENV`、`BASH_ENV`、`PROMPT_COMMAND`、`PS4`、`TMUX`，以及 `LD_`、`DYLD_` 開頭的每一個——它們決定的是這台機器怎麼跑程式，不是這個 session。把其中任何一個寫進 `[env]`，整個白名單檔案就是錯誤（該機一台都不送鍵），不是靜默忽略。
+- **執行**：ensure 打進 pane 的行是 `cd -- '<dir>' && env 'KEY=VALUE' … '<launcher>' …`（key 排序；每個 KEY=VALUE 是一個 `quote()` 過的字；`--continue` 的兩次呼叫都帶）。值開頭 `~/`（或正好 `~`）以**打字那台**的 home 展開，與 `dir` 同一套；`~other` 照寫。空的 env：整行與沒有這個功能前逐位元組相同。
+- **下次啟動才生效**：改 env 不會重啟、也不會打字進在跑的 session——ensure 本來就只補缺的，不動在跑的。
+- **顯示**：`fleet sessions` 表格多一個 `ENV` 欄（ARGS 之後；緊湊 JSON，讀不到 `-`、空的 `{}`）；`--json` 每列有 `env`。key 名稱含 `KEY`、`TOKEN` 或 `SECRET` 的值在表格、`--json` 與 `set` 的 `saved:` 行都顯示成 `***`（存的與打進 pane 的仍是原值）。
+- **儲存與遷移**：表多一欄 `env TEXT NOT NULL DEFAULT '{}'`。新建的表直接就有；舊表在 `fleet sessions`、`fleet sessions set` 或 `fleet` 時走 squad 同一條 ALTER 路徑補上，舊列讀成 `{}`。`fleet ensure` 讀這一欄（本機副本多這一格），表上還沒有時它自己補這一欄——升級後第一次開機的 ensure 不能因為還沒人跑過 `fleet sessions` 而讀不到；它仍不碰 `squad`／`flagship`、也不建一隊一旗艦索引。儲存格不是「字串到字串的 JSON 物件」的列 `invalid`。舊版 binary 的 UPSERT 不 `SET` env，所以在舊版機器上 `set` 同一列**不會清掉**已存的 env；它新增的列是 `{}`。
 
 ### 分隊（squad）
 

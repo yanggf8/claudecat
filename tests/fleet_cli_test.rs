@@ -1514,7 +1514,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(
         text(&o.stdout).trim(),
-        "saved: gpu bsrgpu window=claude start=new dir='~/b/finance-engineering' name='Bsr gpu' launcher=zcode args=[\"--remote-control\",\"finance-engineering\",\"--model\",\"opus\"] enabled=0"
+        "saved: gpu bsrgpu window=claude start=new dir='~/b/finance-engineering' name='Bsr gpu' launcher=zcode args=[\"--remote-control\",\"finance-engineering\",\"--model\",\"opus\"] env={} enabled=0"
     );
     // every field comes back as it went in: a NULL window, a JSON array of flags, a 0
     assert_eq!(
@@ -1524,6 +1524,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
             "dir": "~/b/finance-engineering", "name": "Bsr gpu", "start": "new",
             "launcher": "zcode",
             "args": ["--remote-control", "finance-engineering", "--model", "opus"],
+            "env": {},
             "enabled": false, "squad": null, "flagship": false, "state": "invalid",
             "reason": "launcher `zcode` is not in this machine's allowlist",
         }])
@@ -1547,13 +1548,14 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(
         text(&o.stdout).trim(),
-        "saved: nuc bsrnuc start=continue dir='~/c/agent-portal-tpm' name='Bsr nuc' launcher=claude args=[] enabled=1"
+        "saved: nuc bsrnuc start=continue dir='~/c/agent-portal-tpm' name='Bsr nuc' launcher=claude args=[] env={} enabled=1"
     );
     assert_eq!(
         listed(&db.stub, &["fleet", "sessions", "--json"])[1],
         json!({
             "host": "nuc", "session": "bsrnuc", "dir": "~/c/agent-portal-tpm",
             "name": "Bsr nuc", "start": "continue", "launcher": "claude", "args": [],
+            "env": {},
             "enabled": true, "squad": null, "flagship": false, "state": "ok",
         })
     );
@@ -1678,8 +1680,99 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
 }
 
 #[test]
+fn sessions_set_env_round_trips_and_a_repeated_key_is_refused() {
+    let db = sqlited();
+    let o = run(
+        &db.stub,
+        &[
+            "fleet",
+            "sessions",
+            "set",
+            "gpu",
+            "bsrgpu",
+            "--dir",
+            "~/b/x",
+            "--name",
+            "Bsr gpu",
+            "--env",
+            "NO_COLOR=1",
+            "--env",
+            "CLAUDE_CONFIG_DIR=~/.claude-work",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stdout).trim(),
+        "saved: gpu bsrgpu start=continue dir='~/b/x' name='Bsr gpu' launcher=claude args=[] env={\"CLAUDE_CONFIG_DIR\":\"~/.claude-work\",\"NO_COLOR\":\"1\"} enabled=1"
+    );
+    // read back: the env as written (no `~` expanded by the listing), and the machine reading
+    // -- whose allowlist names no env key -- refuses the row by its first key
+    assert_eq!(
+        Value::Array(listed(&db.stub, &["fleet", "sessions", "--json"])),
+        json!([{
+            "host": "gpu", "session": "bsrgpu", "dir": "~/b/x", "name": "Bsr gpu",
+            "start": "continue", "launcher": "claude", "args": [],
+            "env": {"CLAUDE_CONFIG_DIR": "~/.claude-work", "NO_COLOR": "1"},
+            "enabled": true, "squad": null, "flagship": false, "state": "invalid",
+            "reason": "env key `CLAUDE_CONFIG_DIR` is not in this machine's allowlist",
+        }])
+    );
+    // a machine whose allowlist allows the key and the value reads the row as ok: the pattern
+    // is matched against the value as written
+    let home = home_with_allow(
+        "launchers = [\"claude\"]\n[env]\nCLAUDE_CONFIG_DIR = \"~/\\\\.claude-[a-z]+\"\nNO_COLOR = \"[01]\"\n",
+        0o600,
+    );
+    let o = run_home(home.path(), &db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()[0]["state"],
+        json!("ok")
+    );
+    // set replaces the row whole: a set without --env leaves none
+    let o = run(
+        &db.stub,
+        &[
+            "fleet", "sessions", "set", "gpu", "bsrgpu", "--dir", "~/b/x", "--name", "Bsr gpu",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).contains(" env={} "), "{}", text(&o.stdout));
+    assert_eq!(
+        listed(&db.stub, &["fleet", "sessions", "--json"])[0]["env"],
+        json!({})
+    );
+    assert_eq!(
+        listed(&db.stub, &["fleet", "sessions", "--json"])[0]["state"],
+        json!("ok")
+    );
+    // a key given twice is refused before anything is sent
+    let seen = db.stub.requests.lock().unwrap().len();
+    let o = run(
+        &db.stub,
+        &[
+            "fleet", "sessions", "set", "gpu", "bsrgpu", "--dir", "~/b/x", "--name", "n", "--env",
+            "A=1", "--env", "A=2",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stderr).trim(),
+        "fleet sessions set: env key `A` is given twice"
+    );
+    assert!(o.stdout.is_empty());
+    assert_eq!(db.stub.requests.lock().unwrap().len(), seen);
+    assert_eq!(
+        listed(&db.stub, &["fleet", "sessions", "--json"])[0]["env"],
+        json!({})
+    );
+}
+
+#[test]
 fn sessions_set_rejects_a_row_that_breaks_a_rule_before_touching_turso() {
     let db = sqlited();
+    let too_long = format!("A={}", "x".repeat(1025));
+    let too_long_case: [&str; 8] = ["nuc", "s", "--dir", "/x", "--name", "n", "--env", &too_long];
     let cases: Vec<(&[&str], &str)> = vec![
         (
             &["a b", "s", "--dir", "/x", "--name", "n"],
@@ -1756,6 +1849,31 @@ fn sessions_set_rejects_a_row_that_breaks_a_rule_before_touching_turso() {
         (
             &["nuc", "s", "--dir", "/x", "--name", "n", "--arg", "-p", "x"],
             "args: every flag must start with --",
+        ),
+        (
+            &["nuc", "s", "--dir", "/x", "--name", "n", "--env", "WHAT"],
+            "env `WHAT` must be KEY=VALUE (the first `=` splits)",
+        ),
+        (
+            &["nuc", "s", "--dir", "/x", "--name", "n", "--env", "lower=1"],
+            "env key `lower` must be 1-64 of A-Z 0-9 _ and start with A-Z or _",
+        ),
+        (
+            &too_long_case,
+            "env value of `A` must be at most 1024 bytes",
+        ),
+        (
+            &[
+                "nuc",
+                "s",
+                "--dir",
+                "/x",
+                "--name",
+                "n",
+                "--env",
+                "A=x\u{3}b",
+            ],
+            "env value of `A` must not contain control characters",
         ),
     ];
     for (tail, want) in cases {
@@ -1854,14 +1972,14 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
     assert_eq!(
         lines,
         [
-            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS EN STATE REASON",
-            "- gpu attach - - n ~/c/u claude [] 1 invalid cannot be read: start `attach` is unknown",
-            "- gpu evil - continue n ~/c/v claude [\"--dangerously-skip-permissions\",\"x\"] 1 invalid flag `--dangerously-skip-permissions` is not in this machine's allowlist",
-            "- gpu off - resume n ~/c/t claude [] 0 ok",
-            "- gpu path - continue n ~/c/z ./sh [] 0 invalid launcher must be a bare name of A-Z a-z 0-9 _ -",
-            "- nuc a:b - continue n ~/c/x claude [] 1 invalid session must be 1-64 of A-Z a-z 0-9 _ -",
-            "- nuc bsrnuc - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] 1 ok",
-            "- nuc dash - continue -x ~/c/y claude [] 1 invalid name must not start with - (it would be read as a flag)",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN STATE REASON",
+            "- gpu attach - - n ~/c/u claude [] {} 1 invalid cannot be read: start `attach` is unknown",
+            "- gpu evil - continue n ~/c/v claude [\"--dangerously-skip-permissions\",\"x\"] {} 1 invalid flag `--dangerously-skip-permissions` is not in this machine's allowlist",
+            "- gpu off - resume n ~/c/t claude [] {} 0 ok",
+            "- gpu path - continue n ~/c/z ./sh [] {} 0 invalid launcher must be a bare name of A-Z a-z 0-9 _ -",
+            "- nuc a:b - continue n ~/c/x claude [] {} 1 invalid session must be 1-64 of A-Z a-z 0-9 _ -",
+            "- nuc bsrnuc - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok",
+            "- nuc dash - continue -x ~/c/y claude [] {} 1 invalid name must not start with - (it would be read as a flag)",
         ]
     );
     let v = listed(&db.stub, &["fleet", "sessions", "--json"]);
@@ -1908,7 +2026,7 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
         v[0],
         json!({
             "host": "gpu", "session": "attach", "dir": "~/c/u", "name": "n", "launcher": "claude",
-            "args": [], "enabled": true, "squad": null, "flagship": false, "state": "invalid",
+            "args": [], "env": {}, "enabled": true, "squad": null, "flagship": false, "state": "invalid",
             "reason": "cannot be read: start `attach` is unknown",
         })
     );
@@ -2125,8 +2243,8 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
     assert_eq!(
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
-            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS EN STATE REASON",
-            "- nuc new - continue New ~/y claude [] 1 ok",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN STATE REASON",
+            "- nuc new - continue New ~/y claude [] {} 1 ok",
         ]
     );
     // without the old table nothing is said of it
@@ -2540,7 +2658,7 @@ fn on_its_own_host_two_rows_in_one_directory_are_both_invalid() {
         );
     }
     assert!(
-        lines[3].ends_with(" own - continue Own ~/own claude [] 1 ok"),
+        lines[3].ends_with(" own - continue Own ~/own claude [] {} 1 ok"),
         "{}",
         lines[3]
     );
@@ -3566,6 +3684,89 @@ fn ensure_creates_a_missing_session_types_the_line_and_sees_the_fake_claude() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn ensure_starts_a_row_with_its_env_before_the_launcher() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, "/bin/sh");
+    // this machine allows the env key, by the value as written, and a launcher that says what
+    // it was given
+    let allow = rig.path_of(".config/claudecat/fleet-allow.toml");
+    std::fs::write(
+        &allow,
+        "launchers = [\"envsay\"]\n[env]\nCLAUDE_CONFIG_DIR = \"~/\\\\.claude-[a-z]+\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&allow, std::fs::Permissions::from_mode(0o600)).unwrap();
+    write_program(
+        &rig.path_of("bin/envsay"),
+        &format!(
+            "#!/bin/sh\nprintf 'cfg=%s\\n' \"$CLAUDE_CONFIG_DIR\" >> {}\nexec {} 100000\n",
+            claudecat::fleet_sessions::quote(&rig.fake_log.to_string_lossy()),
+            claudecat::fleet_sessions::quote(&rig.real_claude.to_string_lossy())
+        ),
+    );
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    // the row with its env, as the coordinator's `set` writes it
+    exec(
+        &rig.db,
+        &format!(
+            "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship, env) VALUES ({}, 'bsr', NULL, '~/w', 'Bsr nuc', 'new', 'envsay', '[]', 1, '2026-11-29T00:00:00Z', NULL, 0, {})",
+            sql_text(&this_host()),
+            sql_text("{\"CLAUDE_CONFIG_DIR\":\"~/.claude-work\"}")
+        ),
+    );
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(code, 0, "{said:?} {err}");
+    assert_eq!(state_of(&line_of(&said, "bsr")), "started");
+    // the line typed into the pane: `env` with the home of this machine in the value's place,
+    // before the launcher (the line travels tmux-quoted, so its own quotes are escaped)
+    let home = rig.home.path().to_string_lossy().into_owned();
+    let typed = rig
+        .tmux_calls()
+        .iter()
+        .map(|c| c.join(" "))
+        .find(|c| c.contains("send-keys -t"))
+        .expect("no send-keys was made");
+    let line = format!(
+        "cd -- {} && env {} 'envsay' '-n' 'Bsr nuc'",
+        claudecat::fleet_sessions::quote(&format!("{home}/w")),
+        claudecat::fleet_sessions::quote(&format!("CLAUDE_CONFIG_DIR={home}/.claude-work"))
+    );
+    let word = claudecat::fleet_tmux::tmux_quote(&line);
+    assert!(typed.contains(&word), "{typed} vs {word}");
+    // and the launcher ran with it: it says what it saw of the variable
+    assert_eq!(
+        std::fs::read_to_string(&rig.fake_log)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        [format!("cfg={home}/.claude-work").as_str()],
+        "what the launcher saw of the variable the line set"
+    );
+    // the next ensure leaves the running session alone: the env is not typed again
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(
+        (code, state_of(&line_of(&said, "bsr"))),
+        (0, "ok"),
+        "{said:?} {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&rig.fake_log)
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "typed into a session that runs the launcher"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn ensure_waits_for_a_login_shell_that_still_runs_what_it_runs_on_start() {
     let Some(tmux) = real_tmux() else {
         eprintln!("SKIP: tmux is not installed");
@@ -3873,9 +4074,9 @@ fn ensure_dry_run_creates_no_session_types_nothing_and_writes_nothing() {
             .any(|l| l.contains("a dry run makes nothing, so it takes no lock")),
         "{said:?}"
     );
-    // and nothing pushed: the one request is the read
+    // and nothing pushed: the two requests are the read (the table's columns, then its rows)
     assert_eq!(rig.pushes(), 0);
-    assert_eq!(rig.db.stub.requests.lock().unwrap().len(), 1);
+    assert_eq!(rig.db.stub.requests.lock().unwrap().len(), 2);
 }
 
 #[cfg(target_os = "linux")]
@@ -7392,13 +7593,14 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
          ('nuc', 'bsrnuc', '/srv/bsrnuc', 'n', 'continue', 'claude', '[]', 1, '2026-11-28T00:00:00Z')",
     );
     assert!(!session_columns(&db).contains(&"squad".to_owned()));
+    assert!(!session_columns(&db).contains(&"env".to_owned()));
     // reading the list adds them: the table made and its columns read, then one ALTER per
     // missing column, then the index with the read itself
     let first = db.stub.requests.lock().unwrap().len();
     let o = run(&db.stub, &["fleet", "sessions", "--json"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let columns = session_columns(&db);
-    assert_eq!(&columns[columns.len() - 2..], ["squad", "flagship"]);
+    assert_eq!(&columns[columns.len() - 3..], ["squad", "flagship", "env"]);
     let sqls = |call: usize| -> Vec<String> {
         statements(&db.stub, call)
             .iter()
@@ -7406,7 +7608,7 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
             .collect()
     };
     let calls = db.stub.requests.lock().unwrap().len() - first;
-    assert_eq!(calls, 5);
+    assert_eq!(calls, 6);
     assert_eq!(
         sqls(first),
         [
@@ -7422,15 +7624,23 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
         sqls(first + 2),
         ["ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN flagship INTEGER NOT NULL DEFAULT 0"]
     );
-    // the index alone, before the read
     assert_eq!(
         sqls(first + 3),
+        ["ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN env TEXT NOT NULL DEFAULT '{}'"]
+    );
+    // the index alone, before the read
+    assert_eq!(
+        sqls(first + 4),
         ["CREATE UNIQUE INDEX IF NOT EXISTS claudecat_fleet_sessions_v2_one_flagship ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1"]
     );
-    // the old row: in no squad, not a flagship
+    // the old row: in no squad, not a flagship, and its env the column's default: {}
     assert_eq!(
         squads_listed(&db, &[]),
         [("nuc".into(), "bsrnuc".into(), Value::Null, json!(false))]
+    );
+    assert_eq!(
+        listed(&db.stub, &["fleet", "sessions", "--json"])[0]["env"],
+        json!({})
     );
     // and again: no ALTER runs once the columns are there, and nothing fails
     db.ran.lock().unwrap().clear();
@@ -7452,7 +7662,12 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
 #[test]
 fn the_old_versions_upsert_and_select_leave_the_squad_alone() {
     let db = sqlited();
-    let (code, _, err) = set_in(&db, "nuc", "bsrnuc", &["--squad", "bsr", "--flagship"]);
+    let (code, _, err) = set_in(
+        &db,
+        "nuc",
+        "bsrnuc",
+        &["--squad", "bsr", "--flagship", "--env", "NO_COLOR=1"],
+    );
     assert_eq!(code, 0, "{err}");
     // another machine's old binary sets the same row, and adds one of its own
     {
@@ -7490,18 +7705,26 @@ fn the_old_versions_upsert_and_select_leave_the_squad_alone() {
             rows[0]["session"].clone(),
             rows[0]["squad"].clone(),
             rows[0]["flagship"].clone(),
-            rows[0]["enabled"].clone()
+            rows[0]["enabled"].clone(),
+            rows[0]["env"].clone(),
         ),
-        (json!("bsrnuc"), json!("bsr"), json!(true), json!(false)),
+        (
+            json!("bsrnuc"),
+            json!("bsr"),
+            json!(true),
+            json!(false),
+            json!({"NO_COLOR": "1"}),
+        ),
         "the old binary's write changed what it names and nothing else"
     );
     assert_eq!(
         (
             rows[1]["session"].clone(),
             rows[1]["squad"].clone(),
-            rows[1]["flagship"].clone()
+            rows[1]["flagship"].clone(),
+            rows[1]["env"].clone(),
         ),
-        (json!("other"), Value::Null, json!(false))
+        (json!("other"), Value::Null, json!(false), json!({}))
     );
 }
 
@@ -7897,7 +8120,7 @@ fn a_column_another_machine_added_meanwhile_is_no_error() {
     let (code, _, err) = set_in(&db, "nuc", "bsrnuc", &["--squad", "bsr", "--flagship"]);
     assert_eq!(code, 0, "{err}");
     let columns = session_columns(&db);
-    assert_eq!(&columns[columns.len() - 2..], ["squad", "flagship"]);
+    assert_eq!(&columns[columns.len() - 3..], ["squad", "flagship", "env"]);
     assert_eq!(
         squads_listed(&db, &[]),
         [("nuc".into(), "bsrnuc".into(), json!("bsr"), json!(true))]

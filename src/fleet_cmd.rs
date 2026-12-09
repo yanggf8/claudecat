@@ -1,7 +1,7 @@
 //! The `claudecat fleet` subcommands.
 use crate::fleet_allow::{allow_path, load_allow, Allow};
 use crate::fleet_sessions::{
-    check_key, check_row, check_ssh, doubled_flagships, printable, render_hosts_json,
+    check_key, check_row, check_ssh, doubled_flagships, parse_env, printable, render_hosts_json,
     render_hosts_table, render_sessions_json, render_sessions_table, squad_lines, squads, Doubled,
     HostRow, Membership, SessionRow, Start, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
 };
@@ -299,6 +299,8 @@ pub struct SessionSet {
     pub start: Start,
     pub launcher: String,
     pub args: Vec<String>,
+    /// The `--env KEY=VALUE` values as given; the row's env once they are parsed.
+    pub env: Vec<String>,
     pub disable: bool,
     /// The squad, already held to its rule; `None` puts the row in none.
     pub squad: Option<String>,
@@ -307,10 +309,11 @@ pub struct SessionSet {
 }
 
 /// Create or replace one desired session. The row is replaced whole, so a session disabled with
-/// `--disable` is enabled again by a later `set` without it. The row is held to the rules of
-/// 3.1, not to this machine's allowlist: the machine that runs it holds it to its own when it
-/// reads the row. The squad goes with the row: a `set` without `--squad` leaves it in none. A
-/// squad has one flagship at most: a row is not made one while another row is.
+/// `--disable` is enabled again by a later `set` without it, and one given env is left with
+/// none by a `set` without `--env`. The row is held to the rules of 3.1, not to this machine's
+/// allowlist: the machine that runs it holds it to its own when it reads the row. The squad
+/// goes with the row: a `set` without `--squad` leaves it in none. A squad has one flagship at
+/// most: a row is not made one while another row is.
 pub fn sessions_set(given: SessionSet) -> i32 {
     let what = "sessions set";
     if given.filter.is_some() {
@@ -337,6 +340,7 @@ pub fn sessions_set(given: SessionSet) -> i32 {
             start: given.start,
             launcher: given.launcher,
             args: given.args,
+            env: parse_env(&given.env)?,
             enabled: !given.disable,
             updated_at: now(),
         };
@@ -414,7 +418,7 @@ pub fn sessions_set(given: SessionSet) -> i32 {
         .map(|squad| format!(" squad={squad} flagship={}", u8::from(membership.flagship)))
         .unwrap_or_default();
     println!(
-        "saved: {} {}{window} start={} dir='{}' name='{}' launcher={} args={} enabled={}{squad}",
+        "saved: {} {}{window} start={} dir='{}' name='{}' launcher={} args={} env={} enabled={}{squad}",
         row.host,
         row.session,
         row.start.as_str(),
@@ -422,6 +426,8 @@ pub fn sessions_set(given: SessionSet) -> i32 {
         row.name,
         row.launcher,
         serde_json::to_string(&row.args).unwrap_or_else(|_| "[]".into()),
+        serde_json::to_string(&crate::fleet_sessions::shown_env(&row.env))
+            .unwrap_or_else(|_| "{}".into()),
         u8::from(row.enabled)
     );
     0
