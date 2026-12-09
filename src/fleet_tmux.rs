@@ -1670,17 +1670,27 @@ mod tests {
             Ok(Sent::Typed)
         );
         // tmux's word for what is in front of the pane is `claude`
+        let said = || {
+            tmux.checked(&[
+                "display-message",
+                "-p",
+                "-t",
+                &pane.pane_id,
+                "#{pane_current_command} #{pane_pid}",
+            ])
+        };
         assert!(
-            wait_until(|| tmux
-                .checked(&[
-                    "display-message",
-                    "-p",
-                    "-t",
-                    &pane.pane_id,
-                    "#{pane_current_command}"
-                ])
-                .is_ok_and(|c| c.trim() == "claude")),
-            "tmux does not name the foreground program claude"
+            wait_until(|| said().is_ok_and(|c| c.split(' ').next() == Some("claude"))),
+            "tmux does not name the foreground program claude: it says {:?}; the processes: {}",
+            said(),
+            String::from_utf8_lossy(
+                &Command::new("ps")
+                    .args(["-o", "pid,ppid,pgid,tpgid,comm,args", "-g"])
+                    .arg(pane.pane_pid.to_string())
+                    .output()
+                    .map(|o| o.stdout)
+                    .unwrap_or_default()
+            )
         );
         // the guard of the shell no longer holds: the keys would land in a program that is not
         // the shell the line was written for

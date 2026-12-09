@@ -5468,7 +5468,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     use crate::fleet_sessions::DEFAULT_NUDGE;
-    #[cfg(target_os = "linux")]
     use crate::fleet_wake::{WakeConfig, CANNOT_WAKE, DIALOG_STUCK, WOKEN};
 
     /// The row `session` of this host with a nudge and a notify of its own, or none.
