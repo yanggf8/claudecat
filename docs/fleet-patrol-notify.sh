@@ -27,7 +27,7 @@ me = r.get("host", "?")
 if r.get("reason"):
     print(f"fleet\t{r['reason']}\tfleet patrol on {me}: {r['reason']}")
 for h in r.get("hosts", []):
-    if h["result"] in ("ok", "attention"):
+    if h["result"] in ("ok", "attention", "silent"):
         continue
     n = h.get("consecutive", 1)
     # unreachable 連續未滿 3 輪還不是錯誤（設計 §5.2）：不通知

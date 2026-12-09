@@ -428,7 +428,7 @@ llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<se
 - 本機是 **primary** → 巡檢。本機是 **backup** → 只有 primary 的 `effective_at` 超過 30 分鐘才接手；那一輪以 exit 1 結束，結果檔的原因寫「primary 停擺」。primary 正常時 exit 0 不巡檢，只更新自己的 `heartbeat_at`（不動 `effective_at`、不寫結果檔），所以備援在待命時心跳仍是新的、`show` 不會標 WARNING；心跳寫不進去時 exit 1，結果檔寫明原因（不帶主機），歷史不動。兩者都不是 → exit 0 不做事。角色表讀不到 → 不巡檢、exit 1。
 - **一輪的內容**：對每台有 enabled 列的 host（最新快照說是 macOS 的跳過）跑 `fleet ensure`。目標是本機 → 以同一個 binary 起子程序，不經 ssh；否則以**參數陣列**（不經本機 shell）執行：
   `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 [-p <port>] -- <user>@<host> 'sh -c "exec \"$HOME/.cargo/bin/claudecat\" fleet ensure"'`。
-  遠端指令是固定常數（不含任何 Turso 的資料）；hosts 表的列每次重新驗證，不能用的列只回報、絕不執行。每台總逾時 10 分鐘，逾時殺掉該子程序與它的 process group。整輪有預算 2 小時（`ROUND_BUDGET`；unit 的 `TimeoutStartSec=2h15m`）：用完後不再開始新的主機，還沒輪到的回報 `skipped`（原因 `round budget`）。
+  遠端指令是固定常數（不含任何 Turso 的資料）；hosts 表的列每次重新驗證，不能用的列只回報、絕不執行。每台總逾時 10 分鐘，逾時殺掉該子程序與它的 process group。整輪有預算 2 小時（`ROUND_BUDGET`；unit 的 `TimeoutStartSec=2h15m`）：用完後不再開始新的主機，還沒輪到的回報 `skipped`（原因 `round budget`）。另一台超過 `CLAUDECAT_PATROL_SILENT_DAYS` 天（正整數，預設 2；不合法時印一行 stderr 並用預設）沒有回報、或根本沒有快照時，這一輪不巡檢它，結果記為 `silent`（原因寫沒回報多久），不算錯誤、也不通知；它重新回報後就恢復巡檢。本機永遠不跳過。
 - **結束碼分類**：`0` 正常；`3` busy／attended（attention，不算錯誤）；`4` `no-rc`（有 session 的 RC 沒開，算錯誤、會通知，第一輪就算）；`5` 有 session 叫不醒或卡在對話框（attention，不算錯誤；原因固定是「ensure answered exit 5: a session could not be woken or sits in a dialog」，哪個 session 看 `claudecat fleet sessions` 的 WAKE 欄，或該列 `notify` 發到板上的訊息）；`1` 錯誤；`2` 對方版本過舊、沒有 `ensure`；`127` 對方沒裝 claudecat；`255` unreachable（**連續 3 輪**才算錯誤）；逾時、不能用的列與 `skipped` 一律是錯誤。
 - **心跳**：只能刷自己那一列（`WHERE role = ? AND host = <本機> AND generation = <本輪開始時讀到的世代>`）。`assign` 每次把 `generation` 加 1：被換下的機器刷不到，被換下又換回來的舊一輪也刷不到新指定的心跳。`effective_at` 只在這一輪至少連上一台**遠端**（ssh 的結束碼不是 255）時才動，在本機跑 ensure 不算，所以「連得到 Turso 但 ssh 全失敗」的 primary 30 分鐘後會被備援接手。`assign` 把兩個心跳都設為現在（新指定的寬限）。正確性不依賴「只有一台在巡檢」：兩台同時巡檢時，本機鎖讓多出的那份 ensure 直接結束。
 - **結果檔** `fleet-patrol-result.json`（資料目錄 `~/.local/share/claudecat/`，0600、整檔原子寫入）：`host`、`role`、`reason`（備援接手，或整輪讀不到角色表時）、`hosts[]`——每台的 `host`、`result`、`reason`、`consecutive`（連續幾輪同一結果）。不做事的輪次不寫。
@@ -447,6 +447,8 @@ Description=ClaudeCat: start the Claude sessions this machine is missing
 Type=oneshot
 # 不設 RemainAfterExit：設了之後 stop 這個 unit 會連 cgroup 裡的 tmux 與 Claude 一起殺
 ExecStart=%h/.cargo/bin/claudecat fleet ensure --boot
+# 3／4／5 是 ensure「要人看」的回答（3／4 見上面的結束碼、5 是有 session 叫不醒或卡在對話框），列為成功狀態，unit 不因它們被標 failed
+SuccessExitStatus=3 4 5
 
 [Install]
 WantedBy=default.target
@@ -494,7 +496,7 @@ Type=oneshot
 ExecStart=%h/.local/bin/claudecat-fleet-patrol-notify.sh
 ```
 
-**通知 script 範例**（設計 §5.3）。claudecat 是公開 repo，不依賴 AI-Board：這支是巡檢機自己的事，叫 `llm4cc board post claude-code`，依（主機、原因）24 小時去重；busy／正常不通知。它需要 `~/.secrets` 裡有 `AI_BOARD_KEY`——`fleet patrol check` 查的就是這個。結果檔的路徑與 claudecat 同一個順序（`CLAUDECAT_DATA_DIR`、`XDG_DATA_HOME`、`~/.local/share`），它自己寫的狀態檔一律 0600。整份檔案也在 `docs/fleet-patrol-notify.sh`（與下面這段相同，測試會比對並以 `sh` 跑它）。`unreachable` 連續未滿 3 輪不算錯誤，不通知；整輪的原因（備援接手）以固定的鍵 `fleet` 送出——鍵留空會讓 `read` 吃掉開頭的 tab、整行錯位。
+**通知 script 範例**（設計 §5.3）。claudecat 是公開 repo，不依賴 AI-Board：這支是巡檢機自己的事，叫 `llm4cc board post claude-code`，依（主機、原因）24 小時去重；busy／正常／`silent` 不通知。它需要 `~/.secrets` 裡有 `AI_BOARD_KEY`——`fleet patrol check` 查的就是這個。結果檔的路徑與 claudecat 同一個順序（`CLAUDECAT_DATA_DIR`、`XDG_DATA_HOME`、`~/.local/share`），它自己寫的狀態檔一律 0600。整份檔案也在 `docs/fleet-patrol-notify.sh`（與下面這段相同，測試會比對並以 `sh` 跑它）。`unreachable` 連續未滿 3 輪不算錯誤，不通知；整輪的原因（備援接手）以固定的鍵 `fleet` 送出——鍵留空會讓 `read` 吃掉開頭的 tab、整行錯位。
 
 ```sh
 #!/bin/sh
@@ -526,7 +528,7 @@ me = r.get("host", "?")
 if r.get("reason"):
     print(f"fleet\t{r['reason']}\tfleet patrol on {me}: {r['reason']}")
 for h in r.get("hosts", []):
-    if h["result"] in ("ok", "attention"):
+    if h["result"] in ("ok", "attention", "silent"):
         continue
     n = h.get("consecutive", 1)
     # unreachable 連續未滿 3 輪還不是錯誤（設計 §5.2）：不通知

@@ -5582,9 +5582,29 @@ impl PatrolRig {
                 sql_text(&format!("/tmp/{session}"))
             ),
         );
+        // a host with a session row here is one that reports, as its own `fleet push` would
+        // leave it: give it a fresh snapshot, unless a test gave it one of its own (an older
+        // one, a macOS one), which is the latest word on the host
+        let snap = assemble(
+            host,
+            "linux",
+            now() - 10,
+            Ok(status(5000, 0.5, 0)),
+            Some(vec![]),
+        );
+        exec(
+            &self.db,
+            &format!(
+                "INSERT OR IGNORE INTO claudecat_fleet (host, updated_at, payload) VALUES ({}, {}, {})",
+                sql_text(host),
+                sql_text(&snap.collected_at),
+                sql_text(&serde_json::to_string(&snap).unwrap())
+            ),
+        );
     }
 
-    /// A latest snapshot of `host` saying its os is `os`.
+    /// The latest snapshot of `host` saying its os is `os`, replacing any snapshot `session`
+    /// gave it.
     fn pushed(&self, host: &str, os: &str) {
         let st = if os == "linux" {
             Ok(status(5000, 0.5, 0))
@@ -5595,7 +5615,7 @@ impl PatrolRig {
         exec(
             &self.db,
             &format!(
-                "INSERT INTO claudecat_fleet (host, updated_at, payload) VALUES ({}, {}, {})",
+                "INSERT OR REPLACE INTO claudecat_fleet (host, updated_at, payload) VALUES ({}, {}, {})",
                 sql_text(host),
                 sql_text(&snap.collected_at),
                 sql_text(&serde_json::to_string(&snap).unwrap())
@@ -6066,6 +6086,83 @@ fn the_primary_patrols_over_ssh_and_only_a_reached_round_is_effective() {
     let o = rig.run(&["fleet", "patrol"]);
     assert_eq!(code(&o), 1);
     assert_eq!(rig.result()["hosts"][0]["consecutive"], 3);
+}
+
+/// A host whose last snapshot is five days old is not ssh'd to: the round says `silent` for it,
+/// with the reason, counts its silent rounds, and still exits 0. Linux only, like the other
+/// tests that drive a patrol round against the stub (`#[cfg(target_os = "linux")]` neighbours);
+/// the pure decision is tested in `fleet_patrol` on every system.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_silent_for_days_is_not_patrolled_and_the_round_exits_0() {
+    use claudecat::fleet::rfc3339_utc;
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("fresh", "u@fresh");
+    rig.host("old", "u@old");
+    rig.session("fresh", "s", 1);
+    rig.session("old", "s", 1);
+    // `old` last reported five days ago (`session` gave it a fresh report to begin with)
+    exec(
+        &rig.db,
+        &format!(
+            "UPDATE claudecat_fleet SET updated_at = {} WHERE host = 'old'",
+            sql_text(&rfc3339_utc(now() - 5 * 86_400))
+        ),
+    );
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let calls = rig.ssh_calls();
+    assert_eq!(
+        calls.len(),
+        1,
+        "only the fresh host was ssh'd to: {calls:?}"
+    );
+    assert!(
+        calls[0].contains(&"u@fresh".to_owned()),
+        "the fresh host: {:?}",
+        calls[0]
+    );
+    let v = rig.result();
+    assert_eq!(
+        said_of(&v, "old"),
+        Some((
+            json!("silent"),
+            "no report for 5 d: not patrolled until it reports again \
+             (CLAUDECAT_PATROL_SILENT_DAYS=2)"
+                .to_owned()
+        ))
+    );
+    assert_eq!(
+        said_of(&v, "fresh"),
+        Some((json!("ok"), "ensure answered exit 0".to_owned()))
+    );
+    // and again: still silent, still no ssh to it, still no error; the count goes on
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(rig.ssh_calls().len(), 2, "fresh again, old never");
+    let v = rig.result();
+    let said = |host: &str| {
+        v["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["host"] == host)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(said("fresh")["consecutive"], 2, "{v}");
+    let old = v["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["host"] == "old")
+        .unwrap();
+    assert_eq!(old["consecutive"], 2, "{v}");
 }
 
 #[test]
@@ -7639,6 +7736,7 @@ fn the_notify_script_tells_an_unreachable_host_only_from_its_third_round_on() {
         {"host": "d", "result": "error", "reason": "ensure answered exit 1", "consecutive": 1},
         {"host": "e", "result": "attention", "reason": "ensure answered exit 3: a session is busy or attended", "consecutive": 5},
         {"host": "f", "result": "ok", "reason": "ensure answered exit 0", "consecutive": 5},
+        {"host": "g", "result": "silent", "reason": "no report for 3 d: not patrolled until it reports again (CLAUDECAT_PATROL_SILENT_DAYS=2)", "consecutive": 4},
     ]});
     let asked = rig.run(&notify_script(dir.path()), &result);
     assert_eq!(
@@ -7647,7 +7745,7 @@ fn the_notify_script_tells_an_unreachable_host_only_from_its_third_round_on() {
             "nuc patrol c: unreachable x3 — ssh could not reach it (exit 255)".to_owned(),
             "nuc patrol d: error x1 — ensure answered exit 1".to_owned(),
         ],
-        "an unreachable host under its third round, a busy one and a fine one are not told of"
+        "an unreachable host under its third round, a busy one, a fine one and a silent one are not told of"
     );
 }
 

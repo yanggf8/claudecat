@@ -5,8 +5,8 @@
 //! Everything that starts a process is behind `Runner`; nothing here calls a notifier.
 use crate::fleet_cmd::{fail, home, host_arg, open_store, with_store};
 use crate::fleet_sessions::{check_key, check_ssh, printable, split_ssh, ListedHost};
-use crate::fleet_store::{execute, int_arg, text_arg, Http, Store};
-use crate::fleet_view::align;
+use crate::fleet_store::{execute, int_arg, text_arg, Http, Row, Store};
+use crate::fleet_view::{align, parse_rfc3339_utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -168,6 +168,16 @@ pub const UNREACHABLE_ROUNDS: u32 = 3;
 pub const SKIPPED: &str = "skipped";
 /// Why a host is `SKIPPED`.
 pub const BUDGET_SPENT: &str = "round budget";
+/// Not reached this round: another host that has not reported a snapshot for over
+/// `SILENT_DAYS_DEFAULT` days (or has none). It is neither an error nor `attention`: the round
+/// exits as it would if the host were not counted, and the host is patrolled again once it
+/// reports.
+pub const SILENT: &str = "silent";
+/// How many days of silence before another host stops being patrolled, in days.
+pub const SILENT_DAYS_ENV: &str = "CLAUDECAT_PATROL_SILENT_DAYS";
+/// The silent limit where `SILENT_DAYS_ENV` says nothing usable.
+pub const SILENT_DAYS_DEFAULT: u64 = 2;
+const SECS_PER_DAY: u64 = 86_400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -239,6 +249,8 @@ pub enum Call {
     /// This machine: the same binary, `fleet ensure`, as a child process.
     Local,
     Ssh(Vec<String>),
+    /// Not reached this round: the reason it has been silent (`SILENT`).
+    Silent(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -664,8 +676,8 @@ pub fn consecutive(previous: &[HostHistory], host: &str, result: &str) -> u32 {
 }
 
 /// Whether a result makes the round's exit 1. `unreachable` does only on its third round in a
-/// row; `attention` (3) never does. `skipped` does: a host the round did not come to is not one
-/// it found well.
+/// row; `attention` (3) and `silent` never do. `skipped` does: a host the round did not come to
+/// is not one it found well, where a `silent` one was not expected to be come to at all.
 pub fn is_error(result: &str, consecutive: u32) -> bool {
     match result {
         ERROR | NO_RC | TOO_OLD | NOT_INSTALLED | INVALID | TIMEOUT | SKIPPED => true,
@@ -674,17 +686,86 @@ pub fn is_error(result: &str, consecutive: u32) -> bool {
     }
 }
 
+/// `SILENT_DAYS_ENV` in days: a positive whole number, `SILENT_DAYS_DEFAULT` where it is not
+/// set; where it is set to anything else that value is ignored after `warn` says one line (the
+/// whole line, as the caller prints it): a patrol never fails for it.
+pub fn silent_days(get: &dyn Fn(&str) -> Option<String>, warn: &dyn Fn(&str)) -> u64 {
+    let Some(said) = get(SILENT_DAYS_ENV) else {
+        return SILENT_DAYS_DEFAULT;
+    };
+    match said.parse::<u64>() {
+        Ok(n) if n > 0 => n,
+        _ => {
+            warn(&format!(
+                "fleet patrol: {SILENT_DAYS_ENV} is `{}`, not a positive whole number: ignored, using {SILENT_DAYS_DEFAULT}",
+                printable(&said)
+            ));
+            SILENT_DAYS_DEFAULT
+        }
+    }
+}
+
+/// Why `host` is not patrolled this round, or `None` when it is: another machine whose last
+/// snapshot in `claudecat_fleet` (at `reported_at`, seconds since the epoch) is older than
+/// `silent_days` days, or that has none (`reported_at` `None`, which is also what a snapshot
+/// whose time cannot be read comes to: it cannot be told fresh, so it is not reached). Exactly
+/// `silent_days` days old is not older, so it is still patrolled. This machine is never
+/// silent, however old its own last report is: it reports when it runs.
+pub fn silent_reason(
+    host: &str,
+    me: &str,
+    reported_at: Option<u64>,
+    now: u64,
+    silent_days: u64,
+) -> Option<String> {
+    if host == me {
+        return None;
+    }
+    let Some(at) = reported_at else {
+        return Some(format!(
+            "no report: not patrolled until it reports again ({SILENT_DAYS_ENV}={silent_days})"
+        ));
+    };
+    let age = now.saturating_sub(at);
+    (age > silent_days.saturating_mul(SECS_PER_DAY)).then(|| {
+        format!(
+            "no report for {} d: not patrolled until it reports again ({SILENT_DAYS_ENV}={silent_days})",
+            age / SECS_PER_DAY
+        )
+    })
+}
+
 /// Every host with an enabled session row, in order, except those on macOS: how each is reached.
 /// This machine runs ensure itself; another is reached by its own row, held to 3.2 again. A row
-/// that cannot be used is an `Err` here, so it is reported and never run.
-pub fn plan(enabled: &[String], hosts: &[ListedHost], me: &str, macos: &[String]) -> Vec<Target> {
+/// that cannot be used is an `Err` here, so it is reported and never run. A host other than this
+/// machine that `silent_reason` says has been silent is `Call::Silent` here, however its row
+/// reads: it is not reached this round at all.
+pub fn plan(
+    enabled: &[String],
+    hosts: &[ListedHost],
+    me: &str,
+    snapshots: &[Row],
+    now: u64,
+    silent_days: u64,
+) -> Vec<Target> {
+    let macos: Vec<&str> = snapshots
+        .iter()
+        .filter(|r| r.snapshot.os == "macos")
+        .map(|r| r.host.as_str())
+        .collect();
     let mut seen = std::collections::BTreeSet::new();
     enabled
         .iter()
         .filter(|h| seen.insert(h.as_str()))
-        .filter(|h| !macos.contains(h))
+        .filter(|h| !macos.contains(&h.as_str()))
         .map(|host| {
-            let call = if host == me {
+            let reported_at = snapshots
+                .iter()
+                .find(|r| r.host == *host)
+                .and_then(|r| parse_rfc3339_utc(&r.updated_at));
+            let call = if let Some(why) = silent_reason(host, me, reported_at, now, silent_days) {
+                Ok(Call::Silent(why))
+            } else if host == me {
                 Ok(Call::Local)
             } else {
                 match hosts.iter().find(|h| h.host == *host) {
@@ -724,6 +805,17 @@ pub fn run_round(env: &RoundEnv) -> Round {
                     result: INVALID.to_owned(),
                     reason: why.clone(),
                     consecutive: consecutive(&env.previous, &target.host, INVALID),
+                });
+                continue;
+            }
+            // silent: not reached, by design, budget or none; counted like any other result
+            // so the rounds of silence in a row are told, but never an error (see `is_error`)
+            Ok(Call::Silent(why)) => {
+                round.hosts.push(HostResult {
+                    host: target.host.clone(),
+                    result: SILENT.to_owned(),
+                    reason: why.clone(),
+                    consecutive: consecutive(&env.previous, &target.host, SILENT),
                 });
                 continue;
             }
@@ -1314,17 +1406,22 @@ pub fn cmd_run() -> i32 {
             )
         }
     };
-    let macos: Vec<String> = snapshots
-        .iter()
-        .filter(|r| r.snapshot.os == "macos")
-        .map(|r| r.host.clone())
-        .collect();
     let path = result_path();
     // the counts of a host come from the history, not from the result file: a round that could
     // not begin replaced that with one holding no hosts
     let previous = read_history(&history_path()).hosts;
+    // read only here, when a round is actually run: an idle or standing-by round says nothing
+    // about a limit it does not use
+    let silent_days = silent_days(&|k| std::env::var(k).ok(), &|line| eprintln!("{line}"));
     let round = run_round(&RoundEnv {
-        targets: plan(&enabled, &hosts, &me, &macos),
+        targets: plan(
+            &enabled,
+            &hosts,
+            &me,
+            &snapshots,
+            crate::gate::unix_now(),
+            silent_days,
+        ),
         previous,
         runner: &SystemRunner,
         ssh: seams.ssh.clone().unwrap_or_else(|| PathBuf::from("ssh")),
@@ -2375,6 +2472,30 @@ mod tests {
         }
     }
 
+    /// A snapshot row as `store.list()` reads it: `host` last reported at `updated_at`, of `os`.
+    fn snapshot_row(host: &str, updated_at: &str, os: &str) -> Row {
+        Row {
+            host: host.into(),
+            updated_at: updated_at.into(),
+            snapshot: crate::fleet::FleetSnapshot {
+                host: host.into(),
+                os: os.into(),
+                collected_at: updated_at.into(),
+                claudecat_version: "test".into(),
+                build: None,
+                status: None,
+                status_error: None,
+                sessions: vec![],
+                sessions_unsupported: false,
+                desired_sessions: None,
+                undesired_sessions: None,
+                desired_sessions_error: None,
+                tools: None,
+                checkouts: None,
+            },
+        }
+    }
+
     #[test]
     fn this_machine_runs_ensure_itself_and_others_are_reached_by_their_own_row() {
         let enabled: Vec<String> = ["gpu", "me", "nuc", "mac", "gone"]
@@ -2387,7 +2508,23 @@ mod tests {
             // this machine's own row is never what runs its ensure
             host_row("me", "broken", false),
         ];
-        let targets = plan(&enabled, &hosts, "me", &["mac".to_owned()]);
+        // all reported just now, this machine's own report a month old (it is never silent);
+        // `mac` is the macOS one
+        let snapshots = vec![
+            snapshot_row("gpu", "2026-11-20T10:11:12Z", "linux"),
+            snapshot_row("me", "2026-10-21T10:11:12Z", "linux"),
+            snapshot_row("nuc", "2026-11-20T10:11:12Z", "linux"),
+            snapshot_row("mac", "2026-11-20T10:11:12Z", "macos"),
+            snapshot_row("gone", "2026-11-20T10:11:12Z", "linux"),
+        ];
+        let targets = plan(
+            &enabled,
+            &hosts,
+            "me",
+            &snapshots,
+            crate::fleet_view::parse_rfc3339_utc("2026-11-20T10:11:12Z").unwrap(),
+            SILENT_DAYS_DEFAULT,
+        );
         let call = |host: &str| {
             targets
                 .iter()
@@ -2413,7 +2550,119 @@ mod tests {
         // macOS is left to the system
         assert!(call("mac").is_none());
         assert_eq!(targets.len(), 4);
-        assert!(plan(&[], &hosts, "me", &[]).is_empty());
+        assert!(plan(&[], &hosts, "me", &[], 0, SILENT_DAYS_DEFAULT).is_empty());
+    }
+
+    /// Another host whose last report is over two days old, or that has none, is not patrolled
+    /// this round; this machine and a fresh (or exactly-two-days-old) report are patrolled as
+    /// before, and macOS is still simply left out.
+    #[test]
+    fn a_host_silent_over_the_limit_is_not_patrolled_this_round() {
+        let now = parse_rfc3339_utc("2026-11-20T10:11:12Z").unwrap();
+        let enabled: Vec<String> = [
+            "me", "fresh", "atlimit", "justover", "over", "nosnap", "blind", "mac",
+        ]
+        .iter()
+        .map(|h| (*h).to_owned())
+        .collect();
+        let hosts: Vec<ListedHost> = enabled
+            .iter()
+            .filter(|h| *h != "me")
+            .map(|h| host_row(h, &format!("u@{h}"), true))
+            .collect();
+        let snapshots = vec![
+            // this machine, a month silent: a report of its own is never what spares it
+            snapshot_row("me", "2026-10-21T10:11:12Z", "linux"),
+            snapshot_row("fresh", "2026-11-20T10:11:12Z", "linux"),
+            // exactly two days old: not older than two days, still patrolled
+            snapshot_row("atlimit", "2026-11-18T10:11:12Z", "linux"),
+            // one second past two days
+            snapshot_row("justover", "2026-11-18T10:11:11Z", "linux"),
+            snapshot_row("over", "2026-11-17T10:11:12Z", "linux"),
+            // a time that cannot be read cannot be told fresh
+            snapshot_row("blind", "yesterday", "linux"),
+            snapshot_row("mac", "2026-11-17T10:11:12Z", "macos"),
+            // `nosnap` has no snapshot at all
+        ];
+        let targets = plan(&enabled, &hosts, "me", &snapshots, now, SILENT_DAYS_DEFAULT);
+        let call = |host: &str| {
+            targets
+                .iter()
+                .find(|t| t.host == host)
+                .map(|t| t.call.clone())
+        };
+        assert_eq!(call("me"), Some(Ok(Call::Local)));
+        for host in ["fresh", "atlimit"] {
+            assert_eq!(
+                call(host),
+                Some(Ok(Call::Ssh(
+                    ssh_argv(&format!("u@{host}"), REMOTE_COMMAND).unwrap()
+                ))),
+                "{host}"
+            );
+        }
+        assert_eq!(
+            call("justover"),
+            Some(Ok(Call::Silent(
+                "no report for 2 d: not patrolled until it reports again \
+                 (CLAUDECAT_PATROL_SILENT_DAYS=2)"
+                    .into()
+            )))
+        );
+        assert_eq!(
+            call("over"),
+            Some(Ok(Call::Silent(
+                "no report for 3 d: not patrolled until it reports again \
+                 (CLAUDECAT_PATROL_SILENT_DAYS=2)"
+                    .into()
+            )))
+        );
+        // no snapshot, and a snapshot whose time cannot be read, say the same thing
+        for host in ["nosnap", "blind"] {
+            assert_eq!(
+                call(host),
+                Some(Ok(Call::Silent(
+                    "no report: not patrolled until it reports again \
+                     (CLAUDECAT_PATROL_SILENT_DAYS=2)"
+                        .into()
+                ))),
+                "{host}"
+            );
+        }
+        // macOS is left out entirely, silent or not
+        assert!(call("mac").is_none());
+        assert_eq!(targets.len(), enabled.len() - 1);
+    }
+
+    /// `CLAUDECAT_PATROL_SILENT_DAYS` is days, a positive whole number; anything else is
+    /// ignored with one line, and the default stands.
+    #[test]
+    fn the_silent_limit_is_positive_whole_days_or_the_default_with_one_line() {
+        let said: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let got = |value: Option<&str>| {
+            silent_days(
+                &|k| {
+                    (k == SILENT_DAYS_ENV)
+                        .then(|| value.map(str::to_owned))
+                        .flatten()
+                },
+                &|l| said.borrow_mut().push(l.to_owned()),
+            )
+        };
+        assert_eq!(got(None), SILENT_DAYS_DEFAULT);
+        assert_eq!(got(Some("1")), 1);
+        assert_eq!(got(Some("30")), 30);
+        assert!(said.borrow().is_empty());
+        for bad in ["", "0", "-1", "1.5", "abc", " 3"] {
+            said.borrow_mut().clear();
+            assert_eq!(got(Some(bad)), SILENT_DAYS_DEFAULT, "{bad:?}");
+            let said = said.borrow();
+            assert_eq!(said.len(), 1, "{bad:?}");
+            assert!(
+                said[0].contains(SILENT_DAYS_ENV) && said[0].contains("using 2"),
+                "{bad:?}: {said:?}"
+            );
+        }
     }
 
     #[derive(Default)]
@@ -3569,6 +3818,71 @@ mod tests {
         );
     }
 
+    /// A silent host is in the round's result as `silent`, is never started (no ssh), counts
+    /// its rounds of silence like any other result, and is no error: the round exits 0.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_silent_host_is_not_started_and_the_round_is_no_error() {
+        let now = parse_rfc3339_utc("2026-11-20T10:11:12Z").unwrap();
+        let enabled: Vec<String> = ["fresh", "old"].iter().map(|h| (*h).to_owned()).collect();
+        let hosts = vec![
+            host_row("fresh", "u@fresh", true),
+            host_row("old", "u@old", true),
+        ];
+        let snapshots = vec![
+            snapshot_row("fresh", "2026-11-20T10:11:12Z", "linux"),
+            snapshot_row("old", "2026-11-15T10:11:12Z", "linux"),
+        ];
+        let targets = plan(&enabled, &hosts, "me", &snapshots, now, SILENT_DAYS_DEFAULT);
+        let tape = Tape::default();
+        let done = run_round(&RoundEnv {
+            targets,
+            previous: vec![HostHistory {
+                host: "old".into(),
+                result: SILENT.into(),
+                consecutive: 2,
+            }],
+            runner: &Fake::new(&tape, Outcome::Exited(Some(0)), &[]),
+            ssh: PathBuf::from("ssh"),
+            claudecat: Ok(PathBuf::from("/here/claudecat")),
+            timeout: Duration::from_secs(1),
+            clock: &FakeClock::default(),
+            budget: ROUND_BUDGET,
+        });
+        // only the fresh host was reached, over ssh; nothing was started for `old`
+        let ran = tape.0.borrow();
+        assert_eq!(ran.len(), 1, "{ran:?}");
+        assert_eq!(ran[0].0, "ssh");
+        assert!(
+            ran[0].1.contains(&"u@fresh".to_owned()),
+            "the fresh host: {:?}",
+            ran[0].1
+        );
+        let said = |host: &str| {
+            done.hosts
+                .iter()
+                .find(|h| h.host == host)
+                .unwrap_or_else(|| panic!("{host} was not reported: {:?}", done.hosts))
+        };
+        assert_eq!(said("fresh").result, OK);
+        assert_eq!(
+            (
+                said("old").result.as_str(),
+                said("old").reason.as_str(),
+                said("old").consecutive
+            ),
+            (
+                SILENT,
+                "no report for 5 d: not patrolled until it reports again \
+                 (CLAUDECAT_PATROL_SILENT_DAYS=2)",
+                3
+            )
+        );
+        assert!(done.reached, "the fresh host answered");
+        assert!(!is_error(SILENT, said("old").consecutive));
+        assert_eq!(exit_code(None, &done.hosts), 0, "silent is not an error");
+    }
+
     /// What says the key is there, as a shell would read the line: one table for this machine's
     /// look and for the far side's.
     const KEY_THERE: [&str; 17] = [
@@ -3811,6 +4125,7 @@ mod tests {
             ("OnUnitActiveSec", "[Timer]"),
             ("AccuracySec", "[Timer]"),
             ("TimeoutStartSec", "[Service]"),
+            ("SuccessExitStatus", "[Service]"),
         ];
         let lines = ini_blocks(&readme);
         assert!(
