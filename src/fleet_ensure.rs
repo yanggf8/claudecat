@@ -5857,6 +5857,82 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn an_episode_ends_when_its_claude_is_replaced_and_the_new_one_is_woken_afresh() {
+        let h = H::new();
+        let (pane, claude, pane_id) = stuck_session(&h, "bsr", "idle", &[api_error_line("e-1")]);
+        let dir = format!("{}/bsr", h.home());
+        let row = || wake_cells("bsr", None, None);
+        // wake until it gives up
+        for _ in 0..3 {
+            wake_run(&h, row());
+            minutes(&h, 15);
+        }
+        let (code, _) = wake_run(&h, row());
+        assert_eq!(code, crate::fleet_ensure::WAKE_EXIT);
+        assert_eq!(h.w.sent().len(), 3);
+        assert!(wake_state(&h).episode.unwrap().gave_up);
+        // the claude exits and another one is started in the pane; it stops on an API error too
+        h.w.kill(claude);
+        let fresh = h.w.prog(pane, "claude", Some(&dir));
+        assert_ne!(fresh, claude);
+        claude_files(&h, fresh, "idle", &dir, &[api_error_line("e-9")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 4, "the new claude is woken");
+        assert_eq!(h.w.sent()[3].0, pane_id);
+        let w = wake_state(&h);
+        let ep = w.episode.unwrap();
+        assert_eq!((ep.wakes, ep.gave_up), (1, false));
+        assert_eq!(ep.claude.unwrap().pid, fresh);
+        let actions = wake_actions(&h);
+        assert_eq!(
+            actions.iter().filter(|a| *a == "claude-restarted").count(),
+            1,
+            "{actions:?}"
+        );
+        // logged with the dropped episode's key, before the new wake
+        let log = wake_log(&h);
+        let at = log
+            .iter()
+            .position(|l| l["action"] == "claude-restarted")
+            .unwrap();
+        assert_eq!(log[at]["episode"], "e-1");
+        assert_eq!(log[at + 1]["action"], WOKEN);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stored_episode_without_a_claude_identity_is_a_new_episode() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[api_error_line("e-1")]);
+        wake_run(&h, wake_cells("bsr", None, None));
+        // a state file written before the identity existed: the same episode, gave up, no claude
+        let path = h.paths(&Opts::default()).state();
+        let mut state: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let wake = state["rows"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+            .next()
+            .unwrap()["wake"]
+            .as_object_mut()
+            .unwrap();
+        wake["episode"].as_object_mut().unwrap().remove("claude");
+        wake["episode"]["gave_up"] = json!(true);
+        wake["episode"]["wakes"] = json!(3);
+        fs::write(&path, state.to_string()).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("\"claude\""));
+        minutes(&h, 15);
+        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 2, "woken again, not cannot-wake");
+        let ep = wake_state(&h).episode.unwrap();
+        assert_eq!((ep.wakes, ep.gave_up), (1, false));
+        assert!(wake_actions(&h).contains(&"claude-restarted".to_owned()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn the_max_and_the_interval_come_from_the_wake_config() {
         let h = H::new();
         stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
@@ -6167,9 +6243,14 @@ mod tests {
                 last_wake_at: Some(7),
                 gave_up: false,
                 notified_at: None,
+                claude: Some(crate::fleet_wake::ClaudeId {
+                    pid: 5,
+                    start: Some(6),
+                }),
             }),
             dialog: Some(crate::fleet_wake::Dialog {
                 since: 3,
+                claude: None,
                 stuck: true,
                 notified_at: Some(4),
             }),

@@ -105,6 +105,15 @@ impl WakeConfig {
     }
 }
 
+/// One running claude: its pid and the process's start (`Proc::start`, the 22nd field of
+/// `/proc/<pid>/stat`; `None` where it cannot be read). A pid alone is reused; the same pair
+/// is the same process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeId {
+    pub pid: u32,
+    pub start: Option<u64>,
+}
+
 /// One stop of one conversation, and what was done about it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Episode {
@@ -121,12 +130,19 @@ pub struct Episode {
     /// When the board was last told of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notified_at: Option<u64>,
+    /// The claude it belongs to: an episode ends when that process is replaced. A state file
+    /// from before this has none, which is a different claude.
+    #[serde(default)]
+    pub claude: Option<ClaudeId>,
 }
 
 /// A dialog on the screen, since when.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dialog {
     pub since: u64,
+    /// The claude it is on the screen of (as `Episode::claude`).
+    #[serde(default)]
+    pub claude: Option<ClaudeId>,
     /// It lasted `CLAUDECAT_DIALOG_STUCK_MIN` minutes.
     #[serde(default)]
     pub stuck: bool,
@@ -374,16 +390,49 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
         session: &row.session,
         health: name,
     };
+    let claude = ClaudeId {
+        pid,
+        start: procs.procs.get(&pid).and_then(|p| p.start),
+    };
+    // an episode and a dialog belong to one claude process: another one in the session (it was
+    // restarted) starts afresh
+    if let Some(entry) = state.rows.get_mut(&key) {
+        let wake = &mut entry.wake;
+        let other = wake
+            .episode
+            .as_ref()
+            .is_some_and(|e| e.claude != Some(claude))
+            || wake
+                .dialog
+                .as_ref()
+                .is_some_and(|d| d.claude != Some(claude));
+        if other {
+            let dropped = wake.episode.take();
+            wake.dialog = None;
+            log.line(dropped.as_ref().map(|e| e.key.as_str()), "claude-restarted");
+        }
+    }
     let mut said: Option<String> = None;
     match health.as_deref() {
         Some(h @ (COMPACT_STUCK | API_ERROR)) => {
-            let action = stuck(env, state, &key, row, h, &files, &session_panes, pid, &log);
+            let action = stuck(
+                env,
+                state,
+                &key,
+                row,
+                h,
+                &files,
+                &session_panes,
+                &claude,
+                &log,
+            );
             said = Some(action);
         }
         Some(DIALOG) => {
             let wake = &mut state.rows.entry(key.clone()).or_default().wake;
             let dialog = wake.dialog.get_or_insert(Dialog {
                 since: now,
+                claude: Some(claude),
                 stuck: false,
                 notified_at: None,
             });
@@ -447,9 +496,10 @@ fn stuck(
     health: &str,
     files: &ClaudeFiles,
     session_panes: &[&Pane],
-    pid: u32,
+    claude: &ClaudeId,
     log: &Log,
 ) -> String {
+    let pid = claude.pid;
     let now = env.clock.now();
     let Some(episode_key) = files.episode.clone() else {
         log.line(None, "skip:no-episode-key");
@@ -471,6 +521,7 @@ fn stuck(
             last_wake_at: None,
             gave_up: false,
             notified_at: None,
+            claude: Some(*claude),
         });
     }
     let episode = wake.episode.as_mut().expect("set above");
@@ -707,6 +758,7 @@ mod tests {
             last_wake_at: None,
             gave_up: false,
             notified_at: None,
+            claude: None,
         });
         assert_eq!(
             w.label(),
@@ -719,6 +771,7 @@ mod tests {
         assert_eq!(w.label(), Some(CANNOT_WAKE));
         w.dialog = Some(Dialog {
             since: 1,
+            claude: None,
             stuck: false,
             notified_at: None,
         });
