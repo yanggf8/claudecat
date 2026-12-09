@@ -56,7 +56,7 @@ enum FleetAction {
         #[arg(long, default_value_t = claudecat::fleet_cmd::DEFAULT_TIMEOUT_SECS, hide = true)]
         timeout_secs: u64,
     },
-    /// Hosts ordered by fitness for a new job (not blocked, most load headroom first, then most memory)
+    /// Hosts ordered by fitness for a new job (not blocked, most load headroom first, then most memory; no-route and stale hosts last)
     Pick {
         /// Deprecated, goes away in the next version. The runs to start there: gradle for build and test, other for dispatch and scripts. Sets what --need-mb and --need-load ask for
         #[arg(long, value_enum)]
@@ -67,6 +67,12 @@ enum FleetAction {
         /// Load, in cores, the job needs
         #[arg(long)]
         need_load: Option<f64>,
+        /// Leave out the hosts there is no route to: not this machine and no usable row in `claudecat fleet hosts`
+        #[arg(long)]
+        routable: bool,
+        /// Leave out the hosts whose report is older than CLAUDECAT_FLEET_STALE_MIN minutes (120 by default; any other value is an error)
+        #[arg(long)]
+        fresh: bool,
         #[arg(long)]
         json: bool,
     },
@@ -361,8 +367,10 @@ fn main() {
                 kind,
                 need_mb,
                 need_load,
+                routable,
+                fresh,
                 json,
-            }) => claudecat::fleet_cmd::pick_cmd(kind, need_mb, need_load, json),
+            }) => claudecat::fleet_cmd::pick_cmd(kind, need_mb, need_load, routable, fresh, json),
             Some(FleetAction::Sessions {
                 action,
                 host,

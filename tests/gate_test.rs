@@ -3767,7 +3767,7 @@ fn gate_log_still_sums_old_rows_with_removed_reasons() {
 fn fleet_pick_reads_the_status_document_of_this_build() {
     use claudecat::fleet::assemble;
     use claudecat::fleet_store::Row;
-    use claudecat::fleet_view::{pick, summarize, Need, State};
+    use claudecat::fleet_view::{pick, summarize, Need, PickAsk, Routes, State};
     let now = now_secs();
     let fresh = Fixture::new("0.5", 0);
     fresh.meminfo(12_000 * 1024, 0);
@@ -3820,6 +3820,17 @@ fn fleet_pick_reads_the_status_document_of_this_build() {
     ];
     let summaries: Vec<_> = rows.iter().map(|r| summarize(r, now)).collect();
     assert!(summaries.iter().all(|s| s.state == State::Ok));
+    // As a plain pick reads them: every host routable, nothing stale, no filter.
+    let plain = |need: Need| PickAsk {
+        need,
+        stale_secs: u64::MAX,
+        routes: Routes::known(
+            None,
+            ["small", "booked", "pressed", "big"].map(str::to_owned),
+        ),
+        routable_only: false,
+        fresh_only: false,
+    };
     for need in [
         Need {
             mb: 3072,
@@ -3830,7 +3841,7 @@ fn fleet_pick_reads_the_status_document_of_this_build() {
             load: 0.0,
         },
     ] {
-        let picked: Vec<_> = pick(&summaries, need)
+        let picked: Vec<_> = pick(&summaries, &plain(need))
             .into_iter()
             .map(|p| serde_json::to_value(p).unwrap())
             .collect();
@@ -3846,7 +3857,7 @@ fn fleet_pick_reads_the_status_document_of_this_build() {
         assert!((1.5..=1.6).contains(&headroom), "{headroom}");
     }
     // Nothing asked: `booked` is listed too, with what its reservations leave it.
-    let mut listed: Vec<_> = pick(&summaries, Need::NOTHING)
+    let mut listed: Vec<_> = pick(&summaries, &plain(Need::NOTHING))
         .into_iter()
         .map(|p| p.host)
         .collect();

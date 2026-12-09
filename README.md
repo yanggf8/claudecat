@@ -213,7 +213,7 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 |---|---|
 | `claudecat fleet push` | 收集本機快照並 upsert 自己那一列（失敗時一行錯誤、exit 1） |
 | `claudecat fleet [--json]` | 全部機器一張表，每台一列（欄位見下）。超過 180 秒沒更新標 `IDLE`；讀不到資源的機器標 `UNKNOWN` |
-| `claudecat fleet pick [--need-mb N] [--need-load X] [--json]` | 依適合度列出放得下的機器：非 UNKNOWN、沒被擋（`blocked` 為空）、記憶體餘裕 ≥ N MB、負載餘裕 ≥ X 核（兩個旗標預設 0，也就是不要求）。負載餘裕最大者優先，同值看記憶體餘裕，再同值照主機名。沒有任何機器合適時 exit 1 |
+| `claudecat fleet pick [--need-mb N] [--need-load X] [--routable] [--fresh] [--json]` | 依適合度列出放得下的機器：非 UNKNOWN、沒被擋（`blocked` 為空）、記憶體餘裕 ≥ N MB、負載餘裕 ≥ X 核（兩個旗標預設 0，也就是不要求）。組內負載餘裕最大者優先，同值看記憶體餘裕，再同值照主機名；組的順序是「連得到且報告新鮮 → 連得到但報告過舊 → 連不到（新鮮的在過舊前面）」，預設不丟掉任何主機。連得到指本機或在 `claudecat_fleet_hosts` 有可用列，其餘是 `no-route`；報告超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘（正整數，預設 120，其他值一行錯誤、exit 2）是 `stale`。hosts 表讀不到時每台的 route 都是 unknown（JSON `null`），stderr 印一行警告；`--routable` 去掉 no-route 的主機（表讀不到時無法奉行，exit 1），`--fresh` 去掉 stale 的。沒有任何機器合適時 exit 1 |
 | `claudecat fleet pick --kind gradle\|other` | **已棄用，保留一個版本。** 等於 `--need-mb 3072 --need-load 1`（gradle）或 `--need-mb 1024 --need-load 0`（other）；明寫的 `--need-mb`／`--need-load` 蓋過對應的預設，並在 stderr 印一行提示改用哪兩個旗標。提示裡的是這次實際的需求值：被蓋過的那一個照旗標的值印，照著提示改寫不會改變需求 |
 | `claudecat fleet tools [--host H] [--json]` | 每台的 codex／turso／wrangler 版本與登入狀態一張表（只需回報；偵測到版本不一致只標 `*`，登入失效只顯示，不會自動升級或重新登入）。`--host .` 是本機；沒這台主機或還沒有機器回報過時 exit 1 |
 
@@ -245,8 +245,10 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 有回報工具時另有 `tools`，裡面是 `codex`、`turso`、`wrangler` 三項，各有 `version`（原始第一行）、`logged_in`、`login_expires_at`，回報不到的欄位省略、找不到該工具的機器是 `null`；`fleet tools --json` 的陣列與 `fleet --json` 相同，只是這一欄的用法一樣。
 `holders`、`compiling` 是上面 RUN、COMP 的兩個數；說不上來時是 `null`（`IDLE` 的列、沒有該欄位的舊版列），不是 0。
 `fleet pick --json` 每筆有 `host`、`load_headroom`、`mem_headroom_mb`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、
-`blocked`（列得出來的主機一律是 `[]`）與 `idle`；`idle: true` 表示記憶體與 load 是舊值。文字版每台一行：
-`<host> load_headroom=<核> mem_headroom_mb=<MB> load=<load_1m>/<max_load>`。
+`blocked`（列得出來的主機一律是 `[]`）、`idle`、`age_secs`（報告年齡，秒）、`stale`（是否超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘）
+與 `route`（`true` 連得到：本機或有可用列；`false` 連不到；`null` hosts 表讀不得而知）；`idle: true` 表示記憶體與 load 是舊值。
+文字版每台一行：`<host> load_headroom=<核> mem_headroom_mb=<MB> load=<load_1m>/<max_load> age=<年齡>`，
+之後視情況接 ` stale` 與 ` no-route`。
 
 **換版遷移（名額與編譯鎖移除後，`fleet --json` 與 `fleet pick --json` 不再有這些欄位）：**
 
@@ -288,7 +290,9 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
   也可用 `CLAUDECAT_FLEET_URL` ＋ `CLAUDECAT_FLEET_TOKEN` 覆蓋（兩個要一起設）。token 不會出現在任何輸出或錯誤訊息。
 - **回報時機、不用常駐程式：**`gate check`／`gate run`／`status` 每次最多每 60 秒在背景起一個 `fleet push`（逾時 2 秒，失敗無聲，絕不拖慢或擋住閘門）；
   時間戳存在資料目錄的 `fleet-last-push`。設了 `CLAUDECAT_PROC_ROOT`（測試用的假 /proc）或 `CLAUDECAT_FLEET_AUTOPUSH=0` 時不推。
-- **閒置機器：**機器只在跑閘門時回報，所以超過 180 秒沒回報（`IDLE`）就是沒工作量，視為可接工作，`fleet pick` 照常列入、排序同正常機器。
+- **閒置機器：**機器只在跑閘門時回報，所以超過 180 秒沒回報（`IDLE`）就是沒工作量，視為可接工作，`fleet pick` 照常列入。
+  但報告超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘（預設 120）就標 `stale`（文字行尾 ` stale`、JSON `stale: true`），
+  排在新鮮的主機之後，`--fresh` 直接去掉——不把舊負載當新鮮的挑；組內排序同正常機器。
   `IDLE` 列的 RUN、COMP 顯示 `-`（JSON 為 `null`）：機器沒在回報，現在跑著什麼不得而知，不當 0。忙碌 session 當 0；
   暖機中的工作（WARM）在暖機窗過後當 0。CPU 與記憶體總量照最後一次回報；負載、負載餘裕與記憶體餘裕是最後一次回報的值，
   表格以 `*` 標示（AGE 為資料年齡），pick JSON 的 `idle: true` 同義。

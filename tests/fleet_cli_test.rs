@@ -156,10 +156,11 @@ fn serve(status_code: u16, reply: impl Fn(&Value) -> Value + Send + 'static) -> 
     Stub { url, requests }
 }
 
-/// SELECTs get `rows`, anything else succeeds, unless `status_code` says to fail every call.
+/// The fleet table's SELECT gets `rows`, the hosts table's an empty table (no host is recorded),
+/// anything else succeeds, unless `status_code` says to fail every call.
 fn stub(rows: Vec<Vec<Value>>, status_code: u16) -> Stub {
     serve(status_code, move |body| {
-        let is_select = body.to_string().contains("SELECT host");
+        let is_select = body.to_string().contains("FROM claudecat_fleet ");
         if is_select {
             json!({"results":[
                 {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
@@ -388,6 +389,29 @@ fn run_home(home: &std::path::Path, stub: &Stub, args: &[&str]) -> Output {
         .env("HOME", home)
         .output()
         .unwrap()
+}
+
+/// `run` with more of the environment set (or unset, by a value of `None`).
+fn run_vars(stub: &Stub, vars: &[(&str, Option<&str>)], args: &[&str]) -> Output {
+    let home = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    cmd.args(args)
+        .env("CLAUDECAT_FLEET_URL", &stub.url)
+        .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+        .env("CLAUDECAT_DATA_DIR", home.path().join("data"))
+        .env("CLAUDECAT_GATE_DIR", home.path().join("gate"))
+        .env("HOME", home.path());
+    for (key, value) in vars {
+        match value {
+            Some(v) => {
+                cmd.env(key, v);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
+    }
+    cmd.output().unwrap()
 }
 
 /// A home whose allowlist file holds `text`, with mode `mode`.
@@ -944,14 +968,16 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
 }
 
 /// Most load headroom first, then most memory. A row of any build counts, an IDLE one too with its
-/// figures flagged old, and an unreadable one never.
+/// figures flagged old, and an unreadable one never. No host is recorded in the hosts table and
+/// none is this machine, so each is `no-route`: kept and marked, and with none reachable the
+/// order is the one the headrooms give.
 #[test]
 fn pick_json_orders_by_load_headroom_includes_idle_and_skips_unknown() {
     let s = stub(
         vec![
-            db_row("small", 10, Ok(status(2000, 0.25, 0))),
-            db_row("big", 10, Ok(status(9000, 0.25, 2))),
-            db_row("full", 10, Ok(status(30000, 0.0, 3))),
+            db_row("small", 60, Ok(status(2000, 0.25, 0))),
+            db_row("big", 60, Ok(status(9000, 0.25, 2))),
+            db_row("full", 60, Ok(status(30000, 0.0, 3))),
             db_row("old", 600, Ok(status(40000, 0.0, 0))),
             db_row("mac", 600, Err("x".into())),
         ],
@@ -961,11 +987,20 @@ fn pick_json_orders_by_load_headroom_includes_idle_and_skips_unknown() {
     assert_eq!(hosts(&v), ["old", "full", "big", "small"]);
     assert_eq!(v[0]["idle"], true);
     assert_eq!(v[1]["idle"], false);
-    // Per host: what is left of its load and memory, the totals they are a share of, and why it
-    // would be blocked, which is never, or it would not be listed.
+    // Per host: what is left of its load and memory, the totals they are a share of, why it
+    // would be blocked (never, or it would not be listed), how old its report is, and whether
+    // it can be reached. The ages are 60 s and 600 s give or take the second the run takes;
+    // nothing here is stale under the default 120 minutes.
+    assert_eq!(v[0]["stale"], false);
+    assert_eq!(v[0]["route"], false);
+    let age = v[0]["age_secs"].as_u64().unwrap();
+    assert!((600..=660).contains(&age), "{age}");
+    let age = v[1]["age_secs"].as_u64().unwrap();
+    assert!((60..=90).contains(&age), "{age}");
     assert_eq!(
         sorted_keys(&v[1]),
         [
+            "age_secs",
             "blocked",
             "cpus",
             "host",
@@ -975,6 +1010,8 @@ fn pick_json_orders_by_load_headroom_includes_idle_and_skips_unknown() {
             "max_load",
             "mem_headroom_mb",
             "mem_total_mb",
+            "route",
+            "stale",
         ],
         "{}",
         v[1]
@@ -988,11 +1025,14 @@ fn pick_json_orders_by_load_headroom_includes_idle_and_skips_unknown() {
         ("load_1m", json!(0.0)),
         ("max_load", json!(6.0)),
         ("blocked", json!([])),
+        ("route", json!(false)),
+        ("stale", json!(false)),
     ] {
         assert_eq!(full[key], value, "{key}");
     }
     assert!(!v.to_string().contains("slot"), "{v}");
-    // The same in text, one line per host, best first.
+    // The same in text, one line per host, best first: the age after the figures it is the age
+    // of, then the `no-route` mark.
     let o = run(&s, &["fleet", "pick"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let out = text(&o.stdout);
@@ -1000,10 +1040,10 @@ fn pick_json_orders_by_load_headroom_includes_idle_and_skips_unknown() {
     assert_eq!(
         lines,
         [
-            "old load_headroom=6.00 mem_headroom_mb=40000 load=0.00/6.00",
-            "full load_headroom=6.00 mem_headroom_mb=30000 load=0.00/6.00",
-            "big load_headroom=5.75 mem_headroom_mb=9000 load=0.25/6.00",
-            "small load_headroom=5.75 mem_headroom_mb=2000 load=0.25/6.00",
+            "old load_headroom=6.00 mem_headroom_mb=40000 load=0.00/6.00 age=10m no-route",
+            "full load_headroom=6.00 mem_headroom_mb=30000 load=0.00/6.00 age=1m no-route",
+            "big load_headroom=5.75 mem_headroom_mb=9000 load=0.25/6.00 age=1m no-route",
+            "small load_headroom=5.75 mem_headroom_mb=2000 load=0.25/6.00 age=1m no-route",
         ]
     );
 }
@@ -1382,6 +1422,170 @@ fn pick_needs_a_pools_worth_of_memory_from_a_machine_that_reports_no_capacity() 
     assert_eq!(hosts(&v), ["old"]);
     assert_eq!(v[0]["mem_headroom_mb"], 2000);
     assert_eq!(v[0]["load_headroom"], 5.5);
+}
+
+/// A `claudecat_fleet` row for `host`, `age` seconds old with `st`, as a machine pushed it.
+fn put_row(db: &Sqlited, host: &str, age: u64, st: Result<Value, String>) {
+    let row = db_row(host, age, st);
+    let v = |i: usize| row[i]["value"].as_str().unwrap().to_owned();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO claudecat_fleet (host, updated_at, payload) VALUES (?, ?, ?)",
+            rusqlite::params![v(0), v(1), v(2)],
+        )
+        .unwrap();
+}
+
+/// A host with no usable row in `claudecat_fleet_hosts` that is not this machine is `no-route`:
+/// kept by default but listed last and marked, in the JSON and in the text; `--routable` leaves
+/// it out. This machine needs no row of its own.
+#[test]
+fn pick_marks_a_host_with_no_route_and_lists_it_last() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    // 5.5 cores; 5.75 cores; 6.0 cores, so the no-route host would lead by headroom.
+    put_row(&db, "rowed", 60, Ok(new_status(0.5, 9000, 6.0, &[])));
+    put_row(&db, "lost", 60, Ok(new_status(0.25, 2000, 6.0, &[])));
+    put_row(&db, &this_host(), 60, Ok(new_status(0.0, 500, 6.0, &[])));
+    let o = run(
+        &db.stub,
+        &["fleet", "hosts", "set", "rowed", "u@100.69.52.22:2222"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v = json_of(&db.stub, &["fleet", "pick", "--json"]);
+    // Reachable and fresh first -- this machine with no row of its own among them -- then the
+    // no-route host, whatever its headroom.
+    assert_eq!(hosts(&v), [this_host().as_str(), "rowed", "lost"]);
+    assert_eq!(v[0]["route"], true);
+    assert_eq!(v[1]["route"], true);
+    assert_eq!(v[2]["route"], false);
+    let o = run(&db.stub, &["fleet", "pick"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(
+        !lines[0].contains("no-route") && !lines[1].contains("no-route"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[2].starts_with("lost load_headroom=5.75 mem_headroom_mb=2000 load=0.25/6.00 age="),
+        "{lines:?}"
+    );
+    assert!(lines[2].ends_with(" no-route"), "{lines:?}");
+    let v = json_of(&db.stub, &["fleet", "pick", "--routable", "--json"]);
+    assert_eq!(hosts(&v), [this_host().as_str(), "rowed"]);
+}
+
+/// Where the hosts table cannot be read, no host's route is told: a plain pick keeps them all
+/// (JSON `route: null`), says one warning line, and still orders them by headroom;
+/// `--routable`, which could not be honoured then, is an error of one line.
+#[test]
+fn pick_with_an_unreadable_hosts_table_keeps_every_host_or_refuses_routable() {
+    let db = faulty(|_, sql| {
+        sql.contains("claudecat_fleet_hosts")
+            .then(|| "the table is locked".to_owned())
+    });
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    // 5.5 cores; 6.0 cores.
+    put_row(&db, "first", 60, Ok(new_status(0.5, 9000, 6.0, &[])));
+    put_row(&db, "second", 600, Ok(new_status(0.0, 40000, 6.0, &[])));
+    let o = run(&db.stub, &["fleet", "pick", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stderr).lines().collect::<Vec<_>>(),
+        ["fleet pick: warning: which hosts can be reached cannot be told: Turso statement failed: the table is locked"]
+    );
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(hosts(&v), ["second", "first"]);
+    assert!(
+        v.as_array().unwrap().iter().all(|r| r["route"].is_null()),
+        "{v}"
+    );
+    let o = run(&db.stub, &["fleet", "pick", "--routable"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(
+        text(&o.stderr).lines().collect::<Vec<_>>(),
+        ["fleet pick: --routable cannot be honoured: which hosts can be reached cannot be told: Turso statement failed: the table is locked"]
+    );
+    assert!(o.stdout.is_empty(), "{}", text(&o.stdout));
+}
+
+/// A report older than `CLAUDECAT_FLEET_STALE_MIN` minutes (120 by default) makes its pick
+/// `stale`: marked in the JSON and the text, ordered after the fresh ones whatever its headroom,
+/// and left out by `--fresh`. A value that is not a positive integer is an error naming the
+/// variable and the value, exit 2.
+#[test]
+fn pick_marks_stale_reports_orders_them_last_and_reads_the_stale_min_env() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    // 5.5 cores; 6.0 cores and IDLE.
+    put_row(&db, "fresh", 60, Ok(new_status(0.5, 9000, 6.0, &[])));
+    put_row(&db, "old", 600, Ok(new_status(0.0, 40000, 6.0, &[])));
+    for host in ["fresh", "old"] {
+        let o = run(
+            &db.stub,
+            &["fleet", "hosts", "set", host, "u@100.69.52.22:2222"],
+        );
+        assert_eq!(o.status.code(), Some(0), "{host}: {}", text(&o.stderr));
+    }
+    // The default limit is 120 minutes: a 600 s report is fresh, and the IDLE host leads.
+    let v = json_of(&db.stub, &["fleet", "pick", "--json"]);
+    assert_eq!(hosts(&v), ["old", "fresh"]);
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["stale"] == json!(false)),
+        "{v}"
+    );
+    // Five minutes: the 600 s report is stale and goes last.
+    let stale =
+        |args: &[&str]| run_vars(&db.stub, &[("CLAUDECAT_FLEET_STALE_MIN", Some("5"))], args);
+    let o = stale(&["fleet", "pick", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(hosts(&v), ["fresh", "old"]);
+    assert_eq!(v[0]["stale"], json!(false));
+    assert_eq!(v[1]["stale"], json!(true));
+    let o = stale(&["fleet", "pick"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].starts_with("fresh load_headroom=5.50 mem_headroom_mb=9000 load=0.50/6.00 age=")
+            && !lines[0].contains("stale"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].starts_with("old load_headroom=6.00 mem_headroom_mb=40000 load=0.00/6.00 age=")
+            && lines[1].ends_with(" stale"),
+        "{lines:?}"
+    );
+    let o = stale(&["fleet", "pick", "--fresh", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(hosts(&v), ["fresh"]);
+    // A value that is not a positive integer: one line naming the variable and the value.
+    for bad in ["0", "-3", "1.5", "soon"] {
+        let o = run_vars(
+            &db.stub,
+            &[("CLAUDECAT_FLEET_STALE_MIN", Some(bad))],
+            &["fleet", "pick"],
+        );
+        assert_eq!(o.status.code(), Some(2), "{bad}");
+        assert_eq!(
+            text(&o.stderr),
+            format!(
+                "fleet pick: CLAUDECAT_FLEET_STALE_MIN must be a positive integer of minutes, got {bad}\n"
+            ),
+            "{bad}"
+        );
+        assert!(o.stdout.is_empty(), "{bad}: {}", text(&o.stdout));
+    }
 }
 
 /// What `args` (a `fleet sessions --json` run) listed: one object per row. `updated_at` is

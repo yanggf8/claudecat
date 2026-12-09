@@ -6,7 +6,10 @@ use crate::fleet_sessions::{
     HostRow, Membership, SessionRow, Start, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
 };
 use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
-use crate::fleet_view::{pick, render_table, render_tools_table, summarize, Need, Pool, Summary};
+use crate::fleet_view::{
+    format_age, pick, render_table, render_tools_table, stale_secs, summarize, Need, PickAsk, Pool,
+    Routes, Summary,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -155,13 +158,25 @@ fn need_of(
     (need, notice)
 }
 
-/// Hosts ordered by fitness for a new job; exit 1 when none is fit.
+/// Hosts ordered by fitness for a new job; exit 1 when none is fit, exit 2 when
+/// `CLAUDECAT_FLEET_STALE_MIN` is not a positive integer.
 pub fn pick_cmd(
     kind: Option<Pool>,
     need_mb: Option<u64>,
     need_load: Option<f64>,
+    routable: bool,
+    fresh: bool,
     json: bool,
 ) -> i32 {
+    // The stale limit first, as an argument error is read before anything is: one line naming
+    // the variable and the value.
+    let stale = match stale_secs(std::env::var("CLAUDECAT_FLEET_STALE_MIN").ok().as_deref()) {
+        Ok(secs) => secs,
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "fleet pick: {e}");
+            return 2;
+        }
+    };
     let (need, notice) = need_of(kind, need_mb, need_load);
     if let Some(notice) = notice {
         let _ = writeln!(std::io::stderr(), "{notice}");
@@ -170,7 +185,40 @@ pub fn pick_cmd(
         Ok(r) => r,
         Err(e) => return fail(&e),
     };
-    let fit = pick(&rows, need);
+    // Which hosts can be reached: this machine needs no row, the rest as `fleet hosts` tells
+    // them. A table that cannot be read tells no route -- never a guess of `no-route` -- and
+    // `--routable`, which could not be honoured then, is an error.
+    let routes = match open_store().and_then(|s| s.list_hosts()) {
+        Ok(listed) => Routes::known(
+            crate::host::resolve_host(),
+            listed
+                .iter()
+                .filter(|h| h.row().is_some())
+                .map(|h| h.host.clone()),
+        ),
+        Err(e) => {
+            if routable {
+                return fail(&format!(
+                    "fleet pick: --routable cannot be honoured: which hosts can be reached cannot be told: {e}"
+                ));
+            }
+            let _ = writeln!(
+                std::io::stderr(),
+                "fleet pick: warning: which hosts can be reached cannot be told: {e}"
+            );
+            Routes::untold()
+        }
+    };
+    let fit = pick(
+        &rows,
+        &PickAsk {
+            need,
+            stale_secs: stale,
+            routes,
+            routable_only: routable,
+            fresh_only: fresh,
+        },
+    );
     if fit.is_empty() {
         return fail(
             "fleet pick: no eligible host (every host is unknown, blocked, or has less memory or load headroom than asked for)",
@@ -183,10 +231,24 @@ pub fn pick_cmd(
         );
     } else {
         for p in &fit {
-            println!(
-                "{} load_headroom={:.2} mem_headroom_mb={} load={:.2}/{:.2}",
-                p.host, p.load_headroom, p.mem_headroom_mb, p.load_1m, p.max_load
+            // The age after the figures it is the age of, then the two marks a coordinator
+            // should know before dispatching.
+            let mut line = format!(
+                "{} load_headroom={:.2} mem_headroom_mb={} load={:.2}/{:.2} age={}",
+                p.host,
+                p.load_headroom,
+                p.mem_headroom_mb,
+                p.load_1m,
+                p.max_load,
+                format_age(p.age_secs)
             );
+            if p.stale {
+                line.push_str(" stale");
+            }
+            if p.no_route() {
+                line.push_str(" no-route");
+            }
+            println!("{line}");
         }
     }
     0

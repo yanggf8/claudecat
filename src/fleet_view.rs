@@ -156,6 +156,92 @@ pub struct Pick {
     pub blocked: Vec<String>,
     /// The figures are the last reported ones of a machine that has gone quiet.
     pub idle: bool,
+    /// Seconds since the machine last reported (`age_secs` of its row).
+    pub age_secs: u64,
+    /// The report is older than the stale limit (`CLAUDECAT_FLEET_STALE_MIN`): its figures may
+    /// be long past, so it is listed after the fresh ones.
+    pub stale: bool,
+    /// Whether the host can be dispatched to: this machine or a usable `claudecat_fleet_hosts`
+    /// row (`true`), neither (`false`), or not told where the hosts table could not be read.
+    pub route: Option<bool>,
+}
+
+impl Pick {
+    /// `no-route`: told unreachable. Untold (`None`) is not -- never a guess.
+    pub fn no_route(&self) -> bool {
+        self.route == Some(false)
+    }
+}
+
+/// The reachability of the hosts of a pick, as `fleet hosts` tells it and this machine knows
+/// itself: a host is routable when it is this machine (`me`, the name `resolve_host()` gives) or
+/// has a usable row in `claudecat_fleet_hosts`; one that is neither is `no-route`. Where the
+/// table could not be read no route is told, which is not `no-route`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Routes {
+    Known {
+        me: Option<String>,
+        with_row: std::collections::HashSet<String>,
+    },
+    Untold,
+}
+
+impl Routes {
+    /// The routes of a read hosts table: `me` this machine's own name, and the hosts that have a
+    /// usable row.
+    pub fn known(me: Option<String>, with_row: impl IntoIterator<Item = String>) -> Routes {
+        Routes::Known {
+            me,
+            with_row: with_row.into_iter().collect(),
+        }
+    }
+
+    /// The routes of a hosts table that could not be read: untold, and no host guessed
+    /// `no-route`.
+    pub fn untold() -> Routes {
+        Routes::Untold
+    }
+
+    /// The route of one host: `Some(true)` where it can be reached, `Some(false)` where it is
+    /// `no-route`, `None` where the table could not be read.
+    pub fn route(&self, host: &str) -> Option<bool> {
+        match self {
+            Routes::Known { me, with_row } => {
+                Some(me.as_deref() == Some(host) || with_row.contains(host))
+            }
+            Routes::Untold => None,
+        }
+    }
+}
+
+/// The default of `CLAUDECAT_FLEET_STALE_MIN`, in minutes: past this age a pick is `stale`.
+pub const DEFAULT_STALE_MIN: u64 = 120;
+
+/// The stale limit in seconds, as `CLAUDECAT_FLEET_STALE_MIN` states it: minutes, a positive
+/// integer, `DEFAULT_STALE_MIN` where the variable is not set. Any other value is `Err` naming
+/// the variable and the value -- not silently the default, which would call old load fresh.
+pub fn stale_secs(value: Option<&str>) -> Result<u64, String> {
+    let minutes = match value {
+        None => DEFAULT_STALE_MIN,
+        Some(v) => v.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(|| {
+            format!("CLAUDECAT_FLEET_STALE_MIN must be a positive integer of minutes, got {v}")
+        })?,
+    };
+    Ok(minutes.saturating_mul(60))
+}
+
+/// What `fleet pick` is asked: the needs of the job, the age past which a report is `stale`, the
+/// routes of the hosts, and the `--routable` and `--fresh` filters.
+#[derive(Clone, Debug)]
+pub struct PickAsk {
+    pub need: Need,
+    /// The stale limit, in seconds (of `CLAUDECAT_FLEET_STALE_MIN`).
+    pub stale_secs: u64,
+    pub routes: Routes,
+    /// `--routable`: leave the `no-route` hosts out.
+    pub routable_only: bool,
+    /// `--fresh`: leave the stale hosts out.
+    pub fresh_only: bool,
 }
 
 /// Seconds since the epoch for `YYYY-MM-DDTHH:MM:SSZ`; None for anything else.
@@ -570,16 +656,26 @@ pub fn render_tools_table(rows: &[Summary]) -> String {
     out
 }
 
-/// Hosts with room for a job that needs `need`: readable (silent ones count as idle), not blocked,
-/// with at least that much memory headroom and that much load headroom. One whose headroom is not
-/// to be known is left out, there being no telling whether it fits. Best first: most load headroom,
-/// then most memory headroom, then by name. Nothing else decides -- slots least of all.
-pub fn pick(rows: &[Summary], need: Need) -> Vec<Pick> {
+/// Hosts with room for a job that needs `ask.need`: readable (silent ones count as idle), not
+/// blocked, with at least that much memory headroom and that much load headroom. One whose
+/// headroom is not to be known is left out, there being no telling whether it fits. Best first
+/// within its group: most load headroom, then most memory headroom, then by name; and the groups
+/// run reachable (or of untold route) and fresh, then those stale, then `no-route`, fresh before
+/// stale in it. `ask.routable_only` leaves the `no-route` hosts out, `ask.fresh_only` the stale
+/// ones. Nothing else decides -- slots least of all.
+pub fn pick(rows: &[Summary], ask: &PickAsk) -> Vec<Pick> {
     let mut fit: Vec<Pick> = rows
         .iter()
         .filter(|r| matches!(r.state, State::Ok | State::Idle))
         .filter(|r| r.blocked.is_empty())
         .filter_map(|r| {
+            // Told outside, where this machine and the hosts table are read: here a unit test
+            // needs neither.
+            let route = ask.routes.route(&r.host);
+            let stale = r.age_secs > ask.stale_secs;
+            if (ask.routable_only && route == Some(false)) || (ask.fresh_only && stale) {
+                return None;
+            }
             Some(Pick {
                 host: r.host.clone(),
                 load_headroom: r.load_headroom?,
@@ -590,13 +686,20 @@ pub fn pick(rows: &[Summary], need: Need) -> Vec<Pick> {
                 max_load: r.max_load?,
                 blocked: r.blocked.clone(),
                 idle: r.state == State::Idle,
+                age_secs: r.age_secs,
+                stale,
+                route,
             })
         })
-        .filter(|p| p.mem_headroom_mb >= need.mb && p.load_headroom >= need.load)
+        .filter(|p| p.mem_headroom_mb >= ask.need.mb && p.load_headroom >= ask.need.load)
         .collect();
+    // The group a pick is listed in: 0 reachable-or-untold and fresh, 1 those stale, 2 `no-route`
+    // and fresh, 3 those stale.
+    let group = |p: &Pick| (u8::from(p.no_route()), u8::from(p.stale));
     fit.sort_by(|a, b| {
-        b.load_headroom
-            .total_cmp(&a.load_headroom)
+        group(a)
+            .cmp(&group(b))
+            .then(b.load_headroom.total_cmp(&a.load_headroom))
             .then(b.mem_headroom_mb.cmp(&a.mem_headroom_mb))
             .then(a.host.cmp(&b.host))
     });
@@ -939,6 +1042,21 @@ mod tests {
 
     fn hosts(picked: &[Pick]) -> Vec<&str> {
         picked.iter().map(|p| p.host.as_str()).collect()
+    }
+
+    /// `pick` as it read before route and age were told: every listed host routable, nothing
+    /// stale, no filter. The tests of the needs and of the within-group order keep their meaning.
+    fn plain_pick(rows: &[Summary], need: Need) -> Vec<Pick> {
+        pick(
+            rows,
+            &PickAsk {
+                need,
+                stale_secs: u64::MAX,
+                routes: Routes::known(None, rows.iter().map(|r| r.host.clone())),
+                routable_only: false,
+                fresh_only: false,
+            },
+        )
     }
 
     #[test]
@@ -1297,7 +1415,7 @@ mod tests {
             (fresh.load_headroom, fresh.mem_headroom_mb, fresh.warming),
             (Some(3.0), Some(4904), Some(1))
         );
-        let alone = |need: Need| pick(std::slice::from_ref(&fresh), need).len();
+        let alone = |need: Need| plain_pick(std::slice::from_ref(&fresh), need).len();
         assert_eq!(
             alone(Need {
                 mb: 4904,
@@ -1317,7 +1435,7 @@ mod tests {
         assert_eq!(alone(Need { mb: 0, load: 3.5 }), 0, "and one core short");
         // The twin reported 100 s ago is asked for the same and has all of it.
         let stale = reported("stale", 100, capacity(1.0, 9000, 2.0, 4096, json!([])));
-        let alone = |need: Need| pick(std::slice::from_ref(&stale), need).len();
+        let alone = |need: Need| plain_pick(std::slice::from_ref(&stale), need).len();
         assert_eq!(
             alone(Need {
                 mb: 9000,
@@ -1380,7 +1498,7 @@ mod tests {
             dropped
         );
         // Picked on what is left: 4904 MB there, not the 9000 of a row whose window has passed.
-        let fits = |s: &Summary, need: Need| pick(std::slice::from_ref(s), need).len();
+        let fits = |s: &Summary, need: Need| plain_pick(std::slice::from_ref(s), need).len();
         assert_eq!(
             fits(
                 &long,
@@ -1457,11 +1575,11 @@ mod tests {
         assert_eq!(reported("stale", 100, measured).blocked, ["load"]);
         // So the stale row is picked, and a fresh one saying the same is not.
         assert_eq!(
-            hosts(&pick(std::slice::from_ref(&stale), Need::NOTHING)),
+            hosts(&plain_pick(std::slice::from_ref(&stale), Need::NOTHING)),
             ["stale"]
         );
         let fresh = reported("fresh", 5, capacity(5.5, 9000, 1.0, 0, json!(["load"])));
-        assert!(pick(std::slice::from_ref(&fresh), Need::NOTHING).is_empty());
+        assert!(plain_pick(std::slice::from_ref(&fresh), Need::NOTHING).is_empty());
     }
 
     /// `fleet pick --need-load X`: a host must have X cores of load headroom, exactly that much
@@ -1474,7 +1592,7 @@ mod tests {
             reported("short", 5, capacity(4.5, 30000, 0.0, 0, json!([]))), // 1.5 cores
         ];
         let listed = |load: f64| -> Vec<String> {
-            pick(&rows, Need { mb: 0, load })
+            plain_pick(&rows, Need { mb: 0, load })
                 .into_iter()
                 .map(|p| p.host)
                 .collect()
@@ -1507,7 +1625,7 @@ mod tests {
             // Idle: 5.5 cores and 50000 MB, as last reported.
             unreported("h-idle", 500, 0.5, 50000),
         ];
-        let picked = pick(&rows, Need::NOTHING);
+        let picked = plain_pick(&rows, Need::NOTHING);
         assert_eq!(
             hosts(&picked),
             [
@@ -1525,6 +1643,125 @@ mod tests {
         assert!(!p("f-stale").idle);
         assert!(p("h-idle").idle);
         assert_eq!(p("g-old").cpus, Some(6));
+    }
+
+    /// The groups of a pick: reachable (or of untold route) and fresh first, then those stale,
+    /// then `no-route`, fresh before stale in it. Within a group the order is as ever, so the
+    /// `no-route` host with the most headroom is not first. A route that could not be told is
+    /// never `no-route`: it groups with the reachable and drops no host.
+    #[test]
+    fn pick_groups_the_reachable_and_fresh_before_the_rest() {
+        let rows = [
+            // 5.0 cores, fresh, no route to it.
+            reported("z-no-row", 5, capacity(1.0, 9000, 0.0, 0, json!([]))),
+            // 4.0 cores, fresh, this machine: no row of its own needed.
+            reported("here", 5, capacity(2.0, 9000, 0.0, 0, json!([]))),
+            // 3.0 cores, stale (past 300 s), reachable by its row.
+            reported("rowed", 600, capacity(3.0, 9000, 0.0, 0, json!([]))),
+            // 2.0 cores, stale, no route.
+            reported("nowhere", 600, capacity(4.0, 9000, 0.0, 0, json!([]))),
+        ];
+        let ask = |routes: Routes| PickAsk {
+            need: Need::NOTHING,
+            stale_secs: 300,
+            routes,
+            routable_only: false,
+            fresh_only: false,
+        };
+        let picked = pick(
+            &rows,
+            &ask(Routes::known(Some("here".into()), ["rowed".to_owned()])),
+        );
+        assert_eq!(hosts(&picked), ["here", "rowed", "z-no-row", "nowhere"]);
+        let p = |host: &str| picked.iter().find(|p| p.host == host).unwrap();
+        assert_eq!(p("here").route, Some(true));
+        assert_eq!(p("rowed").route, Some(true));
+        assert_eq!(p("z-no-row").route, Some(false));
+        assert_eq!(p("z-no-row").age_secs, 5);
+        assert!(!p("here").stale);
+        assert!(p("rowed").stale);
+        assert!(p("z-no-row").no_route());
+        assert!(!p("here").no_route());
+        // An untold route is not `no-route`: every host keeps its place among the reachable.
+        let picked = pick(&rows, &ask(Routes::untold()));
+        assert_eq!(hosts(&picked), ["z-no-row", "here", "rowed", "nowhere"]);
+        assert!(picked.iter().all(|p| p.route.is_none()));
+    }
+
+    /// `--routable` leaves the `no-route` hosts out and `--fresh` the stale ones; together they
+    /// leave what is both. `--routable` keeps a host of untold route, which is no `no-route`.
+    #[test]
+    fn routable_and_fresh_leave_out_only_what_they_name() {
+        let rows = [
+            reported("z-no-row", 5, capacity(1.0, 9000, 0.0, 0, json!([]))),
+            reported("here", 5, capacity(2.0, 9000, 0.0, 0, json!([]))),
+            reported("rowed", 600, capacity(3.0, 9000, 0.0, 0, json!([]))),
+            reported("nowhere", 600, capacity(4.0, 9000, 0.0, 0, json!([]))),
+        ];
+        let ask = |routes: Routes, routable_only: bool, fresh_only: bool| PickAsk {
+            need: Need::NOTHING,
+            stale_secs: 300,
+            routes,
+            routable_only,
+            fresh_only,
+        };
+        let known = Routes::known(Some("here".into()), ["rowed".to_owned()]);
+        assert_eq!(
+            hosts(&pick(&rows, &ask(known.clone(), true, false))),
+            ["here", "rowed"]
+        );
+        assert_eq!(
+            hosts(&pick(&rows, &ask(known.clone(), false, true))),
+            ["here", "z-no-row"]
+        );
+        assert_eq!(hosts(&pick(&rows, &ask(known, true, true))), ["here"]);
+        // Untold route: kept, `--routable` or not, for none of it is `no-route`.
+        assert_eq!(
+            hosts(&pick(&rows, &ask(Routes::untold(), true, false))),
+            ["z-no-row", "here", "rowed", "nowhere"]
+        );
+    }
+
+    /// A pick turns stale one second past the limit: at exactly `stale_secs` it is fresh, and
+    /// `--fresh` drops it from the second past on.
+    #[test]
+    fn a_pick_is_stale_one_second_past_the_limit_not_at_it() {
+        let at = |age: u64| {
+            [reported(
+                "host",
+                age,
+                capacity(1.0, 9000, 0.0, 0, json!([])),
+            )]
+        };
+        let ask = |fresh_only: bool| PickAsk {
+            need: Need::NOTHING,
+            stale_secs: 300,
+            routes: Routes::known(None, ["host".to_owned()]),
+            routable_only: false,
+            fresh_only,
+        };
+        let at_limit = &pick(&at(300), &ask(false));
+        assert_eq!((at_limit[0].stale, at_limit[0].age_secs), (false, 300));
+        assert_eq!(pick(&at(300), &ask(true)).len(), 1);
+        let past = &pick(&at(301), &ask(false));
+        assert_eq!((past[0].stale, past[0].age_secs), (true, 301));
+        assert!(pick(&at(301), &ask(true)).is_empty());
+    }
+
+    /// `CLAUDECAT_FLEET_STALE_MIN` is minutes, a positive integer; anything else is an error
+    /// naming the variable and the value, and where it is not set the default stands.
+    #[test]
+    fn the_stale_limit_is_positive_integer_minutes_or_an_error_naming_both() {
+        assert_eq!(stale_secs(None), Ok(DEFAULT_STALE_MIN * 60));
+        assert_eq!(stale_secs(Some("1")), Ok(60));
+        assert_eq!(stale_secs(Some("120")), Ok(7200));
+        for bad in ["", "0", "-1", "1.5", "abc", " 5"] {
+            let err = stale_secs(Some(bad)).unwrap_err();
+            assert!(
+                err.contains("CLAUDECAT_FLEET_STALE_MIN") && err.contains(bad),
+                "{bad:?}: {err}"
+            );
+        }
     }
 
     /// A host that would be denied a build now is not picked, however much room it has, and
@@ -1546,7 +1783,10 @@ mod tests {
             // Exactly at the limit is allowed.
             unreported("at-limit", 5, 6.0, 9000),
         ];
-        assert_eq!(hosts(&pick(&rows, Need::NOTHING)), ["fine", "at-limit"]);
+        assert_eq!(
+            hosts(&plain_pick(&rows, Need::NOTHING)),
+            ["fine", "at-limit"]
+        );
     }
 
     /// With no capacity either, the top-level `load_1m`, `limits.max_load` and `mem_available_mb`
@@ -1564,7 +1804,7 @@ mod tests {
             unreported("old-over", 500, 6.5, 9000),
         ];
         assert_eq!(
-            hosts(&pick(&rows, Need { mb: 1, load: 0.0 })),
+            hosts(&plain_pick(&rows, Need { mb: 1, load: 0.0 })),
             ["fits", "equal"]
         );
         assert_eq!(rows[0].blocked, ["load"]);
