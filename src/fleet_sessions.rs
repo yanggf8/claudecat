@@ -9,6 +9,7 @@ use crate::fleet_view::align;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 /// The table of v3. `CREATE TABLE IF NOT EXISTS` cannot add v3's columns to the table of the
 /// first attempt, so v3 has a table of its own.
@@ -20,15 +21,19 @@ pub const OLD_SESSIONS_TABLE: &str = "claudecat_fleet_sessions";
 /// One row per (host, session). "(host, dir) unique" is not a constraint here: it is on the
 /// expanded, canonicalized directory, which SQL cannot see; `dir_in_use` and `revalidate` hold it.
 ///
-/// `squad` and `flagship` came later: a table made before them gets them from
+/// `squad`, `flagship` and `env` came later: a table made before them gets them from
 /// `Store::sessions_ready`, which adds each one only where it is missing.
-pub const CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, squad TEXT, flagship INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(host, session))";
+pub const CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, squad TEXT, flagship INTEGER NOT NULL DEFAULT 0, env TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(host, session))";
 /// The columns added after the table was first made, each with what `ADD COLUMN` adds: in the
 /// order `CREATE_SESSIONS_SQL` has them, so a table migrated and a table made new are alike.
-const ADDED_COLUMNS: [(&str, &str); 2] = [
+const ADDED_COLUMNS: [(&str, &str); 3] = [
     ("squad", "squad TEXT"),
     ("flagship", "flagship INTEGER NOT NULL DEFAULT 0"),
+    ("env", ENV_COLUMN_DEFINITION),
 ];
+/// The env column on its own: the one added column `fleet ensure` reads (the line it types
+/// carries the env), so `session_cells` adds it alone where `sessions_ready` would add all.
+const ENV_COLUMN_DEFINITION: &str = "env TEXT NOT NULL DEFAULT '{}'";
 /// The columns the sessions table has, by name: what `sessions_ready` adds to.
 pub const SESSION_COLUMNS_SQL: &str =
     "SELECT name FROM pragma_table_info('claudecat_fleet_sessions_v2')";
@@ -43,16 +48,22 @@ pub const UNIQUE_FAILED: &str = "UNIQUE constraint failed";
 /// the one-flagship index cannot be made.
 pub const DOUBLE_FLAGSHIPS_SQL: &str = "SELECT squad, host, session FROM claudecat_fleet_sessions_v2 WHERE flagship = 1 AND squad IN (SELECT squad FROM claudecat_fleet_sessions_v2 WHERE flagship = 1 GROUP BY squad HAVING count(*) > 1) ORDER BY squad, host, session";
 /// Writes the squad too. A binary from before squads lists its own columns and sets only those
-/// on a conflict, so its `set` of a row leaves the squad the row has.
-pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship";
-/// What `fleet sessions` and `fleet` read: the rows with their squad. `fleet ensure` keeps
-/// reading `SELECT_SESSIONS_OF_HOST_SQL`, without it: a squad decides nothing there.
-pub const LIST_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
-pub const LIST_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
+/// on a conflict, so its `set` of a row leaves the squad the row has (the same holds for a
+/// binary from before env, and the row's env).
+pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship, env) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship, env = excluded.env";
+/// What `fleet sessions` and `fleet` read: the rows with their env and squad. `fleet ensure`
+/// keeps reading `SESSION_CELLS_OF_HOST_SQL`, without the squad: a squad decides nothing there.
+/// The env sits at the cell after `updated_at`, where that reading has it too.
+pub const LIST_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, squad, flagship FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
+pub const LIST_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, squad, flagship FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 /// The flagship of a squad other than the row (host, session) itself.
 pub const FLAGSHIP_OF_SQUAD_SQL: &str = "SELECT host, session FROM claudecat_fleet_sessions_v2 WHERE squad = ? AND flagship = 1 AND NOT (host = ? AND session = ?) ORDER BY host, session LIMIT 1";
 pub const SELECT_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
 pub const SELECT_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
+/// What `fleet ensure` keeps as its local copy (4.1 step 3): the columns of
+/// `SELECT_SESSIONS_OF_HOST_SQL` and the env at the cell after `updated_at`, where the listing
+/// reads it too, but neither the squad nor the flagship, which no line typed into a pane needs.
+pub const SESSION_CELLS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 pub const DELETE_SESSION_SQL: &str =
     "DELETE FROM claudecat_fleet_sessions_v2 WHERE host = ? AND session = ?";
 /// Whether the retired table is still there. Its rows are not touched.
@@ -140,6 +151,9 @@ pub struct SessionRow {
     pub launcher: String,
     /// Flags for the launcher, each followed by its one value.
     pub args: Vec<String>,
+    /// Environment variables the launcher runs with, by key: which may exist is the reading
+    /// machine's allowlist, as the launcher is.
+    pub env: BTreeMap<String, String>,
     pub enabled: bool,
     pub updated_at: String,
 }
@@ -164,6 +178,13 @@ pub struct Listed {
     pub launcher: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<Vec<String>>,
+    /// The env as read back; `None` when its cell could not be read. Shown masked
+    /// (`shown_env`).
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_shown_env"
+    )]
+    pub env: Option<BTreeMap<String, String>>,
     pub enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
@@ -190,6 +211,7 @@ impl Listed {
             start: Some(row.start),
             launcher: Some(row.launcher.clone()),
             args: Some(row.args.clone()),
+            env: Some(row.env.clone()),
             enabled: Some(row.enabled),
             updated_at: Some(row.updated_at.clone()),
             squad: None,
@@ -220,6 +242,7 @@ impl Listed {
             start: self.start?,
             launcher: self.launcher.clone()?,
             args: self.args.clone()?,
+            env: self.env.clone()?,
             enabled: self.enabled?,
             updated_at: self.updated_at.clone()?,
         })
@@ -239,6 +262,26 @@ pub fn parse_squad(s: &str) -> Result<String, String> {
     } else {
         Err(SQUAD_RULE.to_owned())
     }
+}
+
+/// The `--env KEY=VALUE` values of `set` as one map: the first `=` splits a pair, and a key
+/// given twice is an error (the last one would silently win otherwise). The key's shape and
+/// the value's bytes are `check_row`'s to hold, on the write as on the read.
+pub fn parse_env(pairs: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
+    for pair in pairs {
+        let Some((key, value)) = pair.split_once('=') else {
+            return Err(format!(
+                "env `{}` must be KEY=VALUE (the first `=` splits)",
+                printable(pair)
+            ));
+        };
+        if env.contains_key(key) {
+            return Err(format!("env key `{}` is given twice", printable(key)));
+        }
+        env.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(env)
 }
 
 /// The squad a row is written with: none, or a squad and whether the row is its flagship.
@@ -453,6 +496,7 @@ pub fn upsert_session_request(row: &SessionRow, membership: &Membership) -> Valu
                 .map(text_arg)
                 .unwrap_or_else(|| json!({"type": "null"})),
             int_arg(i64::from(u8::from(membership.flagship))),
+            text_arg(&serde_json::to_string(&row.env).unwrap_or_else(|_| "{}".into())),
         ],
     }})
 }
@@ -561,10 +605,11 @@ pub(crate) fn rows_of(result: &Value) -> &[Value] {
 
 /// One row as Turso sent it. Whatever is wrong with it, it comes back: with `state` `invalid`
 /// and `reason` saying what could not be read. Every text column must be a text cell, except
-/// that `window` may be SQL NULL (no window); `enabled` must be an integer 0 or 1. `squad` and
-/// `flagship` (cells 10 and 11) are read when they are there and never make a row invalid: a
-/// squad that is not text is no squad, and a flagship that is not the integer 1 is none. The
-/// local copy of `fleet ensure` has ten cells: no squad.
+/// that `window` may be SQL NULL (no window); `enabled` must be an integer 0 or 1; `env` (cell
+/// 10) must be a JSON object of string to string -- a cell that is not there is no env, the
+/// shape a local copy of `fleet ensure` from before env has. `squad` and `flagship` (cells 11
+/// and 12) are read when they are there and never make a row invalid: a squad that is not text
+/// is no squad, and a flagship that is not the integer 1 is none.
 fn read_session_row(row: &Value) -> Listed {
     const TEXT: [(usize, &str, bool); 9] = [
         (0, "host", false),
@@ -577,10 +622,15 @@ fn read_session_row(row: &Value) -> Listed {
         (7, "args", false),
         (9, "updated_at", false),
     ];
-    let cells: Vec<Cell> = (0..12).map(|i| cell(row, i)).collect();
+    let cells: Vec<Cell> = (0..13).map(|i| cell(row, i)).collect();
     let text = |i: usize| cells[i].text().map(str::to_owned);
     let start = text(5).and_then(|s| Start::parse(&s));
     let args = text(7).and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok());
+    let env = match &cells[10] {
+        Cell::Text(s) => serde_json::from_str::<BTreeMap<String, String>>(s).ok(),
+        Cell::Missing => Some(BTreeMap::new()),
+        _ => None,
+    };
     let enabled = match cells[8] {
         Cell::Integer(0) => Some(false),
         Cell::Integer(1) => Some(true),
@@ -605,6 +655,13 @@ fn read_session_row(row: &Value) -> Listed {
     if text(7).is_some() && args.is_none() {
         clauses.push("args is not a JSON array of strings".to_owned());
     }
+    match &cells[10] {
+        Cell::Missing => {}
+        Cell::Text(_) if env.is_some() => {}
+        Cell::Text(_) => clauses.push("env is not a JSON object of strings".to_owned()),
+        Cell::Null => clauses.push("env is NULL".to_owned()),
+        other => clauses.push(format!("env is not text ({})", other.kind().unwrap())),
+    }
     Listed {
         host: text(0).unwrap_or_default(),
         session: text(1).unwrap_or_default(),
@@ -614,10 +671,11 @@ fn read_session_row(row: &Value) -> Listed {
         start,
         launcher: text(6),
         args,
+        env,
         enabled,
         updated_at: text(9),
-        squad: text(10),
-        flagship: cells[11] == Cell::Integer(1),
+        squad: text(11),
+        flagship: cells[12] == Cell::Integer(1),
         state: "invalid",
         reason: (!clauses.is_empty()).then(|| format!("cannot be read: {}", clauses.join("; "))),
     }
@@ -709,12 +767,12 @@ fn affected_rows(result: &Value) -> Result<u64, String> {
 impl<H: Http> Store<'_, H> {
     /// The sessions table as this build reads and writes it: made when it is not there, and
     /// given each column of `ADDED_COLUMNS` it lacks (a table made by a build from before
-    /// squads). Two trips, because a Hrana batch's condition cannot tell one error from
-    /// another: the table is made and its columns read; then each missing column is added in a
-    /// call of its own. An ALTER refused as a duplicate column is another machine having added
-    /// it a moment before, and the column is there; any other refusal, of the read or of an
-    /// ALTER, is the command's failure, in Turso's words. A table that has its columns is never
-    /// altered.
+    /// squads, or before env). Two trips, because a Hrana batch's condition cannot tell one
+    /// error from another: the table is made and its columns read; then each missing column is
+    /// added in a call of its own. An ALTER refused as a duplicate column is another machine
+    /// having added it a moment before, and the column is there; any other refusal, of the
+    /// read or of an ALTER, is the command's failure, in Turso's words. A table that has its
+    /// columns is never altered.
     ///
     /// Then the one-flagship index is made, in a trip of its own, before anything is read or
     /// written: when it cannot be, nothing is sent after it. Refused because a squad already
@@ -722,16 +780,30 @@ impl<H: Http> Store<'_, H> {
     /// warned of and mended, and no row may be made a flagship meanwhile. Any other refusal is
     /// the command's failure.
     pub fn sessions_ready(&self) -> Result<Vec<Doubled>, String> {
+        let present = self.session_columns()?;
+        self.add_columns(&ADDED_COLUMNS, &present)?;
+        self.one_flagship_index()
+    }
+
+    /// The names of the sessions table's columns, after the table is made where it is not.
+    fn session_columns(&self) -> Result<Vec<String>, String> {
         let results = self.pipeline(vec![
             execute(CREATE_SESSIONS_SQL),
             execute(SESSION_COLUMNS_SQL),
         ])?;
-        let present: Vec<&str> = rows_of(&results[1])
+        Ok(rows_of(&results[1])
             .iter()
-            .filter_map(|row| row.get(0)?["value"].as_str())
-            .collect();
-        for (column, definition) in ADDED_COLUMNS {
-            if present.contains(&column) {
+            .filter_map(|row| row.get(0)?["value"].as_str().map(str::to_owned))
+            .collect())
+    }
+
+    /// Each column of `columns` the table lacks, added in a call of its own (the same
+    /// two-trip reason as `sessions_ready`). An ALTER refused as a duplicate column is
+    /// another machine having added it a moment before, and the column is there; any other
+    /// refusal is the command's failure, in Turso's words.
+    fn add_columns(&self, columns: &[(&str, &str)], present: &[String]) -> Result<(), String> {
+        for (column, definition) in columns {
+            if present.iter().any(|p| p == column) {
                 continue;
             }
             let alter = format!("ALTER TABLE {SESSIONS_TABLE} ADD COLUMN {definition}");
@@ -741,7 +813,7 @@ impl<H: Http> Store<'_, H> {
                 Err(e) => return Err(e),
             }
         }
-        self.one_flagship_index()
+        Ok(())
     }
 
     /// The one-flagship index made, alone: no squad doubled then. Refused as a duplicate, the
@@ -842,13 +914,19 @@ impl<H: Http> Store<'_, H> {
     }
 
     /// Host `host`'s rows as Turso sent them, cells and all: what `fleet ensure` keeps as its
-    /// local copy (4.1 step 3). Reading them is `read_cells`, on that copy as on a reply.
+    /// local copy (4.1 step 3). Reading them is `read_cells`, on that copy as on a reply. The
+    /// env column is added to a table that lacks it first: of the columns added after the
+    /// table was first made it is the one this flow reads (the line typed into a pane carries
+    /// the env), so an ensure must not fail because no `fleet sessions` has migrated the table
+    /// yet. The squad and the flagship it never reads are left to `sessions_ready`.
     pub fn session_cells(&self, host: &str) -> Result<Vec<Vec<Value>>, String> {
+        let present = self.session_columns()?;
+        self.add_columns(&[("env", ENV_COLUMN_DEFINITION)], &present)?;
         let select = json!({"type": "execute", "stmt": {
-            "sql": SELECT_SESSIONS_OF_HOST_SQL, "args": [text_arg(host)],
+            "sql": SESSION_CELLS_OF_HOST_SQL, "args": [text_arg(host)],
         }});
-        let results = self.pipeline(vec![execute(CREATE_SESSIONS_SQL), select])?;
-        Ok(rows_of(&results[1])
+        let results = self.pipeline(vec![select])?;
+        Ok(rows_of(&results[0])
             .iter()
             .filter_map(Value::as_array)
             .cloned()
@@ -1038,6 +1116,21 @@ pub(crate) fn is_bare_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// What an env key of a row may be. ASCII only, so counted in bytes as in characters.
+pub const ENV_KEY_RULE: &str = "must be 1-64 of A-Z 0-9 _ and start with A-Z or _";
+
+/// An environment variable name a row may carry: `^[A-Z_][A-Z0-9_]{0,63}$`. The allowlist's
+/// `[env]` keys are held to it too, so what a machine allows is what a row may name.
+pub(crate) fn is_env_key(key: &str) -> bool {
+    let b = key.as_bytes();
+    b.len() <= 64
+        && b.first()
+            .is_some_and(|c| c.is_ascii_uppercase() || *c == b'_')
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+}
+
 /// 3.1 for one row as written: the rules that need nothing but the row. `Err` names the field
 /// and the rule it breaks.
 pub fn check_row(row: &SessionRow) -> Result<(), String> {
@@ -1091,6 +1184,19 @@ pub fn check_row(row: &SessionRow) -> Result<(), String> {
             "args value",
             !pair[1].starts_with('-'),
             "must not start with - (the launcher would read it as a flag)",
+        )?;
+    }
+    for (key, value) in &row.env {
+        rule(
+            &format!("env key `{}`", printable(key)),
+            is_env_key(key),
+            ENV_KEY_RULE,
+        )?;
+        no_control(&format!("env value of `{}`", printable(key)), value)?;
+        rule(
+            &format!("env value of `{}`", printable(key)),
+            value.len() <= 1024,
+            "must be at most 1024 bytes",
         )?;
     }
     rule(
@@ -1398,11 +1504,14 @@ pub(crate) fn expand(dir: &str, home: &str) -> String {
 /// and a pane whose shell is `shell`:
 ///
 /// ```text
-/// cd -- '<dir>' && '<launcher>' <start flag> '-n' '<name>' <flag> '<value>'…
+/// cd -- '<dir>' && [env 'KEY=VALUE' …] '<launcher>' <start flag> '-n' '<name>' <flag> '<value>'…
 /// ```
 ///
 /// `--` keeps a path that starts with `-` from being read as an option of `cd`. Every word is
-/// one `quote()`d string. `Err` for a shell the line is not written for (fish, anything else).
+/// one `quote()`d string. The env words sit before the launcher, the keys in the map's order
+/// (sorted), a value under `~` expanded with `home` as the row's dir is; a row with no env
+/// gives the line such a build always wrote. `Err` for a shell the line is not written for
+/// (fish, anything else).
 pub fn pane_command(shell: Shell, row: &SessionRow, home: &str) -> Result<String, String> {
     if !shell.is_supported() {
         return Err(
@@ -1411,8 +1520,19 @@ pub fn pane_command(shell: Shell, row: &SessionRow, home: &str) -> Result<String
         );
     }
     let dir = quote(&expand(&row.dir, home));
-    let launcher = quote(&row.launcher);
-    // the launcher, `-n`, the name, then each flag and its value: every word one `quote()`d string
+    let env: Vec<String> = row
+        .env
+        .iter()
+        .map(|(key, value)| quote(&format!("{key}={}", expand(value, home))))
+        .collect();
+    // what the pane runs: the env words under `env` before them (nothing when the row has no
+    // env), then the launcher
+    let program = if env.is_empty() {
+        quote(&row.launcher)
+    } else {
+        format!("env {} {}", env.join(" "), quote(&row.launcher))
+    };
+    // the program, `-n`, the name, then each flag and its value: every word one `quote()`d string
     let call = |lead: Vec<String>| -> String {
         lead.into_iter()
             .chain([quote("-n"), quote(&row.name)])
@@ -1424,28 +1544,58 @@ pub fn pane_command(shell: Shell, row: &SessionRow, home: &str) -> Result<String
         // Nothing to continue: `claude --continue` exits 1 and opens nothing, so the same
         // pane then starts a new conversation (4.4).
         Start::Continue => format!(
-            "cd -- {dir} && {{ {launcher} {} {} || {launcher} {}; }}",
+            "cd -- {dir} && {{ {program} {} {} || {program} {}; }}",
             quote("--continue"),
             call(Vec::new()),
             call(Vec::new())
         ),
-        Start::New => format!("cd -- {dir} && {launcher} {}", call(Vec::new())),
+        Start::New => format!("cd -- {dir} && {program} {}", call(Vec::new())),
         Start::Resume => format!(
-            "cd -- {dir} && {launcher} {}",
+            "cd -- {dir} && {program} {}",
             call(vec![quote("--resume"), quote(&row.name)])
         ),
     };
     Ok(line)
 }
 
-/// The sessions table: SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS EN STATE REASON.
-/// SQUAD is the squad's name, with `*` on its flagship, or `-`. Every
-/// cell goes through `printable`, `args` as JSON included: JSON escapes C0 itself, and would
-/// let DEL and C1 through as they are.
+/// What stands for a value that is not shown.
+pub const MASKED: &str = "***";
+
+/// An env as it is shown (the table, `--json`, the `saved:` line): the value of a key whose name
+/// holds `KEY`, `TOKEN` or `SECRET` is `***` (NUC 2026-12-09, aib claude-code #7995), so a row
+/// that carries a credential does not print it. What is stored and typed is the value itself.
+pub fn shown_env(env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    env.iter()
+        .map(|(key, value)| {
+            // any case: a row whose key is not of the allowed shape is listed too, as invalid
+            let upper = key.to_ascii_uppercase();
+            let secret = ["KEY", "TOKEN", "SECRET"].iter().any(|w| upper.contains(w));
+            let value = if secret {
+                MASKED.to_owned()
+            } else {
+                value.clone()
+            };
+            (key.clone(), value)
+        })
+        .collect()
+}
+
+/// `Listed.env` as `--json` writes it: masked as `shown_env` says.
+fn serialize_shown_env<S: serde::Serializer>(
+    env: &Option<BTreeMap<String, String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    env.as_ref().map(shown_env).serialize(serializer)
+}
+
+/// The sessions table: SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV EN STATE
+/// REASON. SQUAD is the squad's name, with `*` on its flagship, or `-`. Every
+/// cell goes through `printable`, `args` and `env` as JSON included: JSON escapes C0 itself,
+/// and would let DEL and C1 through as they are.
 pub fn render_sessions_table(rows: &[Listed]) -> String {
-    const HEADER: [&str; 12] = [
-        "SQUAD", "HOST", "SESSION", "WINDOW", "START", "NAME", "DIR", "LAUNCHER", "ARGS", "EN",
-        "STATE", "REASON",
+    const HEADER: [&str; 13] = [
+        "SQUAD", "HOST", "SESSION", "WINDOW", "START", "NAME", "DIR", "LAUNCHER", "ARGS", "ENV",
+        "EN", "STATE", "REASON",
     ];
     let cell = |v: &Option<String>| printable(v.as_deref().unwrap_or("-"));
     let mut cells: Vec<Vec<String>> = vec![HEADER.map(str::to_owned).to_vec()];
@@ -1469,6 +1619,10 @@ pub fn render_sessions_table(rows: &[Listed]) -> String {
             r.args
                 .as_ref()
                 .map(|a| printable(&serde_json::to_string(a).unwrap_or_default()))
+                .unwrap_or_else(|| "-".to_owned()),
+            r.env
+                .as_ref()
+                .map(|e| printable(&serde_json::to_string(&shown_env(e)).unwrap_or_default()))
                 .unwrap_or_else(|| "-".to_owned()),
             r.enabled
                 .map(|e| u8::from(e).to_string())
@@ -1532,6 +1686,41 @@ pub(crate) fn shown_value<T: Serialize + ?Sized>(value: &T) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn env_values_of_key_token_and_secret_names_are_masked_when_shown() {
+        let env: BTreeMap<String, String> = [
+            ("CLAUDE_CONFIG_DIR", "~/.claude-work"),
+            ("ANTHROPIC_API_KEY", "sk-abc"),
+            ("GH_TOKEN", "ghp-x"),
+            ("MY_SECRET_DIR", "/s"),
+            ("api_key", "sk-lower"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let shown = shown_env(&env);
+        assert_eq!(shown["CLAUDE_CONFIG_DIR"], "~/.claude-work");
+        for key in ["ANTHROPIC_API_KEY", "GH_TOKEN", "MY_SECRET_DIR", "api_key"] {
+            assert_eq!(shown[key], MASKED, "{key}");
+        }
+        let json = serde_json::to_string(&serialize_probe(Some(env))).unwrap();
+        assert!(
+            !json.contains("sk-abc") && !json.contains("ghp-x"),
+            "{json}"
+        );
+        assert!(json.contains("~/.claude-work"), "{json}");
+    }
+
+    #[derive(Serialize)]
+    struct Probe {
+        #[serde(serialize_with = "serialize_shown_env")]
+        env: Option<BTreeMap<String, String>>,
+    }
+
+    fn serialize_probe(env: Option<BTreeMap<String, String>>) -> Probe {
+        Probe { env }
+    }
+
     use super::*;
     use crate::fleet_allow::{parse_allow, DEFAULT_LAUNCHER};
     use std::fs;
@@ -1548,6 +1737,7 @@ mod tests {
             start: Start::Continue,
             launcher: "claude".into(),
             args: vec!["--remote-control".into(), "finance-engineering".into()],
+            env: BTreeMap::new(),
             enabled: true,
             updated_at: "2026-11-20T00:00:00Z".into(),
         }
@@ -1619,6 +1809,30 @@ mod tests {
             ("args value", |r| {
                 r.args = vec!["--remote-control".into(), "--x".into()]
             }),
+            ("env key", |r| {
+                r.env = BTreeMap::from([("lower".into(), "x".into())])
+            }),
+            ("env key", |r| {
+                r.env = BTreeMap::from([("1A".into(), "x".into())])
+            }),
+            ("env key", |r| {
+                r.env = BTreeMap::from([(String::new(), "x".into())])
+            }),
+            ("env key", |r| {
+                r.env = BTreeMap::from([("A".repeat(65), "x".into())])
+            }),
+            ("env key", |r| {
+                r.env = BTreeMap::from([("ÉA".into(), "x".into())])
+            }),
+            ("env value", |r| {
+                r.env = BTreeMap::from([("A".into(), "x\u{3}b".into())])
+            }),
+            ("env value", |r| {
+                r.env = BTreeMap::from([("A".into(), "x\u{7f}".into())])
+            }),
+            ("env value", |r| {
+                r.env = BTreeMap::from([("A".into(), "x".repeat(1025))])
+            }),
             ("updated_at", |r| r.updated_at = "yesterday".into()),
             ("updated_at", |r| {
                 r.updated_at = "2026-11-20T00:00:00+08:00".into()
@@ -1637,6 +1851,11 @@ mod tests {
             window: Some("w_1-x".into()),
             dir: "~/".into(),
             args: vec![],
+            env: BTreeMap::from([
+                ("_".into(), String::new()),
+                ("A_1".into(), "x".repeat(1024)),
+                ("K".repeat(64), "y=z".into()),
+            ]),
             start: Start::Resume,
             ..base()
         };
@@ -1793,6 +2012,64 @@ mod tests {
     }
 
     #[test]
+    fn the_pane_line_puts_the_env_words_before_the_launcher_sorted_and_quoted() {
+        let home = "/home/u";
+        let mut r = SessionRow {
+            args: vec![],
+            start: Start::New,
+            env: BTreeMap::from([
+                ("B_KEY".into(), "two words 'x'".into()),
+                ("A_KEY".into(), "1".into()),
+                ("CLAUDE_CONFIG_DIR".into(), "~/.claude-work".into()),
+                ("JUST_TILDE".into(), "~".into()),
+                ("NO_TILDE".into(), "~other/x".into()),
+                ("EMPTY".into(), String::new()),
+            ]),
+            ..base()
+        };
+        let line = |r: &SessionRow| pane_command(Shell::Bash, r, home).unwrap();
+        // the keys in the map's order (sorted), every KEY=VALUE one quoted word, a value under
+        // `~` (or a bare `~`) expanded with the home of the machine that types, as a row's dir
+        // is; `~other` is left as written. No env: the line is what it was before env existed.
+        let env_words = "env 'A_KEY=1' 'B_KEY=two words '\\''x'\\''' \
+'CLAUDE_CONFIG_DIR=/home/u/.claude-work' 'EMPTY=' 'JUST_TILDE=/home/u' 'NO_TILDE=~other/x'";
+        assert_eq!(
+            line(&r),
+            format!("cd -- '/home/u/c/agent-portal-tpm' && {env_words} 'claude' '-n' 'Bsr nuc'")
+        );
+        // every start, the flags after the name, and `--continue`'s fallback: the env words
+        // before each of the two invocations alike
+        r.args = vec!["--remote-control".into(), "fin".into()];
+        r.start = Start::Resume;
+        assert_eq!(
+            line(&r),
+            format!(
+                "cd -- '/home/u/c/agent-portal-tpm' && {env_words} 'claude' '--resume' 'Bsr nuc' '-n' 'Bsr nuc' '--remote-control' 'fin'"
+            )
+        );
+        r.start = Start::Continue;
+        assert_eq!(
+            line(&r),
+            format!(
+                "cd -- '/home/u/c/agent-portal-tpm' && {{ {env_words} 'claude' '--continue' '-n' 'Bsr nuc' '--remote-control' 'fin' || {env_words} 'claude' '-n' 'Bsr nuc' '--remote-control' 'fin'; }}"
+            )
+        );
+        // bash, zsh and sh all take the same line; fish and anything else are refused as ever
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Sh] {
+            assert_eq!(pane_command(shell, &r, home), Ok(line(&r)));
+        }
+        assert!(pane_command(Shell::Fish, &r, home).is_err());
+        // no env: byte for byte the line of a build without env
+        r.env.clear();
+        r.args.clear();
+        r.start = Start::New;
+        assert_eq!(
+            line(&r),
+            "cd -- '/home/u/c/agent-portal-tpm' && 'claude' '-n' 'Bsr nuc'"
+        );
+    }
+
+    #[test]
     fn a_shell_is_named_by_its_comm_however_argv0_spells_it() {
         assert_eq!(Shell::from_comm("zsh"), Shell::Zsh);
         assert_eq!(Shell::from_comm("bash"), Shell::Bash);
@@ -1809,18 +2086,6 @@ mod tests {
 
     #[test]
     fn rows_kept_as_they_came_are_read_back_through_the_rules() {
-        struct Reply(String);
-        impl Http for Reply {
-            fn post(
-                &self,
-                _: &str,
-                _: &str,
-                _: &str,
-                _: std::time::Duration,
-            ) -> Result<String, String> {
-                Ok(self.0.clone())
-            }
-        }
         let good = vec![
             text("me"),
             text("bsr"),
@@ -1832,6 +2097,7 @@ mod tests {
             text("[]"),
             json!({"type":"integer","value":"1"}),
             text("2026-11-20T00:00:00Z"),
+            text("{}"),
         ];
         let bad = vec![
             text("me"),
@@ -1844,15 +2110,41 @@ mod tests {
             text("[]"),
             json!({"type":"integer","value":"0"}),
             text("2026-11-20T00:00:00Z"),
+            text("{}"),
         ];
-        let reply = Reply(
+        // `session_cells` goes twice: the table made and its columns read (all there: nothing
+        // to add), then the rows of the host
+        let columns: Vec<Value> = [
+            "host",
+            "session",
+            "window",
+            "dir",
+            "name",
+            "start",
+            "launcher",
+            "args",
+            "enabled",
+            "updated_at",
+            "env",
+            "squad",
+            "flagship",
+        ]
+        .into_iter()
+        .map(|c| json!([text(c)]))
+        .collect();
+        let reply = Replies(std::cell::RefCell::new(vec![
             json!({"results": [
                 {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":columns}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string(),
+            json!({"results": [
                 {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[good.clone(), bad.clone()]}}},
                 {"type":"ok","response":{"type":"close"}}
             ]})
             .to_string(),
-        );
+        ]));
         use crate::fleet_store::Config;
         let store = Store {
             config: Config {
@@ -1917,6 +2209,7 @@ mod tests {
             "args",
             "enabled",
             "updated_at",
+            "env",
             "squad",
             "flagship",
         ]
@@ -1953,6 +2246,147 @@ mod tests {
             .unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!((listed[0].state, listed[1].state), ("ok", "invalid"));
+    }
+
+    /// A fake Turso of `session_cells`: every request body recorded, each answered with the
+    /// next reply of the queue.
+    struct Asked(std::cell::RefCell<(Vec<String>, Vec<String>)>);
+    impl Http for Asked {
+        fn post(
+            &self,
+            _: &str,
+            _: &str,
+            body: &str,
+            _: std::time::Duration,
+        ) -> Result<String, String> {
+            self.0.borrow_mut().0.push(body.to_owned());
+            Ok(self.0.borrow_mut().1.remove(0))
+        }
+    }
+
+    /// `session_cells` on a table whose columns are `names`, with the env column to add first
+    /// (`add_env`): what was sent and read back.
+    fn cells_of(names: &[&str], row: Vec<Value>, add_env: bool) -> (Vec<String>, Vec<Vec<Value>>) {
+        let names: Vec<Value> = names.iter().map(|c| json!([text(c)])).collect();
+        let mut replies = vec![
+            // the table made and its columns read
+            json!({"results": [
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":names}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string(),
+        ];
+        if add_env {
+            replies.push(
+                json!({"results": [
+                    {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                    {"type":"ok","response":{"type":"close"}}
+                ]})
+                .to_string(),
+            );
+        }
+        // the rows of the host, with the env cell where `session_cells` reads it
+        replies.push(
+            json!({"results": [
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[row]}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string(),
+        );
+        let asked = Asked(std::cell::RefCell::new((Vec::new(), replies)));
+        use crate::fleet_store::Config;
+        let store = Store {
+            config: Config {
+                url: "turso://db.example.io".into(),
+                token: "T".into(),
+            },
+            http: &asked,
+            timeout: std::time::Duration::from_secs(2),
+        };
+        let cells = store.session_cells("me").unwrap();
+        let sent = asked.0.borrow().0.clone();
+        (sent, cells)
+    }
+
+    #[test]
+    fn session_cells_reads_the_env_and_adds_the_column_to_a_table_that_lacks_it() {
+        let old = [
+            "host",
+            "session",
+            "window",
+            "dir",
+            "name",
+            "start",
+            "launcher",
+            "args",
+            "enabled",
+            "updated_at",
+            "squad",
+            "flagship",
+        ];
+        let row = vec![
+            text("me"),
+            text("bsr"),
+            json!({"type":"null"}),
+            text("~/w"),
+            text("Bsr"),
+            text("continue"),
+            text("claude"),
+            text("[]"),
+            json!({"type":"integer","value":"1"}),
+            text("2026-11-28T00:00:00Z"),
+            text("{\"CLAUDE_CONFIG_DIR\":\"~/.claude-work\"}"),
+        ];
+        let (sent, cells) = cells_of(&old, row.clone(), true);
+        // the column is added before the read: this is the one added column `fleet ensure`
+        // reads, and an ensure must not fail because no `fleet sessions` has migrated the
+        // table yet
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(
+            sent[1].contains("ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN env"),
+            "{}",
+            sent[1]
+        );
+        assert!(
+            sent[2].contains("SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env FROM"),
+            "{}",
+            sent[2]
+        );
+        assert_eq!(cells, vec![row.clone()]);
+        // read back, the row carries its env
+        let allow =
+            parse_allow("launchers = [\"claude\"]\n[env]\nCLAUDE_CONFIG_DIR = \".*\"\n").unwrap();
+        let listed = read_cells(
+            &[Value::Array(cells[0].clone())],
+            &allow,
+            "/home/u",
+            Some("me"),
+        );
+        assert_eq!(listed[0].state, "ok", "{:?}", listed[0].reason);
+        assert_eq!(
+            listed[0].row().unwrap().env,
+            BTreeMap::from([("CLAUDE_CONFIG_DIR".to_owned(), "~/.claude-work".to_owned())])
+        );
+        // a table that has the column: nothing is altered, only read
+        let fresh = [
+            "host",
+            "session",
+            "window",
+            "dir",
+            "name",
+            "start",
+            "launcher",
+            "args",
+            "enabled",
+            "updated_at",
+            "env",
+            "squad",
+            "flagship",
+        ];
+        let (sent, _) = cells_of(&fresh, row, false);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(!sent.iter().any(|s| s.contains("ALTER")), "{sent:?}");
     }
 
     /// A launcher on PATH that prints its cwd and then its argv, one per line, and exits 1
@@ -2054,6 +2488,80 @@ mod tests {
                 eprintln!("SKIP: {shell} is not installed");
             } else {
                 round_trip(shell);
+            }
+        }
+    }
+
+    /// The same, for a row that carries env: the launcher says what it saw of the variable the
+    /// line set — written `~/…`, so the home the typing machine expanded is what is proved —
+    /// after the allowlist has matched the value as written.
+    fn env_round_trip(shell: &str) {
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let launcher = bin.join("fake_claude");
+        crate::fleet_tmux::write_program(
+            &launcher,
+            "#!/bin/sh\nprintf 'cfg=%s\\n' \"$CLAUDE_CONFIG_DIR\"\nfor a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done\n",
+        );
+        let work = "my 'repo' $(x)";
+        fs::create_dir(t.path().join(work)).unwrap();
+        let home = t.path().to_str().unwrap();
+        let allow = parse_allow(&format!(
+            "launchers = [\"{DEFAULT_LAUNCHER}\", \"fake_claude\"]\n[env]\nCLAUDE_CONFIG_DIR = \"~/\\\\.claude-[a-z]+\"\n"
+        ))
+        .unwrap();
+        let row = SessionRow {
+            dir: format!("~/{work}"),
+            name: "it's $(rm -rf ~)".into(),
+            start: Start::New,
+            launcher: "fake_claude".into(),
+            env: BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), "~/.claude-work".into())]),
+            args: vec![],
+            ..base()
+        };
+        validate(&row, &allow, home).unwrap();
+        let line = pane_command(Shell::from_comm(shell), &row, home).unwrap();
+        let out = Command::new(shell)
+            .args(["-c", &line])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        let shown = format!(
+            "{}: {}{}",
+            line,
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{shown}");
+        // the value as written (`~/.claude-work`) is what the allowlist matched; the launcher
+        // runs with the home of this machine in its place
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                format!("cfg={home}/.claude-work").as_str(),
+                "arg=-n",
+                "arg=it's $(rm -rf ~)",
+            ],
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn the_pane_line_round_trips_env_through_sh() {
+        env_round_trip("sh");
+    }
+
+    #[test]
+    fn the_pane_line_round_trips_env_through_bash_and_zsh() {
+        for shell in ["bash", "zsh"] {
+            if Command::new(shell).args(["-c", "true"]).status().is_err() {
+                eprintln!("SKIP: {shell} is not installed");
+            } else {
+                env_round_trip(shell);
             }
         }
     }
@@ -2411,6 +2919,101 @@ mod tests {
     }
 
     #[test]
+    fn env_pairs_split_at_the_first_equals_and_a_key_twice_is_refused() {
+        assert_eq!(parse_env(&[]).unwrap(), BTreeMap::new());
+        assert_eq!(
+            parse_env(&["A=1".into(), "B=x=y".into(), "EMPTY=".into()]).unwrap(),
+            BTreeMap::from([
+                ("A".to_owned(), "1".to_owned()),
+                ("B".to_owned(), "x=y".to_owned()),
+                ("EMPTY".to_owned(), String::new()),
+            ])
+        );
+        // a pair without `=` is nothing to split
+        for pair in ["WHAT", ""] {
+            let err = parse_env(&[pair.to_owned()]).unwrap_err();
+            assert!(
+                err.starts_with(&format!("env `{pair}` must be KEY=VALUE")),
+                "{pair:?}: {err}"
+            );
+        }
+        // the second of one key, not the first silently overwritten
+        for pair in ["A=1", "A="] {
+            assert_eq!(
+                parse_env(&["A=2".into(), pair.to_owned()]).unwrap_err(),
+                "env key `A` is given twice",
+                "{pair}"
+            );
+        }
+    }
+
+    #[test]
+    fn env_is_read_as_a_json_object_of_strings_and_a_bad_cell_says_so() {
+        let home = "/home/u";
+        // the machine reading allows the two keys the good rows carry
+        let allow =
+            parse_allow("launchers = [\"claude\"]\n[env]\n\"A\" = \".*\"\n\"B\" = \".*\"\n")
+                .unwrap();
+        // each row in a directory of its own, its env cell (the one after `updated_at`) as given
+        let at = |session: &str, env: Value| {
+            read(session, move |c| {
+                c[3] = text(&format!("~/{session}"));
+                c.push(env);
+            })
+        };
+        let rows = vec![
+            at("empty", text("{}")),
+            // a copy of `fleet ensure` from before env: no cell at all, and the row as it was
+            read("none", |c| c[3] = text("~/none")),
+            at("one", text("{\"A\":\"x\",\"B\":\"y\"}")),
+            at("notjson", text("not json")),
+            at("array", text("[\"A\",\"x\"]")),
+            at("number", text("{\"A\":5}")),
+            at("null", text("{\"A\":null}")),
+            at("sqlnull", json!({"type": "null"})),
+            at("integer", json!({"type": "integer", "value": "5"})),
+        ];
+        let out = revalidate(rows, &allow, home, None);
+        assert_eq!(out.len(), 9, "no row is dropped");
+        let says = |l: &Listed| {
+            format!(
+                "{} {} {}",
+                l.session,
+                l.state,
+                l.reason.as_deref().unwrap_or("-")
+            )
+        };
+        assert_eq!(says(&out[0]), "empty ok -");
+        assert_eq!(says(&out[1]), "none ok -");
+        assert_eq!(
+            out[1].env,
+            Some(BTreeMap::new()),
+            "a row without the cell reads as no env"
+        );
+        assert_eq!(
+            out[2].env,
+            Some(BTreeMap::from([
+                ("A".to_owned(), "x".to_owned()),
+                ("B".to_owned(), "y".to_owned()),
+            ]))
+        );
+        assert_eq!(out[2].row().as_ref().map(|r| r.env.clone()), out[2].env);
+        let not_object = "cannot be read: env is not a JSON object of strings";
+        assert_eq!(says(&out[3]), format!("notjson invalid {not_object}"));
+        assert_eq!(says(&out[4]), format!("array invalid {not_object}"));
+        assert_eq!(says(&out[5]), format!("number invalid {not_object}"));
+        assert_eq!(says(&out[6]), format!("null invalid {not_object}"));
+        assert_eq!(says(&out[7]), "sqlnull invalid cannot be read: env is NULL");
+        assert_eq!(
+            says(&out[8]),
+            "integer invalid cannot be read: env is not text (integer)"
+        );
+        // an unreadable env is no env to act on, whatever else the row says
+        assert!(out[3].row().is_none());
+        assert_eq!(out[3].env, None);
+    }
+
+    #[test]
     fn tables_render_a_header_then_one_line_per_row() {
         let ok = Listed {
             state: "ok",
@@ -2428,6 +3031,7 @@ mod tests {
             start: Some(Start::New),
             launcher: Some("./sh".into()),
             args: Some(vec![]),
+            env: Some(BTreeMap::from([("A".to_owned(), "x".to_owned())])),
             enabled: Some(false),
             updated_at: Some("2026-11-28T00:00:00Z".into()),
             squad: None,
@@ -2444,6 +3048,7 @@ mod tests {
             start: None,
             launcher: None,
             args: None,
+            env: None,
             enabled: None,
             updated_at: None,
             squad: None,
@@ -2456,10 +3061,10 @@ mod tests {
         };
         // written out by hand: two spaces between columns, none after the last
         let lines = [
-            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  EN  STATE    REASON",
-            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    1   ok",
-            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -",
-            "-      nuc   odd      -       -         -        -                     -         -     -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing",
+            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  ENV        EN  STATE    REASON",
+            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    {}         1   ok",
+            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    {\"A\":\"x\"}  0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -",
+            "-      nuc   odd      -       -         -        -                     -         -     -          -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing",
         ];
         let ok = Listed {
             squad: Some("bsr".into()),
@@ -2474,7 +3079,7 @@ mod tests {
         assert_eq!(table, lines.join("\n") + "\n");
         assert_eq!(
             render_sessions_table(&[]),
-            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  EN  STATE  REASON\n"
+            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  ENV  EN  STATE  REASON\n"
         );
         assert_eq!(render_hosts_table(&[]), "HOST  SSH  CAPS  STATE  REASON\n");
     }
@@ -2508,7 +3113,7 @@ mod tests {
                 "host": "nuc", "session": "bsrnuc",
                 "dir": "~/c/agent-portal-tpm", "name": "Bsr nuc", "start": "continue",
                 "launcher": "claude", "args": ["--remote-control", "finance-engineering"],
-                "squad": null, "flagship": false,
+                "env": {}, "squad": null, "flagship": false,
                 "enabled": true, "updated_at": "2026-11-20T00:00:00Z", "state": "invalid",
             })
         );
@@ -2883,7 +3488,7 @@ mod tests {
         assert!(render_sessions_table(&out)
             .lines()
             .map(squeeze)
-            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] 1 ok"));
+            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} 1 ok"));
     }
 
     #[test]
@@ -3013,26 +3618,47 @@ mod tests {
     }
 
     #[test]
-    fn squad_and_flagship_are_read_from_the_two_cells_after_updated_at() {
-        let with = |squad: Value, flagship: Value| {
+    fn env_squad_and_flagship_are_read_from_the_three_cells_after_updated_at() {
+        // the cells after `updated_at`: env first (where the listing and the local copy of
+        // `fleet ensure` both read it), then the squad and the flagship, which only the
+        // listing sends
+        let with = |env: Value, squad: Value, flagship: Value| {
             read("bsrnuc", move |c| {
+                c.push(env);
                 c.push(squad);
                 c.push(flagship);
             })
         };
         let one = json!({"type":"integer","value":"1"});
         let zero = json!({"type":"integer","value":"0"});
-        let r = with(text("bsr"), one.clone());
+        let no_env = || text("{}"); // an env cell that reads as no env
+        let r = with(no_env(), text("bsr"), one.clone());
         assert_eq!((r.squad.as_deref(), r.flagship), (Some("bsr"), true));
-        let r = with(text("bsr"), zero.clone());
+        let r = with(no_env(), text("bsr"), zero.clone());
         assert_eq!((r.squad.as_deref(), r.flagship), (Some("bsr"), false));
-        let r = with(json!({"type":"null"}), zero);
+        let r = with(no_env(), json!({"type":"null"}), zero);
         assert_eq!((r.squad.as_deref(), r.flagship), (None, false));
-        // the local copy `fleet ensure` keeps has ten cells: no squad, and the row as it was
+        // the local copy `fleet ensure` keeps has eleven cells: the env, no squad, and the row
+        // as it was
+        let r = read("bsrnuc", |c| c.push(text("{\"A\":\"x\"}")));
+        assert_eq!(
+            (
+                r.env.as_ref().map(|e| e.len()),
+                r.squad.as_deref(),
+                r.flagship
+            ),
+            (Some(1), None, false)
+        );
+        // a copy of a build before env: ten cells, no env either, and the row as it was
         let r = read("bsrnuc", |_| {});
         assert_eq!(
-            (r.squad.as_deref(), r.flagship, r.reason.as_deref()),
-            (None, false, None)
+            (
+                r.env.as_ref().map(|e| e.len()),
+                r.squad.as_deref(),
+                r.flagship,
+                r.reason.as_deref()
+            ),
+            (Some(0), None, false, None)
         );
         // the squad is only who sails with whom: a squad cell this build cannot read never
         // makes a row invalid, so what `ensure` starts is decided as it was
@@ -3040,14 +3666,14 @@ mod tests {
             (json!({"type":"integer","value":"7"}), one.clone()),
             (text("BAD NAME"), text("yes")),
         ] {
-            let r = with(squad, flagship);
+            let r = with(no_env(), squad, flagship);
             assert_eq!(r.reason, None);
             let out = revalidate(vec![r], &Allow::default(), "/home/u", Some("nuc"));
             assert_eq!(out[0].state, "ok", "{:?}", out[0].reason);
             assert!(out[0].row().is_some());
         }
         // what cannot be read is shown as no squad, and as no flagship
-        let r = with(json!({"type":"integer","value":"7"}), text("1"));
+        let r = with(no_env(), json!({"type":"integer","value":"7"}), text("1"));
         assert_eq!((r.squad.as_deref(), r.flagship), (None, false));
     }
 
@@ -3124,6 +3750,7 @@ mod tests {
         };
         let old = rusqlite::Connection::open_in_memory().unwrap();
         old.execute_batch("CREATE TABLE claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, PRIMARY KEY(host, session))").unwrap();
+        old.execute_batch("INSERT INTO claudecat_fleet_sessions_v2 (host, session, dir, name, start, launcher, args, enabled, updated_at) VALUES ('nuc', 'bsrnuc', '/x', 'n', 'continue', 'claude', '[]', 1, '2026-11-28T00:00:00Z')").unwrap();
         for (_, definition) in ADDED_COLUMNS {
             old.execute_batch(&format!(
                 "ALTER TABLE {SESSIONS_TABLE} ADD COLUMN {definition}"
@@ -3133,6 +3760,15 @@ mod tests {
         let fresh = rusqlite::Connection::open_in_memory().unwrap();
         fresh.execute_batch(CREATE_SESSIONS_SQL).unwrap();
         assert_eq!(columns(&old), columns(&fresh));
+        // an old row, kept as it is, reads its env as the column's default: no env
+        let env: String = old
+            .query_row(
+                "SELECT env FROM claudecat_fleet_sessions_v2 WHERE session = 'bsrnuc'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(env, "{}");
         // and the index takes on either
         for db in [&old, &fresh] {
             db.execute_batch(CREATE_ONE_FLAGSHIP_INDEX_SQL).unwrap();

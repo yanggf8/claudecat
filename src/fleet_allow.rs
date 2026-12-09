@@ -1,14 +1,17 @@
 //! The local allowlist of 4.6: `~/.config/claudecat/fleet-allow.toml`, kept by each machine and
-//! never in Turso. A row of the desired state names a launcher and flags; which launchers, which
-//! flags, what shape their values have and (optionally) under which directories a session may
-//! start is decided here, on the machine that would type the line. A machine that holds a Turso
-//! token can write any row it likes; it can only pick from this file.
+//! never in Turso. A row of the desired state names a launcher, flags and environment
+//! variables; which launchers, which flags, what shape their values have, which env keys with
+//! what shape of value, and (optionally) under which directories a session may start is decided
+//! here, on the machine that would type the line. A machine that holds a Turso token can write
+//! any row it likes; it can only pick from this file.
 //!
 //! A file that is malformed, or that someone else could have written (another owner, or writable
 //! by group or others), is an error and never falls back to the defaults: the caller gets no
 //! allowlist, so it has nothing to check a row against and can type no line. The same goes for
 //! anything that is not a plain file in its place, a link above all.
-use crate::fleet_sessions::{dir_key, dir_rule, is_bare_name, printable, SessionRow};
+use crate::fleet_sessions::{
+    dir_key, dir_rule, is_bare_name, is_env_key, printable, SessionRow, ENV_KEY_RULE,
+};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -64,12 +67,17 @@ impl PartialEq for Pattern {
 
 impl Eq for Pattern {}
 
-/// What one machine allows: launchers, flags with the shape of their one value, and (when given)
-/// the directories a session may start under.
+/// What one machine allows: launchers, flags with the shape of their one value, the env keys
+/// with the shape of their values, and (when given) the directories a session may start under.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Allow {
     launchers: Vec<String>,
     flags: BTreeMap<String, Pattern>,
+    /// The env keys a row may set, with the shape of each value. Empty -- the default, with no
+    /// file or no `[env]` in it -- allows no env key at all: unlike a launcher or a flag, no
+    /// environment variable is so much a part of running Claude that a machine allows it
+    /// unheard of.
+    env: BTreeMap<String, Pattern>,
     /// `None`: any directory. `Some`: only these, each written like a row's `dir`.
     dirs: Option<Vec<String>>,
 }
@@ -82,6 +90,7 @@ impl Default for Allow {
                 DEFAULT_FLAG.to_owned(),
                 Pattern::new(DEFAULT_FLAG_VALUE).expect("the default pattern compiles"),
             )]),
+            env: BTreeMap::new(),
             dirs: None,
         }
     }
@@ -115,6 +124,22 @@ impl Allow {
                 Some(_) => {}
             }
         }
+        // the value is matched as written: a `~/…` the machine might expand is not expanded
+        // here, so what the file allows is what was decided, not where this machine keeps it
+        for (key, value) in &row.env {
+            match self.env.get(key) {
+                None => {
+                    return Err(format!("env key `{}` is not in {here}", printable(key)));
+                }
+                Some(shape) if !shape.is_match(value) => {
+                    return Err(format!(
+                        "the value of env `{}` does not match {here}",
+                        printable(key)
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
         if let Some(dirs) = &self.dirs {
             // By whole path components: `/a` holds `/a/x` and not `/ab`, and `/` holds every
             // directory there is.
@@ -140,9 +165,37 @@ pub fn allow_path(home: &str) -> PathBuf {
     PathBuf::from(home).join(".config/claudecat/fleet-allow.toml")
 }
 
+/// The env keys no allowlist may hold, however it is written: each of them says how a program
+/// on this machine runs before the program starts (`ENV` and `BASH_ENV` name a file any shell
+/// runs, `PROMPT_COMMAND` a line bash runs, `IFS` and `PS4` how it splits what it reads,
+/// `LD_*` and `DYLD_*` a library the loader injects, `TMUX` the server a pane talks to, and
+/// `PATH`, `HOME`, `SHELL`, `USER` and `LOGNAME` who and where it runs as), so allowing one
+/// hands whoever picks the row the machine, not a session (4.5).
+const REFUSED_ENV_KEYS: [&str; 12] = [
+    "PATH",
+    "HOME",
+    "SHELL",
+    "USER",
+    "LOGNAME",
+    "IFS",
+    "ENV",
+    "BASH_ENV",
+    "PROMPT_COMMAND",
+    "PS4",
+    "TMUX",
+    // zsh reads its startup files from here: a row would choose what the shell runs
+    "ZDOTDIR",
+];
+
+/// Whether `key` is one of the env keys no allowlist may hold.
+fn is_refused_env_key(key: &str) -> bool {
+    REFUSED_ENV_KEYS.contains(&key) || key.starts_with("LD_") || key.starts_with("DYLD_")
+}
+
 /// The allowlist a file holds. Anything this cannot read exactly as meant is an error. A key
 /// the file does not have keeps the default of its kind; one it has replaces it (a `[flags]`
-/// with nothing in it allows no flag, `dirs = []` no directory).
+/// with nothing in it allows no flag, `dirs = []` no directory). `[env]` has no default of its
+/// own to keep: without it no env key is allowed, and with it only those it names.
 pub fn parse_allow(text: &str) -> Result<Allow, String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -150,6 +203,7 @@ pub fn parse_allow(text: &str) -> Result<Allow, String> {
         launchers: Option<Vec<String>>,
         flags: Option<BTreeMap<String, toml::Value>>,
         dirs: Option<Vec<String>>,
+        env: Option<BTreeMap<String, toml::Value>>,
     }
     let malformed = |what: &str| format!("the allowlist is malformed ({what})");
     let file: File = toml::from_str(text).map_err(|e| {
@@ -206,6 +260,42 @@ pub fn parse_allow(text: &str) -> Result<Allow, String> {
             dir_rule(dir).map_err(|e| malformed(&format!("a directory of `dirs`: {e}")))?;
         }
         allow.dirs = Some(dirs);
+    }
+    if let Some(env) = file.env {
+        for (key, value) in env {
+            // after `[env]` TOML reads `dirs = […]` as a key of the table
+            if key == "dirs" {
+                if let toml::Value::Array(_) = value {
+                    return Err(malformed(
+                        "`dirs` is written after `[env]`, which makes it an env key: it belongs before",
+                    ));
+                }
+            }
+            if !is_env_key(&key) {
+                return Err(malformed(&format!(
+                    "env key `{}` {}",
+                    printable(&key),
+                    ENV_KEY_RULE
+                )));
+            }
+            if is_refused_env_key(&key) {
+                return Err(malformed(&format!(
+                    "env key `{}` is never allowed: no allowlist may hold PATH, HOME, SHELL, USER, LOGNAME, IFS, ENV, BASH_ENV, PROMPT_COMMAND, PS4, TMUX or an LD_/DYLD_ key, for each says how this machine runs programs",
+                    printable(&key)
+                )));
+            }
+            let pattern = match value {
+                toml::Value::String(pattern) => pattern,
+                _ => {
+                    return Err(malformed(&format!(
+                        "the value of env `{key}` must be a string (the pattern of its value)"
+                    )));
+                }
+            };
+            allow
+                .env
+                .insert(key, Pattern::new(&pattern).map_err(|e| malformed(&e))?);
+        }
     }
     Ok(allow)
 }
@@ -326,6 +416,7 @@ mod tests {
             start: Start::Continue,
             launcher: launcher.into(),
             args: args.iter().map(|s| s.to_string()).collect(),
+            env: BTreeMap::new(),
             enabled: true,
             updated_at: "2026-11-28T00:00:00Z".into(),
         }
@@ -806,6 +897,84 @@ mod tests {
             why
         );
     }
+
+    #[test]
+    fn env_keys_come_from_the_env_table_and_none_is_allowed_without_it() {
+        let mut r = row("claude", &[], "~/c/x");
+        r.env = BTreeMap::from([("CLAUDE_CONFIG_DIR".to_owned(), "~/.claude-work".to_owned())]);
+        // no file, and a file with no [env] or an empty one: no env key is allowed at all
+        for allow in [
+            Allow::default(),
+            parse_allow("launchers = [\"claude\"]\n").unwrap(),
+            parse_allow("launchers = [\"claude\"]\n[env]\n").unwrap(),
+        ] {
+            assert_eq!(
+                held(&allow, &r).unwrap_err(),
+                "env key `CLAUDE_CONFIG_DIR` is not in this machine's allowlist",
+                "a row's env is refused unless the machine allows the key"
+            );
+        }
+        // the file allows the key, and the value is matched as written (`~` not expanded)
+        let allow = parse_allow(
+            "launchers = [\"claude\"]\n[env]\nCLAUDE_CONFIG_DIR = \"~/\\\\.claude-[a-z]+\"\n",
+        )
+        .unwrap();
+        assert_eq!(held(&allow, &r), Ok(()));
+        r.env.insert(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            "/home/u/.claude-work".to_owned(),
+        );
+        assert_eq!(
+            held(&allow, &r).unwrap_err(),
+            "the value of env `CLAUDE_CONFIG_DIR` does not match this machine's allowlist"
+        );
+        // a key the file does not name, whatever its value
+        r.env = BTreeMap::from([("NO_COLOR".to_owned(), "1".to_owned())]);
+        assert_eq!(
+            held(&allow, &r).unwrap_err(),
+            "env key `NO_COLOR` is not in this machine's allowlist"
+        );
+    }
+
+    #[test]
+    fn an_env_key_that_decides_how_programs_run_may_never_be_in_the_allowlist() {
+        let file = |key: &str| format!("launchers = [\"claude\"]\n[env]\n\"{key}\" = \".*\"\n");
+        for key in [
+            "PATH",
+            "HOME",
+            "SHELL",
+            "USER",
+            "LOGNAME",
+            "IFS",
+            "ENV",
+            "BASH_ENV",
+            "PROMPT_COMMAND",
+            "PS4",
+            "TMUX",
+            "ZDOTDIR",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+        ] {
+            let err = parse_allow(&file(key)).unwrap_err();
+            assert!(err.contains("malformed"), "{key}: {err}");
+            assert!(err.contains(key), "{key}: {err}");
+        }
+        // a key no row could name, a value that is not a string or not a pattern, and `dirs`
+        // written after `[env]`, which TOML makes a key of the table
+        for bad in [
+            "launchers = [\"claude\"]\n[env]\n\"lower\" = \".*\"\n",
+            "launchers = [\"claude\"]\n[env]\n\"1A\" = \".*\"\n",
+            "launchers = [\"claude\"]\n[env]\n\"A\" = 5\n",
+            "launchers = [\"claude\"]\n[env]\n\"A\" = \"(\"\n",
+        ] {
+            let err = parse_allow(bad).unwrap_err();
+            assert!(err.contains("malformed"), "{bad}: {err}");
+        }
+        let err = parse_allow("launchers = [\"claude\"]\n[env]\ndirs = [\"~/a\"]\n").unwrap_err();
+        assert!(err.contains("`dirs` is written after `[env]`"), "{err}");
+    }
+
     #[test]
     fn a_pattern_is_the_regex_crate_s() {
         let p = |pattern: &str| Pattern::new(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));

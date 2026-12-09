@@ -177,6 +177,9 @@ enum SessionsAction {
         /// One flag of the launcher with its one value (`--remote-control finance-engineering`); repeat for each flag
         #[arg(long = "arg", num_args = 2, action = clap::ArgAction::Append, allow_hyphen_values = true)]
         args: Vec<String>,
+        /// One environment variable for the launcher with its value (`CLAUDE_CONFIG_DIR=~/.claude-work`), the first `=` splits; repeat for each. Carried on the next start only, and only a key of the allowlist of the machine that runs it
+        #[arg(long, value_name = "KEY=VALUE")]
+        env: Vec<String>,
         /// Keep the row but do not start the session
         #[arg(long)]
         disable: bool,
@@ -406,6 +409,7 @@ fn main() {
                     start,
                     launcher,
                     args,
+                    env,
                     disable,
                     squad,
                     flagship,
@@ -420,6 +424,7 @@ fn main() {
                     start,
                     launcher,
                     args,
+                    env,
                     disable,
                     squad,
                     flagship,
