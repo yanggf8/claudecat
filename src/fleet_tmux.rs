@@ -1651,11 +1651,13 @@ mod tests {
         let cat = String::from_utf8(cat.stdout).unwrap();
         let shell = pane_comm(pane.pane_pid).unwrap();
         assert!(wait_idle(pane.pane_pid));
+        // started by its name, as a launcher is: tmux 3.4 names the foreground program by its
+        // argv[0], so a path there would be the name tmux says
         let start = format!(
-            "cp {} {} && {} > {}",
+            "cp {} {} && PATH={}:\"$PATH\" claude > {}",
             crate::fleet_sessions::quote(cat.trim()),
             crate::fleet_sessions::quote(claude.to_str().unwrap()),
-            crate::fleet_sessions::quote(claude.to_str().unwrap()),
+            crate::fleet_sessions::quote(bin.to_str().unwrap()),
             crate::fleet_sessions::quote(out.to_str().unwrap())
         );
         let shell_guard = Guard {
