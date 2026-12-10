@@ -280,6 +280,12 @@ pub struct RowOutcome {
     /// start counts as a failed start (`recorded_state`), though the state stays `started`, so
     /// the run's exit is the post-check's `6` and not a failed start's `1`.
     pub died_after_start: bool,
+    /// Why the last start failed, where this outcome carries one: set at a typed start that
+    /// failed and by `check_row` for `died_after_start`, for `record` to write down; and at the
+    /// two-failure stop from the state file, for the lines that report the stop to name it.
+    pub last_start_cause: Option<String>,
+    /// The row was not typed into because it had already failed twice in this boot.
+    pub failed_twice: bool,
 }
 
 /// The exit code of an ensure whose finding is a Claude that stopped and was not woken in as many
@@ -325,6 +331,13 @@ pub struct RowState {
     /// check after ensure. Counted before the keys go: an attempt is a failure until it is
     /// confirmed, so that a run that stops in between (a crash) leaves it counted.
     pub failures: u32,
+    /// Why the last start in this boot failed (`claude (pid N) died after it was started`,
+    /// `start not confirmed`, ...), named where the two-failure stop is reported; `None` where
+    /// no start has failed, where the last one succeeded, or where its cause cannot be told.
+    /// Cleared when an attempt is counted, so a run that stops during it (a crash) leaves it
+    /// unknown rather than naming the attempt before it. A file from before it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_start_cause: Option<String>,
     /// When the attempt whose keys are going or have gone was written down; `None` when none is
     /// in progress or was left in progress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1144,15 +1157,28 @@ fn check_row(env: &Env, view: &View, row: &SessionRow, outcome: &mut RowOutcome)
         .filter(|p| p.session == row.session)
         .collect();
     let state = outcome.state;
+    // at the two-failure stop, the failure line of the check and (through it) of every report
+    // names why the last start failed, not only that there is no claude
+    let last_start = if outcome.failed_twice {
+        outcome
+            .last_start_cause
+            .as_deref()
+            .map(|cause| format!("; last start: {}", printable(cause)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let failed = |why: &str| match state {
-        FAILED | FLAPPING => Verdict::Failed(format!("{why} (ensure: {state})")),
-        _ => Verdict::Failed(why.to_owned()),
+        FAILED | FLAPPING => Verdict::Failed(format!("{why} (ensure: {state}){last_start}")),
+        _ => Verdict::Failed(format!("{why}{last_start}")),
     };
     if session.is_empty() {
         // the session this ensure started a claude in is gone, so that claude is gone too: the
         // start counts as a failed start, as when only the claude is found dead below
         if let Some(pid) = outcome.started {
             outcome.died_after_start = true;
+            outcome.last_start_cause =
+                Some(format!("claude (pid {pid}) died after it was started"));
             outcome
                 .detail
                 .push_str(&format!("; claude (pid {pid}) died after it was started"));
@@ -1168,6 +1194,8 @@ fn check_row(env: &Env, view: &View, row: &SessionRow, outcome: &mut RowOutcome)
         return match outcome.started {
             Some(pid) => {
                 outcome.died_after_start = true;
+                outcome.last_start_cause =
+                    Some(format!("claude (pid {pid}) died after it was started"));
                 outcome
                     .detail
                     .push_str(&format!("; claude (pid {pid}) died after it was started"));
@@ -1290,6 +1318,8 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         wake: None,
         started: None,
         died_after_start: false,
+        last_start_cause: None,
+        failed_twice: false,
     };
     let Some(row) = listed.row() else {
         outcome.detail = printable(
@@ -1359,8 +1389,15 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
     );
     if entry.failures >= 2 {
         outcome.state = FAILED;
+        outcome.failed_twice = true;
+        outcome.last_start_cause = entry.last_start_cause.clone();
+        let last_start = entry
+            .last_start_cause
+            .as_deref()
+            .map(|cause| format!("; last start: {cause}"))
+            .unwrap_or_default();
         outcome.detail = printable(&format!(
-            "failed twice in this boot: not typed again {lifted}"
+            "failed twice in this boot: not typed again {lifted}{last_start}"
         ));
         return outcome;
     }
@@ -1432,15 +1469,19 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         // that stops in between (a crash, a kill) does not lose it, and twice is still twice. A file
         // that cannot be written means no keys: without it nothing keeps count of the failures.
         // Written once: after a wait this loop comes round again, and the attempt is on disk
-        // already, counted as one.
+        // already, counted as one. The cause of the failure before it is cleared in the same
+        // save: this attempt has none yet, and a crash here must leave it unknown (`None`, told
+        // as no `; last start:` at the stop), not name the first attempt's cause as the last one's.
         if !outcome.attempted {
             let entry = state.rows.entry(key.clone()).or_default();
+            let prior_cause = entry.last_start_cause.take();
             entry.failures = entry.failures.saturating_add(1);
             entry.attempting = Some(now);
             if let Err(e) = state.save(&env.paths.state()) {
                 let entry = state.rows.get_mut(&key).unwrap();
                 entry.failures = entry.failures.saturating_sub(1);
                 entry.attempting = None;
+                entry.last_start_cause = prior_cause;
                 outcome.state = FAILED;
                 outcome.detail = printable(&format!(
                     "the state file {} could not be written before the keys, so they were not sent: {e}{noted}",
@@ -1497,6 +1538,10 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
             Err(e) => {
                 outcome.typed = true;
                 outcome.state = FAILED;
+                outcome.last_start_cause = Some(printable(&format!(
+                    "the keys could not be sent to {}: {e}",
+                    target.pane_id
+                )));
                 outcome.detail = printable(&format!(
                     "the keys could not be sent to {}: {e}{noted}",
                     target.pane_id
@@ -1525,6 +1570,7 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         }
         if env.clock.now() >= deadline {
             outcome.state = FAILED;
+            outcome.last_start_cause = Some("start not confirmed".to_owned());
             outcome.detail = printable(&format!(
                 "typed into {}, but claude did not appear within {} s (failure {}){noted}",
                 target.pane_id,
@@ -2252,6 +2298,20 @@ fn record(
         let state = recorded_state(o);
         entry.last_result = Some(state.to_owned());
         entry.last_at = Some(now);
+        // why the last start failed, for the lines that report the two-failure stop: written
+        // at a failed start (typed and not confirmed, keys unsent, or confirmed and dead at
+        // the check), cleared at a start that succeeded and stayed up. A stop that types
+        // nothing writes nothing, and keeps the cause it stops for.
+        if o.died_after_start {
+            entry.last_start_cause = o.last_start_cause.clone().or_else(|| {
+                o.started
+                    .map(|pid| format!("claude (pid {pid}) died after it was started"))
+            });
+        } else if state == STARTED {
+            entry.last_start_cause = None;
+        } else if o.state == FAILED && o.typed {
+            entry.last_start_cause = o.last_start_cause.clone();
+        }
         if matches!(
             state,
             FAILED | FLAPPING | ATTENDED | ELSEWHERE | INDETERMINATE | BUSY | UNTRUSTED
@@ -4549,6 +4609,18 @@ mod tests {
                 "{said:?}"
             );
             assert!(said[0].contains(&format!("failure {failure}")), "{said:?}");
+            let saved = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+            assert_eq!(
+                saved
+                    .rows
+                    .values()
+                    .next()
+                    .unwrap()
+                    .last_start_cause
+                    .as_deref(),
+                Some("start not confirmed"),
+                "{saved:?}"
+            );
             assert_eq!(
                 h.clock.0.get() - h.now.get(),
                 30,
@@ -4565,6 +4637,15 @@ mod tests {
         );
         assert!(
             said[0].contains("twice") && said[0].contains("--retry bsr"),
+            "{said:?}"
+        );
+        assert!(
+            said[0].contains("; last start: start not confirmed"),
+            "{said:?}"
+        );
+        assert!(
+            said.iter().any(|l| l
+                == "  bsr failed: claude is not running in the pane (ensure: failed); last start: start not confirmed"),
             "{said:?}"
         );
         // the row changed: its `updated_at` is another key
@@ -5226,6 +5307,8 @@ mod tests {
             wake: None,
             started: None,
             died_after_start: false,
+            last_start_cause: None,
+            failed_twice: false,
         };
         assert_eq!(exit_code(&[]), 0);
         assert_eq!(
@@ -6000,6 +6083,8 @@ mod tests {
             wake: None,
             started: None,
             died_after_start: false,
+            last_start_cause: None,
+            failed_twice: false,
         };
         assert_eq!(exit_code(&[outcome(INDETERMINATE), outcome(OK)]), 3);
         // the session's own claude, in a directory that cannot be read, is claude here
@@ -6031,6 +6116,7 @@ mod tests {
                 key,
                 RowState {
                     failures: 0,
+                    last_start_cause: None,
                     started: vec![],
                     last_result: Some("ok".to_owned()),
                     last_at: Some(h.now.get() - 60),
@@ -6286,6 +6372,8 @@ mod tests {
             wake: None,
             started: None,
             died_after_start: false,
+            last_start_cause: None,
+            failed_twice: false,
         };
         assert_eq!(exit_code(&[outcome(NO_RC, false), outcome(OK, false)]), 4);
         assert_eq!(
@@ -9180,6 +9268,8 @@ mod tests {
             wake,
             started: None,
             died_after_start: false,
+            last_start_cause: None,
+            failed_twice: false,
         };
         assert_eq!(WAKE_EXIT, 5);
         assert_eq!(
@@ -9395,6 +9485,14 @@ mod tests {
                 (failure, 0, Some(FAILED), None),
                 "{saved:?}"
             );
+            assert!(
+                entry
+                    .last_start_cause
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with("claude (pid ")
+                        && c.ends_with(") died after it was started")),
+                "{saved:?}"
+            );
             assert_eq!(h.w.sent().len(), failure as usize, "{said:?}");
         }
         h.push(my_rows(&["bsr"]));
@@ -9402,6 +9500,11 @@ mod tests {
         assert_eq!((code, state(&said, "bsr")), (1, "failed"), "{said:?}");
         assert!(
             said.iter().any(|l| l.contains("failed twice in this boot")),
+            "{said:?}"
+        );
+        assert!(
+            said.iter().any(|l| l.contains("; last start: claude (pid ")
+                && l.ends_with(") died after it was started")),
             "{said:?}"
         );
         assert_eq!(h.w.sent().len(), 2, "not sent a third time: {said:?}");
@@ -9430,7 +9533,9 @@ mod tests {
         assert!(h.marker().exists(), "finished, though not well");
         let body = one_post(&h);
         assert!(
-            body.contains("失敗：\n  bsr: claude is not running in the pane (ensure: failed)"),
+            body.contains(
+                "失敗：\n  bsr: claude is not running in the pane (ensure: failed); last start: claude (pid "
+            ) && body.contains(") died after it was started"),
             "{body}"
         );
         // a minute after the boot the regular ensure acts: the marker is there
@@ -9441,6 +9546,177 @@ mod tests {
             ..Opts::default()
         });
         assert_eq!(state(&said, "other"), "started", "{said:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_start_that_succeeds_clears_the_cause_of_the_last_failed_start() {
+        let h = H::new();
+        h.w.never_spawns.set(true);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, state(&said, "bsr")), (1, "failed"), "{said:?}");
+        let saved = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        assert_eq!(
+            saved
+                .rows
+                .values()
+                .next()
+                .unwrap()
+                .last_start_cause
+                .as_deref(),
+            Some("start not confirmed"),
+            "{saved:?}"
+        );
+        assert!(
+            fs::read_to_string(h.paths(&Opts::default()).state())
+                .unwrap()
+                .contains("last_start_cause"),
+            "the cause is written down"
+        );
+        h.later();
+        h.w.never_spawns.set(false);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, state(&said, "bsr")), (0, "started"), "{said:?}");
+        let saved = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        let entry = saved.rows.values().next().unwrap();
+        assert_eq!(
+            (entry.failures, entry.last_start_cause.as_deref()),
+            (0, None),
+            "{saved:?}"
+        );
+        assert!(
+            !fs::read_to_string(h.paths(&Opts::default()).state())
+                .unwrap()
+                .contains("last_start_cause"),
+            "no cause: nothing is written"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retry_clears_the_cause_of_the_last_failed_start() {
+        let h = H::new();
+        claude_dies_after_its_start(&h, 2);
+        for _ in 0..2 {
+            h.push(my_rows(&["bsr"]));
+            let (code, said) = h.run(&Opts::default());
+            assert_eq!(
+                (code, state(&said, "bsr")),
+                (POSTCHECK_FAILED, "started"),
+                "{said:?}"
+            );
+        }
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, state(&said, "bsr")), (1, "failed"), "{said:?}");
+        assert!(
+            said.iter().any(|l| l.contains("died after it was started")),
+            "{said:?}"
+        );
+        assert_eq!(h.w.sent().len(), 2, "stopped: {said:?}");
+        // --retry forgets the entry, cause included: the next typed start is a first failure
+        // again, with its own cause and not the died one
+        h.w.never_spawns.set(true);
+        h.push(my_rows(&["bsr"]));
+        let o = Opts {
+            retry: Some("bsr".into()),
+            ..Opts::default()
+        };
+        let (code, said) = h.run(&o);
+        assert_eq!((code, state(&said, "bsr")), (1, "failed"), "{said:?}");
+        assert_eq!(h.w.sent().len(), 3, "typed again after --retry: {said:?}");
+        let saved = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        let entry = saved.rows.values().next().unwrap();
+        assert_eq!(
+            (entry.failures, entry.last_start_cause.as_deref()),
+            (1, Some("start not confirmed")),
+            "{saved:?}"
+        );
+    }
+
+    /// An attempt counted before the keys clears the cause of the failure before it in the same
+    /// save: a run that stops during that second attempt (a crash) leaves the cause unknown, so
+    /// the next run's two-failure stop does not name the first attempt's cause as the last one's.
+    /// Unknown is told as no `; last start:` at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crash_in_the_second_attempt_leaves_the_last_start_cause_unknown() {
+        let h = H::new();
+        h.w.never_spawns.set(true);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, state(&said, "bsr")), (1, "failed"), "{said:?}");
+        let saved = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        assert_eq!(
+            saved
+                .rows
+                .values()
+                .next()
+                .unwrap()
+                .last_start_cause
+                .as_deref(),
+            Some("start not confirmed"),
+            "{saved:?}"
+        );
+        // the second attempt is counted before the keys, and the run stops there (a crash)
+        h.later();
+        h.push(my_rows(&["bsr"]));
+        let (code, _) = h.run(&Opts {
+            crash: true,
+            ..Opts::default()
+        });
+        assert_eq!(code, CRASHED);
+        // the state as the crash leaves it: the second attempt counted, its cause not told
+        let saved = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        let entry = saved.rows.values().next().unwrap();
+        assert_eq!(
+            (
+                entry.failures,
+                entry.attempting.is_some(),
+                entry.last_start_cause.as_deref()
+            ),
+            (2, true, None),
+            "{saved:?}"
+        );
+        // the next run stops at the two failures, and names no last start
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, state(&said, "bsr")), (1, "failed"), "{said:?}");
+        assert!(
+            said.iter().any(|l| l.contains("failed twice in this boot")),
+            "{said:?}"
+        );
+        assert!(
+            !said.iter().any(|l| l.contains("; last start:")),
+            "the first attempt's cause is not the last one's: {said:?}"
+        );
+        assert_eq!(h.w.sent().len(), 1, "not sent a third time: {said:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_regular_failure_report_at_the_two_failure_stop_names_the_last_start() {
+        let h = H::new();
+        h.w.never_spawns.set(true);
+        for _ in 0..3 {
+            h.push(vec![telling("bsr", NOTIFY)]);
+            h.run(&Opts::default());
+            h.later();
+        }
+        let posts = posted(&h);
+        let body = &posts.last().unwrap().2;
+        assert!(
+            body.starts_with("claudecat ensure 失敗回報：me\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "失敗：\n  bsr: claude is not running in the pane (ensure: failed); last start: start not confirmed"
+            ),
+            "{body}"
+        );
     }
 
     #[cfg(target_os = "linux")]
