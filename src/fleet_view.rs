@@ -1074,6 +1074,7 @@ mod tests {
             pid_start: None,
             activity_at: None,
             health: None,
+            health_unknown: None,
             wake: None,
             flag: None,
         };

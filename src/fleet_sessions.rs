@@ -1899,6 +1899,10 @@ pub struct ActualState {
     pub activity_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
+    /// The raw pid-file `status` where `health` cannot be told because it is one the reporting
+    /// build did not know (capped, as written); shown as `?<status>` in the HEALTH cell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_unknown: Option<String>,
     /// What the last wake of the session came to, while its episode lasts: `woken`,
     /// `cannot-wake` or `dialog-stuck`; `None` where none lasts or the snapshot is from a build
     /// before the wake.
@@ -1983,6 +1987,10 @@ pub fn sessions_lines(
                         pid_start: d.pid_start,
                         activity_at: d.activity_at.clone(),
                         health: d.health.clone(),
+                        health_unknown: d
+                            .health_unknown
+                            .as_deref()
+                            .map(crate::fleet_actual::cap_unknown_status),
                         wake: d.wake.clone(),
                         flag: d.flag.clone(),
                         snapshot_at: told_at[r.host.as_str()].to_owned(),
@@ -2010,6 +2018,10 @@ pub fn sessions_lines(
                         pid_start: None,
                         activity_at: u.activity_at.clone(),
                         health: u.health.clone(),
+                        health_unknown: u
+                            .health_unknown
+                            .as_deref()
+                            .map(crate::fleet_actual::cap_unknown_status),
                         wake: None,
                         flag: Some(u.flag.clone()),
                         snapshot_at: row.updated_at.clone(),
@@ -2065,7 +2077,8 @@ pub const RESTART_TO_APPLY: &str = "restart-to-apply";
 /// and WAKE_ON `-` for the log only and no board wake. GROUP and ALIASES (comma-separated) are `-`
 /// for none; AIB_NAME is what the row would export. FLAG is the snapshot's, with
 /// `restart-to-apply` added (`note_aib`). RUN is `yes` or `no`; ACTIVE and SNAP are
-/// ages; everything not told is `-`. Every
+/// ages; HEALTH is `?<status>` where the health cannot be told because the reporting build did
+/// not know the claude's pid-file status (`health_unknown`); everything not told is `-`. Every
 /// cell goes through `printable`, `args` and `env` (masked, `shown_env`) as JSON included: JSON
 /// escapes C0 itself, and would let DEL and C1 through as they are.
 pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
@@ -2157,7 +2170,22 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
                 .and_then(|a| a.pid)
                 .map_or_else(dash, |pid| pid.to_string()),
             age(actual.and_then(|a| a.activity_at.as_deref())),
-            told(&|a| a.health.clone()),
+            // the health, or where it cannot be told for an unknown status, that status as
+            // `?<status>` (capped, printable — both here and in `sessions_lines`)
+            actual
+                .and_then(|a| a.health.clone())
+                .map(|h| printable(&h))
+                .or_else(|| {
+                    actual
+                        .and_then(|a| a.health_unknown.as_deref())
+                        .map(|unknown| {
+                            format!(
+                                "?{}",
+                                printable(&crate::fleet_actual::cap_unknown_status(unknown))
+                            )
+                        })
+                })
+                .unwrap_or_else(dash),
             told(&|a| a.wake.clone()),
             {
                 let flags: Vec<String> = actual
@@ -4545,6 +4573,7 @@ mod tests {
                 .filter(|r| *r)
                 .map(|_| "2026-11-20T10:10:02Z".to_owned()),
             health: health.map(str::to_owned),
+            health_unknown: None,
             wake: None,
             flag: flag.map(str::to_owned),
         }
@@ -4580,6 +4609,7 @@ mod tests {
                     running: true,
                     activity_at: Some("2026-11-20T10:00:00Z".to_owned()),
                     health: Some("idle".to_owned()),
+                    health_unknown: None,
                     flag: "running-not-desired".to_owned(),
                 }],
             ),
@@ -4625,6 +4655,7 @@ mod tests {
             pid_start: None,
             activity_at: None,
             health: None,
+            health_unknown: None,
             wake: None,
             flag: None,
         };
@@ -4686,6 +4717,7 @@ mod tests {
                     running: true,
                     activity_at: Some("2026-11-20T10:00:00Z".to_owned()),
                     health: Some("compact-stuck".to_owned()),
+                    health_unknown: None,
                     flag: "running-not-desired".to_owned(),
                 }],
             ),
@@ -4749,6 +4781,7 @@ mod tests {
                 running: true,
                 activity_at: None,
                 health: None,
+                health_unknown: None,
                 flag: "running-not-desired".to_owned(),
             }],
         )];
@@ -4779,6 +4812,97 @@ mod tests {
                 "snapshot_at": "2026-11-20T10:10:12Z",
             })
         );
+    }
+
+    #[test]
+    fn an_unknown_health_status_is_shown_as_questioned_in_the_table_and_the_json() {
+        let rows = vec![a_row("nuc", "bsr", None), a_row("gpu", "bsr", None)];
+        let mut plain = desired("bsr", None, Some(true), None, None);
+        plain.health_unknown = Some("frobnicate".to_owned());
+        // a hostile, over-long one: capped at the snapshot's edge and escaped where printed
+        let mut hostile = desired("bsr", None, Some(true), None, None);
+        hostile.health_unknown = Some(format!("\u{1b}[2J\u{202e}{}", "x".repeat(60)));
+        let snapshots = vec![
+            a_snapshot("nuc", 60, vec![plain], vec![]),
+            a_snapshot("gpu", 60, vec![hostile], vec![]),
+        ];
+        let (lines, undesired) = sessions_lines(&rows, Some(&snapshots));
+        assert!(undesired.is_empty());
+        let out = render_sessions_table(&lines, LISTING_NOW);
+        assert!(out.contains("?frobnicate"), "{out}");
+        // the hostile one: no raw escape or direction mark reaches the terminal, and the
+        // status is capped (ESC + `[2J` + RLO + 27 x = UNKNOWN_STATUS_MAX_CHARS characters)
+        assert!(!out.contains('\u{1b}'), "{out:?}");
+        assert!(!out.contains('\u{202e}'), "{out:?}");
+        let capped = format!("\\u{{1b}}[2J\\u{{202e}}{}", "x".repeat(27));
+        assert!(out.contains(&format!("?{capped}")), "{out}");
+        assert!(!out.contains(&"x".repeat(29)), "{out}");
+        // JSON: `health_unknown` beside the untold health — which is not written at all
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        assert_eq!(v[0]["actual"]["health_unknown"], "frobnicate");
+        assert!(v[0]["actual"].get("health").is_none(), "{v:?}");
+        assert_eq!(v[1]["actual"]["health_unknown"], capped);
+        assert!(v[1]["actual"].get("health").is_none(), "{v:?}");
+        assert!(!render_sessions_json(&lines).contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_claude_idle_with_background_shells_is_told_idle_shells_not_idle() {
+        // whoever restarts or closes a session reads HEALTH: one at its prompt with shells
+        // still running (`shell` in its pid file) is told `idle-shells`, never plain `idle`
+        let stray = UndesiredSession {
+            tmux: "stray".to_owned(),
+            pid: 9,
+            cwd: Some("/srv/stray".to_owned()),
+            running: true,
+            activity_at: None,
+            health: Some(crate::fleet_actual::IDLE_SHELLS.to_owned()),
+            health_unknown: None,
+            flag: "running-not-desired".to_owned(),
+        };
+        let snapshots = vec![a_snapshot("nuc", 60, vec![], vec![stray])];
+        let (lines, undesired) = sessions_lines(&[a_row("nuc", "bsr", None)], Some(&snapshots));
+        let mut all = lines;
+        all.extend(undesired);
+        let out = render_sessions_table(&all, LISTING_NOW);
+        assert!(out.contains("idle-shells"), "{out}");
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&all)).unwrap();
+        let stray = v.iter().find(|l| l["session"] == "stray").unwrap();
+        assert_eq!(stray["actual"]["health"], "idle-shells");
+    }
+
+    #[test]
+    fn an_unknown_status_of_a_claude_beyond_the_list_is_shown() {
+        // the undesired path: no row names this claude, its snapshot carries an unknown status,
+        // and the listing shows it — `?<status>` in the table, `health_unknown` in the JSON
+        let stray = UndesiredSession {
+            tmux: "stray".to_owned(),
+            pid: 9,
+            cwd: Some("/srv/stray".to_owned()),
+            running: true,
+            activity_at: None,
+            health: None,
+            health_unknown: Some("frobnicate".to_owned()),
+            flag: "running-not-desired".to_owned(),
+        };
+        let snapshots = vec![a_snapshot("nuc", 60, vec![], vec![stray])];
+        let (lines, undesired) = sessions_lines(&[a_row("nuc", "bsr", None)], Some(&snapshots));
+        assert_eq!(undesired.len(), 1);
+        assert_eq!(
+            undesired[0]
+                .actual
+                .as_ref()
+                .and_then(|a| a.health_unknown.as_deref()),
+            Some("frobnicate")
+        );
+        let mut all = lines;
+        all.extend(undesired);
+        let out = render_sessions_table(&all, LISTING_NOW);
+        assert!(out.contains("?frobnicate"), "{out}");
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&all)).unwrap();
+        let stray = v.iter().find(|l| l["session"] == "stray").unwrap();
+        assert_eq!(stray["actual"]["health_unknown"], "frobnicate");
+        assert!(stray["actual"].get("health").is_none(), "{stray}");
     }
 
     // ---- nudge and notify ----------------------------------------------------------------
@@ -5364,6 +5488,7 @@ mod tests {
             running: true,
             activity_at: None,
             health: None,
+            health_unknown: None,
             flag: "running-not-desired".to_owned(),
         };
         let snapshots = vec![a_snapshot("nuc", 60, vec![], vec![stray])];
