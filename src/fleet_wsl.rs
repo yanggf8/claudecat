@@ -25,8 +25,11 @@ const REGISTER_FILE: &str = "wsl-keepalive-register.ps1";
 const UNREGISTER_FILE: &str = "wsl-keepalive-unregister.ps1";
 const RESULT_FILE: &str = "wsl-keepalive-result.json";
 const LOG_FILE: &str = "wsl-keepalive.log";
-/// How much of the log the loop keeps at each of its starts, and how much `status` shows.
+/// How much of the log the loop keeps at each of its starts -- and, every `LOG_TRIM_EVERY`
+/// rounds while it runs, so a `wsl.exe` failing every 10 s cannot grow the log until the next
+/// restart -- and how much `status` shows.
 const LOG_KEEP: u32 = 1000;
+const LOG_TRIM_EVERY: u32 = 60;
 const LOG_SHOWN: usize = 10;
 
 /// WSL's starts are counted over this long, and this many of them is a distro that is being torn
@@ -100,13 +103,19 @@ const LOOP_SCRIPT: &str = r#"# Written by `claudecat fleet wsl-keepalive install
 $distro = '@DISTRO@'
 $user = '@USER@'
 $log = Join-Path $PSScriptRoot '@LOG@'
-if (Test-Path -LiteralPath $log) {
-    $kept = @(Get-Content -LiteralPath $log -Tail @KEEP@)
-    Set-Content -LiteralPath $log -Value $kept
+function Trim-Log {
+    if (Test-Path -LiteralPath $log) {
+        $kept = @(Get-Content -LiteralPath $log -Tail @KEEP@)
+        Set-Content -LiteralPath $log -Value $kept
+    }
 }
+Trim-Log
+$round = 0
 while ($true) {
     & "$env:SystemRoot\System32\wsl.exe" -d $distro -u $user -e sleep infinity
     "$(Get-Date -Format o) wsl.exe ended rc=$LASTEXITCODE" | Add-Content -LiteralPath $log
+    $round += 1
+    if ($round % @TRIM_EVERY@ -eq 0) { Trim-Log }
     Start-Sleep -Seconds 10
 }
 "#;
@@ -198,6 +207,7 @@ if ($t) {
     if ($i.LastRunTime -and $i.LastRunTime.Year -ge 2000) { $ran = ([DateTimeOffset]$i.LastRunTime).ToUnixTimeSeconds() }
     $task = @{
         state = [string]$t.State
+        user_id = [string]$t.Principal.UserId
         logon_type = [string]$t.Principal.LogonType
         run_level = [string]$t.Principal.RunLevel
         triggers = @($t.Triggers | ForEach-Object { [string]$_.CimClass.CimClassName })
@@ -215,6 +225,7 @@ $processes = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'wsl.e
 $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue; $booted = $null; if ($os -and $os.LastBootUpTime) { $booted = ([DateTimeOffset]$os.LastBootUpTime).ToUnixTimeSeconds() }
 $answer = @{
     profile = $env:USERPROFILE
+    me = $env:USERDOMAIN + '\' + $env:USERNAME
     windows_booted_at = $booted
     task = $task
     others = $others
@@ -225,6 +236,10 @@ $answer = @{
 #[derive(Deserialize)]
 struct Machine {
     profile: String,
+    /// The user the query runs as (`DOMAIN\name`): the one the task must run as. `None` where
+    /// the answer carries none -- then whose the task is cannot be told against it.
+    #[serde(default)]
+    me: Option<String>,
     windows_booted_at: Option<u64>,
     task: Option<Task>,
     others: Vec<OtherTask>,
@@ -234,6 +249,10 @@ struct Machine {
 #[derive(Serialize, Deserialize)]
 struct Task {
     state: String,
+    /// Whose the task is: its principal, as `DOMAIN\name` or a bare name. `None` (or empty,
+    /// where Windows says so): it cannot be told whose the task is.
+    #[serde(default)]
+    user_id: Option<String>,
     logon_type: String,
     run_level: String,
     triggers: Vec<String>,
@@ -307,6 +326,7 @@ pub fn loop_script(distro: &str, user: &str) -> Result<String, String> {
     Ok(LOOP_SCRIPT
         .replace("@LOG@", LOG_FILE)
         .replace("@KEEP@", &LOG_KEEP.to_string())
+        .replace("@TRIM_EVERY@", &LOG_TRIM_EVERY.to_string())
         .replace("@DISTRO@", distro)
         .replace("@USER@", user))
 }
@@ -853,6 +873,61 @@ pub fn rm(ctx: &Ctx, print: bool) -> i32 {
     }
 }
 
+/// The name after the last `\` of a Windows user id: the id itself where it has none.
+fn user_name_part(id: &str) -> &str {
+    id.rsplit('\\').next().unwrap_or(id)
+}
+
+/// The reading user (`me`) where it can be told: a `\` form with an empty side (`\name`,
+/// `DOMAIN\`, `\` -- an empty `USERDOMAIN` or `USERNAME`) is unknown, like a missing `me`.
+fn known_reading_user(me: &str) -> Option<&str> {
+    let me = me.trim();
+    if me.is_empty() {
+        return None;
+    }
+    if let Some((domain, name)) = me.split_once('\\') {
+        if domain.trim().is_empty() || name.trim().is_empty() {
+            return None;
+        }
+    }
+    Some(me)
+}
+
+/// Whether a task user id is a SID (`S-1-…`, in either case): by SID it cannot be compared
+/// by name with the reading user, so the caller says it cannot tell whose the task is.
+fn is_sid(id: &str) -> bool {
+    id.trim()
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case("s-1-"))
+}
+
+/// Whether the task's `user_id` and the reading user (`me`) are the same user, compared
+/// case-insensitively. Windows gives a `UserId` with or without the `DOMAIN\` part, so where
+/// either side has no `\` only the names after the last `\` are compared; where both have one
+/// the whole ids are. A leading `.\` is the local machine, not a domain, so it compares by
+/// name too (`.\name` is `PC\name` on that PC). A `user@domain` (UPN) form has no `\` and
+/// compares as a bare name: `name@domain` is another user than `PC\name` -- acceptable, no
+/// such form has been seen in the fleet. An empty side is no match -- the caller says it
+/// cannot tell.
+fn same_user(task_user: &str, me: &str) -> bool {
+    let (task_user, me) = (task_user.trim(), me.trim());
+    if task_user.is_empty() || me.is_empty() {
+        return false;
+    }
+    let local = |id: &str| {
+        id.split_once('\\')
+            .is_some_and(|(domain, _)| domain.trim() == ".")
+    };
+    let (task_user, me) = if local(task_user) || local(me) {
+        (user_name_part(task_user), user_name_part(me))
+    } else if task_user.contains('\\') && me.contains('\\') {
+        (task_user, me)
+    } else {
+        (user_name_part(task_user), user_name_part(me))
+    };
+    task_user.to_lowercase() == me.to_lowercase()
+}
+
 /// Whether `command` is a `wsl.exe` holding `distro`.
 fn holds(command: &str, distro: &str) -> bool {
     let words: Vec<&str> = command
@@ -899,7 +974,7 @@ struct Status {
     cannot_tell: Vec<String>,
 }
 
-fn read_status(ctx: &Ctx, machine: Machine) -> Status {
+fn read_status(ctx: &Ctx, mut machine: Machine) -> Status {
     let log = profile_dir(ctx, &machine)
         .ok()
         .and_then(|dir| fs::read(dir.join(LOG_FILE)).ok())
@@ -928,9 +1003,37 @@ fn read_status(ctx: &Ctx, machine: Machine) -> Status {
         .and_then(|last| count_boots(&last, ctx.clock.now(), ctx.wsl_booted_at));
 
     let mut needs = Vec::new();
+    // what about the user comparison cannot be told (an unknown reading user, a SID): the
+    // cannot-tell path below, exit 1 -- not a thing that needs a person
+    let mut user_cannot_tell: Vec<String> = Vec::new();
     match &machine.task {
         None => needs.push(format!("the task {TASK} is not installed")),
         Some(task) => {
+            // The register script takes its principal from whoever approves the UAC: another
+            // administrator approving leaves the S4U task running as that account, not as the
+            // user this query runs as -- the one the keepalive's `sleep infinity` is.
+            let task_user = task
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty());
+            let me = machine.me.as_deref().and_then(known_reading_user);
+            match (task_user, me) {
+                (None, _) => needs.push("cannot tell whose the task is".to_owned()),
+                (Some(task_user), _) if is_sid(task_user) => {
+                    user_cannot_tell.push("cannot tell whose the task is (a SID)".to_owned())
+                }
+                (Some(_), None) => user_cannot_tell.push(
+                    "cannot tell whether the task runs as this user: the reading user is unknown"
+                        .to_owned(),
+                ),
+                (Some(task_user), Some(me)) if !same_user(task_user, me) => {
+                    needs.push(format!(
+                        "the task runs as {task_user}, not {me}: rm and install again, approving the UAC as {me}"
+                    ));
+                }
+                _ => {}
+            }
             if task.logon_type != "S4U" {
                 needs.push(format!(
                     "the task's logon type is {}, not S4U",
@@ -966,7 +1069,7 @@ fn read_status(ctx: &Ctx, machine: Machine) -> Status {
             WINDOWS_AHEAD.as_secs() / 60
         ));
     }
-    let cannot_tell = [
+    let mut cannot_tell: Vec<String> = [
         (
             running.is_none(),
             "whether wsl.exe sleep infinity is running",
@@ -979,6 +1082,17 @@ fn read_status(ctx: &Ctx, machine: Machine) -> Status {
     .filter(|(unknown, _)| *unknown)
     .map(|(_, what)| what.to_owned())
     .collect();
+    cannot_tell.extend(user_cannot_tell);
+
+    // an empty user id is no user id: `null` in `--json` and `-` in the text, like every
+    // other thing that cannot be told
+    if let Some(task) = &mut machine.task {
+        task.user_id = task
+            .user_id
+            .take()
+            .map(|u| u.trim().to_owned())
+            .filter(|u| !u.is_empty());
+    }
 
     Status {
         distro,
@@ -1006,6 +1120,15 @@ fn say_status(ctx: &Ctx, s: &Status) {
                 printable(&t.state),
                 printable(&t.logon_type),
                 printable(&t.run_level)
+            ));
+            let task_user = t
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty());
+            say(format!(
+                "task user: {}",
+                task_user.map_or_else(|| "-".to_owned(), printable)
             ));
             let triggers: Vec<String> = t
                 .triggers
@@ -1426,8 +1549,9 @@ mod tests {
     fn machine() -> Value {
         json!({
             "profile": PROFILE,
+            "me": "EXAMPLE\\me",
             "windows_booted_at": NOW - 3700,
-            "task": {"state": "Running", "logon_type": "S4U", "run_level": "Limited",
+            "task": {"state": "Running", "user_id": "EXAMPLE\\me", "logon_type": "S4U", "run_level": "Limited",
                      "triggers": ["MSFT_TaskBootTrigger"], "last_run_at": NOW - 3600,
                      "last_result": 267009},
             "others": [{"name": "\\WSLup", "logon_type": "Interactive"}],
@@ -1485,9 +1609,26 @@ mod tests {
         assert!(s.contains("while ($true) {"), "{s}");
         assert!(s.contains("Start-Sleep -Seconds 10"), "{s}");
         assert!(s.contains("wsl.exe ended rc=$LASTEXITCODE"), "{s}");
-        // trimmed at each start: before the loop
+        // trimmed at each start: the one trim, in a function, called before the loop
         let trim = s.find("-Tail 1000").unwrap();
         assert!(trim < s.find("while ($true)").unwrap(), "{s}");
+        assert_eq!(s.matches("function Trim-Log {").count(), 1, "{s}");
+        assert_eq!(s.matches("-Tail 1000").count(), 1, "{s}");
+        assert!(s.contains("\nTrim-Log\n$round = 0\nwhile ($true) {"), "{s}");
+        // and again while running, every LOG_TRIM_EVERY rounds, so a wsl.exe failing every
+        // 10 s cannot grow the log until the next restart; the number comes from the Rust
+        // constant, never written straight into the script text
+        assert!(!s.contains("@TRIM_EVERY@"), "{s}");
+        assert!(!s.contains("@KEEP@"), "{s}");
+        let every = format!("if ($round % {LOG_TRIM_EVERY} -eq 0) {{ Trim-Log }}");
+        assert!(s.contains(&every), "{s}");
+        let in_loop = s.find(&every).unwrap();
+        assert!(in_loop > s.find("while ($true)").unwrap(), "{s}");
+        assert!(
+            in_loop > s.find("wsl.exe ended rc=$LASTEXITCODE").unwrap(),
+            "{s}"
+        );
+        assert!(s.contains("$round += 1"), "{s}");
         assert!(
             s.contains("Join-Path $PSScriptRoot 'wsl-keepalive.log'"),
             "{s}"
@@ -2109,6 +2250,18 @@ mod tests {
             );
         }
         assert!(calls[0][3].contains("Win32_Process"));
+        // whose the task is, and whose the reading is: built without a double quote, as the
+        // whole query must be for `-Command`
+        assert!(
+            calls[0][3].contains("user_id = [string]$t.Principal.UserId"),
+            "{}",
+            calls[0][3]
+        );
+        assert!(
+            calls[0][3].contains(r"me = $env:USERDOMAIN + '\' + $env:USERNAME"),
+            "{}",
+            calls[0][3]
+        );
         // reading only
         for verb in ["Register-", "Unregister-", "Start-Sch", "Stop-Sch", "Set-"] {
             assert!(!calls[0][3].contains(verb), "{verb}");
@@ -2139,6 +2292,7 @@ mod tests {
         assert_eq!(code, 0, "{said}");
         for part in [
             "task: Running, logon S4U, run level Limited",
+            "task user: EXAMPLE\\me",
             "trigger: AtStartup",
             "last result 267009",
             "wsl.exe sleep infinity for Ubuntu: running in session 0",
@@ -2190,6 +2344,183 @@ mod tests {
                 "{want}: {}",
                 h.said()
             );
+        }
+    }
+
+    #[test]
+    fn the_task_user_and_the_reading_user_are_compared_by_name_and_case_insensitively() {
+        // the comparison itself: a `UserId` with or without its `DOMAIN\` part
+        for (task_user, me) in [
+            (r"EXAMPLE\me", r"EXAMPLE\me"),
+            ("me", r"EXAMPLE\me"),
+            (r"EXAMPLE\me", "me"),
+            (r"example\ME", r"EXAMPLE\me"),
+            ("ME", r"EXAMPLE\me"),
+            (r"OTHER\EXAMPLE\me", "me"),
+            (" me ", r"EXAMPLE\me"),
+            // measured on a real machine: an S4U task registered with
+            // `"$env:USERDOMAIN\$env:USERNAME"` reads back the bare name, where the
+            // reading user is `<computer>\name` (a neutral name here, not the real one)
+            ("worker", r"TESTPC\worker"),
+            // `.\` is the local machine, not a domain: by name, either side
+            (r".\me", r"EXAMPLE\me"),
+            (r"EXAMPLE\me", r".\me"),
+            (r".\ME", "me"),
+            (r"MicrosoftAccount\me", r"MicrosoftAccount\me"),
+            (r"AzureAD\me", r"azuread\ME"),
+        ] {
+            assert!(same_user(task_user, me), "{task_user:?} vs {me:?}");
+        }
+        for (task_user, me) in [
+            (r"EXAMPLE\other", r"EXAMPLE\me"),
+            (r"OTHER\me", r"EXAMPLE\me"),
+            ("other", r"EXAMPLE\me"),
+            ("", r"EXAMPLE\me"),
+            (r"EXAMPLE\me", ""),
+            ("", ""),
+            // a UPN form compares as a bare name: `name@domain` is another user than
+            // `PC\name` -- acceptable, no such form has been seen in the fleet
+            ("me@EXAMPLE", r"EXAMPLE\me"),
+            (r"MicrosoftAccount\me", r"EXAMPLE\me"),
+            (r"AzureAD\me", r"EXAMPLE\me"),
+            (r".\other", r"EXAMPLE\me"),
+        ] {
+            assert!(!same_user(task_user, me), "{task_user:?} vs {me:?}");
+        }
+        // a SID, in either case, is not a name to compare
+        for sid in ["S-1-5-21-1-2-3-1001", "s-1-5-18", " S-1-5-21-1-2-3-1001 "] {
+            assert!(is_sid(sid), "{sid:?}");
+        }
+        for not_sid in [r"EXAMPLE\me", "me", "S-2-5-18", "sirit"] {
+            assert!(!is_sid(not_sid), "{not_sid:?}");
+        }
+        // the reading user with an empty side is unknown, like a missing one
+        for unknown in [r"\me", r"EXAMPLE\", "\\", "  ", r"EXAMPLE\  "] {
+            assert_eq!(known_reading_user(unknown), None, "{unknown:?}");
+        }
+        assert_eq!(known_reading_user(r"EXAMPLE\me"), Some(r"EXAMPLE\me"));
+        assert_eq!(known_reading_user("me"), Some("me"));
+
+        // the same user, with and without the domain and in another case: healthy, and the
+        // task's user on its own line
+        let same: [Change; 6] = [
+            |m, _| m["task"]["user_id"] = "me".into(),
+            |m, _| m["me"] = "me".into(),
+            |m, _| m["task"]["user_id"] = r"example\ME".into(),
+            |m, _| {
+                m["task"]["user_id"] = "ME".into();
+                m["me"] = "me".into();
+            },
+            // the measured shape: a bare task user against `<computer>\name`
+            |m, _| {
+                m["task"]["user_id"] = "worker".into();
+                m["me"] = r"TESTPC\worker".into();
+            },
+            // `.\name` is this PC's `name`
+            |m, _| m["task"]["user_id"] = r".\me".into(),
+        ];
+        for change in same {
+            let (code, h) = status_of(change);
+            assert_eq!(code, 0, "{}", h.said());
+            assert!(h.said().contains("task user: "), "{}", h.said());
+            assert!(!h.said().contains("needs a person: "), "{}", h.said());
+        }
+
+        // another user: needs a person (exit 3), naming both and the way back -- `rm` and
+        // `install` again, approving the UAC as the reading user
+        let (code, h) = status_of(|m, _| m["task"]["user_id"] = r"OTHER\other".into());
+        let said = h.said();
+        assert_eq!(code, NEEDS_PERSON_EXIT, "{said}");
+        assert!(said.contains("task user: OTHER\\other"), "{said}");
+        assert!(
+            said.lines().any(|l| l.starts_with("needs a person: ")
+                && l.contains(r"OTHER\other")
+                && l.contains(r"EXAMPLE\me")
+                && l.contains("rm and install again")
+                && l.contains(r"approving the UAC as EXAMPLE\me")),
+            "{said}"
+        );
+        // the same name under another domain is another user, both sides having one
+        let (code, h) = status_of(|m, _| m["task"]["user_id"] = r"OTHER\me".into());
+        assert_eq!(code, NEEDS_PERSON_EXIT, "{}", h.said());
+        // other forms keep the name comparison: a UPN `name@domain` and a
+        // `MicrosoftAccount\`/`AzureAD\` principal are another user than `PC\name`
+        for other_form in ["me@EXAMPLE", r"MicrosoftAccount\me", r"AzureAD\me"] {
+            let (code, h) = status_of(|m, _| m["task"]["user_id"] = other_form.into());
+            let said = h.said();
+            assert_eq!(code, NEEDS_PERSON_EXIT, "{other_form}: {said}");
+            assert!(
+                said.lines().any(|l| l.starts_with("needs a person: ")
+                    && l.contains("the task runs as ")
+                    && l.contains(other_form)
+                    && l.contains(r"EXAMPLE\me")),
+                "{other_form}: {said}"
+            );
+        }
+
+        // an unknown reading user -- absent, null, empty, whitespace, or a `\` form with
+        // an empty side: cannot tell (exit 1), never needs a person
+        let unknown_me: [Change; 8] = [
+            |m, _| {
+                m.as_object_mut().unwrap().remove("me");
+            },
+            |m, _| m["me"] = Value::Null,
+            |m, _| m["me"] = "".into(),
+            |m, _| m["me"] = "   ".into(),
+            |m, _| m["me"] = r"\me".into(),
+            |m, _| m["me"] = r"EXAMPLE\".into(),
+            |m, _| m["me"] = "\\".into(),
+            |m, _| m["me"] = r"EXAMPLE\  ".into(),
+        ];
+        for change in unknown_me {
+            let (code, h) = status_of(change);
+            let said = h.said();
+            assert_eq!(code, 1, "{said}");
+            assert!(
+                said.lines().any(|l| l.starts_with("cannot tell: ")
+                    && l.contains(
+                        "cannot tell whether the task runs as this user: the reading user is unknown"
+                    )),
+                "{said}"
+            );
+            assert!(!said.contains("needs a person: "), "{said}");
+        }
+
+        // the task's user as a SID, either case: cannot tell whose the task is (a SID),
+        // exit 1 -- never "the task runs as … not …"
+        for sid in ["S-1-5-21-1-2-3-1001", "s-1-5-18"] {
+            let (code, h) = status_of(|m, _| m["task"]["user_id"] = sid.into());
+            let said = h.said();
+            assert_eq!(code, 1, "{sid}: {said}");
+            assert!(
+                said.contains("cannot tell whose the task is (a SID)"),
+                "{sid}: {said}"
+            );
+            assert!(!said.contains("needs a person: "), "{sid}: {said}");
+            assert!(!said.contains("the task runs as "), "{sid}: {said}");
+        }
+
+        // no user id -- null, absent, empty, whitespace: cannot tell whose the task is,
+        // exit 3, `-` shown
+        let missing: [Change; 4] = [
+            |m, _| m["task"]["user_id"] = Value::Null,
+            |m, _| {
+                m["task"].as_object_mut().unwrap().remove("user_id");
+            },
+            |m, _| m["task"]["user_id"] = "".into(),
+            |m, _| m["task"]["user_id"] = "   ".into(),
+        ];
+        for change in missing {
+            let (code, h) = status_of(change);
+            let said = h.said();
+            assert_eq!(code, NEEDS_PERSON_EXIT, "{said}");
+            assert!(said.contains("task user: -\n"), "{said}");
+            assert!(
+                said.lines().any(|l| l.starts_with("needs a person: ")
+                    && l.contains("cannot tell whose the task is")),
+                "{said}"
+            );
+            assert!(!said.contains("cannot tell: "), "{said}");
         }
     }
 
@@ -2260,6 +2591,7 @@ mod tests {
         assert_eq!(v["running"], true);
         assert_eq!(v["session"], 0);
         assert_eq!(v["task"]["logon_type"], "S4U");
+        assert_eq!(v["task"]["user_id"], r"EXAMPLE\me");
         assert_eq!(v["wsl_boots"], Value::Null);
         assert_eq!(v["log"], Value::Null);
         assert_eq!(v["needs_person"], json!([]));
@@ -2274,5 +2606,94 @@ mod tests {
         let v: Value = serde_json::from_str(&h.said()).unwrap();
         assert_eq!(v["running"], true);
         assert_eq!(v["session"], Value::Null);
+        // a task whose user Windows does not give: `null`, and the reason in needs_person
+        let h = H::new();
+        let mut m = machine();
+        m["task"]["user_id"] = Value::Null;
+        h.reply(&m);
+        assert_eq!(h.run(|c| status(c, true)), NEEDS_PERSON_EXIT);
+        let v: Value = serde_json::from_str(&h.said()).unwrap();
+        assert_eq!(v["task"]["user_id"], Value::Null);
+        assert!(
+            v["needs_person"].as_array().unwrap().iter().any(|r| r
+                .as_str()
+                .unwrap()
+                .contains("cannot tell whose the task is")),
+            "{v}"
+        );
+        // an empty or whitespace-only user id is `null` too, with the same reason, exit 3
+        for blank in ["", "   "] {
+            let h = H::new();
+            let mut m = machine();
+            m["task"]["user_id"] = blank.into();
+            h.reply(&m);
+            assert_eq!(h.run(|c| status(c, true)), NEEDS_PERSON_EXIT, "{blank:?}");
+            let v: Value = serde_json::from_str(&h.said()).unwrap();
+            assert_eq!(v["task"]["user_id"], Value::Null, "{blank:?}: {v}");
+            assert!(
+                v["needs_person"].as_array().unwrap().iter().any(|r| r
+                    .as_str()
+                    .unwrap()
+                    .contains("cannot tell whose the task is")),
+                "{blank:?}: {v}"
+            );
+        }
+        // another user: the reason in `needs_person`, naming both, exit 3
+        let h = H::new();
+        let mut m = machine();
+        m["task"]["user_id"] = r"OTHER\other".into();
+        h.reply(&m);
+        assert_eq!(h.run(|c| status(c, true)), NEEDS_PERSON_EXIT);
+        let v: Value = serde_json::from_str(&h.said()).unwrap();
+        assert_eq!(v["task"]["user_id"], r"OTHER\other");
+        assert!(
+            v["needs_person"].as_array().unwrap().iter().any(|r| {
+                let r = r.as_str().unwrap();
+                r.contains(r"the task runs as OTHER\other, not EXAMPLE\me")
+                    && r.contains("rm and install again")
+            }),
+            "{v}"
+        );
+        assert_eq!(v["cannot_tell"], json!([]), "{v}");
+        // an unknown reading user: `cannot_tell`, not `needs_person`, exit 1
+        let unknown_me: [fn(&mut Value); 3] = [
+            |m| {
+                m.as_object_mut().unwrap().remove("me");
+            },
+            |m| m["me"] = "   ".into(),
+            |m| m["me"] = r"\me".into(),
+        ];
+        for change in unknown_me {
+            let h = H::new();
+            let mut m = machine();
+            change(&mut m);
+            h.reply(&m);
+            assert_eq!(h.run(|c| status(c, true)), 1);
+            let v: Value = serde_json::from_str(&h.said()).unwrap();
+            assert_eq!(v["needs_person"], json!([]), "{v}");
+            assert!(
+                v["cannot_tell"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.as_str().unwrap().contains("the reading user is unknown")),
+                "{v}"
+            );
+        }
+        // the task's user as a SID: `cannot_tell` in so many words, exit 1
+        let h = H::new();
+        let mut m = machine();
+        m["task"]["user_id"] = "S-1-5-21-1-2-3-1001".into();
+        h.reply(&m);
+        assert_eq!(h.run(|c| status(c, true)), 1);
+        let v: Value = serde_json::from_str(&h.said()).unwrap();
+        assert_eq!(v["needs_person"], json!([]), "{v}");
+        assert!(
+            v["cannot_tell"].as_array().unwrap().iter().any(|r| r
+                .as_str()
+                .unwrap()
+                .contains("cannot tell whose the task is (a SID)")),
+            "{v}"
+        );
     }
 }
