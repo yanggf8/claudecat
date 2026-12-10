@@ -41,11 +41,30 @@ pub const STATUS_BUSY: &str = "busy";
 pub const STATUS_WAITING: &str = "waiting";
 /// The pid file's `status` for a claude at its prompt.
 pub const STATUS_IDLE: &str = "idle";
-/// The pid file's `status` while Claude Code runs a shell command in the foreground: the claude
-/// is at work, like `busy`. Measured on Claude Code 2.1.341 (NUC #8460): it appeared while the
-/// claude ran a foreground shell command (a `zsh` child with a `sleep` loop, running some 15
-/// minutes; the file's `statusUpdatedAt` was the command's start).
+/// The pid file's `status` of a claude whose turn is over while shells it started in the
+/// background still run: it is at its prompt, as `idle` is. Seen on Claude Code 2.1.341 (NUC
+/// #8516: three sessions with `status: "shell"` each showed "done … N shells still running" at
+/// the prompt; the two with no background shell were `idle`). It is read like `idle` -- the
+/// transcript says idle, compact-stuck or api-error, and a board message or a stuck wake may
+/// wake it -- but a plain idle one is told `IDLE_SHELLS`, so whoever restarts or closes a
+/// session sees that doing so would kill the shells still running there.
 pub const STATUS_SHELL: &str = "shell";
+/// The health of a claude at its prompt with shells still running in the background
+/// (`STATUS_SHELL`): woken as `IDLE` is, but not idle for a restart.
+pub const IDLE_SHELLS: &str = "idle-shells";
+
+/// Whether a pid-file `status` is a claude at its prompt: `idle`, or `shell` (idle, with shells
+/// still running in the background). What the wake requires before it types.
+pub fn at_prompt(status: Option<&str>) -> bool {
+    matches!(status, Some(STATUS_IDLE | STATUS_SHELL))
+}
+
+/// Whether a health is a claude at its prompt with nothing stopping it, which a wake may type
+/// into: `IDLE`, or `IDLE_SHELLS`. Not whether a restart is safe: `IDLE_SHELLS` would kill the
+/// shells still running.
+pub fn wakeable_idle(health: Option<&str>) -> bool {
+    matches!(health, Some(IDLE | IDLE_SHELLS))
+}
 /// How many characters of a raw pid-file `status` this build does not know are carried along
 /// (`unknown_status`): it is shown (`?<status>`, `health_unknown`) where the health cannot be
 /// told, and a hostile file must not stretch a row — or a snapshot — past this.
@@ -197,9 +216,9 @@ fn activity_at(file: &Value, transcript: Option<&Path>) -> Option<String> {
 }
 
 /// The health of one claude, from its own pid file (`config` is where that file was found; its
-/// transcript is under the same one, its cwd `cwd`): `busy` (the pid file's `busy`, or `shell`
-/// while a shell command runs in the foreground), `dialog` (a dialog or menu on screen),
-/// `idle`, `compact-stuck` (idle, the last compaction in its transcript has no assistant line
+/// transcript is under the same one, its cwd `cwd`): `busy` (the pid file's `busy`), `dialog`
+/// (a dialog or menu on screen), `idle` (`idle-shells` where the pid file says `shell`: at the
+/// prompt with background shells still running, read as `idle` is), `compact-stuck` (idle, the last compaction in its transcript has no assistant line
 /// after it, and is older than `stuck_secs`), or `api-error` (idle, and the last assistant line
 /// says the API call failed). `None` where it cannot be told: no own file, a status this build
 /// does not know (`unknown_status` carries it, never a guess), a transcript that cannot be
@@ -212,11 +231,14 @@ fn health(
     now: u64,
     stuck_secs: u64,
 ) -> Option<Health> {
+    let shells = file.get("status").and_then(Value::as_str) == Some(STATUS_SHELL);
+    // a plain idle is told `IDLE_SHELLS` where background shells still run
+    let idle = if shells { IDLE_SHELLS } else { IDLE };
     let plain = |name: &str| Some(Health::of(name));
     match file.get("status").and_then(Value::as_str) {
-        Some(STATUS_BUSY) | Some(STATUS_SHELL) => return plain(BUSY),
+        Some(STATUS_BUSY) => return plain(BUSY),
         Some(STATUS_WAITING) => return plain(DIALOG),
-        Some(STATUS_IDLE) => {}
+        Some(STATUS_IDLE) | Some(STATUS_SHELL) => {}
         // any other status is a format this build does not know: no guess, but the raw status
         // is carried (`unknown_status`), so it can be said instead of silently dropped
         _ => return None,
@@ -273,7 +295,7 @@ fn health(
     if let Some((at, moment, manual, key)) = compact {
         if assistant.as_ref().is_none_or(|(place, ..)| *place < at) {
             if manual {
-                return plain(IDLE);
+                return plain(idle);
             }
             // a compaction whose moment cannot be read cannot be told old: nothing is said
             let told = moment?;
@@ -284,7 +306,7 @@ fn health(
                 });
             }
             // a failed call before the compaction is behind it: not this session's state now
-            return plain(IDLE);
+            return plain(idle);
         }
     }
     Some(match assistant {
@@ -292,7 +314,7 @@ fn health(
             name: API_ERROR.to_owned(),
             episode: key,
         },
-        _ => Health::of(IDLE),
+        _ => Health::of(idle),
     })
 }
 
@@ -797,7 +819,7 @@ mod tests {
             claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK)
         };
         let base = || json!({"status": "idle", "sessionId": "s1", "cwd": cwd});
-        // busy, waiting and shell need no transcript
+        // busy and waiting need no transcript
         assert_eq!(
             of(json!({"status": "busy"}), &[]).health.as_deref(),
             Some(BUSY)
@@ -806,14 +828,47 @@ mod tests {
             of(json!({"status": "waiting"}), &[]).health.as_deref(),
             Some(DIALOG)
         );
-        // `shell` (Claude Code 2.1.341: a shell command running in the foreground) is at work
-        let shell = of(
-            json!({"status": "shell", "sessionId": "s1", "cwd": cwd}),
-            &[],
+        // `shell` (Claude Code 2.1.341: the turn is over, background shells still run) is read
+        // as idle is: its transcript decides, and a plain idle one is `IDLE_SHELLS`
+        let shell = || json!({"status": "shell", "sessionId": "s1", "cwd": cwd});
+        let clean = of(shell(), &[assistant("2026-11-20T10:11:00.000Z", false)]);
+        assert_eq!(clean.health.as_deref(), Some(IDLE_SHELLS));
+        assert_eq!(clean.status.as_deref(), Some(STATUS_SHELL));
+        assert_eq!(unknown_status(&clean), None);
+        assert!(wakeable_idle(clean.health.as_deref()) && at_prompt(clean.status.as_deref()));
+        let stuck = of(shell(), &[compact("2026-11-20T09:00:00.000Z")]);
+        assert_eq!(stuck.health.as_deref(), Some(COMPACT_STUCK));
+        assert!(
+            stuck.episode.is_some(),
+            "a stuck shell claude has its episode"
         );
-        assert_eq!(shell.health.as_deref(), Some(BUSY));
-        assert_eq!(shell.status.as_deref(), Some(STATUS_SHELL));
-        assert_eq!(unknown_status(&shell), None);
+        assert_eq!(
+            of(
+                shell(),
+                &[
+                    assistant("2026-11-20T10:10:00.000Z", false),
+                    assistant("2026-11-20T10:11:00.000Z", true)
+                ]
+            )
+            .health
+            .as_deref(),
+            Some(API_ERROR)
+        );
+        // a recent compaction and a manual one are a plain idle: with shells, `IDLE_SHELLS`
+        assert_eq!(
+            of(shell(), &[compact("2026-11-20T10:01:12.000Z")])
+                .health
+                .as_deref(),
+            Some(IDLE_SHELLS)
+        );
+        // the other statuses are not at the prompt, and only idle healths are idle
+        assert!(!at_prompt(Some(STATUS_BUSY)) && !at_prompt(Some(STATUS_WAITING)));
+        assert!(!at_prompt(None) && !at_prompt(Some("frobnicate")));
+        assert!(
+            !wakeable_idle(Some(BUSY))
+                && !wakeable_idle(Some(COMPACT_STUCK))
+                && !wakeable_idle(None)
+        );
         // idle, and nothing wrong in the transcript
         assert_eq!(
             of(base(), &[assistant("2026-11-20T10:11:00.000Z", false)])

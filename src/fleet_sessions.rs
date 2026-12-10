@@ -4847,6 +4847,31 @@ mod tests {
     }
 
     #[test]
+    fn a_claude_idle_with_background_shells_is_told_idle_shells_not_idle() {
+        // whoever restarts or closes a session reads HEALTH: one at its prompt with shells
+        // still running (`shell` in its pid file) is told `idle-shells`, never plain `idle`
+        let stray = UndesiredSession {
+            tmux: "stray".to_owned(),
+            pid: 9,
+            cwd: Some("/srv/stray".to_owned()),
+            running: true,
+            activity_at: None,
+            health: Some(crate::fleet_actual::IDLE_SHELLS.to_owned()),
+            health_unknown: None,
+            flag: "running-not-desired".to_owned(),
+        };
+        let snapshots = vec![a_snapshot("nuc", 60, vec![], vec![stray])];
+        let (lines, undesired) = sessions_lines(&[a_row("nuc", "bsr", None)], Some(&snapshots));
+        let mut all = lines;
+        all.extend(undesired);
+        let out = render_sessions_table(&all, LISTING_NOW);
+        assert!(out.contains("idle-shells"), "{out}");
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&all)).unwrap();
+        let stray = v.iter().find(|l| l["session"] == "stray").unwrap();
+        assert_eq!(stray["actual"]["health"], "idle-shells");
+    }
+
+    #[test]
     fn an_unknown_status_of_a_claude_beyond_the_list_is_shown() {
         // the undesired path: no row names this claude, its snapshot carries an unknown status,
         // and the listing shows it — `?<status>` in the table, `health_unknown` in the JSON

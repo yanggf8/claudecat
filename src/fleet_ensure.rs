@@ -7475,45 +7475,30 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_claude_running_a_shell_command_is_at_work_clears_a_dialog_and_keeps_its_episode() {
-        // `shell` (2.1.341: a shell command in the foreground) is busy: as for busy, a dialog
-        // is cleared, no wake is typed, and an episode in progress is kept with its count
+    fn a_claude_with_shells_running_in_the_background_is_woken_as_an_idle_one() {
+        // `shell` (2.1.341, NUC #8516: the turn is over, background shells still run) is at its
+        // prompt: a stuck one is woken as an idle one is, and its episode ends once its
+        // transcript is clean again, told `idle-shells`, not `idle`
         let h = H::new();
-        let (_, claude, _) = stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        let (_, claude, _) = stuck_session(&h, "bsr", "shell", &[compact_line(&h, "c-1", 60)]);
         let cwd = format!("{}/bsr", h.home());
-        wake_run(&h, wake_cells("bsr", None, None));
-        assert_eq!(h.w.sent().len(), 1, "woken once for the stopped claude");
-        // a dialog comes up: it is recorded, and still nothing more is typed
-        minutes(&h, 1);
-        claude_files(&h, claude, "waiting", &cwd, &[compact_line(&h, "c-1", 60)]);
-        wake_run(&h, wake_cells("bsr", None, None));
-        assert!(wake_state(&h).dialog.is_some());
-        assert_eq!(h.w.sent().len(), 1);
-        // the claude runs a shell command in the foreground: at work, like busy
-        minutes(&h, 1);
-        claude_files(&h, claude, "shell", &cwd, &[compact_line(&h, "c-1", 60)]);
         let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
         assert_eq!(code, 0, "{said:?}");
-        assert_eq!(h.w.sent().len(), 1, "no wake typed while shell runs");
-        let state = wake_state(&h);
-        assert!(state.dialog.is_none(), "the dialog is cleared, as for busy");
-        assert_eq!(
-            state.episode.as_ref().map(|e| e.wakes),
-            Some(1),
-            "the episode is kept, as for busy"
-        );
+        assert_eq!(h.w.sent().len(), 1, "woken while its shells run: {said:?}");
         let told = reported(&h);
-        assert_eq!(told.health.as_deref(), Some("busy"));
-        assert_eq!(told.health_unknown, None);
+        assert_eq!(told.health.as_deref(), Some("compact-stuck"));
         assert_eq!(told.wake.as_deref(), Some(WOKEN));
-        // stopped again at the same line within the interval: the kept count still spaces it
-        claude_files(&h, claude, "idle", &cwd, &[compact_line(&h, "c-1", 60)]);
-        wake_run(&h, wake_cells("bsr", None, None));
-        assert_eq!(
-            h.w.sent().len(),
-            1,
-            "stopped again within the retry interval"
-        );
+        assert_eq!(wake_state(&h).episode.as_ref().map(|e| e.wakes), Some(1));
+        // it answered: still shells in the background, nothing stopping it -- recovered
+        minutes(&h, 1);
+        claude_files(&h, claude, "shell", &cwd, &[]);
+        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(code, 0, "{said:?}");
+        assert!(wake_state(&h).episode.is_none(), "the episode is over");
+        let told = reported(&h);
+        assert_eq!(told.health.as_deref(), Some("idle-shells"));
+        assert_eq!(told.health_unknown, None);
+        assert_eq!(h.w.sent().len(), 1, "nothing more typed");
     }
 
     #[cfg(target_os = "linux")]
@@ -7846,9 +7831,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_claude_running_a_shell_command_does_not_read_the_board() {
-        // `shell` is busy, not idle: the board is not read and nothing is typed for it, and
-        // the message waits for the round the claude is idle again
+    fn a_claude_with_shells_running_in_the_background_reads_the_board_and_is_woken() {
+        // `shell` is a claude at its prompt with background shells (NUC #8516): the board is
+        // read and a message to it wakes it, as for an idle one
         let h = H::new();
         idle_on_board(&h);
         let claude = h.w.claude_pids()[0];
@@ -7861,16 +7846,12 @@ mod tests {
         board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
         let (code, said) = wake_run(&h, row());
         assert_eq!(code, 0, "{said:?}");
-        assert_eq!(
-            h.board_reads.borrow().as_slice(),
-            [("claude-code".to_owned(), None)],
-            "the board was not read while shell ran"
-        );
-        assert!(h.w.sent().is_empty() && h.w.keys().is_empty(), "{said:?}");
-        assert_eq!(board_state(&h).unwrap().cursor, 100);
-        assert_eq!(reported(&h).health.as_deref(), Some("busy"));
-        // idle again: the queued message is read and wakes it, as any idle round
-        claude_files(&h, claude, "idle", &cwd, &[]);
+        assert_eq!(h.w.sent().len(), 1, "woken for the message: {said:?}");
+        assert_eq!(board_state(&h).unwrap().cursor, 101);
+        assert_eq!(reported(&h).health.as_deref(), Some("idle-shells"));
+        // busy is still not read: the next message waits for the prompt
+        claude_files(&h, claude, "busy", &cwd, &[]);
+        board_reply(&h, vec![board_msg(102, "a@b", "catgpu")]);
         assert_eq!(wake_run(&h, row()).0, 0);
         assert_eq!(h.w.sent().len(), 1);
         assert_eq!(board_state(&h).unwrap().cursor, 101);

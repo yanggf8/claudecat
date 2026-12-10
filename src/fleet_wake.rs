@@ -21,8 +21,9 @@
 //! never changes ensure's exit code.
 use crate::fleet::rfc3339_utc;
 use crate::fleet_actual::{
-    claude_files, claudes_below, outermost, stuck_compact_minutes, unknown_status, ClaudeFiles,
-    API_ERROR, BUSY, COMPACT_STUCK, DIALOG, IDLE,
+    at_prompt, claude_files, claudes_below, outermost, stuck_compact_minutes, unknown_status,
+    wakeable_idle, ClaudeFiles, API_ERROR, BUSY, COMPACT_STUCK, DIALOG, IDLE, IDLE_SHELLS,
+    STATUS_BUSY,
 };
 use crate::fleet_ensure::{append_log, Env, RowOutcome, StateFile};
 use crate::fleet_proc::ProcSnapshot;
@@ -496,7 +497,7 @@ fn can_type<'p>(
     pid: u32,
     files: &ClaudeFiles,
 ) -> Result<(&'p Pane, String), String> {
-    if files.status.as_deref() != Some(IDLE) {
+    if !at_prompt(files.status.as_deref()) {
         return Err("skip:not-idle".to_owned());
     }
     if panes.iter().any(|p| p.held) {
@@ -629,7 +630,7 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             };
             said = Some(action);
         }
-        Some(IDLE) => {
+        Some(IDLE | IDLE_SHELLS) => {
             {
                 let wake = &mut state.rows.entry(key.clone()).or_default().wake;
                 // an episode is over once the claude is idle with no stop left in its transcript
@@ -752,7 +753,7 @@ fn fresh_target(env: &Env, row: &SessionRow, pid: u32) -> Result<(String, u32, S
         &procs,
         &claudes_below(&procs, &mine.iter().map(|p| p.pane_pid).collect::<Vec<_>>()),
     ) == [pid]
-        && again.health.as_deref() == Some(IDLE);
+        && wakeable_idle(again.health.as_deref());
     if !same {
         return Err("skip:changed-since-board-read".to_owned());
     }
@@ -1469,7 +1470,7 @@ fn submit_nudge(
         None => return Err(stop("skip:input-unreadable", went)),
         Some(Held::Draft) => return Err(stop("skip:input-has-draft", went)),
         // a dialog came up between the reading before the keys and this one: no key has gone
-        _ if first_status.as_deref() != Some(IDLE) => return Err(stop(CHANGED_MID_WAKE, went)),
+        _ if !at_prompt(first_status.as_deref()) => return Err(stop(CHANGED_MID_WAKE, went)),
         Some(Held::Nudges(1)) => {}
         held => {
             if let Some(Held::Nudges(_)) = held {
@@ -1482,11 +1483,11 @@ fn submit_nudge(
                     match screen.held(nudge) {
                         None => return Err(stop("skip:input-unreadable", went)),
                         Some(Held::Draft) => return Err(stop("skip:input-has-draft", went)),
-                        Some(Held::Empty) if status.as_deref() == Some(IDLE) => {
+                        Some(Held::Empty) if at_prompt(status.as_deref()) => {
                             cleared = true;
                             break;
                         }
-                        Some(Held::Nudges(_)) if status.as_deref() == Some(IDLE) => {}
+                        Some(Held::Nudges(_)) if at_prompt(status.as_deref()) => {}
                         Some(_) => return Err(stop(CHANGED_MID_WAKE, went)),
                     }
                 }
@@ -1499,7 +1500,7 @@ fn submit_nudge(
             let (screen, status) = read()?;
             match screen.held(nudge) {
                 Some(Held::Draft) => return Err(stop("skip:input-has-draft", went)),
-                _ if status.as_deref() != Some(IDLE) => return Err(stop(CHANGED_MID_WAKE, went)),
+                _ if !at_prompt(status.as_deref()) => return Err(stop(CHANGED_MID_WAKE, went)),
                 Some(Held::Nudges(1)) => {}
                 _ => return Err(stop("skip:typed-not-seen", went)),
             }
@@ -1515,7 +1516,7 @@ fn submit_nudge(
                 return Err(stop("skip:input-has-draft", went));
             }
             // a dialog (`waiting`) is not a nudge taken, whatever the box looks like
-            if !matches!(status.as_deref(), Some(IDLE | BUSY)) {
+            if !(at_prompt(status.as_deref()) || status.as_deref() == Some(STATUS_BUSY)) {
                 return Err(stop(CHANGED_MID_WAKE, went));
             }
             if screen.working || screen.input.as_ref().is_some_and(Vec::is_empty) {
@@ -1528,7 +1529,7 @@ fn submit_nudge(
         }
         // the next Enter only into the box and the claude the last Enter went into
         let again = last.expect("CONFIRM_POLLS is not 0");
-        if again.1.as_deref() != Some(IDLE) || again.0.held(nudge) != Some(Held::Nudges(1)) {
+        if !at_prompt(again.1.as_deref()) || again.0.held(nudge) != Some(Held::Nudges(1)) {
             return Err(stop(CHANGED_MID_WAKE, went));
         }
     }
