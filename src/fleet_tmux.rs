@@ -1619,6 +1619,13 @@ mod tests {
 
     /// A private server whose `HOME` is `home`'s, so no startup file of the user's is read, and
     /// whose panes from here on are `/bin/sh`. A first session keeps the server up.
+    /// The shell the private server runs in its panes, and the name tmux and /proc give it.
+    const PRIVATE_SHELL_PATH: &str = "/bin/sh";
+    const PRIVATE_SHELL: &str = "sh";
+    /// The prompt the private server's shells print, set for the server so that it does not
+    /// depend on who runs the tests (root's default is `# `) or on an inherited `PS1`.
+    const PRIVATE_PROMPT: &str = "$ ";
+
     fn private(home: &Path) -> Option<(Server, RealTmux<'static>)> {
         let server = Server::new()?;
         fs::create_dir_all(home).ok()?;
@@ -1628,6 +1635,7 @@ mod tests {
             program: PathBuf::from("env"),
             socket: vec![
                 format!("HOME={}", home.display()),
+                format!("PS1={PRIVATE_PROMPT}"),
                 "tmux".to_owned(),
                 "-f".to_owned(),
                 "/dev/null".to_owned(),
@@ -1638,7 +1646,7 @@ mod tests {
             child: ChildWatch::new(),
         };
         tmux.start_session("setup", home.to_str()?).ok()?;
-        tmux.checked(&["set-option", "-g", "default-shell", "/bin/sh"])
+        tmux.checked(&["set-option", "-g", "default-shell", PRIVATE_SHELL_PATH])
             .ok()?;
         Some((server, tmux))
     }
@@ -1705,6 +1713,48 @@ mod tests {
         wait_until(|| shell_in_front(pid))
     }
 
+    /// The shell in front of `pane`, once it is the private server's own shell: it owns the
+    /// terminal's foreground (`wait_idle`) and both tmux and /proc name it `PRIVATE_SHELL`.
+    /// `wait_idle` alone is true from tmux's fork of the pane child, before it execs the
+    /// shell, and then both name the forked tmux child -- so agreeing is not enough, the name
+    /// has to be the shell's (board #8570; Codex review). The name returned is the one checked.
+    fn settled_shell(tmux: &RealTmux<'_>, pane: &Pane) -> String {
+        assert!(wait_idle(pane.pane_pid), "the pane's shell is not in front");
+        let mut seen = None;
+        assert!(
+            wait_until(|| {
+                let tmux_says = tmux
+                    .checked(&[
+                        "display-message",
+                        "-p",
+                        "-t",
+                        &pane.pane_id,
+                        "#{pane_current_command}",
+                    ])
+                    .map(|c| c.trim().to_owned());
+                let proc_says = pane_comm(pane.pane_pid);
+                let shell = tmux_says.as_deref() == Ok(PRIVATE_SHELL)
+                    && proc_says.as_deref() == Some(PRIVATE_SHELL);
+                seen = Some((tmux_says, proc_says));
+                shell
+            }),
+            "tmux and /proc never both named {PRIVATE_SHELL} in front: {seen:?}"
+        );
+        PRIVATE_SHELL.to_owned()
+    }
+
+    /// Waits until the pane shows the private server's prompt: the shell is about to read.
+    fn wait_prompt(tmux: &RealTmux<'_>, pane: &Pane) {
+        let prompt = PRIVATE_PROMPT.trim_end();
+        assert!(
+            wait_until(|| tmux
+                .capture(&pane.pane_id)
+                .is_ok_and(|s| s.trim_end().ends_with(prompt))),
+            "the pane's shell never showed its prompt {prompt:?}: {:?}",
+            tmux.capture(&pane.pane_id)
+        );
+    }
+
     fn wait_until(mut ok: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && !ok() {
@@ -1745,8 +1795,7 @@ mod tests {
             return;
         }
         let python = fs::canonicalize(python.trim()).unwrap();
-        let shell = pane_comm(pane.pane_pid).unwrap();
-        assert!(wait_idle(pane.pane_pid));
+        let shell = settled_shell(&tmux, &pane);
         let script = format!(
             "import sys\nf = open({:?}, 'a')\nfor l in sys.stdin:\n    f.write(l)\n    f.flush()\n",
             out.to_str().unwrap()
@@ -1893,8 +1942,7 @@ while True:
 "#,
         )
         .unwrap();
-        let shell = pane_comm(pane.pane_pid).unwrap();
-        assert!(wait_idle(pane.pane_pid));
+        let shell = settled_shell(&tmux, &pane);
         let start = format!(
             "cp {} {} && PATH={}:\"$PATH\" && claude -u {} {}",
             crate::fleet_sessions::quote(python.to_str().unwrap()),
@@ -2132,7 +2180,11 @@ while True:
             .into_iter()
             .find(|p| p.session == "bsr")
             .unwrap();
-        assert!(wait_idle(pane.pane_pid), "the pane's shell is not in front");
+        // `wait_idle` is true from tmux's fork of the pane child, before it execs `/bin/sh`,
+        // and the guard below rightly refuses until tmux names the shell; then the keys go to a
+        // shell that is reading its prompt, not one on its way (seen once in a full suite)
+        let shell = settled_shell(&tmux, &pane);
+        wait_prompt(&tmux, &pane);
         let out = t.path().join("out");
         // quotes of both kinds, a `;` that would split commands, a `#` that would start a
         // comment, braces, a dollar tmux or a shell could read, a backslash, and `#{…}` that
@@ -2145,7 +2197,7 @@ while True:
         let guard = Guard {
             pane_pid: pane.pane_pid,
             idle_since: u64::MAX,
-            comm: "sh".to_owned(),
+            comm: shell.clone(),
         };
         assert_eq!(tmux.send(&pane.pane_id, &line, &guard), Ok(Sent::Typed));
         // waited for by what the file holds, not by its being there: the shell makes the file
@@ -2153,15 +2205,16 @@ while True:
         let expected = "a';b\nc;d\n#e\n{f}\n$g\nh;#\n#{pane_id}\ni\\j\n";
         assert!(
             wait_until(|| fs::read_to_string(&out).is_ok_and(|t| t == expected)),
-            "the line was not run whole: {:?}",
-            fs::read_to_string(&out)
+            "the line was not run whole: {:?} pane: {:?}",
+            fs::read_to_string(&out),
+            tmux.capture(&pane.pane_id)
         );
         // the guard as it was read is not the pane's any more: nothing is typed
         fs::remove_file(&out).unwrap();
         let gone = Guard {
             pane_pid: pane.pane_pid + 1,
             idle_since: u64::MAX,
-            comm: "sh".to_owned(),
+            comm: shell,
         };
         assert_eq!(tmux.send(&pane.pane_id, &line, &gone), Ok(Sent::Refused));
         // in copy-mode: refused as well
