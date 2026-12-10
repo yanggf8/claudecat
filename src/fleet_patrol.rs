@@ -1654,7 +1654,6 @@ mod tests {
     use rusqlite::{params_from_iter, Connection};
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
-    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -2951,12 +2950,6 @@ mod tests {
         }
     }
 
-    /// Whether `pid` runs anything, as far as its stat tells: `Some(true)` it runs,
-    /// `Some(false)` it runs nothing, `None` cannot tell (see `stat_alive`).
-    fn alive(pid: u32) -> Option<bool> {
-        stat_alive(std::fs::read_to_string(format!("/proc/{pid}/stat")))
-    }
-
     /// What one read of a `/proc/{pid}/stat` says about whether the process runs anything:
     /// `Some(true)` for a stat naming a running state, `Some(false)` for a stat that is
     /// gone (the read fails because the process is gone: NotFound / ESRCH) or names Z, X
@@ -2986,15 +2979,72 @@ mod tests {
         }
     }
 
-    /// Whether every pid is proven gone. A pid that cannot be told from its stat keeps
-    /// `gone` polling until the deadline; only then does it report not gone, with what
-    /// the last read saw left for the caller's assertion to say.
-    fn gone(pids: &[u32]) -> bool {
+    /// Whether every pid is proven gone; `Err` with what the deciding reads saw where one
+    /// is not. A pid that cannot be told from its stat keeps `gone` polling until the
+    /// deadline; the last round's reads are the ones reported, not a later re-read that
+    /// could have changed since (Codex review).
+    fn gone(pids: &[u32]) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && pids.iter().any(|&p| alive(p) != Some(false)) {
+        loop {
+            let seen: Vec<(Option<bool>, String)> = pids.iter().map(|&p| observe(p)).collect();
+            if seen.iter().all(|(alive, _)| *alive == Some(false)) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(seen
+                    .into_iter()
+                    .map(|(_, said)| said)
+                    .collect::<Vec<_>>()
+                    .join("; "));
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
-        pids.iter().all(|&p| alive(p) == Some(false))
+    }
+
+    /// One read of a pid's `/proc/{pid}/stat`: its `stat_alive` result and, for a failure
+    /// message, what that same read saw -- the raw state letter where the stat could be read,
+    /// else the read error's kind and OS error.
+    fn observe(pid: u32) -> (Option<bool>, String) {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(s) => {
+                let state = s
+                    .rsplit(')')
+                    .next()
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .map(str::to_owned);
+                let alive = stat_alive(Ok(s));
+                (
+                    alive,
+                    format!("pid {pid}: stat_alive={alive:?} state={state:?}"),
+                )
+            }
+            Err(e) => {
+                let kind = e.kind();
+                let os = e.raw_os_error();
+                let alive = stat_alive(Err(e));
+                (
+                    alive,
+                    format!(
+                        "pid {pid}: stat_alive={alive:?} read_error_kind={kind:?} raw_os_error={os:?}"
+                    ),
+                )
+            }
+        }
+    }
+
+    fn describe_pid(pid: u32) -> String {
+        observe(pid).1
+    }
+
+    fn describe_pids(pids: &[u32]) -> String {
+        if pids.is_empty() {
+            "no pids".to_owned()
+        } else {
+            pids.iter()
+                .map(|&p| describe_pid(p))
+                .collect::<Vec<_>>()
+                .join("; ")
+        }
     }
 
     #[test]
@@ -3057,13 +3107,13 @@ mod tests {
     }
 
     /// A program of the test: `#!/bin/sh`, then `body`; mode 755.
+    /// Written by a child process (`fleet_tmux::write_program`), never by this one: this test
+    /// process is multi-threaded, and a parallel test's fork while this one held the file open
+    /// for writing left the child holding it until it exec'd, so starting the program failed
+    /// `Text file busy` (ETXTBSY; board #8570, reproduced with every test binary running).
     fn program(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        let mut file = std::fs::File::create(&path).unwrap();
-        file.write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
-            .unwrap();
-        drop(file);
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fleet_tmux::write_program(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     }
 
@@ -3077,42 +3127,83 @@ mod tests {
             "sleep 40 &\nprintf '%s %s' \"$$\" \"$!\" > \"$1\"\nwait",
         );
         let began = Instant::now();
-        let outcome = SystemRunner.ssh(
-            &lingers,
-            &[pids.to_string_lossy().into_owned()],
-            Duration::from_millis(800),
-        );
-        let said = std::fs::read_to_string(&pids).expect("the child never ran");
-        let own: Vec<u32> = said.split(' ').map(|p| p.parse().unwrap()).collect();
+        let argv = vec![pids.to_string_lossy().into_owned()];
+        let outcome = SystemRunner.ssh(&lingers, &argv, Duration::from_millis(800));
+        let said = match std::fs::read_to_string(&pids) {
+            Ok(said) => said,
+            Err(e) => panic!(
+                "lingers pids file {pids:?} could not be read: outcome={outcome:?} \
+                 elapsed={:?} read_error_kind={:?} raw_os_error={:?} error={e}",
+                began.elapsed(),
+                e.kind(),
+                e.raw_os_error()
+            ),
+        };
+        let own: Vec<u32> = said
+            .split(' ')
+            .map(|p| {
+                p.parse().unwrap_or_else(|e| {
+                    panic!(
+                        "lingers pids file {pids:?} holds {said:?}, unparseable pid {p:?}: \
+                         outcome={outcome:?} elapsed={:?}: {e}",
+                        began.elapsed()
+                    )
+                })
+            })
+            .collect();
         let _guard = KillGroup(own[0]);
-        assert_eq!(outcome, Outcome::TimedOut);
-        assert!(
-            began.elapsed() < Duration::from_secs(20),
-            "the timeout was not kept"
+        assert_eq!(
+            outcome,
+            Outcome::TimedOut,
+            "lingers past its timeout: outcome={outcome:?} elapsed={:?} pids={own:?} ({})",
+            began.elapsed(),
+            describe_pids(&own)
         );
+        let elapsed = began.elapsed();
         assert!(
-            gone(&own),
-            "the child or a process of its group was left running: {own:?}"
+            elapsed < Duration::from_secs(20),
+            "the timeout was not kept: elapsed={elapsed:?} outcome={outcome:?} \
+             pids={own:?} ({})",
+            describe_pids(&own)
         );
+        if let Err(seen) = gone(&own) {
+            panic!(
+                "the child or a process of its group was left running: elapsed={:?} \
+                 outcome={outcome:?} pids={own:?} ({seen})",
+                began.elapsed()
+            );
+        }
         // a child is a process group of its own, and one that ends is heard
         let group = program(
             dir.path(),
             "group",
             "set -- $(cat /proc/$$/stat)\n[ \"$5\" = \"$1\" ] && exit 0\nexit 9",
         );
+        let op = Instant::now();
+        let group_outcome = SystemRunner.ssh(&group, &[], Duration::from_secs(20));
         assert_eq!(
-            SystemRunner.ssh(&group, &[], Duration::from_secs(20)),
-            Outcome::Exited(Some(0))
+            group_outcome,
+            Outcome::Exited(Some(0)),
+            "a child is a process group of its own: outcome={group_outcome:?} took={:?}",
+            op.elapsed()
         );
         let quick = program(dir.path(), "quick", "exit 3");
+        let op = Instant::now();
+        let quick_outcome = SystemRunner.local(&quick, &[], Duration::from_secs(20));
         assert_eq!(
-            SystemRunner.local(&quick, &[], Duration::from_secs(20)),
-            Outcome::Exited(Some(3))
+            quick_outcome,
+            Outcome::Exited(Some(3)),
+            "a child that ends is heard: outcome={quick_outcome:?} took={:?}",
+            op.elapsed()
         );
-        assert!(matches!(
-            SystemRunner.ssh(Path::new("/nowhere/nothing"), &[], Duration::from_secs(1)),
-            Outcome::NotRun(_)
-        ));
+        let op = Instant::now();
+        let nowhere_outcome =
+            SystemRunner.ssh(Path::new("/nowhere/nothing"), &[], Duration::from_secs(1));
+        assert!(
+            matches!(&nowhere_outcome, Outcome::NotRun(_)),
+            "a program that cannot start is NotRun: outcome={nowhere_outcome:?} took={:?}",
+            op.elapsed()
+        );
     }
 
     #[test]
