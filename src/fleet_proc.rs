@@ -2,7 +2,7 @@
 //! trait. A pane is read from `#{pane_pid}` itself downward, never from
 //! `#{pane_current_command}`; a process is Claude Code when its `comm` is `claude`
 //! (`fleet::is_claude_comm`, the rule the fleet session scan uses too).
-use crate::fleet::{is_claude_comm, ppid_map, stat_fields};
+use crate::fleet::{has_exited, is_claude_comm, ppid_map, read_claude, ProcDir, ProcRead};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -170,64 +170,51 @@ pub struct ProcFs {
     pub uid: u32,
 }
 
+/// One process as the snapshot keeps it; `None`: it is not one of the snapshot's.
+fn read_process(p: &impl ProcRead, uid: u32) -> Option<Proc> {
+    if p.uid() != Some(uid) {
+        return None;
+    }
+    let comm = p.comm()?;
+    let claude = is_claude_comm(&comm);
+    // A process that has exited is left out. For a claude, `read_claude` also reads its
+    // directory, and leaves out one that left while it was read: that must not pass for a claude
+    // whose directory is unknown (which makes every row indeterminate).
+    let (fields, cwd) = if claude {
+        read_claude(p, uid)?
+    } else {
+        (p.stat().filter(|f| !has_exited(f))?, None)
+    };
+    // after `(comm)`: state ppid pgrp session tty_nr tpgid
+    let pgid = fields.get(2)?.parse::<u32>().ok()?;
+    // `-1`: no terminal. Not a reason not to see the process -- the tmux server is a
+    // daemon, and a claude may be started from nowhere in particular.
+    let tpgid = u32::try_from(fields.get(5)?.parse::<i64>().ok()?).ok();
+    let default_socket_tmux = comm == "tmux" && p.cmdline().is_some_and(|c| !names_own_socket(&c));
+    // field 22 is the 20th after `(comm)`
+    let start = claude
+        .then(|| fields.get(19).and_then(|s| s.parse::<u64>().ok()))
+        .flatten();
+    Some(Proc {
+        comm,
+        pgid,
+        tpgid,
+        cwd,
+        default_socket_tmux,
+        start,
+    })
+}
+
 impl ProcTree for ProcFs {
     fn snapshot(&self) -> ProcSnapshot {
         let ppids = ppid_map(&self.root);
-        let mut procs = BTreeMap::new();
-        let number = |i: usize, f: &[String]| f.get(i).and_then(|s| s.parse::<u32>().ok());
-        let signed = |i: usize, f: &[String]| f.get(i).and_then(|s| s.parse::<i64>().ok());
-        for &pid in ppids.keys() {
-            let dir = self.root.join(pid.to_string());
-            if fs::metadata(&dir).map(|m| m.uid()).ok() != Some(self.uid) {
-                continue;
-            }
-            let Some(comm) = fs::read_to_string(dir.join("comm"))
-                .ok()
-                .map(|c| c.trim().to_owned())
-            else {
-                continue;
-            };
-            let Some(fields) = stat_fields(&dir) else {
-                continue;
-            };
-            // after `(comm)`: state ppid pgrp session tty_nr tpgid
-            let (Some(pgid), Some(tpgid)) = (number(2, &fields), signed(5, &fields)) else {
-                continue;
-            };
-            // `Z`: exited, waiting to be reaped; `X`: gone. It runs nothing, so a `claude` that
-            // left is no claude of this machine; and its cwd cannot be read, which must not pass
-            // for a claude whose directory is unknown (that makes every row indeterminate).
-            if fields
-                .first()
-                .is_some_and(|state| state == "Z" || state == "X")
-            {
-                continue;
-            }
-            // `-1`: no terminal. Not a reason not to see the process -- the tmux server is a
-            // daemon, and a claude may be started from nowhere in particular.
-            let tpgid = u32::try_from(tpgid).ok();
-            let cwd = is_claude_comm(&comm)
-                .then(|| fs::read_link(dir.join("cwd")).ok())
-                .flatten()
-                .map(|p| p.to_string_lossy().into_owned());
-            let default_socket_tmux = comm == "tmux"
-                && fs::read(dir.join("cmdline")).is_ok_and(|c| !names_own_socket(&c));
-            // field 22 is the 20th after `(comm)`
-            let start = is_claude_comm(&comm)
-                .then(|| fields.get(19).and_then(|s| s.parse::<u64>().ok()))
-                .flatten();
-            procs.insert(
-                pid,
-                Proc {
-                    comm,
-                    pgid,
-                    tpgid,
-                    cwd,
-                    default_socket_tmux,
-                    start,
-                },
-            );
-        }
+        let procs = ppids
+            .keys()
+            .filter_map(|&pid| {
+                let dir = self.root.join(pid.to_string());
+                read_process(&ProcDir(&dir), self.uid).map(|p| (pid, p))
+            })
+            .collect();
         ProcSnapshot { procs, ppids }
     }
 
@@ -891,6 +878,38 @@ mod tests {
         assert!(s.has_claude_below(20));
         assert_eq!(s.claudes(), vec![(23, work.to_string_lossy().into_owned())]);
         assert!(s.claudes_unreadable().is_empty());
+    }
+
+    /// A claude that leaves while the snapshot reads it is no running claude, not one whose
+    /// directory cannot be told (which would make every row indeterminate); one that is still
+    /// there, the same process, with a directory that cannot be read, is told apart as that.
+    #[test]
+    fn a_claude_that_left_while_it_was_read_is_neither_listed_nor_unreadable() {
+        use crate::fleet::changing_proc::{alive, left, unreadable, Changing, UID};
+        let snapshot = |p: Changing| {
+            let procs = read_process(&p, UID).map(|p| (20, p)).into_iter().collect();
+            ProcSnapshot::new(procs, [(20, 1)].into())
+        };
+        let none = |s: ProcSnapshot, what: &str| {
+            assert!(
+                s.claudes().is_empty() && s.claudes_unreadable().is_empty(),
+                "{what}: {:?}",
+                s.procs
+            );
+        };
+        // it left, or its pid went to another, between the reading of its stat and the re-check
+        for (what, then) in left() {
+            none(snapshot(Changing::new(unreadable(), "stat", then)), what);
+        }
+        // it exited right after its directory was read: the stat read after that says so
+        // the first four of `left()` are the exits (gone, Z, X, exiting); the rest are pid reuse
+        for (what, then) in left().into_iter().take(4) {
+            none(snapshot(Changing::new(alive(), "cwd", then)), what);
+        }
+        // the same start time and no directory to read: a claude whose directory is unknown
+        let s = snapshot(Changing::new(unreadable(), "stat", unreadable()));
+        assert_eq!(s.claudes_unreadable(), vec![20]);
+        assert_eq!(s.procs[&20].start, Some(500));
     }
 
     #[cfg(target_os = "linux")] // the real /proc: macOS has none

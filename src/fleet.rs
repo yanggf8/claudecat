@@ -109,6 +109,108 @@ pub(crate) fn stat_fields(dir: &Path) -> Option<Vec<String>> {
     Some(tail.split_whitespace().map(str::to_owned).collect())
 }
 
+/// What is read of one process, behind a trait so that what changes between two readings can be
+/// driven in memory; `ProcDir` is the real one. `None`: it cannot be read.
+pub(crate) trait ProcRead {
+    /// The owner of the process's directory.
+    fn uid(&self) -> Option<u32>;
+    /// `comm`, trimmed.
+    fn comm(&self) -> Option<String>;
+    /// `stat_fields`.
+    fn stat(&self) -> Option<Vec<String>>;
+    fn cwd(&self) -> Option<String>;
+    fn cmdline(&self) -> Option<Vec<u8>>;
+}
+
+/// A `/proc/<pid>` (or a directory laid out like it).
+pub(crate) struct ProcDir<'a>(pub &'a Path);
+
+impl ProcRead for ProcDir<'_> {
+    fn uid(&self) -> Option<u32> {
+        fs::metadata(self.0).ok().map(|m| m.uid())
+    }
+
+    fn comm(&self) -> Option<String> {
+        fs::read_to_string(self.0.join("comm"))
+            .ok()
+            .map(|c| c.trim().to_owned())
+    }
+
+    fn stat(&self) -> Option<Vec<String>> {
+        stat_fields(self.0)
+    }
+
+    fn cwd(&self) -> Option<String> {
+        fs::read_link(self.0.join("cwd"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
+    fn cmdline(&self) -> Option<Vec<u8>> {
+        fs::read(self.0.join("cmdline")).ok()
+    }
+}
+
+/// Whether `stat` says the process has exited: `Z`, waiting to be reaped, or `X`, gone. It runs
+/// nothing.
+pub(crate) fn has_exited(fields: &[String]) -> bool {
+    fields
+        .first()
+        .is_some_and(|state| state == "Z" || state == "X")
+}
+
+/// The kernel's per-process flag for "getting shut down", as `include/linux/sched.h` defines it;
+/// `stat` shows the flags as its field 9.
+const PF_EXITING: u32 = 0x0000_0004;
+
+/// Whether `stat` says the process has exited (`has_exited`) or is on its way out (`PF_EXITING`).
+/// The state alone is too late: measured about 1 in 3000 exits, the directory could no longer be
+/// read while the state was not yet `Z`, with the same start time.
+fn is_leaving(fields: &[String]) -> bool {
+    let exiting = fields
+        .get(6)
+        .and_then(|flags| flags.parse::<u32>().ok())
+        .is_some_and(|flags| flags & PF_EXITING != 0);
+    has_exited(fields) || exiting
+}
+
+/// The `stat` fields and the directory of a process the caller found to be a `claude` of `uid`;
+/// `None`: it is no running claude. The one rule for `fleet ensure` and the session scan: a claude
+/// that left must not pass for one whose directory cannot be read.
+///
+/// The directory is read before the `stat` whose fields are returned, so an exit before that
+/// `stat` shows in it (`is_leaving`). Only where the directory could not be read, the
+/// process is checked once more -- owner, `comm` and `stat` again -- and dropped if it cannot be
+/// read, is leaving, is no longer a `claude` of `uid`, or started at another time (field 22:
+/// another process on the same pid). What passes is a live claude whose directory is unknown.
+/// Accepted as rare: with a readable directory, a pid reused between `comm` and `stat` goes unseen.
+pub(crate) fn read_claude(p: &impl ProcRead, uid: u32) -> Option<(Vec<String>, Option<String>)> {
+    let cwd = p.cwd();
+    let fields = p.stat().filter(|f| !is_leaving(f))?;
+    if cwd.is_none() {
+        // no start time to compare: it cannot be told to be the same process
+        let started = fields.get(19)?;
+        let still_it = p.uid() == Some(uid)
+            && p.comm().is_some_and(|c| is_claude_comm(&c))
+            && p.stat()
+                .is_some_and(|again| !is_leaving(&again) && again.get(19) == Some(started));
+        if !still_it {
+            return None;
+        }
+    }
+    Some((fields, cwd))
+}
+
+/// What the session scan keeps of one `claude` of `uid`: cwd (`?` where it cannot be read), CPU
+/// ticks and start time. `None` where `read_claude` finds none running, or `stat` has no such
+/// numbers.
+fn listed_claude(p: &impl ProcRead, uid: u32) -> Option<(String, u64, u64)> {
+    let (fields, cwd) = read_claude(p, uid)?;
+    let ticks = cpu_ticks(&fields)?;
+    let start = fields.get(19)?.parse().ok()?;
+    Some((cwd.unwrap_or_else(|| "?".into()), ticks, start))
+}
+
 fn cpu_ticks(fields: &[String]) -> Option<u64> {
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
@@ -251,8 +353,8 @@ pub fn ppid_map(root: &Path) -> BTreeMap<u32, u32> {
     map
 }
 
-/// Scan a /proc-shaped directory for this uid's `claude` processes, sampling CPU for
-/// `sample_ms` milliseconds. Reads only comm, cwd, stat and uptime: never cmdline or environ.
+/// Scan a /proc-shaped directory for this uid's running `claude` processes (`read_claude`),
+/// sampling CPU for `sample_ms` milliseconds. Reads only comm, cwd, stat and uptime: never cmdline or environ.
 pub fn scan_sessions(root: &Path, uid: u32, sample_ms: u64) -> Vec<Session> {
     let mut found: Vec<(u32, String, u64, u64)> = Vec::new(); // pid, cwd, ticks, start
     let Ok(entries) = fs::read_dir(root) else {
@@ -276,18 +378,9 @@ pub fn scan_sessions(root: &Path, uid: u32, sample_ms: u64) -> Vec<Session> {
         {
             continue;
         }
-        let Some(fields) = stat_fields(&dir) else {
+        let Some((cwd, ticks, start)) = listed_claude(&ProcDir(&dir), uid) else {
             continue;
         };
-        let (Some(ticks), Some(start)) = (
-            cpu_ticks(&fields),
-            fields.get(19).and_then(|s| s.parse::<u64>().ok()),
-        ) else {
-            continue;
-        };
-        let cwd = fs::read_link(dir.join("cwd"))
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "?".into());
         found.push((pid, cwd, ticks, start));
     }
     let started = Instant::now();
@@ -486,6 +579,152 @@ fn desired() -> (
     ) {
         Ok((rows, undesired)) => (Some(rows), Some(undesired), None),
         Err(e) => (None, None, Some(e)),
+    }
+}
+
+/// A process that changes between two readings, in memory: no race to win, nothing to block on.
+#[cfg(test)]
+pub(crate) mod changing_proc {
+    use super::ProcRead;
+    use std::cell::RefCell;
+
+    pub(crate) const UID: u32 = 1000;
+
+    /// The process on the pid at one instant; `state` None: there is none.
+    #[derive(Clone)]
+    pub(crate) struct Instant {
+        pub uid: u32,
+        pub comm: &'static str,
+        pub state: Option<&'static str>,
+        pub flags: u32,
+        pub start: u64,
+        pub cwd: Option<&'static str>,
+    }
+
+    /// A live `claude` of `UID`, started at tick 500, in `/work`.
+    pub(crate) fn alive() -> Instant {
+        Instant {
+            uid: UID,
+            comm: "claude",
+            state: Some("S"),
+            flags: 0,
+            start: 500,
+            cwd: Some("/work"),
+        }
+    }
+
+    /// Alive, and its directory cannot be read.
+    pub(crate) fn unreadable() -> Instant {
+        Instant {
+            cwd: None,
+            ..alive()
+        }
+    }
+
+    /// What can be on the pid of a `claude` that has left it.
+    pub(crate) fn left() -> Vec<(&'static str, Instant)> {
+        let gone = Instant {
+            state: None,
+            ..unreadable()
+        };
+        let in_state = |state| Instant {
+            state: Some(state),
+            ..unreadable()
+        };
+        vec![
+            ("gone", gone),
+            ("Z", in_state("Z")),
+            ("X", in_state("X")),
+            (
+                "exiting, not yet Z",
+                Instant {
+                    // PF_EXITING among other flags, as a real stat has them
+                    flags: 0x0040_0104,
+                    ..unreadable()
+                },
+            ),
+            (
+                "the pid reused by another claude",
+                Instant {
+                    start: 900,
+                    ..unreadable()
+                },
+            ),
+            (
+                "no longer a claude",
+                Instant {
+                    comm: "sleep",
+                    ..unreadable()
+                },
+            ),
+            (
+                "another uid's",
+                Instant {
+                    uid: UID + 1,
+                    ..unreadable()
+                },
+            ),
+        ]
+    }
+
+    /// `now`, until the first reading named `after` has been answered; `then` from there on.
+    pub(crate) struct Changing {
+        now: RefCell<Instant>,
+        after: &'static str,
+        then: Instant,
+    }
+
+    impl Changing {
+        pub(crate) fn new(now: Instant, after: &'static str, then: Instant) -> Changing {
+            Changing {
+                now: RefCell::new(now),
+                after,
+                then,
+            }
+        }
+
+        fn read<T>(&self, name: &str, of: impl FnOnce(&Instant) -> Option<T>) -> Option<T> {
+            let seen = {
+                let now = self.now.borrow();
+                now.state.is_some().then(|| of(&now)).flatten()
+            };
+            if name == self.after {
+                *self.now.borrow_mut() = self.then.clone();
+            }
+            seen
+        }
+    }
+
+    impl ProcRead for Changing {
+        fn uid(&self) -> Option<u32> {
+            self.read("uid", |p| Some(p.uid))
+        }
+
+        fn comm(&self) -> Option<String> {
+            self.read("comm", |p| Some(p.comm.to_owned()))
+        }
+
+        fn stat(&self) -> Option<Vec<String>> {
+            self.read("stat", |p| {
+                // state ppid pgrp session tty_nr tpgid ... starttime (the 20th)
+                let mut fields = vec!["0".to_owned(); 20];
+                fields[0] = p.state?.to_owned();
+                fields[1] = "1".to_owned();
+                fields[2] = "20".to_owned();
+                fields[5] = "20".to_owned();
+                fields[6] = p.flags.to_string();
+                fields[19] = p.start.to_string();
+                Some(fields)
+            })
+        }
+
+        fn cwd(&self) -> Option<String> {
+            self.read("cwd", |p| p.cwd.map(str::to_owned))
+        }
+
+        fn cmdline(&self) -> Option<Vec<u8>> {
+            self.read("cmdline", |p| Some(p.comm.as_bytes().to_vec()))
+        }
     }
 }
 
@@ -778,6 +1017,42 @@ mod tests {
         fs::write(root.join("uptime"), "1000.00 500.00\n").unwrap();
         proc_entry(&root, 100, "claude", &["claude"], t.path(), 50_000);
         assert!(scan_sessions(&root, u32::MAX, 0).is_empty());
+    }
+
+    #[test]
+    fn the_scan_lists_no_claude_that_left_while_it_was_read() {
+        use super::changing_proc::{alive, left, unreadable, Changing, UID};
+        // it left, or its pid went to another, between the reading of its stat and the re-check
+        for (what, then) in left() {
+            let p = Changing::new(unreadable(), "stat", then);
+            assert_eq!(listed_claude(&p, UID), None, "{what}");
+        }
+        // it exited right after its directory was read: the stat read after that says so
+        // the first four of `left()` are the exits (gone, Z, X, exiting); the rest are pid reuse
+        for (what, then) in left().into_iter().take(4) {
+            let p = Changing::new(alive(), "cwd", then);
+            assert_eq!(listed_claude(&p, UID), None, "{what}");
+        }
+        // alive and the same process, with a directory that cannot be read: listed as `?`
+        let p = Changing::new(unreadable(), "stat", unreadable());
+        assert_eq!(listed_claude(&p, UID), Some(("?".to_owned(), 0, 500)));
+        let p = Changing::new(alive(), "stat", alive());
+        assert_eq!(listed_claude(&p, UID), Some(("/work".to_owned(), 0, 500)));
+    }
+
+    #[test]
+    fn the_scan_leaves_out_a_claude_that_exited_unreaped() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("proc");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("uptime"), "1000.00 500.00\n").unwrap();
+        proc_entry(&root, 100, "claude", &["claude"], t.path(), 50_000);
+        let dir = root.join("100");
+        let stat = fs::read_to_string(dir.join("stat")).unwrap();
+        fs::write(dir.join("stat"), stat.replacen(") S ", ") Z ", 1)).unwrap();
+        fs::remove_file(dir.join("cwd")).unwrap();
+        let uid = fs::metadata(&dir).unwrap().uid();
+        assert_eq!(scan_sessions(&root, uid, 0), Vec::new());
     }
 
     #[test]
