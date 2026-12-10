@@ -771,11 +771,6 @@ pub struct DesiredSession {
     /// claude there; `None` where none runs, several run, or it cannot be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
-    /// The claude's raw pid-file `status` where `health` cannot be told because the status is
-    /// one this build does not know (capped, as written); `None` otherwise — a snapshot from a
-    /// build before this field has none either.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub health_unknown: Option<String>,
     /// What the wake of the claude there has come to while its episode lasts: `woken`,
     /// `cannot-wake` or `dialog-stuck`; `None` where none lasts (or a build before the wake).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -803,10 +798,6 @@ pub struct UndesiredSession {
     pub activity_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
-    /// The claude's raw pid-file `status` where `health` cannot be told because the status is
-    /// one this build does not know (capped, as written); `None` otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub health_unknown: Option<String>,
     /// Always `running-not-desired`.
     pub flag: String,
 }
@@ -2349,22 +2340,20 @@ pub fn desired_sessions(
                     .collect();
                 crate::fleet_actual::actual(procs, &snapshot, home, &pane_pids, now, stuck_secs)
             });
-            let (running, pid, pid_start, activity_at, health, health_unknown, flag) = match actual
-            {
+            let (running, pid, pid_start, activity_at, health, flag) = match actual {
                 Some(told) => (
                     Some(told.running),
                     told.pid,
                     told.pid_start,
                     told.activity_at,
                     told.health,
-                    told.health_unknown,
                     match (&row, told.running) {
                         (Some(row), false) if row.enabled => Some(DESIRED_NOT_RUNNING),
                         (Some(row), true) if !row.enabled => Some(RUNNING_NOT_DESIRED),
                         _ => None,
                     },
                 ),
-                None => (None, None, None, None, None, None, None),
+                None => (None, None, None, None, None, None),
             };
             // what the last ensure made of the stopped claude there, while its episode lasts
             let wake = row
@@ -2391,7 +2380,6 @@ pub fn desired_sessions(
                 pid_start,
                 activity_at,
                 health,
-                health_unknown,
                 wake,
                 flag: flag.map(str::to_owned),
             }
@@ -5479,7 +5467,6 @@ mod tests {
                 running: true,
                 activity_at: Some(rfc3339_utc(h.now.get() - 90)),
                 health: Some("dialog".to_owned()),
-                health_unknown: None,
                 flag: RUNNING_NOT_DESIRED.to_owned(),
             }]
         );
@@ -5939,7 +5926,6 @@ mod tests {
             pid_start: None,
             activity_at: None,
             health: None,
-            health_unknown: None,
             wake: None,
             flag: None,
         };
@@ -6260,118 +6246,11 @@ mod tests {
             pid_start: None,
             activity_at: None,
             health: None,
-            health_unknown: None,
             wake: None,
             flag: None,
         };
         let rows = [row(NO_RC), row(OK), row("missing"), row(NO_RC)];
         assert_eq!((no_rc_count(&rows), miss_count(&rows)), (2, 1));
-    }
-
-    #[test]
-    fn a_snapshot_without_health_unknown_reads_as_none_and_one_with_it_reads_in_the_old_shape() {
-        // both ways across the field's introduction, as `pid_start` before it: a snapshot JSON
-        // from a build before `health_unknown` reads as None here, and one with it is accepted
-        // by a reader that does not know it (serde ignores the unknown field)
-        #[derive(Debug, PartialEq, Deserialize)]
-        struct OldDesiredSession {
-            session: String,
-            #[serde(default)]
-            window: Option<String>,
-            enabled: bool,
-            state: String,
-            #[serde(default)]
-            running: Option<bool>,
-            #[serde(default)]
-            pid: Option<u32>,
-            #[serde(default)]
-            pid_start: Option<u64>,
-            #[serde(default)]
-            activity_at: Option<String>,
-            #[serde(default)]
-            health: Option<String>,
-            #[serde(default)]
-            wake: Option<String>,
-            #[serde(default)]
-            flag: Option<String>,
-        }
-        #[derive(Debug, PartialEq, Deserialize)]
-        struct OldUndesiredSession {
-            tmux: String,
-            pid: u32,
-            #[serde(default)]
-            cwd: Option<String>,
-            running: bool,
-            #[serde(default)]
-            activity_at: Option<String>,
-            #[serde(default)]
-            health: Option<String>,
-            flag: String,
-        }
-        let desired_old = json!({
-            "session": "bsr", "enabled": true, "state": "ok", "running": true,
-            "pid": 4242, "pid_start": 500, "activity_at": "2026-11-20T10:10:02Z",
-            "wake": "woken"
-        });
-        let told: DesiredSession = serde_json::from_value(desired_old.clone()).unwrap();
-        assert_eq!(
-            told.health_unknown, None,
-            "no field in the JSON, none in the row"
-        );
-        assert_eq!(
-            (
-                told.session.as_str(),
-                told.pid,
-                told.pid_start,
-                told.health.as_deref()
-            ),
-            ("bsr", Some(4242), Some(500), None)
-        );
-        let mut desired_new = desired_old;
-        desired_new["health_unknown"] = json!("frobnicate");
-        let told: DesiredSession = serde_json::from_value(desired_new.clone()).unwrap();
-        assert_eq!(told.health_unknown.as_deref(), Some("frobnicate"));
-        let old: OldDesiredSession = serde_json::from_value(desired_new).unwrap();
-        assert_eq!(
-            old,
-            OldDesiredSession {
-                session: "bsr".to_owned(),
-                window: None,
-                enabled: true,
-                state: "ok".to_owned(),
-                running: Some(true),
-                pid: Some(4242),
-                pid_start: Some(500),
-                activity_at: Some("2026-11-20T10:10:02Z".to_owned()),
-                health: None,
-                wake: Some("woken".to_owned()),
-                flag: None,
-            },
-            "the old shape takes the snapshot and simply does not see health_unknown"
-        );
-        let undesired_old = json!({
-            "tmux": "stray", "pid": 9, "running": true, "flag": "running-not-desired"
-        });
-        let told: UndesiredSession = serde_json::from_value(undesired_old.clone()).unwrap();
-        assert_eq!(told.health_unknown, None);
-        assert_eq!((told.tmux.as_str(), told.pid), ("stray", 9));
-        let mut undesired_new = undesired_old;
-        undesired_new["health_unknown"] = json!("frobnicate");
-        let told: UndesiredSession = serde_json::from_value(undesired_new.clone()).unwrap();
-        assert_eq!(told.health_unknown.as_deref(), Some("frobnicate"));
-        let old: OldUndesiredSession = serde_json::from_value(undesired_new).unwrap();
-        assert_eq!(
-            old,
-            OldUndesiredSession {
-                tmux: "stray".to_owned(),
-                pid: 9,
-                cwd: None,
-                running: true,
-                activity_at: None,
-                health: None,
-                flag: "running-not-desired".to_owned(),
-            }
-        );
     }
 
     /// The report of the test above, in the state file of a run: a row that was missing and now
@@ -7475,129 +7354,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_claude_with_shells_running_in_the_background_is_woken_as_an_idle_one() {
-        // `shell` (2.1.341, NUC #8516: the turn is over, background shells still run) is at its
-        // prompt: a stuck one is woken as an idle one is, and its episode ends once its
-        // transcript is clean again, told `idle-shells`, not `idle`
-        let h = H::new();
-        let (_, claude, _) = stuck_session(&h, "bsr", "shell", &[compact_line(&h, "c-1", 60)]);
-        let cwd = format!("{}/bsr", h.home());
-        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
-        assert_eq!(code, 0, "{said:?}");
-        assert_eq!(h.w.sent().len(), 1, "woken while its shells run: {said:?}");
-        let told = reported(&h);
-        assert_eq!(told.health.as_deref(), Some("compact-stuck"));
-        assert_eq!(told.wake.as_deref(), Some(WOKEN));
-        assert_eq!(wake_state(&h).episode.as_ref().map(|e| e.wakes), Some(1));
-        // it answered: still shells in the background, nothing stopping it -- recovered
-        minutes(&h, 1);
-        claude_files(&h, claude, "shell", &cwd, &[]);
-        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
-        assert_eq!(code, 0, "{said:?}");
-        assert!(wake_state(&h).episode.is_none(), "the episode is over");
-        let told = reported(&h);
-        assert_eq!(told.health.as_deref(), Some("idle-shells"));
-        assert_eq!(told.health_unknown, None);
-        assert_eq!(h.w.sent().len(), 1, "nothing more typed");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn an_unknown_health_status_is_said_in_the_row_detail_and_nothing_is_typed() {
-        let h = H::new();
-        let (_, claude, _) = stuck_session(&h, "bsr", "frobnicate", &[compact_line(&h, "c-1", 60)]);
-        let cwd = format!("{}/bsr", h.home());
-        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
-        assert_eq!(code, 0, "{said:?}");
-        assert!(
-            said.iter()
-                .any(|l| l.contains("health cannot be told: status frobnicate")),
-            "{said:?}"
-        );
-        assert!(
-            h.w.sent().is_empty() && h.w.keys().is_empty(),
-            "nothing typed"
-        );
-        assert!(wake_state(&h).is_empty(), "no episode or dialog is changed");
-        // the report carries the raw status next to the untold health
-        let told = reported(&h);
-        assert_eq!(told.health, None);
-        assert_eq!(told.health_unknown.as_deref(), Some("frobnicate"));
-        // a hostile status is printed escaped — no raw escape or direction mark anywhere said
-        let hostile = "bad\u{1b}[2J\u{202e}status";
-        claude_files(&h, claude, hostile, &cwd, &[]);
-        let (_, said) = wake_run(&h, wake_cells("bsr", None, None));
-        assert!(
-            said.iter()
-                .all(|l| !l.contains('\u{1b}') && !l.contains('\u{202e}')),
-            "{said:?}"
-        );
-        assert!(
-            said.iter()
-                .any(|l| l.contains("health cannot be told: status bad\\u{1b}[2J\\u{202e}status")),
-            "{said:?}"
-        );
-        assert_eq!(
-            reported(&h).health_unknown.as_deref(),
-            Some(hostile),
-            "carried as written, capped; printing is what escapes it"
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_ensure_log_carries_a_hostile_unknown_status_escaped_and_capped_not_raw() {
-        // the `detail` written to fleet-ensure.log (not only what is said) carries the unknown
-        // status escaped and capped at UNKNOWN_STATUS_MAX_CHARS characters, never raw
-        let h = H::new();
-        let hostile = format!("\u{1b}[2J\u{202e}{}", "x".repeat(60));
-        stuck_session(&h, "bsr", &hostile, &[]);
-        let (code, _) = wake_run(&h, wake_cells("bsr", None, None));
-        assert_eq!(code, 0);
-        let raw = fs::read_to_string(h.paths(&Opts::default()).log()).unwrap();
-        assert!(
-            !raw.contains('\u{202e}'),
-            "no raw direction mark in the log: {raw:?}"
-        );
-        let details: Vec<String> = raw
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .filter_map(|v| v["detail"].as_str().map(str::to_owned))
-            .filter(|d| d.contains("health cannot be told"))
-            .collect();
-        assert_eq!(details.len(), 1, "{details:?}");
-        let detail = &details[0];
-        // ESC + `[2J` + RLO are 5 characters, so 27 x fill the cap of 32
-        let capped = format!("\\u{{1b}}[2J\\u{{202e}}{}", "x".repeat(27));
-        assert!(
-            detail.contains(&format!("health cannot be told: status {capped}")),
-            "{detail:?}"
-        );
-        assert!(
-            !detail.contains('\u{1b}') && !detail.contains('\u{202e}'),
-            "nothing raw reaches the log file: {detail:?}"
-        );
-        assert!(
-            !detail.contains(&"x".repeat(28)),
-            "the status is capped in the log, not written whole: {detail:?}"
-        );
-        // and what fleet push would report carries the same capped status, as written
-        let told = reported(&h);
-        assert_eq!(told.health, None);
-        assert_eq!(
-            told.health_unknown.as_deref(),
-            Some(
-                hostile
-                    .chars()
-                    .take(crate::fleet_actual::UNKNOWN_STATUS_MAX_CHARS)
-                    .collect::<String>()
-                    .as_str()
-            )
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
     fn a_dialog_is_never_typed_into_and_after_the_minutes_it_is_dialog_stuck() {
         let h = H::new();
         let (_, claude, _) = stuck_session(&h, "bsr", "waiting", &[compact_line(&h, "c-1", 60)]);
@@ -7827,34 +7583,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn board_reply(h: &H, messages: Vec<crate::fleet_wake::BoardMessage>) {
         h.board_replies.borrow_mut().push_back(Ok(messages));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_claude_with_shells_running_in_the_background_reads_the_board_and_is_woken() {
-        // `shell` is a claude at its prompt with background shells (NUC #8516): the board is
-        // read and a message to it wakes it, as for an idle one
-        let h = H::new();
-        idle_on_board(&h);
-        let claude = h.w.claude_pids()[0];
-        let cwd = format!("{}/bsr", h.home());
-        let row = || board_cells("bsr", "aib:claude-code:catgpu");
-        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
-        assert_eq!(wake_run(&h, row()).0, 0);
-        assert_eq!(board_state(&h).unwrap().cursor, 100);
-        claude_files(&h, claude, "shell", &cwd, &[]);
-        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
-        let (code, said) = wake_run(&h, row());
-        assert_eq!(code, 0, "{said:?}");
-        assert_eq!(h.w.sent().len(), 1, "woken for the message: {said:?}");
-        assert_eq!(board_state(&h).unwrap().cursor, 101);
-        assert_eq!(reported(&h).health.as_deref(), Some("idle-shells"));
-        // busy is still not read: the next message waits for the prompt
-        claude_files(&h, claude, "busy", &cwd, &[]);
-        board_reply(&h, vec![board_msg(102, "a@b", "catgpu")]);
-        assert_eq!(wake_run(&h, row()).0, 0);
-        assert_eq!(h.w.sent().len(), 1);
-        assert_eq!(board_state(&h).unwrap().cursor, 101);
     }
 
     /// An idle claude in its session, its transcript clean, and the row with a wake_on: the

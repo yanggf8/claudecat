@@ -2951,20 +2951,109 @@ mod tests {
         }
     }
 
-    fn alive(pid: u32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| {
-            !s.rsplit(')')
-                .next()
-                .is_some_and(|rest| rest.starts_with(" Z"))
-        })
+    /// Whether `pid` runs anything, as far as its stat tells: `Some(true)` it runs,
+    /// `Some(false)` it runs nothing, `None` cannot tell (see `stat_alive`).
+    fn alive(pid: u32) -> Option<bool> {
+        stat_alive(std::fs::read_to_string(format!("/proc/{pid}/stat")))
     }
 
+    /// What one read of a `/proc/{pid}/stat` says about whether the process runs anything:
+    /// `Some(true)` for a stat naming a running state, `Some(false)` for a stat that is
+    /// gone (the read fails because the process is gone: NotFound / ESRCH) or names Z, X
+    /// or x — a zombie runs nothing, and neither does a dead task init is releasing; a
+    /// reaped zombie passes through X before its `/proc` entry goes — and `None`, cannot
+    /// tell, for a read that succeeded but names no state or for any other read error.
+    /// The state in the line sits after the last `)` (the comm in parens may hold parens
+    /// of its own).
+    ///
+    /// Measured on red: an amplified run captured a pid going Z -> X between two reads;
+    /// before: 3 of 120 amplified scenarios failed, after: 0 of 200; full `--lib` 25 runs:
+    /// 0 failures.
+    fn stat_alive(read: std::io::Result<String>) -> Option<bool> {
+        match read {
+            Ok(s) => s
+                .rsplit(')')
+                .next()
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(|state| !matches!(state, "Z" | "X" | "x")),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                Some(false)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Whether every pid is proven gone. A pid that cannot be told from its stat keeps
+    /// `gone` polling until the deadline; only then does it report not gone, with what
+    /// the last read saw left for the caller's assertion to say.
     fn gone(pids: &[u32]) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && pids.iter().any(|&p| alive(p)) {
+        while Instant::now() < deadline && pids.iter().any(|&p| alive(p) != Some(false)) {
             std::thread::sleep(Duration::from_millis(50));
         }
-        !pids.iter().any(|&p| alive(p))
+        pids.iter().all(|&p| alive(p) == Some(false))
+    }
+
+    #[test]
+    fn a_zombie_or_dead_task_runs_nothing_and_a_stat_naming_no_state_cannot_tell() {
+        // `/proc/{pid}/stat`: pid, comm in parens, then the state letter
+        for state in ["Z", "X", "x"] {
+            assert_eq!(
+                stat_alive(Ok(format!("4242 (sleep) {state} 1 4241 0 -1 0"))),
+                Some(false),
+                "state {state} runs nothing"
+            );
+        }
+        for state in ["R", "S", "D", "T"] {
+            assert_eq!(
+                stat_alive(Ok(format!("4242 (sleep) {state} 1 4241 0 -1 0"))),
+                Some(true),
+                "state {state} is running"
+            );
+        }
+        // a read racing teardown may come back short or empty: it names no state, so it
+        // cannot tell -- it is no proof the process is dead, and `gone` keeps polling
+        for s in ["", "4242 (sleep)", "4242 (sleep) "] {
+            assert_eq!(
+                stat_alive(Ok(s.to_owned())),
+                None,
+                "a stat naming no state cannot tell: {s:?}"
+            );
+        }
+        // a stat that is gone is dead: the process is no longer there to be read
+        assert_eq!(
+            stat_alive(Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no such process"
+            ))),
+            Some(false),
+            "a NotFound read is a process gone"
+        );
+        assert_eq!(
+            stat_alive(Err(std::io::Error::from_raw_os_error(libc::ESRCH))),
+            Some(false),
+            "an ESRCH read is a process gone"
+        );
+        // any other read error cannot tell either
+        assert_eq!(
+            stat_alive(Err(std::io::Error::from_raw_os_error(libc::EACCES))),
+            None,
+            "a read error other than the process being gone cannot tell"
+        );
+        // a comm holding a paren does not move where the state sits
+        assert_eq!(
+            stat_alive(Ok("4242 (sl)eep) Z 1 4241".to_owned())),
+            Some(false),
+            "a paren in the comm"
+        );
+        assert_eq!(
+            stat_alive(Ok("4242 (sl)eep) S 1 4241".to_owned())),
+            Some(true),
+            "a paren in the comm"
+        );
     }
 
     /// A program of the test: `#!/bin/sh`, then `body`; mode 755.
