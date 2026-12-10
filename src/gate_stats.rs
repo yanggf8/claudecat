@@ -1047,16 +1047,206 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 
+    /// CPU time a spinning child must burn before it is killed for the reaped-CPU measurement,
+    /// and the floor the measurement must clear: half the target, derived from it here so the
+    /// two constants cannot drift apart. The child has to burn CPU well past the kernel's
+    /// accounting granularity, or the rusage it leaves behind can be 0: a fixed 2000-round
+    /// loop is about 2.5 ms of CPU, and on red that measured `0 -> 0` in 2 of 30 single runs --
+    /// the same child under a fresh python, read through RUSAGE_CHILDREN the same way, also
+    /// sometimes adds exactly 0, so the accounting, not `reaped_cpu_secs`, is what drops it.
+    const SPIN_TARGET_SECS: f64 = 0.2;
+    const SPIN_MIN_REAPED_SECS: f64 = SPIN_TARGET_SECS / 2.0;
+
+    /// Ticks a second on Linux, from `sysconf(_SC_CLK_TCK)`: the utime/stime in
+    /// `/proc/<pid>/stat` are in these units, which are 100 Hz in practice but are not
+    /// guaranteed to be, so a flat 100 would spin for the wrong amount of CPU time elsewhere.
+    #[cfg(not(target_os = "macos"))]
+    fn clock_ticks_per_sec() -> f64 {
+        // SAFETY: `sysconf` reads a constant of the system; it has no preconditions.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        // no guess when the system cannot say: the test fails, naming why
+        assert!(hz > 0, "sysconf(_SC_CLK_TCK) returned {hz}");
+        hz as f64
+    }
+
+    /// CPU seconds (utime + stime) of a live child: its `/proc/<pid>/stat` on Linux, converted
+    /// with `sysconf(_SC_CLK_TCK)`; libproc on macOS, whose `cpu_sample` ticks are documented
+    /// 10 ms units, converted with `CLK_TCK`. None when the child is not there to read.
+    fn child_cpu_secs(pid: u32) -> Option<f64> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::host_macos::cpu_sample(pid).map(|(ticks, _)| ticks as f64 / CLK_TCK)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|text| parse_stat(&text))
+                .map(|(_, _, _, cpu)| cpu as f64 / clock_ticks_per_sec())
+        }
+    }
+
+    /// A spinning `sh` whose Drop kills and reaps it. Dropping a bare `Child` does neither, so
+    /// every path that leaves the spin loop early -- the deadline assert, a `try_wait`/`kill`
+    /// error, a panic while unwinding -- would leave an unbounded `sh` spinning behind; the
+    /// guard ends it on every exit path, panic included.
+    struct SpinningChild {
+        child: Child,
+        reaped: bool,
+    }
+
+    impl SpinningChild {
+        fn spin() -> Self {
+            Self {
+                child: Command::new("sh")
+                    .args(["-c", "i=0; while :; do i=$((i+1)); done"])
+                    .spawn()
+                    .expect("sh"),
+                reaped: false,
+            }
+        }
+
+        fn id(&self) -> u32 {
+            self.child.id()
+        }
+
+        fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+            let status = self.child.try_wait()?;
+            self.reaped = status.is_some();
+            Ok(status)
+        }
+
+        fn kill_and_wait(&mut self) -> io::Result<std::process::ExitStatus> {
+            self.child.kill()?;
+            let status = self.child.wait()?;
+            self.reaped = true;
+            Ok(status)
+        }
+    }
+
+    impl Drop for SpinningChild {
+        fn drop(&mut self) {
+            if !self.reaped {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_a_spinning_child_kills_and_reaps_it() {
+        let child = SpinningChild::spin();
+        let pid = child.id();
+        drop(child);
+        // SAFETY: signal 0 asks only whether the process exists; it has no other preconditions.
+        // A merely killed-but-unreaped child is a zombie and still answers it, so ESRCH here
+        // proves both the kill and the wait in Drop.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        assert_eq!(rc, -1, "pid {pid} still answers signal 0 after drop");
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH),
+            "pid {pid} after drop"
+        );
+    }
+
+    /// Spin a child until its own CPU time reaches `SPIN_TARGET_SECS`, kill and reap it, and
+    /// return (the growth of `RUSAGE_CHILDREN` over the spin, that CPU time). 10 s of wall
+    /// clock bounds the wait if the child's CPU time never advances; the guard ends the child
+    /// on that assert and on every other early exit.
+    fn measure_reaped_child_cpu() -> (f64, f64) {
+        let before = reaped_cpu_secs().expect("getrusage");
+        let mut child = SpinningChild::spin();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut cpu_secs = 0.0_f64;
+        while cpu_secs < SPIN_TARGET_SECS {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                panic!("sh exited ({status}) after burning {cpu_secs:.3} s of CPU");
+            }
+            cpu_secs = child_cpu_secs(child.id()).unwrap_or(cpu_secs);
+            if cpu_secs < SPIN_TARGET_SECS {
+                assert!(
+                    Instant::now() < deadline,
+                    "child burned only {cpu_secs:.3} s of CPU in 10 s"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        child.kill_and_wait().expect("kill sh");
+        let after = reaped_cpu_secs().expect("getrusage");
+        (after - before, cpu_secs)
+    }
+
+    const REAPED_CPU_HELPER_ENV: &str = "CLAUDECAT_GATE_STATS_REAPED_CPU_HELPER";
+    const REAPED_CPU_REPORT_PREFIX: &str = "reaped-cpu-helper:";
+
+    /// The measurement half of `reaped_cpu_counts_a_waited_child`, run in a process of its own:
+    /// it does nothing unless the outer test re-executes this test binary with the helper env
+    /// var set (see there for why), and then reports the delta and the child's CPU time.
+    #[test]
+    fn reaped_cpu_child_helper() {
+        if env::var_os(REAPED_CPU_HELPER_ENV).is_none() {
+            return;
+        }
+        let (delta_secs, child_cpu_secs) = measure_reaped_child_cpu();
+        println!(
+            "{REAPED_CPU_REPORT_PREFIX} delta_secs={delta_secs:.6} \
+             child_cpu_secs={child_cpu_secs:.6}"
+        );
+    }
+
     #[test]
     fn reaped_cpu_counts_a_waited_child() {
-        let before = reaped_cpu_secs().expect("getrusage");
-        let status = Command::new("sh")
-            .args(["-c", "i=0; while [ $i -lt 2000 ]; do i=$((i+1)); done"])
-            .status()
-            .expect("sh");
-        assert!(status.success());
-        let after = reaped_cpu_secs().expect("getrusage");
-        assert!(after > before, "{before} -> {after}");
+        // RUSAGE_CHILDREN is process-wide: in this test binary, a parallel test reaping a
+        // CPU-heavy child between the before/after readings would grow the delta even if
+        // `reaped_cpu_secs` itself were broken, so the measurement cannot be trusted here.
+        // Re-execute this test binary with --exact on the helper above (single-threaded, by
+        // env var told to measure): that process waits for no child but the spinning `sh`, so
+        // its before/after bracket only that child's reaping, and the assertions run on what
+        // the helper reports back.
+        let exe = env::current_exe().expect("current_exe");
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                "gate_stats::tests::reaped_cpu_child_helper",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(REAPED_CPU_HELPER_ENV, "1")
+            .output()
+            .expect("run the helper test binary");
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "the reaped-CPU helper failed:\n{text}"
+        );
+        // libtest prints the report on the helper's own `test ... ` line, so the prefix sits
+        // mid-line rather than at its start.
+        let report = text
+            .lines()
+            .find_map(|line| {
+                line.split_once(REAPED_CPU_REPORT_PREFIX)
+                    .map(|(_, rest)| rest)
+            })
+            .unwrap_or_else(|| panic!("no helper report in:\n{text}"));
+        let field = |key: &str| {
+            report
+                .split_whitespace()
+                .find_map(|kv| kv.strip_prefix(key))
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or_else(|| panic!("no {key} in helper report {report:?}"))
+        };
+        let delta_secs = field("delta_secs=");
+        let child_cpu_secs = field("child_cpu_secs=");
+        assert!(
+            child_cpu_secs >= SPIN_TARGET_SECS,
+            "helper report {report:?}: the child burned only {child_cpu_secs:.6} s of CPU"
+        );
+        assert!(
+            delta_secs >= SPIN_MIN_REAPED_SECS,
+            "helper report {report:?}: reaped CPU grew by only {delta_secs:.6} s"
+        );
     }
 
     /// One rule for both platforms: over the NUL-split `cmdline` of a proc tree and over the
