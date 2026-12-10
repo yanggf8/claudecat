@@ -756,24 +756,19 @@ fn a_hung_tmux_panes_is_killed_inside_a_push_that_ends_at_its_deadline() {
     let pid_file = data.path().join("tmux.pid");
     let _guard = HungPidGuard(pid_file.clone());
     write_hung_program(&fakebin, "tmux", &pid_file);
-    // A `claude` for the session scan to find: the sleep binary under that name, whose
-    // comm is then exactly `claude`. Killed and reaped by the guard when the test leaves.
-    let sleep_src = ["/bin/sleep", "/usr/bin/sleep"]
-        .iter()
-        .find(|p| std::path::Path::new(p).exists())
-        .expect("a sleep binary to copy");
+    // A `claude` for the session scan to find: a script's comm is its own file name. It waits
+    // on its stdin in the shell itself, so it starts no process of its own, and needs no copy
+    // of a system program: where coreutils is one binary for all of its programs (Ubuntu
+    // 26.04), a copy of `sleep` called `claude` ends at once. Killed and reaped by the guard
+    // when the test leaves.
     let fake_claude = fakebin.join("claude");
-    // Copied by a child process, never by this one, as `write_program` writes its scripts:
-    // a parallel test's fork would hold the copy open for writing (`Text file busy`).
-    let copied = Command::new("cp")
-        .arg(sleep_src)
-        .arg(&fake_claude)
-        .status()
+    write_program(&fake_claude, "#!/bin/sh\nread -r _\n");
+    let child = Command::new(&fake_claude)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
-    assert!(copied.success(), "cp {sleep_src}: {copied}");
-    let child = Command::new(&fake_claude).arg("30").spawn().unwrap();
     let _claude_guard = ChildGuard(child);
-    // Wait until the copy has exec'd and its comm reads `claude`, or no scan will find it.
+    // Wait until it has exec'd and its comm reads `claude`, or no scan will find it.
     let claude_pid = _claude_guard.0.id();
     for _ in 0..40 {
         let comm = std::fs::read_to_string(format!("/proc/{claude_pid}/comm")).unwrap_or_default();
