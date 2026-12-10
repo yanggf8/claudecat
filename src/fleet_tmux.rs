@@ -1766,12 +1766,19 @@ mod tests {
         );
     }
 
+    /// Whether `ok` came true within 10 s. The answer that ends the wait is the one returned:
+    /// asked once more after it, a condition true for a moment only was said never to have been.
     fn wait_until(mut ok: impl FnMut() -> bool) -> bool {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline && !ok() {
+        loop {
+            if ok() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
-        ok()
     }
 
     /// The wake types into a pane whose foreground is Claude, not a shell: the guard names
@@ -2088,7 +2095,7 @@ while True:
             "printf 'typed' > {}",
             crate::fleet_sessions::quote(out.to_str().unwrap())
         );
-        assert!(wait_idle(pane.pane_pid), "the pane's shell is not in front");
+        wait_prompt(&tmux, pane);
         assert_eq!(
             tmux.send(
                 &pane.pane_id,
@@ -2352,6 +2359,9 @@ while True:
         // a name read straight after `wait_idle` can be tmux's forked child before it execs the
         // shell (`tmux: server`), which tmux then never names (CI run 48599233695; as #8570)
         let comm = settled_shell(&tmux, &pane);
+        // and at its prompt: a program its profile runs can be in front before that, and the guard
+        // then rightly refuses (seen once on Ubuntu 26.04)
+        wait_prompt(&tmux, &pane);
         let activity: u64 = tmux
             .checked(&[
                 "display-message",

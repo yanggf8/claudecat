@@ -4012,14 +4012,20 @@ fn real_tmux() -> Option<std::path::PathBuf> {
     (found.starts_with('/')).then(|| std::path::PathBuf::from(found))
 }
 
-/// Up to 15 s: whether `ok` came to hold.
+/// Whether `ok` came true within 15 s. The answer that ends the wait is the one returned:
+/// asked once more after it, a condition true for a moment only was said never to have been.
 fn wait_until(mut ok: impl FnMut() -> bool) -> bool {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline && !ok() {
+    loop {
+        if ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
-    ok()
 }
 
 /// The real `/proc`, as `fleet ensure` reads it.
