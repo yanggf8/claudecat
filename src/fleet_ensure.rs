@@ -273,6 +273,10 @@ pub struct RowOutcome {
     pub wake: Option<&'static str>,
     /// The claude the start was confirmed by, where the row was started.
     pub started: Option<u32>,
+    /// The claude confirmed at the start was gone at the check after ensure (`check_row`): the
+    /// start counts as a failed start (`recorded_state`), though the state stays `started`, so
+    /// the run's exit is the post-check's `6` and not a failed start's `1`.
+    pub died_after_start: bool,
 }
 
 /// The exit code of an ensure whose finding is a Claude that stopped and was not woken in as many
@@ -314,9 +318,9 @@ pub fn exit_code(rows: &[RowOutcome]) -> i32 {
 /// file's `boot` is the fourth part of the key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RowState {
-    /// Starts in a row that were typed and not confirmed. Counted before the keys go: an attempt
-    /// is a failure until it is confirmed, so that a run that stops in between (a crash) leaves
-    /// it counted.
+    /// Starts in a row that were typed and not confirmed, or confirmed and found dead at the
+    /// check after ensure. Counted before the keys go: an attempt is a failure until it is
+    /// confirmed, so that a run that stops in between (a crash) leaves it counted.
     pub failures: u32,
     /// When the attempt whose keys are going or have gone was written down; `None` when none is
     /// in progress or was left in progress.
@@ -1142,6 +1146,14 @@ fn check_row(env: &Env, view: &View, row: &SessionRow, outcome: &mut RowOutcome)
         _ => Verdict::Failed(why.to_owned()),
     };
     if session.is_empty() {
+        // the session this ensure started a claude in is gone, so that claude is gone too: the
+        // start counts as a failed start, as when only the claude is found dead below
+        if let Some(pid) = outcome.started {
+            outcome.died_after_start = true;
+            outcome
+                .detail
+                .push_str(&format!("; claude (pid {pid}) died after it was started"));
+        }
         return failed("no tmux pane");
     }
     let pane_pids: Vec<u32> = session.iter().map(|p| p.pane_pid).collect();
@@ -1151,7 +1163,13 @@ fn check_row(env: &Env, view: &View, row: &SessionRow, outcome: &mut RowOutcome)
     );
     if claudes.is_empty() {
         return match outcome.started {
-            Some(pid) => failed(&format!("claude (pid {pid}) died after it was started")),
+            Some(pid) => {
+                outcome.died_after_start = true;
+                outcome
+                    .detail
+                    .push_str(&format!("; claude (pid {pid}) died after it was started"));
+                failed(&format!("claude (pid {pid}) died after it was started"))
+            }
             None if matches!(view.target(row, &session), Ok(None)) => failed("no tmux pane"),
             None => failed("claude is not running in the pane"),
         };
@@ -1268,6 +1286,7 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         attempted: false,
         wake: None,
         started: None,
+        died_after_start: false,
     };
     let Some(row) = listed.row() else {
         outcome.detail = printable(
@@ -2190,6 +2209,19 @@ fn set_hold(env: &Env, session: &str, on: bool) -> i32 {
     }
 }
 
+/// The state written down of a row that was started and whose claude the check after ensure
+/// found dead: the start was confirmed for a moment, but the claude is gone, so the attempt
+/// counts as the failed start it was counted as before the keys (`FAILED`, failures left
+/// counted, no entry in the flapping window's starts). The outcome's own state stays `started`
+/// — it is what the run's exit goes by, and a failed post-check is exit `6`, not `1`.
+fn recorded_state(outcome: &RowOutcome) -> &'static str {
+    if outcome.state == STARTED && outcome.died_after_start {
+        FAILED
+    } else {
+        outcome.state
+    }
+}
+
 /// What one attempt writes down of its rows (4.1 step 7): the state file and the log.
 fn record(
     env: &Env,
@@ -2212,16 +2244,17 @@ fn record(
         if o.attempted && !o.typed {
             entry.failures = entry.failures.saturating_sub(1);
         }
-        entry.last_result = Some(o.state.to_owned());
+        let state = recorded_state(o);
+        entry.last_result = Some(state.to_owned());
         entry.last_at = Some(now);
         if matches!(
-            o.state,
+            state,
             FAILED | FLAPPING | ATTENDED | ELSEWHERE | INDETERMINATE | BUSY | UNTRUSTED
         ) && entry.missing_since.is_none()
         {
             entry.missing_since = Some(now);
         }
-        match o.state {
+        match state {
             STARTED => {
                 entry.failures = 0;
                 entry.started.push(now);
@@ -2242,7 +2275,7 @@ fn record(
             "boot": env.boot,
             "session": o.session,
             "window": o.window,
-            "state": o.state,
+            "state": recorded_state(o),
             "detail": o.detail,
             "typed": o.typed,
         });
@@ -5181,6 +5214,7 @@ mod tests {
             attempted: false,
             wake: None,
             started: None,
+            died_after_start: false,
         };
         assert_eq!(exit_code(&[]), 0);
         assert_eq!(
@@ -5954,6 +5988,7 @@ mod tests {
             attempted: false,
             wake: None,
             started: None,
+            died_after_start: false,
         };
         assert_eq!(exit_code(&[outcome(INDETERMINATE), outcome(OK)]), 3);
         // the session's own claude, in a directory that cannot be read, is claude here
@@ -6239,6 +6274,7 @@ mod tests {
             attempted: false,
             wake: None,
             started: None,
+            died_after_start: false,
         };
         assert_eq!(exit_code(&[outcome(NO_RC, false), outcome(OK, false)]), 4);
         assert_eq!(
@@ -8912,6 +8948,7 @@ mod tests {
             attempted: false,
             wake,
             started: None,
+            died_after_start: false,
         };
         assert_eq!(WAKE_EXIT, 5);
         assert_eq!(
@@ -9091,24 +9128,80 @@ mod tests {
         assert!(body.contains("失敗：無"), "{body}");
     }
 
+    /// A claude seen alive at the start's confirmation and dead at the check after ensure is a
+    /// failed start: the attempt counted before the keys is not reset, no start goes into the
+    /// flapping window, and two of them stop the third send like two failed starts. The run
+    /// itself stays what the post-check failure makes it (exit `6`); the third, refused before
+    /// the keys, is the two-failure stop (`1`).
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_boot_that_fails_three_times_is_exit_6_and_does_not_hold_the_regular_ensure() {
+    fn a_claude_that_dies_after_its_start_counts_as_a_failed_start_and_stops_the_third_send() {
+        let h = H::new();
+        claude_dies_after_its_start(&h, 2);
+        for failure in [1, 2] {
+            h.push(my_rows(&["bsr"]));
+            let (code, said) = h.run(&Opts::default());
+            assert_eq!(
+                (code, state(&said, "bsr")),
+                (POSTCHECK_FAILED, "started"),
+                "{said:?}"
+            );
+            assert!(
+                said.iter()
+                    .any(|l| l.starts_with("  bsr failed: claude (pid ")
+                        && l.ends_with(") died after it was started")),
+                "{said:?}"
+            );
+            let saved = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+            let entry = saved.rows.values().next().unwrap();
+            assert_eq!(
+                (
+                    entry.failures,
+                    entry.started.len(),
+                    entry.last_result.as_deref(),
+                    entry.attempting
+                ),
+                (failure, 0, Some(FAILED), None),
+                "{saved:?}"
+            );
+            assert_eq!(h.w.sent().len(), failure as usize, "{said:?}");
+        }
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, state(&said, "bsr")), (1, "failed"), "{said:?}");
+        assert!(
+            said.iter().any(|l| l.contains("failed twice in this boot")),
+            "{said:?}"
+        );
+        assert_eq!(h.w.sent().len(), 2, "not sent a third time: {said:?}");
+        let saved = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        let entry = saved.rows.values().next().unwrap();
+        assert_eq!((entry.failures, entry.started.len()), (2, 0), "{saved:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_whose_claude_dies_after_every_start_stops_sending_after_two_and_still_marks_the_boot_done(
+    ) {
         let h = booted_machine();
         claude_dies_after_its_start(&h, 3);
         for _ in 0..3 {
             h.push(vec![telling("bsr", NOTIFY)]);
         }
         let (code, said) = h.run(&booting());
+        // two died-after-start attempts count as two failed starts, so the third boot attempt
+        // is the two-failure stop and never types: exit 1, as for a claude that never appears
         assert_eq!(
             (code, h.reads.get(), h.w.sent().len()),
-            (POSTCHECK_FAILED, 3, 3),
+            (1, 3, 2),
             "{said:?}"
         );
-        assert_eq!(POSTCHECK_FAILED, 6);
         assert!(h.marker().exists(), "finished, though not well");
         let body = one_post(&h);
-        assert!(body.contains("失敗：\n  bsr: claude (pid "), "{body}");
+        assert!(
+            body.contains("失敗：\n  bsr: claude is not running in the pane (ensure: failed)"),
+            "{body}"
+        );
         // a minute after the boot the regular ensure acts: the marker is there
         h.later();
         h.push(my_rows(&["other"]));
@@ -9195,6 +9288,45 @@ mod tests {
             said.iter().any(|l| l == "  bsr failed: no tmux pane"),
             "{said:?}"
         );
+    }
+
+    /// The whole session gone at the check after ensure is the started claude gone with it: the
+    /// start counts as a failed start, as when only the claude is found dead. The attempt counted
+    /// before the keys is not reset, no start goes into the flapping window, and the log's detail
+    /// says the claude died after it was started; the check still says there is no pane.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_whose_session_is_gone_at_the_check_counts_as_a_failed_start() {
+        // the second listing after the keys is the check's own: from it on nothing is there, but
+        // the claude's confirmation reading just before it had found the claude started
+        let h = H::new();
+        let hide = Cell::new(false);
+        *h.w.at_snapshot.borrow_mut() = Some(Box::new(move |w: &W| {
+            if !w.claude_pids().is_empty() && !hide.replace(true) {
+                w.hidden.set(usize::MAX);
+            }
+        }));
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, POSTCHECK_FAILED, "{said:?}");
+        assert!(
+            said.iter().any(|l| l == "  bsr failed: no tmux pane"),
+            "{said:?}"
+        );
+        let saved = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        let entry = saved.rows.values().next().unwrap();
+        assert_eq!(
+            (
+                entry.failures,
+                entry.started.len(),
+                entry.last_result.as_deref(),
+                entry.attempting
+            ),
+            (1, 0, Some(FAILED), None),
+            "{saved:?}"
+        );
+        let log = fs::read_to_string(h.paths(&Opts::default()).log()).unwrap();
+        assert!(log.contains("died after it was started"), "{log}");
     }
 
     #[cfg(target_os = "linux")]

@@ -5127,13 +5127,29 @@ fn ensure_stops_sending_after_two_failures_in_this_boot_until_retry() {
     let dir = rig.path_of("w");
     std::fs::create_dir_all(&dir).unwrap();
     rig.row("bsr", &dir.to_string_lossy(), "claude");
+    // The fake exits at once, so a start is either never confirmed (`failed`, exit 1) or
+    // confirmed for a moment and found dead at the check after ensure (`started`, exit 6,
+    // with the died line). Both are one failed start: the count goes up by one either way,
+    // and the sends stop after two either way.
+    let one_failure = |code: i32, said: &[String], failure: usize, err: &str| {
+        let line = line_of(said, "bsr");
+        if said.iter().any(|l| l.contains("died after it was started")) {
+            assert_eq!((code, state_of(&line)), (6, "started"), "{said:?} {err}");
+        } else {
+            assert_eq!((code, state_of(&line)), (1, "failed"), "{said:?} {err}");
+            assert!(line.contains(&format!("(failure {failure})")), "{line}");
+        }
+        let state = std::fs::read_to_string(rig.path_of("data/fleet-ensure-state.json")).unwrap();
+        assert!(
+            state.contains(&format!("\"failures\":{failure}")),
+            "failure {failure} is not counted once: {state}"
+        );
+    };
     for failure in [1, 2] {
         let (code, said, err) = rig.ensure(&["--confirm-timeout-secs", "1"]);
-        let line = line_of(&said, "bsr");
-        assert_eq!((code, state_of(&line)), (1, "failed"), "{said:?} {err}");
-        assert!(line.contains(&format!("(failure {failure})")), "{line}");
+        one_failure(code, &said, failure, &err);
         // both halves of the line ran, and neither brought claude up
-        assert_eq!(rig.invocations().len(), 2 * failure, "{line}");
+        assert_eq!(rig.invocations().len(), 2 * failure, "{said:?}");
     }
     let (code, said, err) = rig.ensure(&["--confirm-timeout-secs", "1"]);
     let line = line_of(&said, "bsr");
@@ -5147,15 +5163,8 @@ fn ensure_stops_sending_after_two_failures_in_this_boot_until_retry() {
     assert!(state.contains("\"failures\":2"), "{state}");
     // a person says try again: once more, and no more
     let (code, said, err) = rig.ensure(&["--retry", "bsr", "--confirm-timeout-secs", "1"]);
-    assert_eq!(
-        (
-            code,
-            state_of(&line_of(&said, "bsr")),
-            rig.invocations().len()
-        ),
-        (1, "failed", 6),
-        "{said:?} {err}"
-    );
+    one_failure(code, &said, 1, &err);
+    assert_eq!(rig.invocations().len(), 6, "{said:?} {err}");
 }
 
 #[cfg(target_os = "linux")]
