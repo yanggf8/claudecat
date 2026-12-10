@@ -211,7 +211,7 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 
 | 指令 | 用途 |
 |---|---|
-| `claudecat fleet push` | 收集本機快照並 upsert 自己那一列（失敗時一行錯誤、exit 1） |
+| `claudecat fleet push` | 收集本機快照並 upsert 自己那一列（整段共用一個期限，預設 10 秒、`--timeout-secs N`、N 至少 1；收集先拿到期限減 1 秒，小期限則減半，裡面每個子程序——工具探測、desired 回報、tmux pane 清單、主機名指令——至多跑「自己上限與剩下時間」較小者，逾時被殺並收割，回報的是「說不上來」而不是「不存在」（session CPU 取樣例外：永遠取滿 0.3 秒，縮短了讀到的是胡亂百分比）；主機名說不上來時什麼都不寫，只印一行 `fleet push: this machine's host name cannot be told`、exit 1，不會在佔位名下建一列；逾時錯誤會指出是收集還是請求那一段；其他失敗也是一行錯誤、exit 1） |
 | `claudecat fleet [--json]` | 全部機器一張表，每台一列（欄位見下）。超過 180 秒沒更新標 `IDLE`；讀不到資源的機器標 `UNKNOWN` |
 | `claudecat fleet pick [--need-mb N] [--need-load X] [--routable] [--fresh] [--checkout DIR]... [--cap NAME]... [--json]` | 依適合度列出放得下的機器：非 UNKNOWN、沒被擋（`blocked` 為空）、記憶體餘裕 ≥ N MB、負載餘裕 ≥ X 核（兩個旗標預設 0，也就是不要求）。組內負載餘裕最大者優先，同值看記憶體餘裕，再同值照主機名；組的順序是「連得到且報告新鮮 → 連得到但報告過舊 → 連不到（新鮮的在過舊前面）」，預設不丟掉任何主機。連得到指本機或在 `claudecat_fleet_hosts` 有可用列，其餘是 `no-route`；報告超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘（正整數，預設 120，其他值一行錯誤、exit 2）是 `stale`。hosts 表讀不到時每台的 route 都是 unknown（JSON `null`），stderr 印一行警告；`--routable` 去掉 no-route 的主機（表讀不到時無法奉行，exit 1），`--fresh` 去掉 stale 的。沒有任何機器合適時 exit 1 |
 | `claudecat fleet pick --checkout DIR --cap NAME` | 可重複指定，每個 checkout 與 capability 都必須符合；checkout 使用 `~/…` 或本機 HOME 下的絕對路徑。未回報 checkout 或沒有可用 hosts 列的主機不符合；要求 capability 時 hosts 表讀不到則 exit 1。路徑不合法則 exit 2 |
@@ -289,8 +289,10 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 - **儲存：**Turso HTTP pipeline API，表 `claudecat_fleet (host PRIMARY KEY, updated_at, payload)`，一台一列；值一律以參數帶入。
   連線設定讀 `cort memory configure` 存的檔（`$CORT_MEMORY_DIR` 或 `$XDG_DATA_HOME/cortexyoung/memory` 或 `$HOME/.local/share/cortexyoung/memory` 下的 `turso-memory.json`），
   也可用 `CLAUDECAT_FLEET_URL` ＋ `CLAUDECAT_FLEET_TOKEN` 覆蓋（兩個要一起設）。token 不會出現在任何輸出或錯誤訊息。
-- **回報時機、不用常駐程式：**`gate check`／`gate run`／`status` 每次最多每 60 秒在背景起一個 `fleet push`（逾時 2 秒，失敗無聲，絕不拖慢或擋住閘門）；
+- **回報時機、不用常駐程式：**`gate check`／`gate run`／`status` 每次最多每 60 秒在背景起一個 `fleet push`（整段逾時 10 秒：收集裡各段自己的上限合計約 8.8 秒——工具探測 4 秒、desired 回報 2 秒、tmux 清單 1 秒、主機名指令 1 秒、session 取樣 0.3 秒、macOS 冷 `status_value` 的 CPU 忙碌取樣 0.5 秒（Linux 沒有這一項）——再留請求的餘裕；10 秒也小於 60 秒間隔，卡住的一次不會疊到下一次；子程序是背景起的，沒人等它，失敗無聲，絕不拖慢或擋住閘門）；
   時間戳存在資料目錄的 `fleet-last-push`。設了 `CLAUDECAT_PROC_ROOT`（測試用的假 /proc）或 `CLAUDECAT_FLEET_AUTOPUSH=0` 時不推。
+  逾時後還可能活著的，只有被後援期限放棄的那條 thread 還在跑的那一段：正常路徑由收集的上限先把子程序殺掉並收割，不留遺留；顯式 `fleet push` 的行程隨即結束、thread 跟著結束（已在自己 process group 起的子程序不會被行程結束波及）；
+  行程內呼叫的 `fleet ensure` 則不結束，那條 thread 會跑到各段自己的上限或逾時為止——沒有上限的段落（讀檔）可能超過這次 push 的期限，DNS 解析是其中之一：ureq 在套用任何期限之前先解析名字、而且無法打斷（ureq 2.12.1 文件明說慢 DNS 可能超過逾時；解析一結束，期限已過的檢查就會失敗），所以請求最多在那一次解析裡超過整段逾時。
 - **閒置機器：**機器只在跑閘門時回報，所以超過 180 秒沒回報（`IDLE`）就是沒工作量，視為可接工作，`fleet pick` 照常列入。
   但報告超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘（預設 120）就標 `stale`（文字行尾 ` stale`、JSON `stale: true`），
   排在新鮮的主機之後，`--fresh` 直接去掉——不把舊負載當新鮮的挑；組內排序同正常機器。

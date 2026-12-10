@@ -12,14 +12,41 @@ use crate::fleet_view::{
 };
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Gate and status push at most this often (seconds).
 pub const AUTOPUSH_INTERVAL_SECS: u64 = 60;
-/// HTTP timeout for the automatic background push.
-pub const AUTOPUSH_TIMEOUT_SECS: u64 = 2;
+/// Whole-run deadline for the automatic background push: collecting and requesting together.
+///
+/// Why ten seconds, not two: collecting runs subprocesses with bounds of their own — the
+/// tool probes (`fleet_tools::TOTAL_BUDGET`), the desired-sessions report
+/// (`fleet::DESIRED_BUDGET`), the tmux pane list (`fleet::TMUX_PANES_BUDGET`), the host-name
+/// command (`host::HOSTNAME_BUDGET`), the session scan's sampling sleep
+/// (`fleet::SESSION_SAMPLE`) and, on macOS in a cold `status_value`, the fresh CPU-busy
+/// sample (`gate_cpu_busy::FRESH_SAMPLE`) — and two seconds was below what those alone may legitimately
+/// take, so a merely slow host would never have pushed, silently. Ten sits above that sum
+/// with room for the request (`collect_allowance` and its test state the relation), nobody
+/// waits for the detached child (the gate that spawned it has long returned), and ten stays
+/// below `AUTOPUSH_INTERVAL_SECS`, so one hung autopush cannot still be running when the
+/// next interval's is due.
+pub const AUTOPUSH_TIMEOUT_SECS: u64 = 10;
+/// The margin between collecting's own deadline and the whole run's thread backstop: how
+/// long after `collect_within` stops answering its subprocesses before the backstop gives
+/// up on the collect thread itself. One second, because the kill it waits for is already
+/// done by then several times over — `run_bounded` polls every 5 ms and kill-plus-reap is
+/// milliseconds — and because that second is also what the request phase still has when
+/// collecting used all of its allowance: measured whole pushes take 0.6–1.5 s on our hosts,
+/// so a request still gets a real chance inside it. Capped at half of a short budget (see
+/// `collect_allowance`) so a 1 s push still leaves collecting something.
+const COLLECT_MARGIN: Duration = Duration::from_secs(1);
 
-/// Default HTTP timeout for an explicit `fleet` command.
+/// What collecting may take of a whole-run `budget`: the budget less `COLLECT_MARGIN`
+/// (itself capped at half the budget, so the allowance stays positive).
+fn collect_allowance(budget: Duration) -> Duration {
+    budget.saturating_sub(COLLECT_MARGIN.min(budget / 2))
+}
+
+/// Default whole-run deadline for an explicit `fleet push`.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
 
 fn config() -> Result<Config, String> {
@@ -31,21 +58,89 @@ pub(crate) fn fail(msg: &str) -> i32 {
     1
 }
 
-/// Collect this machine's snapshot and upsert its row.
+/// Collect this machine's snapshot and upsert its row. One deadline covers the whole run —
+/// collecting and requesting together — so whatever phase hangs (a probe inside `collect`, a
+/// connect the OS drops) ends the push at the deadline instead of outliving it: the request's
+/// own HTTP timeout is only what is left of the deadline when the request begins. Collecting
+/// is told its allowance (`collect_allowance`: the budget less a small margin) and caps every
+/// subprocess in it at `min(its own bound, what is left)`, so it ends by itself — children
+/// killed and reaped — before this run's thread deadline, which is only the backstop for
+/// whatever no cap reached.
 pub fn push(timeout_secs: u64) -> i32 {
     let config = match config() {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
-    let snap = crate::fleet::collect();
-    let store = Store {
-        config,
-        http: &UreqHttp,
-        timeout: Duration::from_secs(timeout_secs.max(1)),
-    };
-    match store.push(&snap) {
+    match push_run(timeout_secs, config, crate::fleet::collect_within) {
         Ok(()) => 0,
         Err(e) => fail(&format!("fleet push: {e}")),
+    }
+}
+
+/// `push` with its collector named, so a test can make collecting hang. The collector is
+/// told how much time it has (its allowance, above) and is still run under the whole budget
+/// as a backstop. Errors carry no `fleet push: ` prefix; a request failure names its phase
+/// (`request: …`), as a deadline expiry does (`timed out during collect …`). A collector's
+/// own error (a host name that cannot be told, `fleet::collect_within`) goes out as it is,
+/// and nothing is requested: there is no row to write it under.
+fn push_run(
+    timeout_secs: u64,
+    config: Config,
+    collect: impl FnOnce(Duration) -> Result<crate::fleet::FleetSnapshot, String> + Send + 'static,
+) -> Result<(), String> {
+    let budget = Duration::from_secs(timeout_secs.max(1));
+    let began = Instant::now();
+    let allowance = collect_allowance(budget);
+    let snap = run_phase(
+        "collect",
+        budget,
+        budget.saturating_sub(began.elapsed()),
+        move || collect(allowance),
+    )??;
+    let left = budget.saturating_sub(began.elapsed());
+    static HTTP: UreqHttp = UreqHttp;
+    run_phase("request", budget, left, move || {
+        let store = Store {
+            config,
+            http: &HTTP,
+            timeout: left,
+        };
+        store.push(&snap).map_err(|e| format!("request: {e}"))
+    })?
+}
+
+/// Run `work` on a thread of its own, at most `budget` of it — as `fleet_tmux::within_deadline`
+/// bounds a report: past the deadline the caller goes on without it and the thread is abandoned
+/// rather than waited for. What the abandoned thread and anything it started then do depends
+/// on who called: an explicit `fleet push` returns and its process exits, ending the thread
+/// (a subprocess already in its own process group is not killed by that exit — collecting's
+/// own caps are what kill those, before this backstop ever fires); `fleet ensure`, which
+/// calls `push` in-process (`fleet_ensure`'s `push:` seam), does not exit, so the abandoned
+/// thread keeps running until its own bound fires — `run_bounded`'s cap kills its child,
+/// ureq's connect/read/write timeouts end its socket (`fleet_store`) — and only work with no
+/// bound of its own can outlive the push that abandoned it there: a file read, and DNS
+/// resolution, which ureq runs before applying any deadline and cannot interrupt (see
+/// `fleet_store`).
+/// `total` is the whole run's budget, the one the error states; the phase is named, always.
+fn run_phase<T: Send + 'static>(
+    phase: &'static str,
+    total: Duration,
+    budget: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    let (done, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(work());
+    });
+    match heard.recv_timeout(budget) {
+        Ok(v) => Ok(v),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "timed out during {phase} after {} s",
+            total.as_secs()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!(
+            "{phase} failed: its thread stopped without answering"
+        )),
     }
 }
 
@@ -1015,6 +1110,113 @@ mod tests {
     #[test]
     fn a_stamp_in_the_future_is_due() {
         assert!(due(Some(200), 100));
+    }
+
+    fn dummy_config() -> Config {
+        Config {
+            url: "http://127.0.0.1:9".into(),
+            token: "test-token".into(),
+        }
+    }
+
+    #[test]
+    fn the_autopush_deadline_sits_above_collects_own_bounds_and_below_the_interval() {
+        // The bounds collecting's subprocesses carry of their own, summed as they run one
+        // after another: if the autopush deadline were at or below this, a merely slow host
+        // could never push (round 1's 2 s was exactly that).
+        let own_bounds = crate::fleet_tools::TOTAL_BUDGET
+            + crate::fleet::DESIRED_BUDGET
+            + crate::fleet::TMUX_PANES_BUDGET
+            + crate::host::HOSTNAME_BUDGET
+            + crate::fleet::SESSION_SAMPLE
+            // A cold `status_value` on macOS reads the CPU counters twice this far apart
+            // (`host_macos::metrics`, through `gate::status_value` in `collect_inner`):
+            // part of what collecting can take, on that platform.
+            + crate::gate_cpu_busy::FRESH_SAMPLE;
+        let autopush = Duration::from_secs(AUTOPUSH_TIMEOUT_SECS);
+        assert!(
+            autopush > own_bounds + COLLECT_MARGIN,
+            "autopush ({autopush:?}) must cover collecting's own bounds ({own_bounds:?}) \
+             with the margin ({COLLECT_MARGIN:?}) still left for the request"
+        );
+        assert!(
+            collect_allowance(autopush) > own_bounds,
+            "collecting's allowance under the autopush deadline must itself cover every \
+             bound it hands its subprocesses"
+        );
+        let interval = Duration::from_secs(AUTOPUSH_INTERVAL_SECS);
+        assert!(
+            autopush < interval,
+            "a hung autopush must be over before the next interval's is due"
+        );
+        // and the margin stays a margin: collecting is always told strictly less than the
+        // whole budget, at any size a caller may pass.
+        for secs in [1u64, 2, 10, 60] {
+            let budget = Duration::from_secs(secs);
+            assert!(collect_allowance(budget) < budget, "{budget:?}");
+        }
+    }
+
+    #[test]
+    fn a_collect_past_the_deadline_ends_the_push_saying_collect() {
+        let began = Instant::now();
+        let err = push_run(1, dummy_config(), |_allowance| {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(crate::fleet::assemble(
+                "h",
+                "linux",
+                0,
+                Err("no status".into()),
+                None,
+            ))
+        })
+        .unwrap_err();
+        assert!(err.contains("timed out during collect"), "{err}");
+        assert!(
+            began.elapsed() < Duration::from_secs(4),
+            "the deadline ends the push, not the collector: {:?}",
+            began.elapsed()
+        );
+    }
+
+    #[test]
+    fn no_host_name_writes_no_row_and_says_so() {
+        // The collector tells no host name (`fleet::collect_within`'s `Err`): the push ends
+        // with that line and never reaches the request — had it tried, the error would name
+        // the request phase instead, and a row would have been written under the
+        // placeholder name the collector refused to invent.
+        let err = push_run(1, dummy_config(), |_allowance| {
+            Err("this machine's host name cannot be told".to_owned())
+        })
+        .unwrap_err();
+        assert_eq!(err, "this machine's host name cannot be told");
+    }
+
+    #[test]
+    fn a_request_failure_names_its_phase() {
+        // port 9: refused at once, or a connect the OS drops — either way the push ends at its
+        // 1 s deadline (never the OS's ~30 s connect timeout) and says it was the request.
+        let began = Instant::now();
+        let err = push_run(1, dummy_config(), |_allowance| {
+            Ok(crate::fleet::assemble(
+                "h",
+                "linux",
+                0,
+                Err("no status".into()),
+                None,
+            ))
+        })
+        .unwrap_err();
+        assert!(err.contains("request"), "{err}");
+        assert!(
+            err.contains("timed out") || err.contains("cannot reach"),
+            "{err}"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            began.elapsed()
+        );
     }
 }
 

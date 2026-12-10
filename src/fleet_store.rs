@@ -44,7 +44,24 @@ impl Http for UreqHttp {
         body: &str,
         timeout: Duration,
     ) -> Result<String, String> {
-        let agent = ureq::AgentBuilder::new().timeout(timeout).build();
+        // The one true thing about ureq 2.12.1's timeouts (its vendored `agent.rs`,
+        // `stream.rs` and `resolve.rs`): `.timeout_connect()` defaults to 30 s and takes
+        // precedence over `.timeout()` for the connect, so both are set here to `timeout`.
+        // `.timeout()` sets the overall deadline — it takes precedence over
+        // `.timeout_read()`/`.timeout_write()` and bounds redirects and the body read, and
+        // the deadline is checked again before each connect and before the read/write
+        // timeouts are set — but DNS resolution is not bounded by it: `connect_host`
+        // resolves the name first (`StdResolver`'s `ToSocketAddrs::to_socket_addrs`, no
+        // deadline applied, "TODO: Find a way to apply deadline to DNS lookup"), and the
+        // agent docs say a slow DNS may exceed the timeout because the DNS request cannot
+        // be interrupted with the available APIs. A request can therefore outlast
+        // `timeout` only inside that one resolution (past it, the deadline is already
+        // spent and the next check fails); `fleet_cmd::run_phase`'s thread backstop is
+        // what bounds the push around it.
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(timeout)
+            .timeout(timeout)
+            .build();
         match agent
             .post(url)
             .set("Authorization", &format!("Bearer {token}"))

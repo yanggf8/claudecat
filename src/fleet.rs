@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// One running `claude` process. Only these fields ever leave the machine.
@@ -65,6 +64,38 @@ pub struct FleetSnapshot {
 
 /// Kernel clock ticks per second; 100 on every Linux target we run (USER_HZ is fixed by the ABI).
 const CLK_TCK: f64 = 100.0;
+
+/// The desired-sessions report's own bound (`desired` below): one tmux run and the process
+/// reading around it, two seconds whole. A caller with a deadline of its own lowers it.
+pub(crate) const DESIRED_BUDGET: Duration = Duration::from_secs(2);
+/// One `tmux list-panes` run's own bound: normally milliseconds, so one second is already
+/// generous for a loaded machine; the desired report's tmux run has its own two seconds above
+/// for the whole report around it. A caller with a deadline lowers it to what is left.
+pub(crate) const TMUX_PANES_BUDGET: Duration = Duration::from_secs(1);
+/// The CPU sampling window of the session scan: a sleep, not a subprocess, but part of what
+/// collecting can take, so it is named with the other bounds `fleet push`'s are summed from.
+/// It is always taken whole, never shortened to what a caller's deadline has left: a tick's
+/// worth of CPU over a few microseconds reads as a huge percentage, so a shortened sample
+/// tells nonsense rather than less. It fits in `fleet push`'s margin (see `fleet_cmd`).
+pub(crate) const SESSION_SAMPLE: Duration = Duration::from_millis(300);
+
+/// How much time one `collect` has: `None` is a caller with no deadline of its own, so every
+/// subprocess in it gets its own bound (what `collect` always did); `Some` is the deadline the
+/// caller (`fleet push`, told by its whole-run budget less a margin) set, so every subprocess
+/// gets at most `min(its own bound, what is left of the deadline when it starts)`. The one
+/// exception is the session scan's sampling sleep above, always taken whole. What runs out of
+/// time is "cannot be told" (`None` fields, empty pane names), never a guessed value: a tool
+/// probe that timed out is present-but-unknown, not absent (see `fleet_tools`).
+struct CollectBudget(Option<Instant>);
+
+impl CollectBudget {
+    fn allow(&self, own: Duration) -> Duration {
+        match self.0 {
+            Some(deadline) => own.min(deadline.saturating_duration_since(Instant::now())),
+            None => own,
+        }
+    }
+}
 
 /// UTC RFC 3339, whole seconds.
 pub fn rfc3339_utc(secs: u64) -> String {
@@ -315,14 +346,28 @@ pub fn scan_sessions_native(uid: u32, sample_ms: u64) -> Vec<Session> {
 }
 
 /// This machine's Claude sessions, each told of its tmux session, as `collect` reads them on
-/// macOS: the same 300 ms sample as on Linux, the parent pids from the kernel.
+/// macOS: the same 300 ms sample as on Linux, the parent pids from the kernel. Its own bounds
+/// (`CollectBudget(None)`), as the macOS test reads it; `collect_inner` goes through
+/// `native_sessions_within` with its caller's deadline instead.
 #[cfg(target_os = "macos")]
 pub fn native_sessions() -> Vec<Session> {
+    native_sessions_within(&CollectBudget(None), "tmux")
+}
+
+/// `native_sessions` under a caller's deadline: the pane list gets at most what of the deadline
+/// is left (its own bound lowered, never raised); the sample is always `SESSION_SAMPLE` whole
+/// (see there).
+#[cfg(target_os = "macos")]
+fn native_sessions_within(budget: &CollectBudget, tmux_program: &str) -> Vec<Session> {
     use crate::host_macos as mac;
     let uid = crate::gate::own_uid().unwrap_or(u32::MAX);
-    let mut sessions = scan_sessions_native(uid, 300);
+    let sample_ms = u64::try_from(SESSION_SAMPLE.as_millis()).unwrap_or(u64::MAX);
+    let mut sessions = scan_sessions_native(uid, sample_ms);
     if !sessions.is_empty() {
-        let (ppids, panes) = (mac::ppid_map(), tmux_panes());
+        let (ppids, panes) = (
+            mac::ppid_map(),
+            tmux_panes_with(tmux_program, budget.allow(TMUX_PANES_BUDGET)),
+        );
         for s in &mut sessions {
             s.tmux = tmux_session_for(s.pid, &ppids, &panes);
         }
@@ -453,19 +498,23 @@ pub fn assemble(
 }
 
 /// tmux's pane pid -> session name table; empty when tmux is absent or has no server.
-fn tmux_panes() -> Vec<(u32, String)> {
-    let Ok(out) = Command::new("tmux")
-        .args(["list-panes", "-a", "-F", "#{pane_pid} #{session_name}"])
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return Vec::new();
+///
+/// Through `fleet_tmux::run_bounded`, not a runner of its own: the child runs in a process
+/// group of its own and is killed and reaped past `budget` (its own bound, lowered to what a
+/// deadline caller has left), so a tmux that hangs cannot outlive the collect that asked it.
+/// What times out tells no panes -- the sessions keep `tmux: None`, "cannot be told" -- and
+/// is never read as tmux having no sessions.
+fn tmux_panes_with(program: &str, budget: Duration) -> Vec<(u32, String)> {
+    use crate::fleet_tmux::BoundedOutcome;
+    let out = match crate::fleet_tmux::run_bounded(
+        program,
+        &["list-panes", "-a", "-F", "#{pane_pid} #{session_name}"],
+        budget,
+    ) {
+        BoundedOutcome::Ran(status, out) if status.success() => out,
+        _ => return Vec::new(),
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
+    out.lines()
         .filter_map(|l| {
             let (pid, name) = l.split_once(' ')?;
             Some((pid.parse().ok()?, name.to_owned()))
@@ -505,19 +554,66 @@ pub fn scan_checkouts(home: &Path) -> Option<Vec<String>> {
     Some(found)
 }
 
-/// Collect this machine's snapshot now.
+/// Collect this machine's snapshot now, with no deadline of the caller's own: every
+/// subprocess gets its own bound, as `collect` always has (plus the named bounds the tmux
+/// pane list and the host-name command now carry instead of running unbounded).
 pub fn collect() -> FleetSnapshot {
-    let host = crate::host::resolve_host().unwrap_or_else(|| "unknown".into());
+    // A caller with no row of its own to write keeps today's output: a host name that cannot
+    // be told is the placeholder "unknown", as it always was.
+    collect_inner(None, Path::new("/proc"), "tmux", false)
+        .expect("without require_host, collect_inner always collects")
+}
+
+/// `collect` under a deadline, for `fleet push`: told how much time it has, it gives every
+/// subprocess in it at most `min(its own bound, what is left)` -- the host name's command, the
+/// tmux pane list, the desired-sessions report and the tool probes -- so it ends by itself at
+/// the deadline with its children killed and reaped, telling what ran out as "cannot be told".
+/// The session sample is the one exception, always taken whole (see `SESSION_SAMPLE`). The
+/// parts that run no subprocess (reading `/proc`, the checkout scan, `status_value`'s own
+/// work) keep no bound of their own; they are file reads (and on macOS a cold CPU-busy sample
+/// inside `status_value`, `gate_cpu_busy::FRESH_SAMPLE`, part of the summed bounds), and
+/// `fleet push`'s thread deadline remains the backstop for them.
+///
+/// A host name that cannot be told is an `Err`, never a snapshot under the placeholder
+/// "unknown": the row `fleet push` would write is keyed by host, so a placeholder name would
+/// put this machine's snapshot under a name no machine has. The caller writes nothing then.
+pub fn collect_within(budget: Duration) -> Result<FleetSnapshot, String> {
+    let deadline = Instant::now().checked_add(budget);
+    collect_inner(deadline, Path::new("/proc"), "tmux", true)
+}
+
+/// `collect` with its machine readings named for a test: the `/proc` root the session scan
+/// reads and the tmux program the pane list runs, so a test can hang either without touching
+/// the host's own. `require_host` is `collect_within`'s rule above; `collect` passes false.
+fn collect_inner(
+    deadline: Option<Instant>,
+    _proc_root: &Path,
+    tmux_program: &str,
+    require_host: bool,
+) -> Result<FleetSnapshot, String> {
+    let budget = CollectBudget(deadline);
+    let host = match crate::host::resolve_host_within(budget.allow(crate::host::HOSTNAME_BUDGET)) {
+        Some(host) => host,
+        None if require_host => {
+            return Err("this machine's host name cannot be told".to_owned());
+        }
+        None => "unknown".into(),
+    };
     let status = crate::gate::status_value().map_err(|e| e.to_string());
     #[cfg(target_os = "macos")]
-    let sessions = Some(native_sessions());
+    let sessions = Some(native_sessions_within(&budget, tmux_program));
     #[cfg(not(target_os = "macos"))]
     let sessions = if cfg!(target_os = "linux") {
-        let root = Path::new("/proc");
+        let root = _proc_root;
         let uid = crate::gate::own_uid().unwrap_or(u32::MAX);
-        let mut sessions = scan_sessions(root, uid, 300);
+        // Always the whole sample, never what is left of the deadline (see `SESSION_SAMPLE`).
+        let sample_ms = u64::try_from(SESSION_SAMPLE.as_millis()).unwrap_or(u64::MAX);
+        let mut sessions = scan_sessions(root, uid, sample_ms);
         if !sessions.is_empty() {
-            let (ppids, panes) = (ppid_map(root), tmux_panes());
+            let (ppids, panes) = (
+                ppid_map(root),
+                tmux_panes_with(tmux_program, budget.allow(TMUX_PANES_BUDGET)),
+            );
             for s in &mut sessions {
                 s.tmux = tmux_session_for(s.pid, &ppids, &panes);
             }
@@ -526,16 +622,16 @@ pub fn collect() -> FleetSnapshot {
     } else {
         None
     };
-    let (desired_sessions, undesired_sessions, desired_sessions_error) = desired();
+    let (desired_sessions, undesired_sessions, desired_sessions_error) = desired(&budget);
     // A fixture's `/proc` describes no machine, so its tools -- the developer's own binaries and
     // config files -- are not told either; there is no Linux-only gate here, as macOS hosts report
     // their tools too.
     let tools = if std::env::var_os("CLAUDECAT_PROC_ROOT").is_some() {
         None
     } else {
-        crate::fleet_tools::collect_tools()
+        crate::fleet_tools::collect_tools_within(budget.allow(crate::fleet_tools::TOTAL_BUDGET))
     };
-    FleetSnapshot {
+    Ok(FleetSnapshot {
         desired_sessions,
         undesired_sessions,
         desired_sessions_error,
@@ -551,14 +647,18 @@ pub fn collect() -> FleetSnapshot {
             status,
             sessions,
         )
-    }
+    })
 }
 
 /// The desired sessions of this host (4.7): from ensure's local copy and one tmux run, within
-/// two seconds. Nothing is told where there is nothing to tell it from: a fixture's `/proc`
+/// its own two seconds -- lowered to what a deadline caller has left, and not started at all
+/// when nothing is left: out of time is "not told" (`desired_sessions_error`), never an
+/// empty list. Nothing is told where there is nothing to tell it from: a fixture's `/proc`
 /// describes no machine, and a machine that never ran ensure has no copy -- and asks tmux
 /// nothing.
-fn desired() -> (
+fn desired(
+    budget: &CollectBudget,
+) -> (
     Option<Vec<DesiredSession>>,
     Option<Vec<UndesiredSession>>,
     Option<String>,
@@ -573,10 +673,11 @@ fn desired() -> (
             Some("no process tree to read on this OS".to_owned()),
         );
     }
-    match crate::fleet_ensure::collect_desired(
-        crate::fleet_ensure::test_socket(),
-        Duration::from_secs(2),
-    ) {
+    let allow = budget.allow(DESIRED_BUDGET);
+    if allow.is_zero() {
+        return (None, None, Some("not told within the time left".to_owned()));
+    }
+    match crate::fleet_ensure::collect_desired(crate::fleet_ensure::test_socket(), allow) {
         Ok((rows, undesired)) => (Some(rows), Some(undesired), None),
         Err(e) => (None, None, Some(e)),
     }
@@ -778,6 +879,98 @@ mod checkout_tests {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// Kills the hung fake a test spawned, by the pid it wrote to `pid_file`, on every exit
+    /// path, panic included: a test here must leave nothing running. The fake `exec`s its
+    /// sleep, so the pid it writes is the sleeper itself (and its process group's leader):
+    /// killing that one pid is killing the whole fake.
+    #[cfg(target_os = "linux")]
+    struct HungGuard(std::path::PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for HungGuard {
+        fn drop(&mut self) {
+            if let Ok(text) = fs::read_to_string(&self.0) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-9", &pid.to_string()])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pid_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    /// A fake program that writes its pid to `pid_file` and then sleeps, so a test can tell
+    /// whether it was killed. `exec sleep` keeps the one pid (and process group) throughout.
+    #[cfg(target_os = "linux")]
+    fn write_hung_program(dir: &Path, name: &str, pid_file: &Path) -> std::path::PathBuf {
+        // Written by a child process, never by this one: see `fleet_tmux::write_program`
+        // (`Text file busy` when a parallel test forks a writer).
+        let program = dir.join(name);
+        crate::fleet_tmux::write_program(
+            &program,
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        program
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hung_tmux_panes_is_killed_and_tells_no_panes() {
+        let t = tempfile::tempdir().unwrap();
+        let pid_file = t.path().join("tmux.pid");
+        let _guard = HungGuard(pid_file.clone());
+        let program = write_hung_program(t.path(), "tmux", &pid_file);
+        let began = Instant::now();
+        // two seconds for a loaded machine to start the fake and have it write its pid; far
+        // below the 30 s it would sleep
+        let panes = tmux_panes_with(program.to_str().unwrap(), Duration::from_secs(2));
+        assert!(panes.is_empty(), "timed out tells no panes, not none");
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            began.elapsed()
+        );
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_pid_gone(pid);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_pid_gone(pid: u32) {
+        for _ in 0..40 {
+            if !pid_alive(pid) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the hung fake ({pid}) is still running");
+    }
+
+    // The whole-collect version of the hung-pane-list test lives in
+    // `tests/fleet_cli_test.rs` (`a_hung_tmux_panes_is_killed_inside_a_push_...`): there the
+    // collect runs in the pushed binary with a fake HOME/PATH, while a unit test here would
+    // run the host's real `status_value()` and desired report around a fake `/proc`.
 
     #[test]
     fn rfc3339_formats_utc() {

@@ -48,8 +48,9 @@ pub struct Tools {
 }
 
 /// The whole of the subprocess probes together: version probes first, then the codex login probe,
-/// each with what of the four seconds is left.
-const TOTAL_BUDGET: Duration = Duration::from_secs(4);
+/// each with what of the four seconds is left. This is these probes' own bound: a caller with a
+/// deadline of its own (`fleet::collect_within`) lowers it to what is left, never raises it.
+pub(crate) const TOTAL_BUDGET: Duration = Duration::from_secs(4);
 /// How much of a version's first line is kept, in characters, as `short_build` in `fleet_view`
 /// keeps a stray value from stretching a row. A longer line is truncated, never wrapped.
 const MAX_VERSION_CHARS: usize = 48;
@@ -58,6 +59,14 @@ const MAX_VERSION_CHARS: usize = 48;
 /// describe a fixture tell nothing of tools lives in `fleet::collect`, beside the desired-sessions
 /// guard it follows.
 pub fn collect_tools() -> Option<Tools> {
+    collect_tools_within(TOTAL_BUDGET)
+}
+
+/// `collect_tools` under a caller's deadline: the probes together get at most
+/// `min(TOTAL_BUDGET, budget)`, each probe what of that is left when it starts. A probe that
+/// gets no time (or times out) is unknown -- `Some(ToolInfo { version: None, .. })`, never the
+/// outer `None` that means the binary is not there: out of time cannot tell either way.
+pub(crate) fn collect_tools_within(budget: Duration) -> Option<Tools> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
@@ -65,7 +74,7 @@ pub fn collect_tools() -> Option<Tools> {
         &|program, args, budget| run_bounded(program, args, budget),
         home.as_deref(),
         crate::gate::unix_now(),
-        TOTAL_BUDGET,
+        budget.min(TOTAL_BUDGET),
     ))
 }
 
@@ -535,6 +544,25 @@ mod tests {
                     login_expires_at: None,
                 }),
                 "not probed is unknown, not absent"
+            );
+        }
+    }
+
+    #[test]
+    fn a_collect_with_no_time_left_tells_no_tool_absent() {
+        // `collect_within(0)` is what a caller whose deadline is spent hands the probes:
+        // nothing was asked, so nothing can be told absent -- every tool is present with
+        // everything unknown, exactly as a timed-out probe is told.
+        let tools = collect_tools_within(Duration::ZERO).unwrap();
+        for tool in [tools.codex, tools.turso, tools.wrangler] {
+            assert_eq!(
+                tool,
+                Some(ToolInfo {
+                    version: None,
+                    logged_in: None,
+                    login_expires_at: None,
+                }),
+                "out of time is cannot-be-told, never not installed"
             );
         }
     }

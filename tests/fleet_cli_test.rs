@@ -529,6 +529,299 @@ fn push_failure_is_one_error_line_and_nonzero() {
     assert!(!err.contains("TOPSECRET"));
 }
 
+/// The real `collect` runs in the two tests below (`run` sets no `CLAUDECAT_PROC_ROOT` and
+/// the temporary HOME tells the desired report nothing), so their timing could depend on
+/// this host's speed — except that collecting now caps every subprocess at `min(its own
+/// bound, what is left)`: a slow host's probes are killed at the allowance and told as
+/// unknown, the request phase still gets the rest of the deadline and names itself, and
+/// these bounds keep seconds of slack over the 2 s deadline for startup and scheduling.
+#[test]
+fn push_to_a_listener_that_never_answers_ends_at_its_deadline_saying_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            // Accept and never answer: the push's request hangs until its deadline.
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }
+    });
+    let dead = Stub {
+        url,
+        requests: Default::default(),
+    };
+    let began = std::time::Instant::now();
+    let o = run(&dead, &["fleet", "push", "--timeout-secs", "2"]);
+    let elapsed = began.elapsed();
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    assert!(
+        elapsed < std::time::Duration::from_secs(6),
+        "2 s deadline plus a small margin: {elapsed:?}"
+    );
+    let err = text(&o.stderr);
+    assert_eq!(err.trim().lines().count(), 1, "{err}");
+    assert!(err.contains("request"), "{err}");
+}
+
+#[test]
+fn push_to_an_unreachable_host_ends_at_its_deadline_saying_request() {
+    // Nothing listens on port 9: refused at once on some hosts, a dropped SYN on others
+    // (red waited out the OS connect timeout, ~30 s). Either way the 2 s deadline ends it.
+    let dead = Stub {
+        url: "http://127.0.0.1:9".into(),
+        requests: Default::default(),
+    };
+    let began = std::time::Instant::now();
+    let o = run(&dead, &["fleet", "push", "--timeout-secs", "2"]);
+    let elapsed = began.elapsed();
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    assert!(
+        elapsed < std::time::Duration::from_secs(6),
+        "2 s deadline plus a small margin: {elapsed:?}"
+    );
+    let err = text(&o.stderr);
+    assert_eq!(err.trim().lines().count(), 1, "{err}");
+    assert!(err.contains("request"), "{err}");
+}
+
+/// Kills a hung fake program by the pid it wrote to its file, on every exit path, panic
+/// included. The fake `exec`s its sleep, so that pid is the sleeper itself.
+#[cfg(target_os = "linux")]
+struct HungPidGuard(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for HungPidGuard {
+    fn drop(&mut self) {
+        if let Ok(pid) = read_pid(&self.0) {
+            let _ = Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pid_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(target_os = "linux")]
+fn read_pid(pid_file: &std::path::Path) -> Result<u32, String> {
+    std::fs::read_to_string(pid_file)
+        .map_err(|e| e.to_string())?
+        .trim()
+        .parse()
+        .map_err(|_| "pid file holds no pid".to_owned())
+}
+
+/// A fake program on a test's PATH: writes its pid to `pid_file`, then sleeps for 30 s.
+/// `exec` keeps the one pid throughout, so the pid in the file is the process to watch.
+#[cfg(target_os = "linux")]
+fn write_hung_program(dir: &std::path::Path, name: &str, pid_file: &std::path::Path) {
+    // Written by a child process, never by this one: see `write_program` below
+    // (`Text file busy` when a parallel test forks a writer).
+    let program = dir.join(name);
+    write_program(
+        &program,
+        &format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn hung_pid(pid_file: &std::path::Path) -> u32 {
+    for _ in 0..40 {
+        if let Ok(pid) = read_pid(pid_file) {
+            return pid;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!(
+        "the hung fake never wrote {}: it was never started",
+        pid_file.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_pid_gone(pid: u32) {
+    for _ in 0..40 {
+        if !pid_alive(pid) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the hung fake ({pid}) is still running");
+}
+
+/// `run_live` with more of the environment set: a test's fake programs on PATH and a HOME
+/// with nothing in it, so the desired report tells nothing and asks no tmux.
+#[cfg(target_os = "linux")]
+fn run_live_env(s: &Stub, data: &std::path::Path, args: &[&str], vars: &[(&str, &str)]) -> Output {
+    let mut cmd = claudecat_command(data);
+    cmd.args(args)
+        .env("CLAUDECAT_FLEET_URL", &s.url)
+        .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+        .env("CLAUDECAT_DATA_DIR", data)
+        .env("CLAUDECAT_GATE_DIR", data.join("gate"))
+        .env("CLAUDECAT_MIN_AVAILABLE_MB", "1")
+        .env("CLAUDECAT_MAX_LOAD", "100000")
+        .env("CLAUDECAT_MAX_MEM_PRESSURE", "100")
+        .env_remove("CLAUDECAT_PROC_ROOT");
+    for (key, value) in vars {
+        cmd.env(key, value);
+    }
+    cmd.output().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn fake_path(data: &std::path::Path) -> (std::path::PathBuf, String, String) {
+    let fakebin = data.join("fakebin");
+    std::fs::create_dir_all(&fakebin).unwrap();
+    let home = data.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let path = format!(
+        "{}:{}",
+        fakebin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    (fakebin, home.to_string_lossy().into_owned(), path)
+}
+
+/// A tool probe that hangs inside a push: the push ends at its deadline allowance with the
+/// probe killed and reaped (not abandoned with the collect thread), tells the tool as
+/// unknown rather than absent, and still makes its request in the margin that is left.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hung_tool_probe_is_killed_inside_a_push_that_ends_at_its_deadline() {
+    let s = stub(vec![], 200);
+    let data = tempfile::tempdir().unwrap();
+    let (fakebin, home, path) = fake_path(data.path());
+    let pid_file = data.path().join("codex.pid");
+    let _guard = HungPidGuard(pid_file.clone());
+    write_hung_program(&fakebin, "codex", &pid_file);
+    let began = std::time::Instant::now();
+    let o = run_live_env(
+        &s,
+        data.path(),
+        &["fleet", "push", "--timeout-secs", "3"],
+        &[("HOME", &home), ("PATH", &path)],
+    );
+    let elapsed = began.elapsed();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(
+        elapsed < std::time::Duration::from_secs(6),
+        "3 s deadline plus a small margin: {elapsed:?}"
+    );
+    assert_eq!(
+        s.requests.lock().unwrap().len(),
+        1,
+        "the request still went out in the margin after collecting ended itself"
+    );
+    // And the timed-out probe is told as unknown (`{}`), never as absent (null).
+    let payload: Value = serde_json::from_str(
+        s.requests.lock().unwrap()[0].1["requests"][1]["stmt"]["args"][2]["value"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        payload["tools"]["codex"],
+        json!({}),
+        "a probe that ran out of time is cannot-be-told, not not-installed: {payload}"
+    );
+    let pid = hung_pid(&pid_file);
+    assert_pid_gone(pid);
+}
+
+/// The tmux pane list that hangs inside a push (reached because a fake `claude` is
+/// running, so the session scan is non-empty): same ending, and the fake tmux is gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hung_tmux_panes_is_killed_inside_a_push_that_ends_at_its_deadline() {
+    let s = stub(vec![], 200);
+    let data = tempfile::tempdir().unwrap();
+    let (fakebin, home, path) = fake_path(data.path());
+    let pid_file = data.path().join("tmux.pid");
+    let _guard = HungPidGuard(pid_file.clone());
+    write_hung_program(&fakebin, "tmux", &pid_file);
+    // A `claude` for the session scan to find: the sleep binary under that name, whose
+    // comm is then exactly `claude`. Killed and reaped by the guard when the test leaves.
+    let sleep_src = ["/bin/sleep", "/usr/bin/sleep"]
+        .iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .expect("a sleep binary to copy");
+    let fake_claude = fakebin.join("claude");
+    // Copied by a child process, never by this one, as `write_program` writes its scripts:
+    // a parallel test's fork would hold the copy open for writing (`Text file busy`).
+    let copied = Command::new("cp")
+        .arg(sleep_src)
+        .arg(&fake_claude)
+        .status()
+        .unwrap();
+    assert!(copied.success(), "cp {sleep_src}: {copied}");
+    let child = Command::new(&fake_claude).arg("30").spawn().unwrap();
+    let _claude_guard = ChildGuard(child);
+    // Wait until the copy has exec'd and its comm reads `claude`, or no scan will find it.
+    let claude_pid = _claude_guard.0.id();
+    for _ in 0..40 {
+        let comm = std::fs::read_to_string(format!("/proc/{claude_pid}/comm")).unwrap_or_default();
+        if comm.trim() == "claude" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let began = std::time::Instant::now();
+    let o = run_live_env(
+        &s,
+        data.path(),
+        &["fleet", "push", "--timeout-secs", "3"],
+        &[("HOME", &home), ("PATH", &path)],
+    );
+    let elapsed = began.elapsed();
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(
+        elapsed < std::time::Duration::from_secs(6),
+        "3 s deadline plus a small margin: {elapsed:?}"
+    );
+    assert_eq!(
+        s.requests.lock().unwrap().len(),
+        1,
+        "the request still went out in the margin after collecting ended itself"
+    );
+    // The fake claude is in the pushed snapshot, its tmux session untold (absent field),
+    // because the pane list that would name it ran out of time.
+    let payload: Value = serde_json::from_str(
+        s.requests.lock().unwrap()[0].1["requests"][1]["stmt"]["args"][2]["value"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let session = payload["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["pid"].as_u64() == Some(u64::from(claude_pid)))
+        .unwrap_or_else(|| panic!("the fake claude is not in the snapshot: {payload}"));
+    assert!(
+        session.get("tmux").is_none(),
+        "a timed-out pane list tells no tmux session, never a guessed one: {session}"
+    );
+    let pid = hung_pid(&pid_file);
+    assert_pid_gone(pid);
+}
+
 #[test]
 fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
     let told = db_row_tools(
@@ -4112,6 +4405,81 @@ fn wait_for(s: &Stub, n: usize) -> usize {
     s.requests.lock().unwrap().len()
 }
 
+/// The detached `fleet push` children a `run_live` under `data` started that are still
+/// running. On a system without /proc: none can be told, so none are named.
+#[cfg(target_os = "linux")]
+fn fleet_push_children(data: &std::path::Path) -> Vec<u32> {
+    let needle = format!("CLAUDECAT_DATA_DIR={}", data.display());
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+        if !cmdline.contains("fleet push") {
+            continue;
+        }
+        let environ = std::fs::read(entry.path().join("environ")).unwrap_or_default();
+        if String::from_utf8_lossy(&environ).contains(&needle) {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fleet_push_children(_data: &std::path::Path) -> Vec<u32> {
+    Vec::new()
+}
+
+/// Waits for the detached `fleet push` a `run_live` started under `data` to end — it must,
+/// within its own deadline — and fails the test if it had to kill it: the kill comes first
+/// (so no test here leaves its child running, panic included), then the failure, naming the
+/// pids killed and the reason (outlived a full autopush deadline plus slack for the child
+/// to start and this host to schedule it all).
+///
+/// Finding none is only meaningful where a push was shown to have started some other way:
+/// callers with a listening stub assert its request count before calling this (the stub
+/// cannot count a request nobody is listening for, so the unreachable-fleet test shows the
+/// start by the stamp its gate wrote instead — see there), and on a system without /proc
+/// none can be told at all, so nothing is shown there.
+fn wait_no_fleet_push_child(data: &std::path::Path) {
+    // 15 s: the autopush's own 10 s whole-run deadline, plus startup and scheduling slack.
+    for _ in 0..150 {
+        if fleet_push_children(data).is_empty() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let pids = fleet_push_children(data);
+    if pids.is_empty() {
+        return;
+    }
+    for pid in &pids {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
+    for _ in 0..20 {
+        if fleet_push_children(data).is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!(
+        "a detached fleet push under {} outlived its 10 s autopush deadline (plus slack); \
+         killed {:?} by pid; still running: {:?}",
+        data.display(),
+        pids,
+        fleet_push_children(data)
+    );
+}
+
 /// Run `claudecat <args>` on the real /proc (no fixture marker), as an agent would.
 fn run_live(s: &Stub, data: &std::path::Path, args: &[&str]) -> Output {
     claudecat_command(data)
@@ -4155,6 +4523,8 @@ fn status_pushes_in_the_background_at_most_once_a_minute() {
     std::fs::write(data.path().join("fleet-last-push"), "1\n").unwrap();
     run_live(&s, data.path(), &["status"]);
     assert_eq!(wait_for(&s, 2), 2);
+    // The stub's two requests show both pushes started; now wait for the last to end.
+    wait_no_fleet_push_child(data.path());
 }
 
 #[test]
@@ -4172,6 +4542,8 @@ fn gate_run_and_check_also_trigger_the_push() {
     let o = run_live(&s, data.path(), &["gate", "check", "--kind", "other"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(wait_for(&s, 2), 2);
+    // The stub's two requests show both pushes started; now wait for the last to end.
+    wait_no_fleet_push_child(data.path());
 }
 
 #[test]
@@ -4194,6 +4566,18 @@ fn an_unreachable_fleet_never_fails_or_delays_the_gate() {
         started.elapsed()
     );
     assert!(!text(&o.stderr).contains("fleet"), "{}", text(&o.stderr));
+    // A push was started, shown by the stamp the gate wrote for it before spawning (the
+    // "1" this test seeded is gone). No stub request count can show it here: nothing
+    // listens on port 9 to count one. So `wait_no_fleet_push_child` finding none below is
+    // that started push having ended, not a push that never began.
+    let stamp = std::fs::read_to_string(data.path().join("fleet-last-push")).unwrap();
+    assert!(
+        stamp.trim().parse::<u64>().is_ok_and(|t| t > 1),
+        "the gate's autopush stamp was not refreshed: {stamp:?}"
+    );
+    // The detached push the gate started must end within its own 10 s autopush deadline,
+    // not linger (collecting real /proc counts included: that deadline is the whole run's).
+    wait_no_fleet_push_child(data.path());
 }
 
 #[test]
