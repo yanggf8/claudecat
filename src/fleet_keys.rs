@@ -2101,14 +2101,26 @@ mod tests {
         save_trusted(&ctx.trusted, &[trusted("a", ED_A)]).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
-            let trusting = s.spawn(|| {
-                trust_entry(&ctx, trusted("c", ED_C), &|| {
+            // `tx` is moved into the thread: a trust that fails before the hook drops it, so
+            // the wait below ends with that error instead of hanging (board #8566).
+            let ctx = &ctx;
+            let trusting = s.spawn(move || {
+                trust_entry(ctx, trusted("c", ED_C), &|| {
                     tx.send(()).unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(600));
                 })
             });
-            rx.recv().unwrap();
-            untrust(&ctx, "a", ED_A_FP).unwrap();
+            match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(()) => {}
+                Err(e) => match trusting.join() {
+                    Ok(Err(err)) => {
+                        panic!("trusting thread failed before reaching the hook: {err}")
+                    }
+                    Ok(Ok(())) => panic!("trusting thread returned without reaching the hook: {e}"),
+                    Err(_) => panic!("trusting thread panicked before reaching the hook: {e}"),
+                },
+            }
+            untrust(ctx, "a", ED_A_FP).unwrap();
             trusting.join().unwrap().unwrap();
         });
         assert_eq!(
@@ -2126,14 +2138,25 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let file = ctx.ssh_dir.join("authorized_keys");
         let seen = std::thread::scope(|s| {
-            let syncing = s.spawn(|| {
-                apply_sync(&ctx, &rows, false, &|| {
+            // `tx` is moved into the thread: a sync that fails before the hook drops it, so
+            // the wait below ends with that error instead of hanging (board #8566).
+            let ctx = &ctx;
+            let rows = rows.as_slice();
+            let syncing = s.spawn(move || {
+                apply_sync(ctx, rows, false, &|| {
                     tx.send(()).unwrap();
                     std::thread::sleep(std::time::Duration::from_millis(600));
                 })
             });
-            rx.recv().unwrap();
-            untrust(&ctx, "a", ED_A_FP).unwrap();
+            match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(()) => {}
+                Err(e) => match syncing.join() {
+                    Ok(Err(err)) => panic!("syncing thread failed before reaching the hook: {err}"),
+                    Ok(Ok(_)) => panic!("syncing thread returned without reaching the hook: {e}"),
+                    Err(_) => panic!("syncing thread panicked before reaching the hook: {e}"),
+                },
+            }
+            untrust(ctx, "a", ED_A_FP).unwrap();
             // what authorized_keys holds once untrust has returned: nothing is added after it
             let seen = fs::read_to_string(&file).unwrap_or_default();
             syncing.join().unwrap().unwrap();
