@@ -377,16 +377,17 @@ aib 的讀取紀錄用 `AIB_NAME` 的**第一個**名字當讀者，所以 sessi
 - `running`：該 session 的 pane（與 `fleet ensure` 判斷時看的同一批）下有沒有 claude。**停用的列照樣找**（列停用了，claude 可能還在跑）；列本身讀不出來（`invalid`）則一律不說（None）。
 - `pid`：找到的 claude 中最低的 pid。`pid_start` 是那個 pid 的啟動時間（`stat` 第 22 欄，讀不到就省略），供 `fleet sessions` 的 `restart-to-apply` 比對在跑的程序是不是快照那一個（見「每個 session 自己的 aib 名稱」一節）；`fleet sessions --json` 的 `actual` 物件不寫這一欄。
 - `activity_at`：該 claude 最後活動時間（RFC 3339 UTC）＝其 pid 檔的 `statusUpdatedAt` 與 transcript 檔案 mtime 中較晚者。
-- `health`：busy／dialog／idle／compact-stuck／api-error（來源見下）；說不上來就是 None。
+- `health`：busy／dialog／idle／compact-stuck／api-error（來源見下）；說不上來就是 None。status 是回報那台的 claudecat 不認得的值時 health 照樣 None（不猜），但同列另帶 `health_unknown`：那個 status 的原文（至多 32 字），供顯示與除錯；它只在這個情況出現，舊版快照沒有這一欄。
+- `health_unknown`：見上一點——pid 檔裡不認得的 `status` 原文（封頂 32 字、印出時跳脫控制字元）；其餘情況省略。
 - `wake`：叫醒的結果（`woken`／`not-submitted`／`cannot-wake`／`dialog-stuck`），來自 `fleet ensure` 寫在狀態檔的紀錄；沒有進行中的卡住或對話框就是 None。見「叫醒卡住的 session」。
 - `flag`：`desired-not-running`（列啟用、有效、卻沒有 claude）或 `running-not-desired`（列停用、claude 卻在那裡跑）；其餘 None。
 
-另有快照欄位 `undesired_sessions`：本機每個**在 tmux session 裡**、但沒有任何列以該 session 名的 claude（在純終端機裡跑的不算 fleet session；pane 說不出來的不列）。每項帶 tmux session 名、pid、cwd、activity_at、health 與 `flag: running-not-desired`。這些計算都在 `fleet push` 既有的 2 秒時限內完成（超過就整個不回報，不給半套猜測），不多連任何網路。
+另有快照欄位 `undesired_sessions`：本機每個**在 tmux session 裡**、但沒有任何列以該 session 名的 claude（在純終端機裡跑的不算 fleet session；pane 說不出來的不列）。每項帶 tmux session 名、pid、cwd、activity_at、health（不認得的 status 時改帶 `health_unknown`，同上一點）與 `flag: running-not-desired`。這些計算都在 `fleet push` 既有的 2 秒時限內完成（超過就整個不回報，不給半套猜測），不多連任何網路。
 
 **health 的來源**（都是 Claude Code 的內部檔案，讀不到或不認得的格式一律「不說」，絕不猜）：
 
 - 每個執行中的 claude 一份 `<設定目錄>/sessions/<pid>.json`。設定目錄＝該程序自己的 `CLAUDE_CONFIG_DIR`（絕對路徑才算；Linux 上從 `/proc/<pid>/environ` 讀這一個變數——這是快照唯一碰環境變數的地方，值本身不外送——讀不到就用 `~/.claude`）。檔內 `pid` 相符、且 `procStart` 與程序實際啟動時間（兩邊都知道時）相符，才算這個程序的檔（4.8 的同一條規則）。
-- 檔內 `status`：`busy`→busy；`waiting`（畫面上有對話框或選單）→dialog；`idle`→再讀 transcript：`<設定目錄>/projects/<slug>/<sessionId>.jsonl`，`slug` 是 cwd 裡每個**不是** ASCII 英數字的字元換成 `-`（`/home/yanggf/a/claudecat`→`-home-yanggf-a-claudecat`），只讀**最後 256 KiB**，`isSidechain` 行略過——最後一個 `compact_boundary` 之後沒有 assistant 行、且它超過 `CLAUDECAT_STUCK_COMPACT_MIN` 分鐘→compact-stuck（`compactMetadata.trigger` 是 `manual` 的——有人下了 `/compact`——停在提示字元本來就對，算 idle）；該 compaction 之前的失敗呼叫已過去，不算 api-error；否則最後一個 assistant 行有 `isApiErrorMessage:true`→api-error；再否則 idle。tail 只剩一行（單一訊息比 256 KiB 還長）→不說。其他 status 值→不說。
+- 檔內 `status`：`busy`→busy；`shell`→busy（Claude Code 2.1.341 在前景跑 shell 指令時寫這個值——實測：一個 `sleep` 迴圈的前景 `zsh` 子程序跑了約 15 分鐘，`statusUpdatedAt` 就是指令開始的時間；claude 是在工作，跟 busy 一樣：對話框紀錄清除、卡住的那一段保留、不打叫醒字句、不讀板子）；`waiting`（畫面上有對話框或選單）→dialog；`idle`→再讀 transcript：`<設定目錄>/projects/<slug>/<sessionId>.jsonl`，`slug` 是 cwd 裡每個**不是** ASCII 英數字的字元換成 `-`（`/home/yanggf/a/claudecat`→`-home-yanggf-a-claudecat`），只讀**最後 256 KiB**，`isSidechain` 行略過——最後一個 `compact_boundary` 之後沒有 assistant 行、且它超過 `CLAUDECAT_STUCK_COMPACT_MIN` 分鐘→compact-stuck（`compactMetadata.trigger` 是 `manual` 的——有人下了 `/compact`——停在提示字元本來就對，算 idle）；該 compaction 之前的失敗呼叫已過去，不算 api-error；否則最後一個 assistant 行有 `isApiErrorMessage:true`→api-error；再否則 idle。tail 只剩一行（單一訊息比 256 KiB 還長）→不說。其他 status 值→health 不說、也不猜，但不靜默：原文進 `health_unknown`（封頂 32 字、`fleet sessions` 表格的 HEALTH 欄顯示成 `?<status>`、`--json` 的 `actual.health_unknown`，印出時控制字元跳脫），`fleet ensure` 那一列的 detail 也寫 `health cannot be told: status <x>`。
 - pane 下若有 claude 跑在另一個 claude 底下（session 把 `claude -p` 當工具跑），只看最外層那個：它才是這個 session 的 Claude；同層好幾個時 pid 取最低、health 不說。
 - `CLAUDECAT_STUCK_COMPACT_MIN`（分鐘，預設 10）：不是正整數時印一行 stderr 警告、照用 10，push 絕不為它失敗。
 
@@ -397,12 +398,12 @@ aib 的讀取紀錄用 `AIB_NAME` 的**第一個**名字當讀者，所以 sessi
 | RUN | 該 session 有沒有 claude 在跑（`yes`／`no`；`-`＝說不上來） |
 | PID | claude 的 pid（多個取最低）；`-`＝沒有或說不上來 |
 | ACTIVE | `activity_at` 的年齡（`format_age`：`12s`/`5m`/`3h`/`2d`）；`-`＝說不上來 |
-| HEALTH | busy／dialog／idle／compact-stuck／api-error；`-`＝說不上來 |
+| HEALTH | busy／dialog／idle／compact-stuck／api-error；`?<status>`＝health 說不上來、但那台回報的 claude 的 pid 檔 status 是該版不認得的值（原文，封頂 32 字、已跳脫）；`-`＝說不上來 |
 | WAKE | 叫醒的結果，卡住那一段（episode）持續期間才有：`woken`（已打過叫醒字句）／`not-submitted`（最後一次打了字句、沒被收下，框裡還留著一份）／`cannot-wake`／`dialog-stuck`；`-`＝沒有（或那台的 binary 還沒有這個欄位） |
 | FLAG | `desired-not-running`／`running-not-desired`（快照的），後面可再接 `restart-to-apply`（在跑的 claude 的 `AIB_NAME` 不是這列會匯出的值，見「每個 session 自己的 aib 名稱」一節）；`-`＝無 |
 | SNAP | 那台主機快照（`claudecat_fleet`，與 `fleet` 同一次讀取）的年齡 |
 
-連線方式：每列以（session, window）對到該主機**最新快照**裡的對應列；對不上（該台沒推過、快照沒回報期望清單、或沒有這個 (session, window)）就整個 actual 說不上來。`--json` 每列多 `actual` 物件 `{running, pid, activity_at, health, wake, flag, snapshot_at}`（沒說的欄位省略），說不上來是 `null`。undesired 的 claude 以**額外的行**附在表尾（期望清單的欄位 `-`、ROW `-`、FLAG `running-not-desired`、SESSION 是它的 tmux session 名、DIR 是它的 cwd），遵守 `--host`，`--squad` 時不列出。快照表讀不到時：表格照印、actual 那七欄全 `-`、stderr 說一行、結束碼不變。
+連線方式：每列以（session, window）對到該主機**最新快照**裡的對應列；對不上（該台沒推過、快照沒回報期望清單、或沒有這個 (session, window)）就整個 actual 說不上來。`--json` 每列多 `actual` 物件 `{running, pid, activity_at, health, health_unknown, wake, flag, snapshot_at}`（沒說的欄位省略；`health_unknown` 只在 health 說不上來且原因是該版不認得的 status 時出現，同欄位清單上兩點），說不上來是 `null`。undesired 的 claude 以**額外的行**附在表尾（期望清單的欄位 `-`、ROW `-`、FLAG `running-not-desired`、SESSION 是它的 tmux session 名、DIR 是它的 cwd），遵守 `--host`，`--squad` 時不列出。快照表讀不到時：表格照印、actual 那七欄全 `-`、stderr 說一行、結束碼不變。
 
 這一切都只描述**程序層**：在不在跑、最後什麼時候動、卡在哪。不評斷帳號或模型。
 
@@ -438,13 +439,13 @@ Claude 有時在 compaction 之後或 API 錯誤之後停在提示字元，沒�
 
 任何一步 guard 拒絕：立刻停，`skip:guard`；還沒有任何鍵送出就不計次，已經送出過就保留計次。tmux 出錯（含讀畫面失敗）照 `skip:send-failed (…)`，計次。等待的秒數與次數是程式裡的常數（每次 `C-u` 後 0.3 秒、打字後 1 秒、確認 1 秒×10 次、再按 2 次），沒有環境變數也沒有旗標。一次叫醒最壞約 31 秒、跑很多次 tmux，這是刻意的，不另外縮短。
 
-**episode 與次數**：一次停住是一個 episode，key 是讓它停住那一行的 `uuid`——`compact-stuck` 用 compaction 邊界行的 `uuid`（沒有就用它的 timestamp），`api-error` 用失敗的 assistant 行的 `uuid`（沒有 uuid 就沒有 key：不叫醒，log `skip:no-episode-key`）。每個 episode 最多叫醒 `CLAUDECAT_WAKE_MAX` 次（預設 3），兩次至少隔 `CLAUDECAT_WAKE_RETRY_MIN` 分鐘（預設 15）。次數與時間記在 ensure 狀態檔（每列一份，舊檔沒有這一段，讀成空的）。transcript 裡那一行之後出現 assistant 行（health 回到 `idle`）＝episode 結束，狀態清掉（log `recovered`）；`busy` 不算結束（它不說 transcript 的事），之後在同一行又停住，次數與間隔照舊算。用完次數、間隔也過了、還是停著＝`cannot-wake`。　API 還沒好時，每次叫醒 Claude 都會重打一次、再寫一行新的失敗行（新的 `uuid`）：同一列連著的 `api-error` 都算**同一個** episode（次數照累計、照樣走到 `cannot-wake` 與通知），直到 claude 回到 idle 且沒有問題（`recovered`）才結束；episode 與對話框屬於一個 claude process（pid 加 process 啟動時間，記在狀態檔），那個 process 被換掉（claude 結束後重開）就結束，新的 claude 重新計次（log `claude-restarted`；舊狀態檔沒有這個記錄，視為已換）；`compact-stuck` 才以新的 compaction 開新的 episode。
+**episode 與次數**：一次停住是一個 episode，key 是讓它停住那一行的 `uuid`——`compact-stuck` 用 compaction 邊界行的 `uuid`（沒有就用它的 timestamp），`api-error` 用失敗的 assistant 行的 `uuid`（沒有 uuid 就沒有 key：不叫醒，log `skip:no-episode-key`）。每個 episode 最多叫醒 `CLAUDECAT_WAKE_MAX` 次（預設 3），兩次至少隔 `CLAUDECAT_WAKE_RETRY_MIN` 分鐘（預設 15）。次數與時間記在 ensure 狀態檔（每列一份，舊檔沒有這一段，讀成空的）。transcript 裡那一行之後出現 assistant 行（health 回到 `idle`）＝episode 結束，狀態清掉（log `recovered`）；`busy` 不算結束（它不說 transcript 的事；pid 檔 `shell`——前景在跑 shell 指令——也是 busy，同樣對待：對話框紀錄清除、episode 保留），之後在同一行又停住，次數與間隔照舊算。用完次數、間隔也過了、還是停著＝`cannot-wake`。　API 還沒好時，每次叫醒 Claude 都會重打一次、再寫一行新的失敗行（新的 `uuid`）：同一列連著的 `api-error` 都算**同一個** episode（次數照累計、照樣走到 `cannot-wake` 與通知），直到 claude 回到 idle 且沒有問題（`recovered`）才結束；episode 與對話框屬於一個 claude process（pid 加 process 啟動時間，記在狀態檔），那個 process 被換掉（claude 結束後重開）就結束，新的 claude 重新計次（log `claude-restarted`；舊狀態檔沒有這個記錄，視為已換）；`compact-stuck` 才以新的 compaction 開新的 episode。
 
 **對話框**：health 是 `dialog`（pid 檔 `waiting`）時**絕不打字**。連續 `CLAUDECAT_DIALOG_STUCK_MIN` 分鐘（預設 10；每輪 ensure 看一次，中間 health 變成別的就重新算）＝`dialog-stuck`。
 
 **環境變數**（都是正整數；不是的印一行 stderr、照用預設，ensure 絕不為它失敗）：`CLAUDECAT_WAKE_MAX`（3）、`CLAUDECAT_WAKE_RETRY_MIN`（15）、`CLAUDECAT_DIALOG_STUCK_MIN`（10）；compact-stuck 的年齡仍是 `CLAUDECAT_STUCK_COMPACT_MIN`（10）。
 
-**怎麼報**：每個決定在 ensure log（`fleet-ensure.log`，一行一個 JSON）寫一行 `{"ts","kind":"wake","session","health","episode","action"}`，action 是 `woken`、`not-submitted`、`skip:<原因>`（含 `skip:input-unreadable`、`skip:input-has-draft`、`skip:input-not-cleared`、`skip:typed-not-seen`、`skip:changed-mid-wake`）、`skip:retry-in-N-min`、`cannot-wake`、`dialog-waiting:N-min`、`dialog-stuck`、`recovered`、`claude-restarted`、`notified`、`notify-failed: …`，以及板子叫醒的 `board-cursor-set`、`board-read-failed: …`、`board-woken:#<id>`、`board-gave-up:#<id>`（見下）。`fleet push` 的 `desired_sessions` 每列多 `wake`，`fleet sessions` 多 `WAKE` 欄（HEALTH 旁）。`cannot-wake` 或 `dialog-stuck` 的列讓 ensure 結束碼是 **5**，巡檢把那台記成 `attention`，原因固定（不含 session 名）：`ensure answered exit 5: a session could not be woken or sits in a dialog`。巡檢只看得到結束碼，所以原因帶不了 session 名與 health；哪一列看 `claudecat fleet sessions` 的 WAKE 欄，或看下面的板上訊息。
+**怎麼報**：每個決定在 ensure log（`fleet-ensure.log`，一行一個 JSON）寫一行 `{"ts","kind":"wake","session","health","episode","action"}`，action 是 `woken`、`not-submitted`、`skip:<原因>`（含 `skip:input-unreadable`、`skip:input-has-draft`、`skip:input-not-cleared`、`skip:typed-not-seen`、`skip:changed-mid-wake`）、`skip:retry-in-N-min`、`cannot-wake`、`dialog-waiting:N-min`、`dialog-stuck`、`recovered`、`claude-restarted`、`notified`、`notify-failed: …`，以及板子叫醒的 `board-cursor-set`、`board-read-failed: …`、`board-woken:#<id>`、`board-gave-up:#<id>`（見下）。`fleet push` 的 `desired_sessions` 每列多 `wake`，`fleet sessions` 多 `WAKE` 欄（HEALTH 旁）。health 說不上來且原因是 pid 檔的 `status` 是該版不認得的值時，這個判斷本身不寫 wake log、也不改狀態；唯一的例外先發生、且與新的 health 無關：狀態檔裡的 episode 或對話框若屬於另一個 claude process（pid 或啟動時間不同），`wake_row` 會先清掉舊 episode 與對話框、寫一行 `claude-restarted`，新的 status 就算不認得也一樣。同一 process 的未知 status 才不改任何狀態，但那一列的 detail 會接 `; health cannot be told: status <x>`（原文封頂 32 字、已跳脫），`fleet sessions` 則在 HEALTH 欄以 `?<status>`、`--json` 的 `actual.health_unknown` 顯示同一個值。`cannot-wake` 或 `dialog-stuck` 的列讓 ensure 結束碼是 **5**，巡檢把那台記成 `attention`，原因固定（不含 session 名）：`ensure answered exit 5: a session could not be woken or sits in a dialog`。巡檢只看得到結束碼，所以原因帶不了 session 名與 health；哪一列看 `claudecat fleet sessions` 的 WAKE 欄，或看下面的板上訊息。
 
 **通知（notify）**：列上有 `notify` 時，跑 ensure 的那台對每個 episode（對話框是每一段）發**一則**固定句，之後只要還成立，至多每 60 分鐘再發一次：
 

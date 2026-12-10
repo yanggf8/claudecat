@@ -21,8 +21,8 @@
 //! never changes ensure's exit code.
 use crate::fleet::rfc3339_utc;
 use crate::fleet_actual::{
-    claude_files, claudes_below, outermost, stuck_compact_minutes, ClaudeFiles, API_ERROR, BUSY,
-    COMPACT_STUCK, DIALOG, IDLE,
+    claude_files, claudes_below, outermost, stuck_compact_minutes, unknown_status, ClaudeFiles,
+    API_ERROR, BUSY, COMPACT_STUCK, DIALOG, IDLE,
 };
 use crate::fleet_ensure::{append_log, Env, RowOutcome, StateFile};
 use crate::fleet_proc::ProcSnapshot;
@@ -649,8 +649,13 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
         Some(BUSY) => {
             state.rows.entry(key.clone()).or_default().wake.dialog = None;
         }
-        // cannot be told: nothing is changed
+        // cannot be told: nothing is changed (an unknown status is still said in the detail)
         _ => {}
+    }
+    if let Some(unknown) = unknown_status(&files) {
+        outcome.detail.push_str(&printable(&format!(
+            "; health cannot be told: status {unknown}"
+        )));
     }
     outcome.wake = state.rows.get(&key).and_then(|e| e.wake.label());
     if let Some(action) = said {

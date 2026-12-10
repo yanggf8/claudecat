@@ -35,6 +35,21 @@ pub const BUSY: &str = "busy";
 /// A dialog or a menu is on screen (the pid file's `waiting`).
 pub const DIALOG: &str = "dialog";
 pub const IDLE: &str = "idle";
+/// The pid file's `status` for a claude at work.
+pub const STATUS_BUSY: &str = "busy";
+/// The pid file's `status` while a dialog or a menu is on screen.
+pub const STATUS_WAITING: &str = "waiting";
+/// The pid file's `status` for a claude at its prompt.
+pub const STATUS_IDLE: &str = "idle";
+/// The pid file's `status` while Claude Code runs a shell command in the foreground: the claude
+/// is at work, like `busy`. Measured on Claude Code 2.1.341 (NUC #8460): it appeared while the
+/// claude ran a foreground shell command (a `zsh` child with a `sleep` loop, running some 15
+/// minutes; the file's `statusUpdatedAt` was the command's start).
+pub const STATUS_SHELL: &str = "shell";
+/// How many characters of a raw pid-file `status` this build does not know are carried along
+/// (`unknown_status`): it is shown (`?<status>`, `health_unknown`) where the health cannot be
+/// told, and a hostile file must not stretch a row — or a snapshot — past this.
+pub const UNKNOWN_STATUS_MAX_CHARS: usize = 32;
 /// Idle, and its last compaction has no assistant line after it and is older than
 /// `CLAUDECAT_STUCK_COMPACT_MIN` minutes: the conversation stopped at the compaction.
 pub const COMPACT_STUCK: &str = "compact-stuck";
@@ -182,12 +197,13 @@ fn activity_at(file: &Value, transcript: Option<&Path>) -> Option<String> {
 }
 
 /// The health of one claude, from its own pid file (`config` is where that file was found; its
-/// transcript is under the same one, its cwd `cwd`): `busy`, `dialog` (a dialog or menu on
-/// screen), `idle`, `compact-stuck` (idle, the last compaction in its transcript has no
-/// assistant line after it, and is older than `stuck_secs`), or `api-error` (idle, and the last
-/// assistant line says the API call failed). `None` where it cannot be told: no own file, a
-/// status this build does not know, a transcript that cannot be read, or a moment in it that
-/// cannot be read where the rule needs it.
+/// transcript is under the same one, its cwd `cwd`): `busy` (the pid file's `busy`, or `shell`
+/// while a shell command runs in the foreground), `dialog` (a dialog or menu on screen),
+/// `idle`, `compact-stuck` (idle, the last compaction in its transcript has no assistant line
+/// after it, and is older than `stuck_secs`), or `api-error` (idle, and the last assistant line
+/// says the API call failed). `None` where it cannot be told: no own file, a status this build
+/// does not know (`unknown_status` carries it, never a guess), a transcript that cannot be
+/// read, or a moment in it that cannot be read where the rule needs it.
 /// With it, for `compact-stuck` and `api-error`, the key of the episode (`Health::episode`).
 fn health(
     cwd: Option<&str>,
@@ -198,10 +214,11 @@ fn health(
 ) -> Option<Health> {
     let plain = |name: &str| Some(Health::of(name));
     match file.get("status").and_then(Value::as_str) {
-        Some("busy") => return plain(BUSY),
-        Some("waiting") => return plain(DIALOG),
-        Some("idle") => {}
-        // any other status is a format this build does not know
+        Some(STATUS_BUSY) | Some(STATUS_SHELL) => return plain(BUSY),
+        Some(STATUS_WAITING) => return plain(DIALOG),
+        Some(STATUS_IDLE) => {}
+        // any other status is a format this build does not know: no guess, but the raw status
+        // is carried (`unknown_status`), so it can be said instead of silently dropped
         _ => return None,
     }
     let session_id = file.get("sessionId").and_then(Value::as_str)?;
@@ -305,8 +322,34 @@ pub struct ClaudeFiles {
     pub health: Option<String>,
     /// The episode of a `compact-stuck` or `api-error` health (`Health::episode`).
     pub episode: Option<String>,
-    /// The claude's status in its own pid file, as it is written (`idle`, `busy`, `waiting`).
+    /// The claude's status in its own pid file, as it is written (`idle`, `busy`, `waiting`,
+    /// `shell`, or whatever a future build writes).
     pub status: Option<String>,
+}
+
+/// A raw pid-file `status` as it is carried where its health cannot be told: at most
+/// `UNKNOWN_STATUS_MAX_CHARS` characters, as written. Whoever prints it goes through
+/// `printable`, so a hostile status cannot act on the terminal that shows it.
+pub fn cap_unknown_status(status: &str) -> String {
+    status.chars().take(UNKNOWN_STATUS_MAX_CHARS).collect()
+}
+
+/// The raw status of `files` where its health cannot be told because the status is one this
+/// build does not know (`STATUS_BUSY`, `STATUS_SHELL`, `STATUS_WAITING` and `STATUS_IDLE` are
+/// known): the status as written, capped by `cap_unknown_status`, so a report can say
+/// `?<status>` instead of dropping it in silence. `None` where the health is told, where no
+/// status is told, and where the status is known but the health still cannot be told for
+/// another reason (an `idle` whose transcript cannot be read says nothing of its status).
+pub fn unknown_status(files: &ClaudeFiles) -> Option<String> {
+    if files.health.is_some() {
+        return None;
+    }
+    let status = files.status.as_deref()?;
+    (!matches!(
+        status,
+        STATUS_BUSY | STATUS_SHELL | STATUS_WAITING | STATUS_IDLE
+    ))
+    .then(|| cap_unknown_status(status))
 }
 
 /// What Claude Code's own files say of one running claude: when it was last active, and its
@@ -385,6 +428,9 @@ pub struct Actual {
     /// The health of the claude there. `None` where none runs, where several run (which one's
     /// health is the session's cannot be told), or where it cannot be told.
     pub health: Option<String>,
+    /// The claude's raw pid-file `status` where its health cannot be told because the status
+    /// is one this build does not know (`unknown_status`), capped; `None` otherwise.
+    pub health_unknown: Option<String>,
 }
 
 /// What actually runs below `pane_pids` — the panes of one row's session — and what Claude
@@ -402,12 +448,14 @@ pub fn actual(
         [] => Actual::default(),
         [one] => {
             let files = files(*one);
+            let health_unknown = unknown_status(&files);
             Actual {
                 running: true,
                 pid: Some(*one),
                 pid_start: procs.procs.get(one).and_then(|p| p.start),
                 activity_at: files.activity_at,
                 health: files.health,
+                health_unknown,
             }
         }
         // the latest activity of them all; their pids tell them apart, and no one health of
@@ -429,6 +477,8 @@ pub fn actual(
                 pid_start: procs.procs.get(&many[0]).and_then(|p| p.start),
                 activity_at,
                 health: None,
+                // which claude's unknown status would be the session's cannot be told either
+                health_unknown: None,
             }
         }
     }
@@ -463,6 +513,7 @@ pub fn undesired(
                 return None;
             }
             let files = claude_files(tree, procs, home, pid, now, stuck_secs);
+            let health_unknown = unknown_status(&files);
             Some(UndesiredSession {
                 tmux,
                 pid,
@@ -470,6 +521,7 @@ pub fn undesired(
                 running: true,
                 activity_at: files.activity_at,
                 health: files.health,
+                health_unknown,
                 flag: RUNNING_NOT_DESIRED.to_owned(),
             })
         })
@@ -745,7 +797,7 @@ mod tests {
             claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK)
         };
         let base = || json!({"status": "idle", "sessionId": "s1", "cwd": cwd});
-        // busy and waiting need no transcript; a status this build does not know tells nothing
+        // busy, waiting and shell need no transcript
         assert_eq!(
             of(json!({"status": "busy"}), &[]).health.as_deref(),
             Some(BUSY)
@@ -754,15 +806,14 @@ mod tests {
             of(json!({"status": "waiting"}), &[]).health.as_deref(),
             Some(DIALOG)
         );
-        assert_eq!(
-            of(
-                json!({"status": "shell", "sessionId": "s1", "cwd": cwd}),
-                &[]
-            )
-            .health,
-            None,
-            "the pid file's own `shell` status is not one this build knows"
+        // `shell` (Claude Code 2.1.341: a shell command running in the foreground) is at work
+        let shell = of(
+            json!({"status": "shell", "sessionId": "s1", "cwd": cwd}),
+            &[],
         );
+        assert_eq!(shell.health.as_deref(), Some(BUSY));
+        assert_eq!(shell.status.as_deref(), Some(STATUS_SHELL));
+        assert_eq!(unknown_status(&shell), None);
         // idle, and nothing wrong in the transcript
         assert_eq!(
             of(base(), &[assistant("2026-11-20T10:11:00.000Z", false)])
@@ -918,6 +969,74 @@ mod tests {
         assert_eq!(
             claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK),
             ClaudeFiles::default()
+        );
+        drop(t);
+    }
+
+    #[test]
+    fn an_unknown_status_is_carried_capped_and_a_known_one_is_not_unknown() {
+        let (t, home) = home();
+        let pid = 7;
+        let cwd = "/home/yanggf/a/claudecat";
+        let procs = plain(one_claude(pid, cwd, None));
+        let of = |status: &str, lines: &[String]| {
+            pid_file(
+                &home,
+                pid,
+                json!({"status": status, "sessionId": "s1", "cwd": cwd}),
+            );
+            transcript(&home, cwd, "s1", lines, 0);
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK)
+        };
+        // a status this build does not know: no health guessed, the raw status carried
+        let told = of("frobnicate", &[]);
+        assert_eq!(told.health, None);
+        assert_eq!(told.status.as_deref(), Some("frobnicate"));
+        assert_eq!(unknown_status(&told).as_deref(), Some("frobnicate"));
+        // carried at most UNKNOWN_STATUS_MAX_CHARS characters, however long the file's word
+        let long = "x".repeat(UNKNOWN_STATUS_MAX_CHARS + 40);
+        let told = of(&long, &[]);
+        assert_eq!(
+            unknown_status(&told),
+            Some("x".repeat(UNKNOWN_STATUS_MAX_CHARS))
+        );
+        // a hostile status is carried as written (printing escapes it, at the places that
+        // print — checked in fleet_sessions and fleet_ensure), still capped
+        let hostile = format!("\u{1b}[2J\u{202e}{}", "y".repeat(60));
+        let told = of(&hostile, &[]);
+        assert_eq!(
+            unknown_status(&told),
+            Some(
+                hostile
+                    .chars()
+                    .take(UNKNOWN_STATUS_MAX_CHARS)
+                    .collect::<String>()
+            )
+        );
+        assert_eq!(told.health, None);
+        // known statuses are never unknown, even where the health cannot be told for another
+        // reason: an idle whose compaction's moment cannot be read
+        let unreadable = of("idle", &[said(json!({"subtype": "compact_boundary"}))]);
+        assert_eq!(unreadable.health, None);
+        assert_eq!(unknown_status(&unreadable), None);
+        assert_eq!(unknown_status(&of("busy", &[])), None);
+        assert_eq!(unknown_status(&of("shell", &[])), None);
+        // no own file: no status, so nothing unknown is carried either
+        fs::remove_file(Path::new(&home).join(format!(".claude/sessions/{pid}.json"))).unwrap();
+        let told = claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK);
+        assert_eq!(told, ClaudeFiles::default());
+        assert_eq!(unknown_status(&told), None);
+        // and `actual` of the one claude below a pane carries it alongside the untold health
+        let alone = world(&[(40, 1, "claude", Some("/c"))]);
+        pid_file(
+            &home,
+            40,
+            json!({"pid": 40, "status": "frobnicate", "cwd": "/c"}),
+        );
+        let told = actual(&plain(alone.clone()), &alone, &home, &[40], NOW, STUCK);
+        assert_eq!(
+            (told.health, told.health_unknown.as_deref()),
+            (None, Some("frobnicate"))
         );
         drop(t);
     }
@@ -1247,6 +1366,9 @@ mod tests {
             11,
             json!({"pid": 11, "status": "busy", "statusUpdatedAt": 1_795_169_400_000_u64}),
         );
+        // the claude of `dark` runs a status this build does not know: its health is not told,
+        // but the raw status is carried on the undesired session, not dropped
+        pid_file(&home, 16, json!({"pid": 16, "status": "frobnicate"}));
         let named = vec!["bsr".to_owned()];
         let found = undesired(
             &plain(procs.clone()),
@@ -1267,6 +1389,7 @@ mod tests {
                     running: true,
                     activity_at: Some("2026-11-20T10:10:00Z".to_owned()),
                     health: Some(BUSY.to_owned()),
+                    health_unknown: None,
                     flag: RUNNING_NOT_DESIRED.to_owned(),
                 },
                 UndesiredSession {
@@ -1276,6 +1399,7 @@ mod tests {
                     running: true,
                     activity_at: None,
                     health: None,
+                    health_unknown: Some("frobnicate".to_owned()),
                     flag: RUNNING_NOT_DESIRED.to_owned(),
                 },
             ],
