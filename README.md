@@ -496,6 +496,7 @@ WantedBy=default.target
 - **補完後的檢查**（開機與平常的 ensure 都做，`--dry-run` 不做）：重新讀一次 pane 與程序，檢查本機每個啟用且有效的列（`--include-disabled` 時 ensure 處理過的停用列也一樣檢查）：session 有 pane、pane 下有 claude（還活著、在前景）、列上有 `--remote-control <name>` 時該 claude 命令列上的名字相同（命令列寫成 `--remote-control=<name>` 也讀得到；讀不到名字不算錯；RC 沒開仍是 `no-rc`／結束碼 4，剛起的 claude 這一輪不判 RC 開沒開）。stdout 一列一行：`<session> ok`、`<session> failed: <原因>`、`<session> <原有標籤>`（held、attended、busy、running-elsewhere、untrusted、indeterminate、no-rc、cannot-wake、dialog-stuck、disabled、invalid——不算 failed）。
 - **通知誰**：本機**所有**列（含停用的）的 `notify` 裡每個不同的 `(board, to)` 各發一則，作者 `claudecat@<host>`。`--boot`（非 dry run）每次結束都發「開機回報」，不節流；平常的 ensure 在有列 failed 時發「ensure 失敗回報」。沒有任何列設 `notify` 就不發給列的收件人，stdout 說一聲。發送失敗寫 ensure log（`notify-failed: …`），不改結束碼。
 - **巡檢看守人**：每次 `--boot`（非 dry run）不論結果，另發一則給 `fleet patrol notify` 設的收件人。第一行固定是 `[boot-recover] <host> <開機時間> ok|partial|failed`，其後是同一份開機回報。`ok`：最後一次嘗試沒有失敗原因、也沒有列 failed；`failed`：列根本沒檢查到，或有列 failed 而沒有任何列 ok；其餘是 `partial`。他同時是某列的收件人時只收這一則。值和列一樣從 Turso 讀、同樣重試 60 秒（沒有本機副本）；沒設、讀不到或格式不對時 stdout 說一聲、不發這一則，其他不變。連列都還沒讀就結束的開機 ensure（沒有 runtime 目錄、systemd user manager 不回應之類）只發給他；開機時間讀不到寫 `-`。
+- **WSL 上的開機回報**多兩行：`Windows 開機時間` 與 `WSL 近 10 分鐘開機次數`（讀不到寫 `unknown`；找 `powershell.exe`、問 Windows 與讀 `last` 合計最多等 30 秒，兩段共用同一份預算，沒剩下時間就不開始下一段）。次數 ≥ 3，或 Windows 比這個 WSL 早開機超過 10 分鐘，各再多一行 `注意：…`。它們隨回報送給列的收件人與巡檢看守人，不改 `ok|partial|failed`、不改結束碼；不是 WSL 的機器沒有這些行。見「Fleet wsl-keepalive」。
 - **失敗回報不每輪重複**：每個收件人上次被告知的失敗清單（排序過的「列、原因」，原因裡的 pid 不算）與時間記在 `$XDG_STATE_HOME/claudecat/fleet-failures-posted.json`（沒設就是 `~/.local/state/claudecat/`；0600、原子寫入）。平常的 ensure 只在清單和上次不同、或相同但已過 60 分鐘時再發。之後某一輪沒有任何列 failed，發一則「已恢復」給被告知過的收件人（原本失敗的列現在是 `ok`、被留著不動的標籤，或「已不在清單」），然後清掉。列沒有檢查到的一輪不算恢復。開機回報不受節流，發出後清單換成它的失敗。發送失敗時紀錄不動，下一輪再試。
 - **回報內容**：主機名、這次開機的時間（runtime 目錄建立時間，本地時區）、嘗試次數、最後一次的失敗原因、已恢復／失敗（附原因）／保留原狀的列；開機回報另列**未管理的 pane**（開機前在跑 claude、沒有任何列、現在也沒有 claude）：`<session>:<window> — 未管理，需人工重開`。不含訊息內容、畫面、環境變數或參數。
 - **claude pane 清單檔**：`$XDG_STATE_HOME/claudecat/fleet-claude-panes.json`（沒設就是 `~/.local/state/claudecat/`；0600，暫存檔再 rename）。每次 ensure 寫下看到 claude 在跑的 tmux session 名、window 名、本機是否有列對得上（session 相同，列有指定 window 時 window 也相同），並另外保留「這次開機前」的那一份。檔案不在或讀不出來，回報寫 `unknown`，不猜。
@@ -592,6 +593,26 @@ while IFS="$(printf '\t')" read -r host why text; do
 done < "$STATE.lines"
 rm -f "$STATE.lines"
 ```
+
+## Fleet wsl-keepalive：從 Windows 這邊讓 WSL 活著
+
+WSL 只有在 **Windows 那邊**有 `wsl.exe` 在跑時才保住它的 VM；WSL 裡面的 tmux、claude 不算數。Windows Update 重開機而沒人登入時，WSL 會每分鐘被起來又收掉，或根本不起來，那台上的東西全部停擺。解法是一個 Windows 開機就跑的排程工作，抓著一個 `wsl.exe … sleep infinity`。只有 WSL 機器能用（有 `/proc/sys/fs/binfmt_misc/WSLInterop` 或設了 `WSL_DISTRO_NAME`），其他機器一律說明後結束碼 `2`。
+
+| 指令 | 做什麼 |
+|---|---|
+| `claudecat fleet wsl-keepalive install [--distro D] [--print]` | distro 是 `--distro`，否則 `$WSL_DISTRO_NAME`，再否則 `/` 的 Windows 路徑（`wslpath -w /`，如 `\\wsl.localhost\<distro>\`）裡的名字——開機時 `su -` 起的 tmux 沒有這個環境變數；三個都沒有才拒絕；使用者是目前的 Linux 使用者。兩個名字只收 `A-Z a-z 0-9 . _ -`、不以 `-` 開頭。在 `%USERPROFILE%\claudecat\` 寫 `wsl-keepalive.ps1`（迴圈：`wsl.exe -d D -u U -e sleep infinity`，結束了記一行到旁邊的 `wsl-keepalive.log`、10 秒後再起；每次啟動只留 log 最後 1000 行）與 `wsl-keepalive-register.ps1`（提權的部分，不過那份只是留檔看的副本，檔頭會說明它不是真正執行的內容）。提權的部分不從檔案執行：腳本文字（裡面寫的是從 `%USERPROFILE%` 產生的 loop 與 result 檔絕對路徑，路徑含控制字元、`'` 或排版引號就拒絕）以 `-EncodedCommand` 交給 PowerShell，所以寫檔到按 UAC 之間沒人能改它再提權執行；要求提權，最多等 5 分鐘讀它留下的 `wsl-keepalive-result.json`；沒等到、失敗或 UAC 被拒，結束碼 `1`。重跑會重寫檔案、以 `-Force` 重新註冊，並停掉舊的那一次再啟動。loop 腳本照舊是檔案：它以非提權身分由使用者自己跑，改它也得不到比本人更高的權限，提權保護它沒有意義 |
+| `claudecat fleet wsl-keepalive status [--json]` | 不需提權，讀 Windows 實際的樣子：工作在不在、狀態、logon type、run level、觸發條件、上次執行時間與結果、`wsl.exe … sleep infinity` 有沒有在跑（讀 **Linux 這邊**的 `/proc`：這個使用者自己的 `sleep infinity`，父的 `comm` 是 `Relay(<pid>)`、祖父是 `SessionLeader`——Windows 端 `wsl.exe -e` 起的命令就是這個形狀，tmux 或 shell 下的是別的；S4U 工作的 `wsl.exe` 命令列對非提權讀者是隱藏的，所以不看它）、在哪個 Windows session（命令列看得到時才說得出）、其他和 WSL 有關的工作、log 最後 10 行、Windows 開機時間、這個 WSL（distro 的 pid 1）啟動時間、近 10 分鐘 WSL 開機次數。結束碼：`0` 正常；`3` 要人看（沒安裝、不是 S4U、run level 不是 `Limited`（會提權執行）、沒有開機觸發、沒在跑、10 分鐘內開機 ≥ 3 次、Windows 比 WSL 早開機超過 10 分鐘）；`1` 讀不到（有項目說不出來，而且沒有已知要人看的事）。說不出來的寫 `-`（`--json` 是 `null`），不當成 0 或否 |
+| `claudecat fleet wsl-keepalive rm [--print]` | 同 install 的流程，以 `-EncodedCommand` 執行 unregister 腳本（`wsl-keepalive-unregister.ps1` 只是留檔副本）：只停掉並移除 `claudecat-wsl-keepalive`（有 `claudecat-wsl-keepalive-probe` 的話一併移除，並說出來），不碰其他工作；寫過的檔案與 log 留著 |
+
+**install／rm 需要主人按一次 UAC**：WSL 的 interop 拿到的是沒提權的 token，註冊「開機就跑、不必登入」的工作會被拒。claudecat 只開出 UAC 提示，**由主人在那台的桌面上核准**，看完結果按 Enter 關視窗；claudecat 不在任何視窗打字、不經手密碼。**按之前先把腳本給 NUC 看**：`--print` 印出完整腳本（可讀文字，不是 base64）與確切的提權指令，不寫檔、不啟動任何東西（它只向 Windows 讀 `%USERPROFILE%` 與現有工作）。那行提權指令是給 POSIX shell 貼上的：整串以單引號包住（裡面的 `'` 以 `'\''` 跳脫），路徑裡的 `$` 或反引號貼到 bash 也不會被展開。
+
+**實測**（mgpu，Windows 10.0.26300、WSL 3.0.5.0，2026-12-10）：以 `-LogonType S4U -RunLevel Limited`、`-AtStartup` 註冊的工作在 session 0 以使用者身分執行，**不儲存密碼**；`wsl --shutdown` 後迴圈 5 秒內把 distro 帶回來。非提權的使用者可以讀、停、啟動這個工作。PowerShell 5 會把帶空白的引號參數拆開，所以傳給 `wsl.exe` 的參數都不含空白。
+
+**其他工作只回報**：`WSLup`、`claudecat-wsl-keepalive-probe`、任何動作提到 `wsl` 的工作（例如手寫的 watchdog），`install` 與 `status` 列出名稱與 logon type，**絕不更改**。
+
+**開機次數的來源**：`last -x --time-format iso reboot`（`/var/log/wtmp`）——systemd 在 distro 每次啟動時寫一筆，VM 的 kernel 沒重開也算得到（`journalctl --list-boots` 看不到這種）。distro 在 10 分鐘內啟動卻沒有任何紀錄（沒有 systemd 的 distro）、或讀不到時是 unknown。wtmp 剛好在這 10 分鐘內輪替的話會少算。
+
+**注意**：「Windows 比 WSL 早開機」比的是兩個啟動時間，所以開機很久之後才 `wsl --shutdown` 或更新 WSL 套件重啟，`status` 會一直回 `3`，直到 Windows 下次重開機。
 
 ## Fleet keys：艦隊 ssh public key 分發
 

@@ -208,6 +208,8 @@ pub struct Env<'a> {
     pub timing: Timing,
     /// This host's rows as Turso sent them, one more attempt at each call.
     pub rows: &'a dyn Fn() -> Result<Vec<Vec<Value>>, String>,
+    /// What a `--boot` report tells of a WSL machine (`fleet_wsl`): `None` where it is none.
+    pub wsl_boot: &'a dyn Fn() -> Option<crate::fleet_wsl::BootFacts>,
     /// The fleet's `patrol_notify` as Turso has it (`None`: not set), one more attempt at each
     /// call.
     pub patrol_notify: &'a dyn Fn() -> Result<Option<String>, String>,
@@ -1773,6 +1775,7 @@ fn gave_up(env: &Env, booted_at: Option<u64>, why: &str, found: Found) -> i32 {
                 checks: None,
                 before: found.before,
                 now: found.now,
+                wsl: (env.wsl_boot)(),
             },
         );
     }
@@ -1990,6 +1993,7 @@ pub fn run(env: &Env) -> i32 {
             checks: last.checks.as_deref(),
             before: ran.before.as_deref(),
             now: last.seen.as_deref(),
+            wsl: env.boot.then(env.wsl_boot).flatten(),
         };
         if env.boot {
             crate::fleet_report::tell_boot(env, ran.listed.as_deref(), &report);
@@ -2681,6 +2685,7 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
         timing,
         rows: &rows,
         patrol_notify: &patrol_notify,
+        wsl_boot: &crate::fleet_wsl::boot_facts,
         push: Some(&|| crate::fleet_cmd::push(crate::fleet_cmd::DEFAULT_TIMEOUT_SECS)),
         keys: Some(&crate::fleet_keys::after_ensure),
         say: &|line| println!("{line}"),
@@ -3518,6 +3523,10 @@ mod tests {
         now: Cell<u64>,
         rows: RefCell<VecDeque<Result<Vec<Vec<Value>>, String>>>,
         reads: Cell<usize>,
+        /// What a `--boot` reads of Windows; `None` is a machine that is no WSL.
+        wsl: Cell<Option<crate::fleet_wsl::BootFacts>>,
+        /// How often the run asked Windows for its boot facts.
+        wsl_reads: Cell<usize>,
         /// What Turso says the patrol notify is.
         watcher: RefCell<Result<Option<String>, String>>,
         pushes: Cell<usize>,
@@ -3609,6 +3618,8 @@ mod tests {
                     polls: Cell::new(0),
                 },
                 clock: FakeClock(Cell::new(0), RefCell::new(Vec::new()), RefCell::new(None)),
+                wsl: Cell::new(None),
+                wsl_reads: Cell::new(0),
                 watcher: RefCell::new(Ok(None)),
                 runtime: RefCell::new("run".to_owned()),
                 posts: RefCell::new(Vec::new()),
@@ -3701,6 +3712,7 @@ mod tests {
                 .unwrap();
             }
             self.reads.set(0);
+            self.wsl_reads.set(0);
             self.pushes.set(0);
             self.keyed.borrow_mut().clear();
             self.clock.0.set(self.now.get());
@@ -3735,6 +3747,10 @@ mod tests {
                         .unwrap_or_else(|| Err("cannot reach Turso".to_owned()))
                 },
                 patrol_notify: &|| self.watcher.borrow().clone(),
+                wsl_boot: &|| {
+                    self.wsl_reads.set(self.wsl_reads.get() + 1);
+                    self.wsl.get()
+                },
                 push: Some(&|| {
                     self.pushes.set(self.pushes.get() + 1);
                     0
@@ -9094,6 +9110,86 @@ mod tests {
     }
 
     // ---- the patrol watcher, the failures not said again, the lock a boot waits for ----
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_report_of_a_wsl_tells_of_windows_without_changing_how_the_boot_went() {
+        let h = booted_machine();
+        watched(&h);
+        h.wsl.set(Some(crate::fleet_wsl::BootFacts {
+            windows_booted_at: Some(1_000),
+            wsl_boots: Some(3),
+        }));
+        h.push(vec![telling("bsr", NOTIFY)]);
+        let (code, said) = h.run(&booting());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(watcher_line(&h), first_line(&h, "ok"));
+        assert_eq!(h.wsl_reads.get(), 1);
+        let posts = posted(&h);
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        for post in &posts {
+            for part in [
+                format!(
+                    "\nWindows 開機時間：{}\n",
+                    crate::fleet_report::local_time(1_000)
+                ),
+                "\nWSL 近 10 分鐘開機次數：3\n".to_owned(),
+                "\n注意：WSL 在 10 分鐘內開機 3 次".to_owned(),
+                "\n注意：Windows 比這個 WSL 早開機".to_owned(),
+            ] {
+                assert!(post.2.contains(&part), "{part}\n{}", post.2);
+            }
+        }
+        // a boot that gives up before its rows tells the watcher the same
+        let h = booted_machine();
+        watched(&h);
+        h.wsl.set(Some(crate::fleet_wsl::BootFacts {
+            windows_booted_at: None,
+            wsl_boots: None,
+        }));
+        let (code, _) = h.run(&Opts {
+            no_runtime: true,
+            ..booting()
+        });
+        assert_eq!(code, 1);
+        assert!(one_post(&h).contains("Windows 開機時間：unknown"));
+        assert_eq!(h.wsl_reads.get(), 1);
+        // a machine that is no WSL: no such line
+        let h = booted_machine();
+        h.push(vec![telling("bsr", NOTIFY)]);
+        h.run(&booting());
+        assert!(!one_post(&h).contains("Windows"));
+
+        // Windows is asked only by a boot that tells its lines: a regular ensure -- one that
+        // runs to its end and one that gives up at once -- and a dry run ask nothing of it
+        let facts = crate::fleet_wsl::BootFacts {
+            windows_booted_at: Some(1_000),
+            wsl_boots: Some(3),
+        };
+        let h = booted_machine();
+        h.wsl.set(Some(facts));
+        h.push(my_rows(&["bsr"]));
+        let (code, _) = h.run(&Opts::default());
+        assert_eq!(code, 0);
+        assert_eq!(h.wsl_reads.get(), 0);
+        let h = booted_machine();
+        h.wsl.set(Some(facts));
+        let (code, _) = h.run(&Opts {
+            no_runtime: true,
+            ..Opts::default()
+        });
+        assert_eq!(code, 1);
+        assert_eq!(h.wsl_reads.get(), 0);
+        let h = booted_machine();
+        h.wsl.set(Some(facts));
+        let (code, _) = h.run(&Opts {
+            no_runtime: true,
+            dry_run: true,
+            ..booting()
+        });
+        assert_eq!(code, 1);
+        assert_eq!(h.wsl_reads.get(), 0);
+    }
 
     const WATCHER: &str = "aib:fleet:watch";
 

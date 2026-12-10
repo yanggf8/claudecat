@@ -10,6 +10,7 @@ use crate::fleet_proc::ProcSnapshot;
 use crate::fleet_sessions::{parse_notify, printable, Listed};
 use crate::fleet_tmux::Pane;
 use crate::fleet_wake::NOTIFY_REPEAT_MIN;
+use crate::fleet_wsl::BootFacts;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -150,6 +151,9 @@ pub struct Report<'a> {
     /// The claude windows of before the boot, and those of now.
     pub before: Option<&'a [ClaudePane]>,
     pub now: Option<&'a [ClaudePane]>,
+    /// Of a `--boot` on a WSL machine (`fleet_wsl`); `None` elsewhere: no line of it. It changes
+    /// neither how the boot went nor the exit code.
+    pub wsl: Option<BootFacts>,
 }
 
 impl Report<'_> {
@@ -199,6 +203,9 @@ impl Report<'_> {
             format!("開機時間：{}", self.booted()),
             format!("嘗試次數：{}", self.attempts),
         ];
+        if let Some(wsl) = &self.wsl {
+            lines.splice(2..2, wsl.lines(self.booted_at));
+        }
         if let Some(why) = self.why {
             lines.push(format!("本次嘗試失敗：{}", printable(why)));
         }

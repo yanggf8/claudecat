@@ -153,6 +153,12 @@ enum FleetAction {
         #[arg(long)]
         json: bool,
     },
+    /// Keep WSL alive from the Windows side: a scheduled task at Windows' startup that holds one
+    /// wsl.exe (WSL only)
+    WslKeepalive {
+        #[command(subcommand)]
+        action: WslKeepaliveAction,
+    },
     /// The codex, turso and wrangler versions each machine reports, and whether it is logged in
     Tools {
         /// Only this host's tools (`.` is this machine)
@@ -238,6 +244,30 @@ enum KeysAction {
         /// Say what would be appended; write nothing
         #[arg(long)]
         dry_run: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WslKeepaliveAction {
+    /// Write the scripts and register the task; one UAC prompt, approved on this machine's desktop
+    Install {
+        /// The distro to keep ($WSL_DISTRO_NAME when not given)
+        #[arg(long)]
+        distro: Option<String>,
+        /// Print both scripts and the elevation command; write nothing, start nothing
+        #[arg(long)]
+        print: bool,
+    },
+    /// What Windows has of it now, without elevation: exit 0 healthy, 3 needs a person, 1 unreadable
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unregister the task (and the probe task); one UAC prompt
+    Rm {
+        /// Print the script and the elevation command; write nothing, start nothing
+        #[arg(long)]
+        print: bool,
     },
 }
 
@@ -557,6 +587,13 @@ fn main() {
                     claudecat::fleet_cmd::nick_set(&host, &nick)
                 }
                 Some(NickAction::Rm { host }) => claudecat::fleet_cmd::nick_rm(&host),
+            },
+            Some(FleetAction::WslKeepalive { action }) => match action {
+                WslKeepaliveAction::Install { distro, print } => {
+                    claudecat::fleet_wsl::cmd_install(distro, print)
+                }
+                WslKeepaliveAction::Status { json } => claudecat::fleet_wsl::cmd_status(json),
+                WslKeepaliveAction::Rm { print } => claudecat::fleet_wsl::cmd_rm(print),
             },
             Some(FleetAction::Tools { host, json }) => claudecat::fleet_cmd::tools_cmd(host, json),
         }),

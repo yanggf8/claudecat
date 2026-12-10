@@ -5315,6 +5315,8 @@ fn boot_ensure_starts_the_server_through_systemd_run_and_closes_the_temporary_se
         posted.contains(&format!("[boot-recover] {} ", this_host())),
         "{posted}"
     );
+    // behind the gate of the seams no program of Windows is run, on a WSL machine too
+    assert!(!posted.contains("Windows"), "{posted}");
     assert!(
         posted.contains("fleet\n") && posted.contains("watch"),
         "{posted}"
