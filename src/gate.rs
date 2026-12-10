@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -2894,6 +2895,39 @@ pub fn hook() -> i32 {
 }
 
 pub(crate) fn cort_path() -> Option<PathBuf> {
+    cort_path_in(env::var_os("PATH"), env::var_os("HOME"))
+}
+
+/// The program claudecat's memory forwarding and its AFK read run as cort: `$CORT_BIN` where set
+/// and not empty, else `cort_path`, else the bare name for the PATH to answer. `gate install` /
+/// `uninstall` use `cort_path` alone, as they always have (they configure the cort that is
+/// installed, and their tests rely on the PATH): not this.
+pub fn cort_program() -> OsString {
+    cort_program_in(
+        env::var_os("CORT_BIN"),
+        env::var_os("PATH"),
+        env::var_os("HOME"),
+    )
+}
+
+fn cort_program_in(
+    cort_bin: Option<OsString>,
+    path: Option<OsString>,
+    home: Option<OsString>,
+) -> OsString {
+    if let Some(bin) = cort_bin.filter(|b| !b.is_empty()) {
+        return bin;
+    }
+    cort_path_in(path, home).map_or_else(|| "cort".into(), PathBuf::into_os_string)
+}
+
+/// Where cort is found, given `PATH` and `HOME`: the first executable file named `cort` on
+/// `PATH`, else the places cort installs itself, newest first -- `~/.cargo/bin/cort` (cort's
+/// entry point now: a script that names its pack) and `~/.local/share/cortexyoung/cort` (an
+/// older install; now a directory, so never taken). A unit run by systemd or launchd has no
+/// `~/.cargo/bin` on its PATH, so without the first of them cort was "not found" there
+/// (catred #8701: the boot ensure read the supervisor as unknown).
+fn cort_path_in(path: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |p: &PathBuf| {
         p.is_file()
@@ -2901,7 +2935,7 @@ pub(crate) fn cort_path() -> Option<PathBuf> {
                 .ok()
                 .is_some_and(|m| m.permissions().mode() & 0o111 != 0)
     };
-    if let Some(path) = env::var_os("PATH") {
+    if let Some(path) = path {
         for dir in env::split_paths(&path) {
             let candidate = dir.join("cort");
             if executable(&candidate) {
@@ -2909,14 +2943,18 @@ pub(crate) fn cort_path() -> Option<PathBuf> {
             }
         }
     }
-    env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/share/cortexyoung/cort"))
-        .filter(executable)
+    let home = PathBuf::from(home?);
+    [".cargo/bin/cort", ".local/share/cortexyoung/cort"]
+        .into_iter()
+        .map(|rel| home.join(rel))
+        .find(executable)
 }
 
 pub fn install(install: bool) -> i32 {
     let Some(cort) = cort_path() else {
-        eprintln!("gate: cort not found on PATH or in ~/.local/share/cortexyoung/cort");
+        eprintln!(
+            "gate: cort not found on PATH, in ~/.cargo/bin/cort or in ~/.local/share/cortexyoung/cort"
+        );
         return 1;
     };
     let mut cmd = Command::new(cort);
@@ -3317,6 +3355,72 @@ mod registration_tests {
         assert_eq!(holders(dir.path(), own).unwrap().len(), 1);
         assert!(holders(dir.path(), foreign).unwrap().is_empty());
         assert!(path.exists(), "a file of another uid is not ours to remove");
+    }
+}
+
+#[cfg(test)]
+mod cort_path_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn program(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn cort_is_found_in_cargo_bin_when_the_path_has_none_and_the_old_place_is_a_directory() {
+        // as a systemd unit runs claudecat: no ~/.cargo/bin on PATH, and cort's new install
+        // made ~/.local/share/cortexyoung a link to a directory (catred #8701)
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let empty = t.path().join("bin");
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir_all(home.join(".local/share/cortexyoung/cort")).unwrap();
+        program(&home.join(".cargo/bin/cort"));
+        assert_eq!(
+            cort_path_in(Some(empty.clone().into()), Some(home.clone().into())),
+            Some(home.join(".cargo/bin/cort"))
+        );
+        // a cort on the PATH comes first
+        program(&empty.join("cort"));
+        assert_eq!(
+            cort_path_in(Some(empty.clone().into()), Some(home.clone().into())),
+            Some(empty.join("cort"))
+        );
+    }
+
+    #[test]
+    fn the_old_place_is_still_found_where_it_is_a_program_and_nothing_is_not_found() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        assert_eq!(cort_path_in(None, Some(home.clone().into())), None);
+        assert_eq!(cort_path_in(None, None), None);
+        program(&home.join(".local/share/cortexyoung/cort"));
+        assert_eq!(
+            cort_path_in(None, Some(home.clone().into())),
+            Some(home.join(".local/share/cortexyoung/cort"))
+        );
+        // CORT_BIN wins; an empty one is unset; with nothing found, the bare name
+        assert_eq!(
+            cort_program_in(Some("/x/cort".into()), None, Some(home.clone().into())),
+            OsString::from("/x/cort")
+        );
+        assert_eq!(
+            cort_program_in(Some("".into()), None, Some(home.clone().into())),
+            home.join(".local/share/cortexyoung/cort").into_os_string()
+        );
+        assert_eq!(cort_program_in(None, None, None), OsString::from("cort"));
+        // a cort that is not executable is not taken
+        let plain = home.join(".cargo/bin/cort");
+        fs::create_dir_all(plain.parent().unwrap()).unwrap();
+        fs::write(&plain, "").unwrap();
+        assert_eq!(
+            cort_path_in(None, Some(home.clone().into())),
+            Some(home.join(".local/share/cortexyoung/cort"))
+        );
     }
 }
 

@@ -436,7 +436,8 @@ fn main() {
     // memory verbs and their stdin unchanged so it cannot acquire a second active ledger.
     let raw: Vec<_> = std::env::args_os().skip(1).collect();
     if let Some(args) = forwarded_to_cort(&raw) {
-        let bin = std::env::var_os("CORT_BIN").unwrap_or_else(|| "cort".into());
+        // the same lookup as every other call of cort: a service's PATH has no ~/.cargo/bin
+        let bin = claudecat::gate::cort_program();
         match std::process::Command::new(bin).args(&args).status() {
             Ok(status) => std::process::exit(status.code().unwrap_or(1)),
             Err(e) => {

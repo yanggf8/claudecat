@@ -196,14 +196,9 @@ pub fn parse_rfc3339(s: &str) -> Option<u64> {
         .and_then(|t| u64::try_from(t).ok())
 }
 
-/// cort as `main` finds it for `memory`: `$CORT_BIN` where set, else the `cort` of
-/// `gate`'s search (an executable `cort` on the PATH, else
-/// `~/.local/share/cortexyoung/cort`), else the bare name for the PATH to answer.
+/// cort as memory forwarding finds it too (`gate::cort_program`).
 fn cort_program() -> String {
-    if let Some(bin) = std::env::var_os("CORT_BIN").filter(|b| !b.is_empty()) {
-        return bin.to_string_lossy().into_owned();
-    }
-    crate::gate::cort_path().map_or_else(|| "cort".to_owned(), |p| p.to_string_lossy().into_owned())
+    crate::gate::cort_program().to_string_lossy().into_owned()
 }
 
 /// Read the state once, as of `now` (unix seconds): `cort afk status --format json` under

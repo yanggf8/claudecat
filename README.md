@@ -301,7 +301,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 ### 監督在不在：claudecat 只讀 cort 的 AFK 狀態
 
-需要人按一次（UAC、對話框選項）的事，得先知道監督在不在。claudecat **只讀** `cort afk status --format json`（沿用 `CORT_BIN` 的找法，5 秒限時），不另存一份（沒有表、沒有快存檔），也**絕不寫 cort**——`cort afk on/off` 與問題袋都由人或被叫醒的 agent 自己決定。cort 回的形狀是 `{"afk":true|false,"since":"RFC3339"|null,"until":"RFC3339"|null,"note":"…"|null}`（cort 另帶的 `maybe_back_at`、`overdue` 不讀）；每一次讀只認三種結果：
+需要人按一次（UAC、對話框選項）的事，得先知道監督在不在。claudecat **只讀** `cort afk status --format json`（沿用 `CORT_BIN` 的找法：`CORT_BIN`，否則 PATH 上的 `cort`，否則 `~/.cargo/bin/cort`，否則舊的 `~/.local/share/cortexyoung/cort`；systemd／launchd 跑的 ensure 預設的 PATH 沒有 `~/.cargo/bin`，靠的就是第三個；`claudecat memory` 轉給 cort 時用同一個找法。5 秒限時），不另存一份（沒有表、沒有快存檔），也**絕不寫 cort**——`cort afk on/off` 與問題袋都由人或被叫醒的 agent 自己決定。cort 回的形狀是 `{"afk":true|false,"since":"RFC3339"|null,"until":"RFC3339"|null,"note":"…"|null}`（cort 另帶的 `maybe_back_at`、`overdue` 不讀）；每一次讀只認三種結果：
 
 - **AFK**：`afk` 是 `true`，`since` 是可解析的時間（`until` 有給時也得可解析，否則算讀不到）。`until` 已過但監督還沒 `cort afk off`，照 cort 的回答算 AFK，只標「已過」，絕不自動 off。
 - **在**：`afk` 是 `false`（這時 `since`/`until` 不用看）。
