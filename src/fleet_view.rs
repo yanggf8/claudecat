@@ -1071,6 +1071,7 @@ mod tests {
             state: state.to_owned(),
             running: None,
             pid: None,
+            pid_start: None,
             activity_at: None,
             health: None,
             wake: None,

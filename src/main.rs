@@ -48,7 +48,8 @@ enum Commands {
     },
 }
 
-// The same as `Commands`: `sessions set` grew again (--nudge, --notify, --wake-on), and it is
+// The same as `Commands`: `sessions set` grew again (--nudge, --notify, --wake-on, --group,
+// --aib-alias), and it is
 // parsed once.
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
@@ -209,6 +210,12 @@ enum SessionsAction {
         /// The board whose new messages addressed to the row wake its idle claude: `aib:BOARD:TO` (each 1-64 of A-Z a-z 0-9 . _ , -); without it no board is read for this row
         #[arg(long, value_name = "aib:BOARD:TO")]
         wake_on: Option<String>,
+        /// The repo group the session also answers to on aib (1-32 of a-z 0-9 -, not starting with -); without it the row has none
+        #[arg(long, value_name = "NAME")]
+        group: Option<String>,
+        /// A further aib name of the session (1-32 of A-Z a-z 0-9 -, not starting with -); repeat for each, the order is kept; without it the row has none
+        #[arg(long = "aib-alias", value_name = "NAME")]
+        aib_aliases: Vec<String>,
         /// Keep the row but do not start the session
         #[arg(long)]
         disable: bool,
@@ -495,6 +502,8 @@ fn main() {
                     nudge,
                     notify,
                     wake_on,
+                    group,
+                    aib_aliases,
                     disable,
                     squad,
                     flagship,
@@ -513,6 +522,8 @@ fn main() {
                     nudge,
                     notify,
                     wake_on,
+                    group,
+                    aib_aliases,
                     disable,
                     squad,
                     flagship,

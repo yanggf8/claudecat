@@ -758,6 +758,11 @@ pub struct DesiredSession {
     /// The lowest pid of the claudes below the session's panes; `None` when none runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// That pid's start time (`stat` field 22), as the snapshot read it: what tells it from a
+    /// later process of the same pid. `None` where none runs, where it cannot be read, or a
+    /// build before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_start: Option<u64>,
     /// When that claude was last active (RFC 3339 UTC): the later of its own pid file's
     /// `statusUpdatedAt` and its transcript's modification time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2335,10 +2340,11 @@ pub fn desired_sessions(
                     .collect();
                 crate::fleet_actual::actual(procs, &snapshot, home, &pane_pids, now, stuck_secs)
             });
-            let (running, pid, activity_at, health, flag) = match actual {
+            let (running, pid, pid_start, activity_at, health, flag) = match actual {
                 Some(told) => (
                     Some(told.running),
                     told.pid,
+                    told.pid_start,
                     told.activity_at,
                     told.health,
                     match (&row, told.running) {
@@ -2347,7 +2353,7 @@ pub fn desired_sessions(
                         _ => None,
                     },
                 ),
-                None => (None, None, None, None, None),
+                None => (None, None, None, None, None, None),
             };
             // what the last ensure made of the stopped claude there, while its episode lasts
             let wake = row
@@ -2371,6 +2377,7 @@ pub fn desired_sessions(
                 state: name.to_owned(),
                 running,
                 pid,
+                pid_start,
                 activity_at,
                 health,
                 wake,
@@ -3784,6 +3791,44 @@ mod tests {
             .iter()
             .map(|s| cells(s, &format!("~/{s}")))
             .collect()
+    }
+
+    /// What ensure types carries the row's group and aliases as `AIB_NAME`, from the cells of
+    /// the local copy it reads.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_start_ensure_types_exports_the_rows_aib_names() {
+        let h = H::new();
+        let null = || json!({"type": "null"});
+        let mut row = cells("bsr", "~/bsr");
+        row.extend([text("{}"), null(), null(), null(), null(), null()]);
+        row.extend([text("fin"), text("[\"mgpu\",\"NUC\"]")]);
+        h.push(vec![row]);
+        let (_, said) = h.run(&Opts::default());
+        let sent = h.w.sent();
+        assert_eq!(sent.len(), 1, "{said:?}");
+        assert!(
+            sent[0]
+                .1
+                .contains("env 'AIB_AUTHOR=bsr' 'AIB_NAME=bsr,fin,mgpu,NUC' 'claude' "),
+            "{}",
+            sent[0].1
+        );
+    }
+
+    /// A session with a space is never started, and its line says that no aib name is made.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_that_is_no_aib_name_is_told_so_in_its_line() {
+        let h = H::new();
+        h.push(vec![cells("two words", "~/w")]);
+        let (_, said) = h.run(&Opts::default());
+        assert!(h.w.sent().is_empty(), "{said:?}");
+        assert!(
+            said.iter().any(|l| l.starts_with("two words: invalid")
+                && l.contains("no AIB_NAME or AIB_AUTHOR is generated")),
+            "{said:?}"
+        );
     }
 
     #[test]
@@ -5878,6 +5923,7 @@ mod tests {
             state: state.to_owned(),
             running: None,
             pid: None,
+            pid_start: None,
             activity_at: None,
             health: None,
             wake: None,
@@ -6197,6 +6243,7 @@ mod tests {
             state: state.to_owned(),
             running: None,
             pid: None,
+            pid_start: None,
             activity_at: None,
             health: None,
             wake: None,

@@ -2,7 +2,9 @@
 //! trait. A pane is read from `#{pane_pid}` itself downward, never from
 //! `#{pane_current_command}`; a process is Claude Code when its `comm` is `claude`
 //! (`fleet::is_claude_comm`, the rule the fleet session scan uses too).
-use crate::fleet::{has_exited, is_claude_comm, ppid_map, read_claude, ProcDir, ProcRead};
+use crate::fleet::{
+    has_exited, is_claude_comm, ppid_map, read_claude, stat_fields, ProcDir, ProcRead,
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -256,6 +258,48 @@ impl ProcTree for ProcFs {
     }
 }
 
+impl ProcFs {
+    /// The `AIB_NAME` a running claude was started with, from its environment: only that one
+    /// variable is looked for. `Some(None)`: the environment was read and has none. `None`:
+    /// cannot be told — no process of this uid by that pid, not a claude (a pid told a while ago
+    /// may be another program's now), a start time that is another process's or cannot be read
+    /// (`expected_start` is the snapshot's recorded start for this pid; `None` there — a snapshot
+    /// that told none — is cannot tell too), or an environment that cannot be read or is empty.
+    ///
+    /// A key given twice keeps its first value: that is what glibc `getenv` returns, so what the
+    /// running claude sees. A first value that is not UTF-8 is cannot tell for that key, never a
+    /// lossy reading of it and never the second value's.
+    pub fn claude_aib_name(&self, pid: u32, expected_start: Option<u64>) -> Option<Option<String>> {
+        let expected_start = expected_start?;
+        let dir = self.root.join(pid.to_string());
+        if fs::metadata(&dir).map(|m| m.uid()).ok() != Some(self.uid) {
+            return None;
+        }
+        if !is_claude_comm(fs::read_to_string(dir.join("comm")).ok()?.trim()) {
+            return None;
+        }
+        // `stat` field 22, the start time: a pid reused since the snapshot was taken is another
+        // process, its environment not this claude's.
+        let start: u64 = stat_fields(&dir)?.get(19)?.parse().ok()?;
+        if start != expected_start {
+            return None;
+        }
+        let environ = fs::read(dir.join("environ")).ok()?;
+        if environ.is_empty() {
+            return None;
+        }
+        let key = format!("{}=", crate::fleet_sessions::AIB_NAME_KEY);
+        let first = environ
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| entry.strip_prefix(key.as_bytes()))
+            .next();
+        match first {
+            None => Some(None),
+            Some(value) => std::str::from_utf8(value).ok().map(|s| Some(s.to_owned())),
+        }
+    }
+}
+
 /// A snapshot that never changes, for tests.
 pub struct Fixed(pub ProcSnapshot);
 
@@ -284,6 +328,126 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn the_aib_name_of_a_claude_is_its_environments_or_cannot_be_told() {
+        let t = tempfile::tempdir().unwrap();
+        let uid = fs::metadata(t.path()).unwrap().uid();
+        // a `/proc/<pid>` with a `stat` whose field 22 (the 20th field after `(comm)`) is
+        // `start`; pid 8 has none, so its start cannot be read
+        let process = |pid: u32, comm: &str, environ: Option<&[u8]>, start: Option<u64>| {
+            let dir = t.path().join(pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+            if let Some(start) = start {
+                let tail = format!("S 1 {pid} 0 0 0{}", " 0".repeat(13));
+                fs::write(
+                    dir.join("stat"),
+                    format!("{pid} ({comm}) {tail} {start} 0\n"),
+                )
+                .unwrap();
+            }
+            if let Some(environ) = environ {
+                fs::write(dir.join("environ"), environ).unwrap();
+            }
+        };
+        let some = Some(1000);
+        process(1, "claude", Some(b"HOME=/h\0AIB_NAME=bsr,NUC\0X=1\0"), some);
+        // another variable that only starts alike is not it
+        process(2, "claude", Some(b"AIB_NAMES=x\0XAIB_NAME=y\0"), some);
+        process(3, "claude", None, some);
+        process(4, "claude", Some(b""), some);
+        process(5, "bash", Some(b"AIB_NAME=bsr\0"), some);
+        // a pid the snapshot knew at another start: another process now, same comm or not
+        process(7, "claude", Some(b"AIB_NAME=other\0"), Some(2000));
+        // no `stat` to read a start from
+        process(8, "claude", Some(b"AIB_NAME=bsr\0"), None);
+        // a key given twice: the first wins, as glibc `getenv` returns it
+        process(
+            9,
+            "claude",
+            Some(b"AIB_NAME=first\0AIB_NAME=second\0"),
+            some,
+        );
+        // an empty value is that value, compared as it is
+        process(10, "claude", Some(b"AIB_NAME=\0"), some);
+        // a first value that is not UTF-8: cannot tell for that key, not the second value's
+        process(
+            11,
+            "claude",
+            Some(b"AIB_NAME=\xff\xfe\0AIB_NAME=second\0"),
+            some,
+        );
+        // a non-UTF-8 entry of another key is not this key's business
+        process(12, "claude", Some(b"OTHER=\xff\0AIB_NAME=ok\0"), some);
+        let procs = ProcFs {
+            root: t.path().to_path_buf(),
+            uid,
+        };
+        assert_eq!(
+            procs.claude_aib_name(1, some),
+            Some(Some("bsr,NUC".to_owned()))
+        );
+        assert_eq!(procs.claude_aib_name(2, some), Some(None));
+        assert_eq!(
+            procs.claude_aib_name(3, some),
+            None,
+            "no environment to read"
+        );
+        assert_eq!(procs.claude_aib_name(4, some), None, "an empty one");
+        assert_eq!(procs.claude_aib_name(5, some), None, "not a claude");
+        assert_eq!(procs.claude_aib_name(6, some), None, "no such process");
+        assert_eq!(
+            procs.claude_aib_name(7, some),
+            None,
+            "a pid reused since the snapshot: another process, whatever its environment says"
+        );
+        assert_eq!(
+            procs.claude_aib_name(1, Some(2000)),
+            None,
+            "the snapshot's start is not this process's"
+        );
+        assert_eq!(
+            procs.claude_aib_name(7, Some(2000)),
+            Some(Some("other".to_owned())),
+            "the same start: the same process"
+        );
+        assert_eq!(
+            procs.claude_aib_name(8, some),
+            None,
+            "a start that cannot be read"
+        );
+        assert_eq!(
+            procs.claude_aib_name(1, None),
+            None,
+            "a snapshot that recorded no start"
+        );
+        assert_eq!(
+            procs.claude_aib_name(9, some),
+            Some(Some("first".to_owned())),
+            "the first of a duplicated key, as `getenv` gives it"
+        );
+        assert_eq!(
+            procs.claude_aib_name(10, some),
+            Some(Some(String::new())),
+            "an empty `AIB_NAME=`"
+        );
+        assert_eq!(
+            procs.claude_aib_name(11, some),
+            None,
+            "a non-UTF-8 first value"
+        );
+        assert_eq!(
+            procs.claude_aib_name(12, some),
+            Some(Some("ok".to_owned())),
+            "another key's non-UTF-8 entry does not hide this one"
+        );
+        let other = ProcFs {
+            root: t.path().to_path_buf(),
+            uid: uid + 1,
+        };
+        assert_eq!(other.claude_aib_name(1, some), None, "another user's");
+    }
 
     #[test]
     fn only_the_remote_control_name_is_read_from_a_command_line() {

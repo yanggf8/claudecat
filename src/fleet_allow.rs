@@ -420,6 +420,8 @@ mod tests {
             nudge: None,
             notify: None,
             wake_on: None,
+            group: None,
+            aib_aliases: Vec::new(),
             enabled: true,
             updated_at: "2026-11-28T00:00:00Z".into(),
         }

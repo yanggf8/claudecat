@@ -1,9 +1,10 @@
 //! The `claudecat fleet` subcommands.
 use crate::fleet_allow::{allow_path, load_allow, Allow};
 use crate::fleet_sessions::{
-    check_key, check_row, check_ssh, doubled_flagships, parse_env, printable, render_hosts_json,
-    render_hosts_table, render_sessions_json, render_sessions_table, sessions_lines, squad_lines,
-    squads, Doubled, HostRow, Membership, SessionRow, Start, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
+    check_key, check_row, check_ssh, doubled_flagships, note_aib, parse_env, printable,
+    render_hosts_json, render_hosts_table, render_sessions_json, render_sessions_table,
+    sessions_lines, squad_lines, squads, Doubled, HostRow, Membership, SessionRow, Start,
+    OLD_SESSIONS_TABLE, UNIQUE_FAILED,
 };
 use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
 use crate::fleet_view::{
@@ -536,6 +537,31 @@ pub fn sessions_cmd(host: Option<String>, squad: Option<String>, json: bool) -> 
         }
         lines.extend(undesired);
     }
+    // a tests' fake /proc where one is named, as for `gate` and `fleet push`
+    let procs = crate::fleet_proc::ProcFs {
+        root: std::env::var_os("CLAUDECAT_PROC_ROOT")
+            .map_or_else(|| PathBuf::from("/proc"), PathBuf::from),
+        // SAFETY: `geteuid` has no preconditions.
+        uid: unsafe { libc::geteuid() },
+    };
+    note_aib(&mut lines, &home, me.as_deref(), &|pid, pid_start| {
+        procs.claude_aib_name(pid, pid_start)
+    });
+    // a group is never guessed from the session's name: an enabled, valid row without one is
+    // said. An invalid row is not: ensure would not start it, so it has no group to miss.
+    for row in rows
+        .iter()
+        .filter(|r| r.state == "ok" && r.enabled == Some(true))
+    {
+        if row.group.is_none() {
+            let _ = writeln!(
+                std::io::stderr(),
+                "fleet sessions: {}/{} has no group; give one with `claudecat fleet sessions set … --group <name>` (`set` replaces the whole row)",
+                printable(&row.host),
+                printable(&row.session)
+            );
+        }
+    }
     if json {
         println!("{}", render_sessions_json(&lines));
     } else if lines.is_empty() {
@@ -570,6 +596,10 @@ pub struct SessionSet {
     pub notify: Option<String>,
     /// `aib:<board>:<to>`; `None` is no board wake.
     pub wake_on: Option<String>,
+    /// The repo group; `None` is none.
+    pub group: Option<String>,
+    /// The further aib names, in the order given.
+    pub aib_aliases: Vec<String>,
     pub disable: bool,
     /// The squad, already held to its rule; `None` puts the row in none.
     pub squad: Option<String>,
@@ -579,8 +609,8 @@ pub struct SessionSet {
 
 /// Create or replace one desired session. The row is replaced whole, so a session disabled with
 /// `--disable` is enabled again by a later `set` without it, and one given env is left with
-/// none by a `set` without `--env` (and likewise without `--nudge`, `--notify` and
-/// `--wake-on`). The row is held to the rules of 3.1, not to this machine's
+/// none by a `set` without `--env` (and likewise without `--nudge`, `--notify`, `--wake-on`,
+/// `--group` and `--aib-alias`). The row is held to the rules of 3.1, not to this machine's
 /// allowlist: the machine that runs it holds it to its own when it reads the row. The squad
 /// goes with the row: a `set` without `--squad` leaves it in none. A squad has one flagship at
 /// most: a row is not made one while another row is.
@@ -614,6 +644,8 @@ pub fn sessions_set(given: SessionSet) -> i32 {
             nudge: given.nudge,
             notify: given.notify,
             wake_on: given.wake_on,
+            group: given.group,
+            aib_aliases: given.aib_aliases,
             enabled: !given.disable,
             updated_at: now(),
         };
@@ -690,10 +722,10 @@ pub fn sessions_set(given: SessionSet) -> i32 {
         .as_deref()
         .map(|squad| format!(" squad={squad} flagship={}", u8::from(membership.flagship)))
         .unwrap_or_default();
-    // only what was given: a row with the default nudge, no notify and no wake_on is told as it
-    // always was
+    // only what was given: a row with the default nudge, no notify, no wake_on, no group and no
+    // alias is told as it always was
     let wake = format!(
-        "{}{}{}",
+        "{}{}{}{}{}",
         row.nudge
             .as_deref()
             .map(|n| format!(" nudge='{}'", printable(n)))
@@ -705,7 +737,16 @@ pub fn sessions_set(given: SessionSet) -> i32 {
         row.wake_on
             .as_deref()
             .map(|w| format!(" wake_on={}", printable(w)))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        row.group
+            .as_deref()
+            .map(|g| format!(" group={g}"))
+            .unwrap_or_default(),
+        if row.aib_aliases.is_empty() {
+            String::new()
+        } else {
+            format!(" aib_aliases={}", row.aib_aliases.join(","))
+        }
     );
     println!(
         "saved: {} {}{window} start={} dir='{}' name='{}' launcher={} args={} env={} enabled={}{wake}{squad}",

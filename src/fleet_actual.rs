@@ -378,6 +378,8 @@ pub struct Actual {
     pub running: bool,
     /// The lowest pid of the claudes there; `None` when none runs.
     pub pid: Option<u32>,
+    /// That pid's start time (`stat` field 22); `None` when none runs or it cannot be read.
+    pub pid_start: Option<u64>,
     /// When the claude there was last active — the latest moment, where several run.
     pub activity_at: Option<String>,
     /// The health of the claude there. `None` where none runs, where several run (which one's
@@ -403,6 +405,7 @@ pub fn actual(
             Actual {
                 running: true,
                 pid: Some(*one),
+                pid_start: procs.procs.get(one).and_then(|p| p.start),
                 activity_at: files.activity_at,
                 health: files.health,
             }
@@ -423,6 +426,7 @@ pub fn actual(
             Actual {
                 running: true,
                 pid: Some(many[0]),
+                pid_start: procs.procs.get(&many[0]).and_then(|p| p.start),
                 activity_at,
                 health: None,
             }

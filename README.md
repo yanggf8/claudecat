@@ -307,7 +307,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 | 指令 | 做什麼 |
 |---|---|
-| `claudecat fleet sessions [set … \| rm …] [--host H] [--squad NAME] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--env KEY=VALUE]… [--nudge TEXT] [--notify aib:BOARD:TO] [--disable] [--squad NAME [--flagship]]` 寫一列（`.` 是本機）。分隊與環境變數見下，實際狀態欄見「實際狀態」一節，`--nudge`／`--notify` 見「叫醒卡住的 session」一節。launcher、旗標與環境變數只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
+| `claudecat fleet sessions [set … \| rm …] [--host H] [--squad NAME] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--env KEY=VALUE]… [--nudge TEXT] [--notify aib:BOARD:TO] [--group NAME] [--aib-alias NAME]… [--disable] [--squad NAME [--flagship]]` 寫一列（`.` 是本機）。分隊與環境變數見下，aib 名稱見「每個 session 自己的 aib 名稱」一節，實際狀態欄見「實際狀態」一節，`--nudge`／`--notify` 見「叫醒卡住的 session」一節。launcher、旗標與環境變數只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
 | `claudecat fleet hosts [set <host> <user@addr[:port]> [--cap NAME]... \| rm <host>] [--json]` | 各台怎麼連（`claudecat_fleet_hosts`），給另一台機器跑指令用。只接受 `user@host[:port]`，不接受 `local` |
 | `claudecat fleet nick [set <host> <nick> \| rm <host>] [--json]` | 各台的小名（`claudecat_fleet_nicks`），顯示在 `fleet` 表的 NICK 欄與 `fleet --json` 的 `nick`。只是稱呼，主機名在其他地方都不變；1–16 字、不含空白、控制字元、雙向或零寬字元，也不能是 `-`（表上「沒有」的記號）；`.` 是本機。小名讀不到時 `fleet` 照樣列出各台，stderr 印一行警告；某台的小名列不合規（非文字、違反上述規則）時略過該列並每台印一行 stderr |
 | `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`4` 有列是 `no-rc`（Claude 在跑但列上要求的 remote control 沒開；不打字補開）；`5` 有列叫不醒（`cannot-wake`）或對話框一直在（`dialog-stuck`），見「叫醒卡住的 session」；`6` 補完後的檢查發現有啟用的列沒有照列上要求在跑的 Claude（見「開機的 ensure 與補完後的檢查」）；`1` 有錯誤（failed、flapping、invalid、讀不到清單、`--boot` 時 tmux 沒就緒），`1` 優先於 `6`，`6` 優先於 `3`／`4`／`5`。除 `--dry-run` 外每次補完都逐列重新檢查並印出結果。`--boot` 撞到別的 ensure 握著鎖時最多等 10 分鐘，等不到結束碼 `1`；不是 `--boot` 的直接結束（`0`）。macOS 直接結束 |
@@ -319,7 +319,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 ### 啟動環境變數（`--env` 與 `[env]` 白名單）
 
-重開的 session 必須走註冊的 launcher，而有的 session 要帶環境變數跑（例如 `CLAUDE_CONFIG_DIR=~/.claude-work`）。用哪個值是協調者的決定；fleet 只儲存、檢查、執行。偵測在跑的程序是否真帶著登記的 env，不在這個範圍（那是另一個工具的事）。
+重開的 session 必須走註冊的 launcher，而有的 session 要帶環境變數跑（例如 `CLAUDE_CONFIG_DIR=~/.claude-work`）。用哪個值是協調者的決定；fleet 只儲存、檢查、執行。偵測在跑的程序是否真帶著登記的 env，不在這個範圍（那是另一個工具的事）——只有 `AIB_NAME` 例外：`fleet sessions` 會拿在跑的 claude 的環境來比，見「每個 session 自己的 aib 名稱」一節的 `restart-to-apply`。
 
 - **寫入**：`fleet sessions set … --env KEY=VALUE`（可重複；第一個 `=` 分隔 key 與值；同一 key 給兩次是錯誤，exit 1、不送任何東西）。key 必須 `^[A-Z_][A-Z0-9_]{0,63}$`，值不得含控制字元、至多 1024 位元組。與 `--arg` 一樣 `set` 整列取代：**不給 `--env` 就是清空**（`{}`）。
 - **白名單（打字那台機器上的安全邊界）**：fleet-allow.toml 可加一個 `[env]` 表，KEY → 值的 pattern，與旗標同一種整串比對。**預設（沒有檔、或沒有 `[env]`）一律不允許任何 env key**——列上有白名單外的 key、或值不合 pattern，就 `invalid` 並指名那個 key。pattern 對**照寫的值**比對（`~/x` 不先展開）。例：
@@ -331,10 +331,33 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
   ```
 
 - **永遠不允許的 key**：`PATH`、`HOME`、`SHELL`、`USER`、`LOGNAME`、`IFS`、`ENV`、`BASH_ENV`、`PROMPT_COMMAND`、`PS4`、`TMUX`、`ZDOTDIR`，以及 `LD_`、`DYLD_` 開頭的每一個——它們決定的是這台機器怎麼跑程式，不是這個 session。把其中任何一個寫進 `[env]`，整個白名單檔案就是錯誤（該機一台都不送鍵），不是靜默忽略。
-- **執行**：ensure 打進 pane 的行是 `cd -- '<dir>' && env 'KEY=VALUE' … '<launcher>' …`（key 排序；每個 KEY=VALUE 是一個 `quote()` 過的字；`--continue` 的兩次呼叫都帶）。值開頭 `~/`（或正好 `~`）以**打字那台**的 home 展開，與 `dir` 同一套；`~other` 照寫。空的 env：整行與沒有這個功能前逐位元組相同。
-- **下次啟動才生效**：改 env 不會重啟、也不會打字進在跑的 session——ensure 本來就只補缺的，不動在跑的。
+- **執行**：ensure 打進 pane 的行是 `cd -- '<dir>' && env 'KEY=VALUE' … '<launcher>' …`（key 排序；每個 KEY=VALUE 是一個 `quote()` 過的字；`--continue` 的兩次呼叫都帶）。值開頭 `~/`（或正好 `~`）以**打字那台**的 home 展開，與 `dir` 同一套；`~other` 照寫。row 的 env 之外，ensure 還會加上這個 session 自己的 `AIB_NAME`／`AIB_AUTHOR`（規則見下一節）——所以 `--env` 沒給任何東西的列，打進 pane 的行也會帶那兩個（session 名本身不是合法 aib 名的列除外）。
+- **下次啟動才生效**：改 env（或 `--group`／`--aib-alias`，見下一節）不會重啟、也不會打字進在跑的 session——ensure 本來就只補缺的，不動在跑的。
 - **顯示**：`fleet sessions` 表格多一個 `ENV` 欄（ARGS 之後；緊湊 JSON，讀不到 `-`、空的 `{}`）；`--json` 每列有 `env`。key 名稱含 `KEY`、`TOKEN` 或 `SECRET` 的值在表格、`--json` 與 `set` 的 `saved:` 行都顯示成 `***`（存的與打進 pane 的仍是原值）。
 - **儲存與遷移**：表多一欄 `env TEXT NOT NULL DEFAULT '{}'`。新建的表直接就有；舊表在 `fleet sessions`、`fleet sessions set` 或 `fleet` 時走 squad 同一條 ALTER 路徑補上，舊列讀成 `{}`。`fleet ensure` 讀這一欄（本機副本多這一格），表上還沒有時它自己補這一欄——升級後第一次開機的 ensure 不能因為還沒人跑過 `fleet sessions` 而讀不到；它仍不碰 `squad`／`flagship`、也不建一隊一旗艦索引。儲存格不是「字串到字串的 JSON 物件」的列 `invalid`。舊版 binary 的 UPSERT 不 `SET` env，所以在舊版機器上 `set` 同一列**不會清掉**已存的 env；它新增的列是 `{}`。
+
+### 每個 session 自己的 aib 名稱（`--group`、`--aib-alias`、`AIB_NAME`／`AIB_AUTHOR`）
+
+aib 的讀取紀錄用 `AIB_NAME` 的**第一個**名字當讀者，所以 session 名必須排第一。整台機器共用一個 `AIB_NAME` 時，點名到某個 session 的訊息會漏掉，或被另一個 session 當成自己的收下。因此每個 session 啟動時匯出自己的一組名字：session 名（repo 短名＋機器小名，如 `bsrgpu`、`catred`），之後是它也應答的 repo 群組（如 `bsr`、`wf`）、機器名與角色。
+
+- **寫入**：
+  - `--group NAME`：repo 群組名。1–32 個 `a-z 0-9 -`，不以 `-` 開頭（大寫不合規則）。**永遠不從 session 名猜**——猜出來的群組只會把訊息送錯人。
+  - `--aib-alias NAME`：再加一個名字（機器名、角色，如 `mgpu`、`NUC`）。可重複給，順序照給的存；規則同 `--group`，但大寫可以。
+  - `set` 整列取代：**不給 `--group` 就是沒有群組**（`group_name` 是 NULL），**不給 `--aib-alias` 就是清空**（`aib_aliases` 是 `[]`）。`set` 的 `saved:` 行只在有給時才印 `group=…`／`aib_aliases=…`。
+- **啟動時匯出**：ensure 起列的時候，在打進 pane 的那一行（與 row 的 `--env` 同一處、同一個 `quote()`）加上：
+  - `AIB_NAME=<session>,<group>,<alias…>`：沒給的部份略過，名字重複時只留第一次出現的（session 永遠第一，誰也不能把它擠掉）。
+  - `AIB_AUTHOR=<session>`。
+  - 例：session `bsrgpu`、group `bsr`、alias `mgpu`、`NUC` → `env 'AIB_AUTHOR=bsrgpu' 'AIB_NAME=bsrgpu,bsr,mgpu,NUC' 'claude' …`（`--continue` 的第一、第二次呼叫都帶）。
+  - **row 自己的 `--env AIB_NAME=…`／`--env AIB_AUTHOR=…` 蓋過生成的值**，只蓋各自那一個（另一個照樣生成）；它仍是 row 的 env，照上一節的白名單規則在那台機器上驗證。生成的那兩個不走白名單。
+  - session 名不是合法的 aib 名（1–64 個 `A-Z a-z 0-9 - _ . @`，如含空格）時：**不生成** `AIB_NAME`／`AIB_AUTHOR`（row 自己給的 env 除外），列的 `REASON` 會說「`no AIB_NAME or AIB_AUTHOR is generated: …`」。這種 session 名本來就違反 session 名規則（空格不允許），列是 `invalid`、不會被啟動。
+- **顯示**：`fleet sessions` 表格在 `WAKE_ON` 之後多 `GROUP`、`ALIASES`（逗號分隔）、`AIB_NAME` 三欄，沒有的是 `-`；`--json` 每列有 `group`（沒有是 `null`）、`aib_name`（這列會匯出的值；匯不出來、或這列是 `invalid`（不會被啟動）時是 `null`）與 `restart_to_apply`（見下面 `restart-to-apply` 一條）。`aib_aliases` 與 `args`、`env` 一樣，只出現在有列的那一行、且儲存格讀得出來時（沒有給 alias 時在那一行是 `[]`；儲存格讀不出來就整欄省略；快照多出來的、沒有列的行沒有這欄）。`AIB_NAME` 欄是「這列會匯出什麼」，不是在跑的程序實際帶的值——兩者要比，看下一條。
+- **提醒**：`fleet sessions`（表格與 `--json` 都）對每個**啟用**、**有效（`ok`）**、且沒有 group 的列，在 stderr 印一行 `fleet sessions: <host>/<session> has no group; give one with …`——只提醒，不猜、不改結束碼。`invalid` 的列不提醒：它不會被啟動，沒有要漏掉的群組。只提醒這次列出的列（`--host`／`--squad` 篩選之後）。
+- **`restart-to-apply`**：這列若是本機的、有效的，快照說有 claude 在跑（有 pid），`fleet sessions` 就讀 `/proc/<pid>/environ`（Linux、同 uid，且確認該程序的 `comm` 是 `claude`、程序的啟動時間（`stat` 第 22 欄）與快照替那個 pid 記下的相同）裡的 `AIB_NAME`，和這列會匯出的值比。environ 裡同一個 key 給兩次時取第一個（`glibc` 的 `getenv` 回的、也就是在跑的 claude 看到的那個），空值照空值比，第一個值不是 UTF-8 時說不上來：
+  - 不同（舊機器共用的值、或改過 `--group`／`--aib-alias`／`--env AIB_NAME` 之後還沒重啟，在跑的還是舊值）：表格的 `FLAG` 加上 `restart-to-apply`（接在快照的 flag 之後），`--json` 的 `restart_to_apply` 是 `true`。
+  - 相同：`restart_to_apply` 是 `false`，`FLAG` 不加字。
+  - environ 讀不到、不是 claude、pid 不是本機的（別台快照的 pid 在這台指不到東西）、沒有在跑的 pid、或啟動時間與快照記的不一樣／讀不到（快照沒記下啟動時間也算，pid 被別的程序重用時是這種）：`restart_to_apply` 是 `null`，表格不說——「讀不到」絕不猜成「不同」。macOS 沒有 `/proc`，永遠是 `null`。
+  - 只看：不重啟、不 signal 任何程序。改了名字設定要套用，還是等那個 session 由人工（或它結束後由 ensure）重起。
+- **儲存與遷移**：表多兩欄 `group_name TEXT`（`group` 是 SQL 關鍵字，不能當欄名）與 `aib_aliases TEXT NOT NULL DEFAULT '[]'`（JSON 陣列，順序照給的）。新建的表直接就有；舊表在 `fleet sessions`、`fleet sessions set` 或 `fleet` 時走 squad 同一條 ALTER 路徑補上，舊列讀成無群組、`[]`。`fleet ensure` 讀這兩欄（本機副本多這兩格），表上還沒有時它自己補——和 `env` 一樣，不碰 `squad`／`flagship`、不建一隊一旗艦索引。儲存格不合規（`group_name` 不是文字（NULL 除外，NULL 是沒有群組）、或 `aib_aliases` 是 NULL、不是文字、不是字串的 JSON 陣列）時該列 `invalid` 並指名是哪一欄；文字讀得出來但違反群組／alias 名稱規則的（`group_name` 有大寫、`aib_aliases` 含逗號之類），讀取端驗證時一樣是 `invalid` 並指名規則。舊版 binary 的 UPSERT 不 `SET` 這兩欄，所以在舊版機器上 `set` 同一列**不會清掉**已存的 group／alias；它新增的列是無群組、`[]`。
 
 ### 分隊（squad）
 
@@ -352,7 +375,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 期望清單原來只顯示「想要的狀態」（`STATE ok`＝那一列有效），讀起來像一顆健康燈：一列 `enabled:false, ok` 的 session 其實在跑、還每個請求都失敗，表面上一點都看不出來。所以 `fleet push` 的 `desired_sessions` 每列**多**回報該 session pane 下實際跑著什麼（新增欄位都可省略，舊讀者照樣讀得懂；`state` 欄位與意義不變，MISS／NORC 計數不變）：
 
 - `running`：該 session 的 pane（與 `fleet ensure` 判斷時看的同一批）下有沒有 claude。**停用的列照樣找**（列停用了，claude 可能還在跑）；列本身讀不出來（`invalid`）則一律不說（None）。
-- `pid`：找到的 claude 中最低的 pid。
+- `pid`：找到的 claude 中最低的 pid。`pid_start` 是那個 pid 的啟動時間（`stat` 第 22 欄，讀不到就省略），供 `fleet sessions` 的 `restart-to-apply` 比對在跑的程序是不是快照那一個（見「每個 session 自己的 aib 名稱」一節）；`fleet sessions --json` 的 `actual` 物件不寫這一欄。
 - `activity_at`：該 claude 最後活動時間（RFC 3339 UTC）＝其 pid 檔的 `statusUpdatedAt` 與 transcript 檔案 mtime 中較晚者。
 - `health`：busy／dialog／idle／compact-stuck／api-error（來源見下）；說不上來就是 None。
 - `wake`：叫醒的結果（`woken`／`not-submitted`／`cannot-wake`／`dialog-stuck`），來自 `fleet ensure` 寫在狀態檔的紀錄；沒有進行中的卡住或對話框就是 None。見「叫醒卡住的 session」。
@@ -376,7 +399,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 | ACTIVE | `activity_at` 的年齡（`format_age`：`12s`/`5m`/`3h`/`2d`）；`-`＝說不上來 |
 | HEALTH | busy／dialog／idle／compact-stuck／api-error；`-`＝說不上來 |
 | WAKE | 叫醒的結果，卡住那一段（episode）持續期間才有：`woken`（已打過叫醒字句）／`not-submitted`（最後一次打了字句、沒被收下，框裡還留著一份）／`cannot-wake`／`dialog-stuck`；`-`＝沒有（或那台的 binary 還沒有這個欄位） |
-| FLAG | `desired-not-running`／`running-not-desired`；`-`＝無 |
+| FLAG | `desired-not-running`／`running-not-desired`（快照的），後面可再接 `restart-to-apply`（在跑的 claude 的 `AIB_NAME` 不是這列會匯出的值，見「每個 session 自己的 aib 名稱」一節）；`-`＝無 |
 | SNAP | 那台主機快照（`claudecat_fleet`，與 `fleet` 同一次讀取）的年齡 |
 
 連線方式：每列以（session, window）對到該主機**最新快照**裡的對應列；對不上（該台沒推過、快照沒回報期望清單、或沒有這個 (session, window)）就整個 actual 說不上來。`--json` 每列多 `actual` 物件 `{running, pid, activity_at, health, wake, flag, snapshot_at}`（沒說的欄位省略），說不上來是 `null`。undesired 的 claude 以**額外的行**附在表尾（期望清單的欄位 `-`、ROW `-`、FLAG `running-not-desired`、SESSION 是它的 tmux session 名、DIR 是它的 cwd），遵守 `--host`，`--squad` 時不列出。快照表讀不到時：表格照印、actual 那七欄全 `-`、stderr 說一行、結束碼不變。

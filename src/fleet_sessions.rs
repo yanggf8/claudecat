@@ -22,29 +22,36 @@ pub const OLD_SESSIONS_TABLE: &str = "claudecat_fleet_sessions";
 /// One row per (host, session). "(host, dir) unique" is not a constraint here: it is on the
 /// expanded, canonicalized directory, which SQL cannot see; `dir_in_use` and `revalidate` hold it.
 ///
-/// `squad`, `flagship`, `env`, `nudge`, `notify` and `wake_on` came later: a table made before
+/// `squad`, `flagship`, `env`, `nudge`, `notify`, `wake_on`, `group_name` and `aib_aliases` came
+/// later: a table made before
 /// them gets them from `Store::sessions_ready`, which adds each one only where it is missing.
-pub const CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, squad TEXT, flagship INTEGER NOT NULL DEFAULT 0, env TEXT NOT NULL DEFAULT '{}', nudge TEXT, notify TEXT, wake_on TEXT, PRIMARY KEY(host, session))";
+pub const CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, squad TEXT, flagship INTEGER NOT NULL DEFAULT 0, env TEXT NOT NULL DEFAULT '{}', nudge TEXT, notify TEXT, wake_on TEXT, group_name TEXT, aib_aliases TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(host, session))";
 /// The columns added after the table was first made, each with what `ADD COLUMN` adds: in the
 /// order `CREATE_SESSIONS_SQL` has them, so a table migrated and a table made new are alike.
-const ADDED_COLUMNS: [(&str, &str); 6] = [
+const ADDED_COLUMNS: [(&str, &str); 8] = [
     ("squad", "squad TEXT"),
     ("flagship", "flagship INTEGER NOT NULL DEFAULT 0"),
     ("env", ENV_COLUMN_DEFINITION),
     ("nudge", NUDGE_COLUMN_DEFINITION),
     ("notify", NOTIFY_COLUMN_DEFINITION),
     ("wake_on", WAKE_ON_COLUMN_DEFINITION),
+    ("group_name", GROUP_COLUMN_DEFINITION),
+    ("aib_aliases", AIB_ALIASES_COLUMN_DEFINITION),
 ];
-/// The env, nudge, notify and wake_on columns on their own: the added columns `fleet ensure`
-/// reads (the line it types carries the env; the wake types the nudge, posts to the notify and
-/// reads the wake_on board), so `session_cells` adds them alone where `sessions_ready` would add
-/// all.
+/// The env, nudge, notify, wake_on, group_name and aib_aliases columns on their own: the added
+/// columns `fleet ensure` reads (the line it types carries the env and the aib names; the wake
+/// types the nudge, posts to the notify and reads the wake_on board), so `session_cells` adds
+/// them alone where `sessions_ready` would add all.
 const ENV_COLUMN_DEFINITION: &str = "env TEXT NOT NULL DEFAULT '{}'";
 /// NULL is the default nudge, no notify is log only, and no wake_on means the board is never
 /// read for the row.
 const NUDGE_COLUMN_DEFINITION: &str = "nudge TEXT";
 const NOTIFY_COLUMN_DEFINITION: &str = "notify TEXT";
 const WAKE_ON_COLUMN_DEFINITION: &str = "wake_on TEXT";
+/// The row's repo group (`group` is an SQL keyword) and its other aib names, a JSON array in the
+/// order given: with the session they are the `AIB_NAME` the row's claude is started with.
+const GROUP_COLUMN_DEFINITION: &str = "group_name TEXT";
+const AIB_ALIASES_COLUMN_DEFINITION: &str = "aib_aliases TEXT NOT NULL DEFAULT '[]'";
 /// The columns the sessions table has, by name: what `sessions_ready` adds to.
 pub const SESSION_COLUMNS_SQL: &str =
     "SELECT name FROM pragma_table_info('claudecat_fleet_sessions_v2')";
@@ -61,25 +68,25 @@ pub const DOUBLE_FLAGSHIPS_SQL: &str = "SELECT squad, host, session FROM claudec
 /// Writes the squad too. A binary from before squads lists its own columns and sets only those
 /// on a conflict, so its `set` of a row leaves the squad the row has (the same holds for a
 /// binary from before env, and the row's env; for one from before wake_on, and the row's
-/// wake_on).
-pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship, env, nudge, notify, wake_on) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship, env = excluded.env, nudge = excluded.nudge, notify = excluded.notify, wake_on = excluded.wake_on";
+/// wake_on; for one from before the group and the aliases, and the row's own).
+pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship, env, nudge, notify, wake_on, group_name, aib_aliases) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship, env = excluded.env, nudge = excluded.nudge, notify = excluded.notify, wake_on = excluded.wake_on, group_name = excluded.group_name, aib_aliases = excluded.aib_aliases";
 /// What `fleet sessions` and `fleet` read: the rows with their env, nudge, notify, wake_on and
-/// squad. `fleet ensure` keeps reading `SESSION_CELLS_OF_HOST_SQL`, without the squad: a squad
+/// squad, and their aib group and aliases. `fleet ensure` keeps reading `SESSION_CELLS_OF_HOST_SQL`, without the squad: a squad
 /// decides nothing there. The env, nudge and notify sit at the cells after `updated_at`, where
-/// that reading has them too; the squad, the flagship and the wake_on follow, so no cell that
-/// was has moved.
-pub const LIST_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, flagship, wake_on FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
-pub const LIST_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, flagship, wake_on FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
+/// that reading has them too; the squad, the flagship, the wake_on, the group and the aliases
+/// follow, so no cell that was has moved.
+pub const LIST_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, flagship, wake_on, group_name, aib_aliases FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
+pub const LIST_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, flagship, wake_on, group_name, aib_aliases FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 /// The flagship of a squad other than the row (host, session) itself.
 pub const FLAGSHIP_OF_SQUAD_SQL: &str = "SELECT host, session FROM claudecat_fleet_sessions_v2 WHERE squad = ? AND flagship = 1 AND NOT (host = ? AND session = ?) ORDER BY host, session LIMIT 1";
 pub const SELECT_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
 pub const SELECT_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 /// What `fleet ensure` keeps as its local copy (4.1 step 3): the columns of
-/// `SELECT_SESSIONS_OF_HOST_SQL` and the env, nudge, notify and wake_on at the cells after
-/// `updated_at`, where the listing reads them too, but neither the squad nor the flagship, which
+/// `SELECT_SESSIONS_OF_HOST_SQL` and the env, nudge, notify, wake_on, group and aliases at the
+/// cells after `updated_at`, where the listing reads them too, but neither the squad nor the flagship, which
 /// no line typed into a pane needs. Their two cells are there as NULLs all the same, so every
 /// cell sits at the index the listing reads it at and none had to move.
-pub const SESSION_CELLS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, NULL AS squad, NULL AS flagship, wake_on FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
+pub const SESSION_CELLS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, NULL AS squad, NULL AS flagship, wake_on, group_name, aib_aliases FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 pub const DELETE_SESSION_SQL: &str =
     "DELETE FROM claudecat_fleet_sessions_v2 WHERE host = ? AND session = ?";
 /// Whether the retired table is still there. Its rows are not touched.
@@ -179,6 +186,11 @@ pub struct SessionRow {
     /// The board whose new messages addressed to the row wake its idle claude:
     /// `aib:<board>:<to>`; `None` is no board wake, and the board is never read.
     pub wake_on: Option<String>,
+    /// The repo group the session also answers to on aib (`AIB_NAME`'s second name). Given, never
+    /// guessed from the session name; `None` is no group.
+    pub group: Option<String>,
+    /// Further aib names of the session (the machine, a role), in the order given.
+    pub aib_aliases: Vec<String>,
     pub enabled: bool,
     pub updated_at: String,
 }
@@ -217,6 +229,11 @@ pub struct Listed {
     pub notify: Option<String>,
     /// The wake_on as read back: `None` is no board wake (always in the JSON, as `null`).
     pub wake_on: Option<String>,
+    /// The group as read back: `None` is none (always in the JSON, as `null`).
+    pub group: Option<String>,
+    /// The aliases as read back; `None` when their cell could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aib_aliases: Option<Vec<String>>,
     pub enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
@@ -247,6 +264,8 @@ impl Listed {
             nudge: row.nudge.clone(),
             notify: row.notify.clone(),
             wake_on: row.wake_on.clone(),
+            group: row.group.clone(),
+            aib_aliases: Some(row.aib_aliases.clone()),
             enabled: Some(row.enabled),
             updated_at: Some(row.updated_at.clone()),
             squad: None,
@@ -281,6 +300,8 @@ impl Listed {
             nudge: self.nudge.clone(),
             notify: self.notify.clone(),
             wake_on: self.wake_on.clone(),
+            group: self.group.clone(),
+            aib_aliases: self.aib_aliases.clone()?,
             enabled: self.enabled?,
             updated_at: self.updated_at.clone()?,
         })
@@ -547,6 +568,11 @@ pub fn upsert_session_request(row: &SessionRow, membership: &Membership) -> Valu
                 .as_deref()
                 .map(text_arg)
                 .unwrap_or_else(|| json!({"type": "null"})),
+            row.group
+                .as_deref()
+                .map(text_arg)
+                .unwrap_or_else(|| json!({"type": "null"})),
+            text_arg(&serde_json::to_string(&row.aib_aliases).unwrap_or_else(|_| "[]".into())),
         ],
     }})
 }
@@ -660,7 +686,9 @@ pub(crate) fn rows_of(result: &Value) -> &[Value] {
 /// shape a local copy of `fleet ensure` from before env has. `nudge`, `notify` and `wake_on`
 /// (cells 11, 12 and 15) may be SQL NULL or not there (the default nudge, the log only, no
 /// board wake); a cell of another type makes the row invalid, and so does a text the rules of
-/// `check_row` refuse. `squad` and `flagship` (cells 13 and 14) are read when they are there
+/// `check_row` refuse. `group_name` (cell 16) reads as those do (NULL or not there: no group);
+/// `aib_aliases` (cell 17) must be a JSON array of strings, and a cell that is not there is none,
+/// the shape a local copy from before it has. `squad` and `flagship` (cells 13 and 14) are read when they are there
 /// and never make a row invalid: a squad that is not text is no squad, and a flagship that is
 /// not the integer 1 is none.
 fn read_session_row(row: &Value) -> Listed {
@@ -675,13 +703,18 @@ fn read_session_row(row: &Value) -> Listed {
         (7, "args", false),
         (9, "updated_at", false),
     ];
-    let cells: Vec<Cell> = (0..16).map(|i| cell(row, i)).collect();
+    let cells: Vec<Cell> = (0..18).map(|i| cell(row, i)).collect();
     let text = |i: usize| cells[i].text().map(str::to_owned);
     let start = text(5).and_then(|s| Start::parse(&s));
     let args = text(7).and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok());
     let env = match &cells[10] {
         Cell::Text(s) => serde_json::from_str::<BTreeMap<String, String>>(s).ok(),
         Cell::Missing => Some(BTreeMap::new()),
+        _ => None,
+    };
+    let aib_aliases = match &cells[17] {
+        Cell::Text(s) => serde_json::from_str::<Vec<String>>(s).ok(),
+        Cell::Missing => Some(Vec::new()),
         _ => None,
     };
     let enabled = match cells[8] {
@@ -715,7 +748,22 @@ fn read_session_row(row: &Value) -> Listed {
         Cell::Null => clauses.push("env is NULL".to_owned()),
         other => clauses.push(format!("env is not text ({})", other.kind().unwrap())),
     }
-    for (i, name) in [(11, "nudge"), (12, "notify"), (15, "wake_on")] {
+    match &cells[17] {
+        Cell::Missing => {}
+        Cell::Text(_) if aib_aliases.is_some() => {}
+        Cell::Text(_) => clauses.push("aib_aliases is not a JSON array of strings".to_owned()),
+        Cell::Null => clauses.push("aib_aliases is NULL".to_owned()),
+        other => clauses.push(format!(
+            "aib_aliases is not text ({})",
+            other.kind().unwrap()
+        )),
+    }
+    for (i, name) in [
+        (11, "nudge"),
+        (12, "notify"),
+        (15, "wake_on"),
+        (16, "group_name"),
+    ] {
         match &cells[i] {
             Cell::Text(_) | Cell::Null | Cell::Missing => {}
             other => clauses.push(format!("{name} is not text ({})", other.kind().unwrap())),
@@ -734,6 +782,8 @@ fn read_session_row(row: &Value) -> Listed {
         nudge: text(11),
         notify: text(12),
         wake_on: text(15),
+        group: text(16),
+        aib_aliases,
         enabled,
         updated_at: text(9),
         squad: text(13),
@@ -992,10 +1042,10 @@ impl<H: Http> Store<'_, H> {
 
     /// Host `host`'s rows as Turso sent them, cells and all: what `fleet ensure` keeps as its
     /// local copy (4.1 step 3). Reading them is `read_cells`, on that copy as on a reply. The
-    /// env, nudge, notify and wake_on columns are added to a table that lacks them first: of the
-    /// columns added after the table was first made they are the ones this flow reads (the line
-    /// typed into a pane carries the env; the wake types the nudge, posts to the notify and
-    /// reads the wake_on board), so an ensure must not fail because no `fleet sessions` has
+    /// env, nudge, notify, wake_on, group_name and aib_aliases columns are added to a table that
+    /// lacks them first: of the columns added after the table was first made they are the ones
+    /// this flow reads (the line typed into a pane carries the env and the aib names; the wake
+    /// types the nudge, posts to the notify and reads the wake_on board), so an ensure must not fail because no `fleet sessions` has
     /// migrated the table yet. The squad and the flagship it never reads are left to
     /// `sessions_ready`.
     pub fn session_cells(&self, host: &str) -> Result<Vec<Vec<Value>>, String> {
@@ -1006,6 +1056,8 @@ impl<H: Http> Store<'_, H> {
                 ("nudge", NUDGE_COLUMN_DEFINITION),
                 ("notify", NOTIFY_COLUMN_DEFINITION),
                 ("wake_on", WAKE_ON_COLUMN_DEFINITION),
+                ("group_name", GROUP_COLUMN_DEFINITION),
+                ("aib_aliases", AIB_ALIASES_COLUMN_DEFINITION),
             ],
             &present,
         )?;
@@ -1295,11 +1347,95 @@ pub fn check_row(row: &SessionRow) -> Result<(), String> {
     if let Some(wake_on) = &row.wake_on {
         parse_wake_on(wake_on)?;
     }
+    if let Some(group) = &row.group {
+        rule("group", is_group(group), GROUP_RULE)?;
+    }
+    for alias in &row.aib_aliases {
+        rule("aib-alias", is_aib_alias(alias), AIB_ALIAS_RULE)?;
+    }
     rule(
         "updated_at",
         is_rfc3339_utc(&row.updated_at),
         "must be RFC 3339 UTC (2026-11-28T00:00:00Z)",
     )
+}
+
+/// What a row's group may be: a repo short name.
+pub const GROUP_RULE: &str = "must be 1-32 of a-z 0-9 - and not start with -";
+/// What each of a row's aib aliases may be: as a group, upper case allowed (`NUC`).
+pub const AIB_ALIAS_RULE: &str = "must be 1-32 of A-Z a-z 0-9 - and not start with -";
+
+fn is_group(s: &str) -> bool {
+    is_aib_alias(s) && !s.bytes().any(|b| b.is_ascii_uppercase())
+}
+
+fn is_aib_alias(s: &str) -> bool {
+    (1..=32).contains(&s.len())
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// The environment variable of the names an aib client answers to, its first name the reader its
+/// reads are recorded as; and of the name its posts are signed with.
+pub const AIB_NAME_KEY: &str = "AIB_NAME";
+pub const AIB_AUTHOR_KEY: &str = "AIB_AUTHOR";
+
+/// A name aib takes as a reader (`llm4cc`'s own rule): 1-64 of ASCII letters, digits, `-_.@`.
+fn is_aib_name(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+/// The `AIB_NAME` claudecat makes for a row: the session first (it is the reader), then the
+/// group and the aliases, a name given twice kept where it came first. `None` for a session that
+/// is not an aib name: nothing is made up in its place, and `aib_left_out` says why.
+pub fn generated_aib_name(
+    session: &str,
+    group: Option<&str>,
+    aliases: &[String],
+) -> Option<String> {
+    if !is_aib_name(session) {
+        return None;
+    }
+    let mut names = vec![session];
+    for name in group.into_iter().chain(aliases.iter().map(String::as_str)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Some(names.join(","))
+}
+
+/// Why a session gets no generated `AIB_NAME` and `AIB_AUTHOR`; `None` when it gets them.
+pub fn aib_left_out(session: &str) -> Option<String> {
+    (!is_aib_name(session)).then(|| {
+        format!(
+            "no AIB_NAME or AIB_AUTHOR is generated: session `{}` is not an aib name (1-64 of A-Z a-z 0-9 - _ . @)",
+            printable(session)
+        )
+    })
+}
+
+/// The `AIB_NAME` a row's claude is started with: the row's own `--env AIB_NAME=…` when it has
+/// one (as typed, `~` expanded as every env value is), else the generated one.
+pub fn exported_aib_name(row: &SessionRow, home: &str) -> Option<String> {
+    match row.env.get(AIB_NAME_KEY) {
+        Some(own) => Some(expand(own, home)),
+        None => generated_aib_name(&row.session, row.group.as_deref(), &row.aib_aliases),
+    }
+}
+
+/// The env a row's claude is started with: the generated aib names, and over them the row's own
+/// env, so a `--env AIB_NAME=…` or `--env AIB_AUTHOR=…` wins.
+fn launch_env(row: &SessionRow) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if let Some(names) = generated_aib_name(&row.session, row.group.as_deref(), &row.aib_aliases) {
+        env.insert(AIB_NAME_KEY.to_owned(), names);
+        env.insert(AIB_AUTHOR_KEY.to_owned(), row.session.clone());
+    }
+    env.extend(row.env.clone());
+    env
 }
 
 /// What a row's nudge may be: 1-500 characters, none a control character (a newline is one: the
@@ -1514,7 +1650,8 @@ fn tidy(path: &str) -> String {
 
 /// Every row as read (`list_sessions` without the allowlist), each checked again: a row that
 /// breaks a rule, or that a machine's allowlist does not allow, comes back `invalid` with the
-/// reason; none is dropped.
+/// reason; none is dropped. A row whose session is no aib name says too that no `AIB_NAME` is
+/// generated for it (such a session breaks the name rule as well, so it is never started).
 ///
 /// Then one row per host and directory (3.1), seen from the cells as they are whatever else is
 /// wrong with a row, and every row of a directory that two rows name is `invalid`, each naming
@@ -1545,6 +1682,12 @@ pub fn revalidate(
                     Some(earlier) => format!("{earlier}; {said}"),
                     None => said,
                 });
+            }
+            // an unreadable session (empty) has no name to speak of
+            if !l.session.is_empty() {
+                if let (Some(reason), Some(why)) = (&l.reason, aib_left_out(&l.session)) {
+                    l.reason = Some(format!("{reason}; {why}"));
+                }
             }
             l.state = if l.reason.is_some() { "invalid" } else { "ok" };
             l
@@ -1654,14 +1797,15 @@ pub(crate) fn expand(dir: &str, home: &str) -> String {
 /// and a pane whose shell is `shell`:
 ///
 /// ```text
-/// cd -- '<dir>' && [env 'KEY=VALUE' …] '<launcher>' <start flag> '-n' '<name>' <flag> '<value>'…
+/// cd -- '<dir>' && env 'KEY=VALUE' … '<launcher>' <start flag> '-n' '<name>' <flag> '<value>'…
 /// ```
 ///
 /// `--` keeps a path that starts with `-` from being read as an option of `cd`. Every word is
 /// one `quote()`d string. The env words sit before the launcher, the keys in the map's order
-/// (sorted), a value under `~` expanded with `home` as the row's dir is; a row with no env
-/// gives the line such a build always wrote. `Err` for a shell the line is not written for
-/// (fish, anything else).
+/// (sorted), a value under `~` expanded with `home` as the row's dir is: the row's env and the
+/// generated `AIB_NAME` and `AIB_AUTHOR` (`launch_env`). A row with neither (its session is no
+/// aib name) has no `env` word. `Err` for a shell the line is not written for (fish, anything
+/// else).
 pub fn pane_command(shell: Shell, row: &SessionRow, home: &str) -> Result<String, String> {
     if !shell.is_supported() {
         return Err(
@@ -1670,13 +1814,12 @@ pub fn pane_command(shell: Shell, row: &SessionRow, home: &str) -> Result<String
         );
     }
     let dir = quote(&expand(&row.dir, home));
-    let env: Vec<String> = row
-        .env
+    let env: Vec<String> = launch_env(row)
         .iter()
         .map(|(key, value)| quote(&format!("{key}={}", expand(value, home))))
         .collect();
-    // what the pane runs: the env words under `env` before them (nothing when the row has no
-    // env), then the launcher
+    // what the pane runs: the env words under `env` before them (nothing when there is none),
+    // then the launcher
     let program = if env.is_empty() {
         quote(&row.launcher)
     } else {
@@ -1747,6 +1890,11 @@ pub struct ActualState {
     pub running: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// That pid's start time (`stat` field 22), as the snapshot recorded it: what tells the pid
+    /// from a later process that reused it. Internal to the listing's own comparison; never
+    /// written out.
+    #[serde(skip)]
+    pub pid_start: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1779,6 +1927,12 @@ pub struct SessionsLine {
     /// snapshot for the host, none told of its desired sessions, no word of this (session,
     /// window), or the snapshot table could not be read at all.
     pub actual: Option<ActualState>,
+    /// The `AIB_NAME` the row's claude would be started with (`note_aib`); `None` for none, for
+    /// a line with no row, for a row that is not `ok` and for a row that cannot be read.
+    pub aib_name: Option<String>,
+    /// Whether the running claude has another `AIB_NAME` than that, so that a restart would
+    /// change it (`note_aib`); `None` where it cannot be told.
+    pub restart_to_apply: Option<bool>,
 }
 
 impl SessionsLine {
@@ -1789,6 +1943,8 @@ impl SessionsLine {
             dir: row.dir.clone(),
             row: Some(row),
             actual,
+            aib_name: None,
+            restart_to_apply: None,
         }
     }
 }
@@ -1824,6 +1980,7 @@ pub fn sessions_lines(
                     .map(|d| ActualState {
                         running: d.running,
                         pid: d.pid,
+                        pid_start: d.pid_start,
                         activity_at: d.activity_at.clone(),
                         health: d.health.clone(),
                         wake: d.wake.clone(),
@@ -1850,31 +2007,72 @@ pub fn sessions_lines(
                     actual: Some(ActualState {
                         running: Some(u.running),
                         pid: Some(u.pid),
+                        pid_start: None,
                         activity_at: u.activity_at.clone(),
                         health: u.health.clone(),
                         wake: None,
                         flag: Some(u.flag.clone()),
                         snapshot_at: row.updated_at.clone(),
                     }),
+                    aib_name: None,
+                    restart_to_apply: None,
                 })
         })
         .collect();
     (lines, undesired)
 }
 
+/// Fill in each row line's `aib_name`, and `restart_to_apply` where it can be told: a row that
+/// is `ok`, of this machine (`me`; a pid of another host's snapshot names nothing here), with a
+/// claude's pid told and a name to export, whose process's environment `running` can read.
+/// `running` answers `None` when it cannot, and `Some(None)` for an environment with no
+/// `AIB_NAME`. It is given the pid's recorded start (`pid_start`, `None` where the snapshot told
+/// none) beside the pid, so a pid reused since the snapshot is told apart from the claude the
+/// snapshot saw. Only looked at: nothing is restarted or signalled.
+///
+/// A row that is not `ok` gets neither: `fleet ensure` would not start it, so what it would
+/// export is nothing, and what its running claude carries is not its to compare.
+pub fn note_aib(
+    lines: &mut [SessionsLine],
+    home: &str,
+    me: Option<&str>,
+    running: &dyn Fn(u32, Option<u64>) -> Option<Option<String>>,
+) {
+    for line in lines {
+        let Some(listed) = &line.row else {
+            continue;
+        };
+        line.aib_name = listed.row().and_then(|row| exported_aib_name(&row, home));
+        line.restart_to_apply = (|| {
+            if me != Some(line.host.as_str()) {
+                return None;
+            }
+            let wanted = exported_aib_name(&listed.row()?, home)?;
+            let actual = line.actual.as_ref()?;
+            let has = running(actual.pid?, actual.pid_start)?;
+            Some(has.as_deref() != Some(wanted.as_str()))
+        })();
+    }
+}
+
+/// What FLAG says of a line whose running claude does not have the `AIB_NAME` its row exports.
+pub const RESTART_TO_APPLY: &str = "restart-to-apply";
+
 /// The sessions table: SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY
-/// WAKE_ON EN ROW REASON, then what the hosts' last snapshots said actually runs there: RUN PID
+/// WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON, then what the hosts' last snapshots said actually runs there: RUN PID
 /// ACTIVE HEALTH WAKE FLAG SNAP. ROW is the row's validity (`ok` or `invalid`; `-`: no row, a
 /// claude beyond the desired list). NUDGE is `default` for a row with none of its own, NOTIFY
-/// and WAKE_ON `-` for the log only and no board wake. RUN is `yes` or `no`; ACTIVE and SNAP are
+/// and WAKE_ON `-` for the log only and no board wake. GROUP and ALIASES (comma-separated) are `-`
+/// for none; AIB_NAME is what the row would export. FLAG is the snapshot's, with
+/// `restart-to-apply` added (`note_aib`). RUN is `yes` or `no`; ACTIVE and SNAP are
 /// ages; everything not told is `-`. Every
 /// cell goes through `printable`, `args` and `env` (masked, `shown_env`) as JSON included: JSON
 /// escapes C0 itself, and would let DEL and C1 through as they are.
 pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
-    const HEADER: [&str; 23] = [
+    const HEADER: [&str; 26] = [
         "SQUAD", "HOST", "SESSION", "WINDOW", "START", "NAME", "DIR", "LAUNCHER", "ARGS", "ENV",
-        "NUDGE", "NOTIFY", "WAKE_ON", "EN", "ROW", "REASON", "RUN", "PID", "ACTIVE", "HEALTH",
-        "WAKE", "FLAG", "SNAP",
+        "NUDGE", "NOTIFY", "WAKE_ON", "GROUP", "ALIASES", "AIB_NAME", "EN", "ROW", "REASON", "RUN",
+        "PID", "ACTIVE", "HEALTH", "WAKE", "FLAG", "SNAP",
     ];
     let dash = || "-".to_owned();
     let cell = |v: &Option<String>| printable(v.as_deref().unwrap_or("-"));
@@ -1940,6 +2138,11 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
             .unwrap_or_else(dash),
             row.map(|r| cell(&r.notify)).unwrap_or_else(dash),
             row.map(|r| cell(&r.wake_on)).unwrap_or_else(dash),
+            row.map(|r| cell(&r.group)).unwrap_or_else(dash),
+            row.and_then(|r| r.aib_aliases.as_ref())
+                .filter(|a| !a.is_empty())
+                .map_or_else(dash, |a| printable(&a.join(","))),
+            cell(&line.aib_name),
             row.and_then(|r| r.enabled)
                 .map(|e| u8::from(e).to_string())
                 .unwrap_or_else(dash),
@@ -1956,7 +2159,20 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
             age(actual.and_then(|a| a.activity_at.as_deref())),
             told(&|a| a.health.clone()),
             told(&|a| a.wake.clone()),
-            told(&|a| a.flag.clone()),
+            {
+                let flags: Vec<String> = actual
+                    .and_then(|a| a.flag.as_deref().map(printable))
+                    .into_iter()
+                    .chain(
+                        (line.restart_to_apply == Some(true)).then(|| RESTART_TO_APPLY.to_owned()),
+                    )
+                    .collect();
+                if flags.is_empty() {
+                    dash()
+                } else {
+                    flags.join(",")
+                }
+            },
             age(actual.map(|a| a.snapshot_at.as_str())),
         ]);
     }
@@ -1983,7 +2199,7 @@ pub fn render_hosts_table(rows: &[ListedHost]) -> String {
 }
 
 /// The lines as JSON, to be read by a person or a terminal: each row as it always was, with
-/// `actual` — what the host's last snapshot said of the session — or `null` where that snapshot
+/// `aib_name`, `restart_to_apply` (`null` where it cannot be told) and `actual` — what the host's last snapshot said of the session — or `null` where that snapshot
 /// says nothing of the line. A line beyond the desired list has no row: its `state` is `null`
 /// and `actual` carries `running-not-desired`. Every control character inside a string is shown
 /// as `\u{…}`, as the table shows it: JSON's own escapes cover C0 only, and would let DEL and
@@ -2005,6 +2221,7 @@ fn line_value(line: &SessionsLine) -> Value {
                 "nudge": Value::Null,
                 "notify": Value::Null,
                 "wake_on": Value::Null,
+                "group": Value::Null,
                 "squad": Value::Null,
                 "flagship": false,
                 "state": Value::Null,
@@ -2015,6 +2232,8 @@ fn line_value(line: &SessionsLine) -> Value {
             value
         }
     };
+    value["aib_name"] = json!(line.aib_name);
+    value["restart_to_apply"] = json!(line.restart_to_apply);
     value["actual"] = line.actual.as_ref().map_or(Value::Null, |a| {
         serde_json::to_value(a).unwrap_or(Value::Null)
     });
@@ -2103,6 +2322,8 @@ mod tests {
             nudge: None,
             notify: None,
             wake_on: None,
+            group: None,
+            aib_aliases: Vec::new(),
             enabled: true,
             updated_at: "2026-11-20T00:00:00Z".into(),
         }
@@ -2323,29 +2544,29 @@ mod tests {
         // conversation (4.4), from the same line
         assert_eq!(
             line(&r),
-            "cd -- '/home/u/c/agent-portal-tpm' && { 'claude' '--continue' '-n' 'Bsr nuc' || 'claude' '-n' 'Bsr nuc'; }"
+            "cd -- '/home/u/c/agent-portal-tpm' && { env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=bsrnuc' 'claude' '--continue' '-n' 'Bsr nuc' || env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=bsrnuc' 'claude' '-n' 'Bsr nuc'; }"
         );
         r.start = Start::New;
         assert_eq!(
             line(&r),
-            "cd -- '/home/u/c/agent-portal-tpm' && 'claude' '-n' 'Bsr nuc'"
+            "cd -- '/home/u/c/agent-portal-tpm' && env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=bsrnuc' 'claude' '-n' 'Bsr nuc'"
         );
         r.start = Start::Resume;
         assert_eq!(
             line(&r),
-            "cd -- '/home/u/c/agent-portal-tpm' && 'claude' '--resume' 'Bsr nuc' '-n' 'Bsr nuc'"
+            "cd -- '/home/u/c/agent-portal-tpm' && env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=bsrnuc' 'claude' '--resume' 'Bsr nuc' '-n' 'Bsr nuc'"
         );
         // a flag and its value are each one word; the launcher is the row's
         r.args = vec!["--remote-control".into(), "finance-engineering".into()];
         r.launcher = "zcode".into();
         assert_eq!(
             line(&r),
-            "cd -- '/home/u/c/agent-portal-tpm' && 'zcode' '--resume' 'Bsr nuc' '-n' 'Bsr nuc' '--remote-control' 'finance-engineering'"
+            "cd -- '/home/u/c/agent-portal-tpm' && env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=bsrnuc' 'zcode' '--resume' 'Bsr nuc' '-n' 'Bsr nuc' '--remote-control' 'finance-engineering'"
         );
         r.start = Start::Continue;
         assert_eq!(
             line(&r),
-            "cd -- '/home/u/c/agent-portal-tpm' && { 'zcode' '--continue' '-n' 'Bsr nuc' '--remote-control' 'finance-engineering' || 'zcode' '-n' 'Bsr nuc' '--remote-control' 'finance-engineering'; }"
+            "cd -- '/home/u/c/agent-portal-tpm' && { env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=bsrnuc' 'zcode' '--continue' '-n' 'Bsr nuc' '--remote-control' 'finance-engineering' || env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=bsrnuc' 'zcode' '-n' 'Bsr nuc' '--remote-control' 'finance-engineering'; }"
         );
         // a quote in a directory or a name ends its word and reopens it
         r.dir = "/o'brien".into();
@@ -2354,7 +2575,7 @@ mod tests {
         r.start = Start::Resume;
         assert_eq!(
             line(&r),
-            "cd -- '/o'\\''brien' && 'zcode' '--resume' 'it'\\''s' '-n' 'it'\\''s'"
+            "cd -- '/o'\\''brien' && env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=bsrnuc' 'zcode' '--resume' 'it'\\''s' '-n' 'it'\\''s'"
         );
         // `--` is what keeps a path taken for an option from being one: the line keeps it
         // even for a directory no rule allows (validation refuses the row before this)
@@ -2396,7 +2617,8 @@ mod tests {
         // the keys in the map's order (sorted), every KEY=VALUE one quoted word, a value under
         // `~` (or a bare `~`) expanded with the home of the machine that types, as a row's dir
         // is; `~other` is left as written. No env: the line is what it was before env existed.
-        let env_words = "env 'A_KEY=1' 'B_KEY=two words '\\''x'\\''' \
+        let env_words =
+            "env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=bsrnuc' 'A_KEY=1' 'B_KEY=two words '\\''x'\\''' \
 'CLAUDE_CONFIG_DIR=/home/u/.claude-work' 'EMPTY=' 'JUST_TILDE=/home/u' 'NO_TILDE=~other/x'";
         assert_eq!(
             line(&r),
@@ -2424,13 +2646,13 @@ mod tests {
             assert_eq!(pane_command(shell, &r, home), Ok(line(&r)));
         }
         assert!(pane_command(Shell::Fish, &r, home).is_err());
-        // no env: byte for byte the line of a build without env
+        // no env of its own: only the generated aib names stand before the launcher
         r.env.clear();
         r.args.clear();
         r.start = Start::New;
         assert_eq!(
             line(&r),
-            "cd -- '/home/u/c/agent-portal-tpm' && 'claude' '-n' 'Bsr nuc'"
+            "cd -- '/home/u/c/agent-portal-tpm' && env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=bsrnuc' 'claude' '-n' 'Bsr nuc'"
         );
     }
 
@@ -2496,6 +2718,8 @@ mod tests {
             "squad",
             "flagship",
             "wake_on",
+            "group_name",
+            "aib_aliases",
         ]
         .into_iter()
         .map(|c| json!([text(c)]))
@@ -2583,6 +2807,8 @@ mod tests {
             "squad",
             "flagship",
             "wake_on",
+            "group_name",
+            "aib_aliases",
         ]
         .into_iter()
         .map(|c| json!([text(c)]))
@@ -2636,7 +2862,8 @@ mod tests {
     }
 
     /// `session_cells` on a table whose columns are `names`, with `alters` columns to add first
-    /// (the env, the nudge, the notify, the wake_on, in that order, as far as they are missing):
+    /// (the env, the nudge, the notify, the wake_on, the group_name, the aib_aliases, in that order, as
+    /// far as they are missing):
     /// what was sent and read back.
     fn cells_of(names: &[&str], row: Vec<Value>, alters: usize) -> (Vec<String>, Vec<Vec<Value>>) {
         let names: Vec<Value> = names.iter().map(|c| json!([text(c)])).collect();
@@ -2710,16 +2937,19 @@ mod tests {
             text("2026-11-28T00:00:00Z"),
             text("{\"CLAUDE_CONFIG_DIR\":\"~/.claude-work\"}"),
         ];
-        let (sent, cells) = cells_of(&old, row.clone(), 4);
+        let (sent, cells) = cells_of(&old, row.clone(), 6);
         // the columns are added before the read, each in a call of its own: these are the added
-        // columns `fleet ensure` reads (the env, the nudge, the notify, the wake_on), and an
+        // columns `fleet ensure` reads (the env, the nudge, the notify, the wake_on, the group
+        // and the aliases), and an
         // ensure must not fail because no `fleet sessions` has migrated the table yet
-        assert_eq!(sent.len(), 6, "{sent:?}");
+        assert_eq!(sent.len(), 8, "{sent:?}");
         for (i, column) in [
             "env TEXT NOT NULL DEFAULT",
             "nudge TEXT",
             "notify TEXT",
             "wake_on TEXT",
+            "group_name TEXT",
+            "aib_aliases TEXT NOT NULL DEFAULT",
         ]
         .iter()
         .enumerate()
@@ -2733,9 +2963,9 @@ mod tests {
             );
         }
         assert!(
-            sent[5].contains("SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, NULL AS squad, NULL AS flagship, wake_on FROM"),
+            sent[7].contains("SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, NULL AS squad, NULL AS flagship, wake_on, group_name, aib_aliases FROM"),
             "{}",
-            sent[5]
+            sent[7]
         );
         assert_eq!(cells, vec![row.clone()]);
         // read back, the row carries its env
@@ -2770,6 +3000,8 @@ mod tests {
             "squad",
             "flagship",
             "wake_on",
+            "group_name",
+            "aib_aliases",
         ];
         let (sent, _) = cells_of(&fresh, row.clone(), 0);
         assert_eq!(sent.len(), 2, "{sent:?}");
@@ -2779,13 +3011,24 @@ mod tests {
         let env_only: Vec<&str> = fresh
             .iter()
             .copied()
-            .filter(|c| !matches!(*c, "nudge" | "notify" | "wake_on"))
+            .filter(|c| {
+                !matches!(
+                    *c,
+                    "nudge" | "notify" | "wake_on" | "group_name" | "aib_aliases"
+                )
+            })
             .collect();
-        let (sent, _) = cells_of(&env_only, row, 3);
-        assert_eq!(sent.len(), 5, "{sent:?}");
+        let (sent, _) = cells_of(&env_only, row, 5);
+        assert_eq!(sent.len(), 7, "{sent:?}");
         assert!(sent[1].contains("ADD COLUMN nudge TEXT"), "{}", sent[1]);
         assert!(sent[2].contains("ADD COLUMN notify TEXT"), "{}", sent[2]);
         assert!(sent[3].contains("ADD COLUMN wake_on TEXT"), "{}", sent[3]);
+        assert!(
+            sent[4].contains("ADD COLUMN group_name TEXT"),
+            "{}",
+            sent[4]
+        );
+        assert!(sent[5].contains("ADD COLUMN aib_aliases"), "{}", sent[5]);
         assert!(
             !sent.iter().any(|s| s.contains("ADD COLUMN env")),
             "{sent:?}"
@@ -3075,7 +3318,7 @@ mod tests {
                     "ok1 invalid {}",
                     of("~/c/agent-portal-tpm", &["short", "two"], "nuc")
                 ),
-                "a:b invalid session must be 1-64 of A-Z a-z 0-9 _ -".to_owned(),
+                "a:b invalid session must be 1-64 of A-Z a-z 0-9 _ -; no AIB_NAME or AIB_AUTHOR is generated: session `a:b` is not an aib name (1-64 of A-Z a-z 0-9 - _ . @)".to_owned(),
                 "dash invalid name must not start with - (it would be read as a flag)".to_owned(),
                 "path invalid launcher must be a bare name of A-Z a-z 0-9 _ -".to_owned(),
                 "evil invalid flag `--evil` is not in this machine's allowlist".to_owned(),
@@ -3438,6 +3681,8 @@ mod tests {
             nudge: None,
             notify: None,
             wake_on: None,
+            group: None,
+            aib_aliases: Some(vec![]),
             enabled: Some(false),
             updated_at: Some("2026-11-28T00:00:00Z".into()),
             squad: None,
@@ -3458,6 +3703,8 @@ mod tests {
             nudge: None,
             notify: None,
             wake_on: None,
+            group: None,
+            aib_aliases: None,
             enabled: None,
             updated_at: None,
             squad: None,
@@ -3472,10 +3719,10 @@ mod tests {
         // columns of the actual state are all `-`, no snapshot having been read. A row that was
         // read has the nudge `default` where it has none of its own; one that was not, `-`
         let lines = [
-            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  ENV        NUDGE    NOTIFY  WAKE_ON  EN  ROW      REASON                                                                                   RUN  PID  ACTIVE  HEALTH  WAKE  FLAG  SNAP",
-            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    {}         default  -       -        1   ok                                                                                                -    -    -       -       -     -     -",
-            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    {\"A\":\"x\"}  -        -       -        0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -                                          -    -    -       -       -     -     -",
-            "-      nuc   odd      -       -         -        -                     -         -     -          -        -       -        -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing  -    -    -       -       -     -     -",
+            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  ENV        NUDGE    NOTIFY  WAKE_ON  GROUP  ALIASES  AIB_NAME  EN  ROW      REASON                                                                                   RUN  PID  ACTIVE  HEALTH  WAKE  FLAG  SNAP",
+            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    {}         default  -       -        -      -        -         1   ok                                                                                                -    -    -       -       -     -     -",
+            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    {\"A\":\"x\"}  -        -       -        -      -        -         0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -                                          -    -    -       -       -     -     -",
+            "-      nuc   odd      -       -         -        -                     -         -     -          -        -       -        -      -        -         -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing  -    -    -       -       -     -     -",
         ];
         let ok = Listed {
             squad: Some("bsr".into()),
@@ -3492,7 +3739,7 @@ mod tests {
         assert_eq!(table.lines().collect::<Vec<_>>(), lines.to_vec(), "{table}");
         assert_eq!(
             render_sessions_table(&[], LISTING_NOW),
-            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  ENV  NUDGE  NOTIFY  WAKE_ON  EN  ROW  REASON  RUN  PID  ACTIVE  HEALTH  WAKE  FLAG  SNAP\n"
+            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  ENV  NUDGE  NOTIFY  WAKE_ON  GROUP  ALIASES  AIB_NAME  EN  ROW  REASON  RUN  PID  ACTIVE  HEALTH  WAKE  FLAG  SNAP\n"
         );
         assert_eq!(render_hosts_table(&[]), "HOST  SSH  CAPS  STATE  REASON\n");
     }
@@ -3527,6 +3774,7 @@ mod tests {
                 "dir": "~/c/agent-portal-tpm", "name": "Bsr nuc", "start": "continue",
                 "launcher": "claude", "args": ["--remote-control", "finance-engineering"],
                 "env": {}, "nudge": null, "notify": null, "wake_on": null,
+                "group": null, "aib_aliases": [],
                 "squad": null, "flagship": false,
                 "enabled": true, "updated_at": "2026-11-20T00:00:00Z", "state": "invalid",
             })
@@ -3896,7 +4144,7 @@ mod tests {
         assert!(table
             .lines()
             .map(squeeze)
-            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - 1 ok - - - - - - -"));
+            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok - - - - - - -"));
         for (what, text) in [("table", table), ("json", json_out)] {
             let raw = text
                 .chars()
@@ -4292,6 +4540,7 @@ mod tests {
             state: "ok".to_owned(),
             running,
             pid: running.filter(|r| *r).map(|_| 4242),
+            pid_start: None,
             activity_at: running
                 .filter(|r| *r)
                 .map(|_| "2026-11-20T10:10:02Z".to_owned()),
@@ -4373,6 +4622,7 @@ mod tests {
             state: "ok".to_owned(),
             running: None,
             pid: None,
+            pid_start: None,
             activity_at: None,
             health: None,
             wake: None,
@@ -4459,10 +4709,10 @@ mod tests {
         assert_eq!(
             squeezed,
             [
-                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
-                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - 1 ok yes 4242 1m busy - - 1m",
-                "- gpu bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - 1 ok no - - - - desired-not-running 2h",
-                "- nuc stray - - - /home/u/stray - - - - - - - - yes 9 11m compact-stuck - running-not-desired 1m",
+                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
+                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok yes 4242 1m busy - - 1m",
+                "- gpu bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok no - - - - desired-not-running 2h",
+                "- nuc stray - - - /home/u/stray - - - - - - - - - - - yes 9 11m compact-stuck - running-not-desired 1m",
             ],
             "{out}"
         );
@@ -4478,8 +4728,8 @@ mod tests {
         assert_eq!(
             squeezed,
             [
-                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
-                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - 1 ok - - - - - - -",
+                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
+                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok - - - - - - -",
             ],
             "{out}"
         );
@@ -4806,7 +5056,7 @@ mod tests {
                 .clone()
         };
         let plain = args(&base());
-        assert_eq!(plain.len(), 16);
+        assert_eq!(plain.len(), 18);
         assert_eq!(
             (&plain[13], &plain[14], &plain[15]),
             (
@@ -4827,12 +5077,22 @@ mod tests {
         // the columns are in the table of a new database, in the migration, and in the writes,
         // in one order
         assert!(CREATE_SESSIONS_SQL
-            .contains("env TEXT NOT NULL DEFAULT '{}', nudge TEXT, notify TEXT, wake_on TEXT,"));
+            .contains("env TEXT NOT NULL DEFAULT '{}', nudge TEXT, notify TEXT, wake_on TEXT, group_name TEXT, aib_aliases TEXT NOT NULL DEFAULT '[]',"));
         assert_eq!(
             ADDED_COLUMNS.map(|(name, _)| name),
-            ["squad", "flagship", "env", "nudge", "notify", "wake_on"]
+            [
+                "squad",
+                "flagship",
+                "env",
+                "nudge",
+                "notify",
+                "wake_on",
+                "group_name",
+                "aib_aliases"
+            ]
         );
-        assert!(UPSERT_SESSION_SQL.contains("flagship, env, nudge, notify, wake_on) VALUES"));
+        assert!(UPSERT_SESSION_SQL
+            .contains("flagship, env, nudge, notify, wake_on, group_name, aib_aliases) VALUES"));
         assert!(UPSERT_SESSION_SQL.contains(
             "nudge = excluded.nudge, notify = excluded.notify, wake_on = excluded.wake_on"
         ));
@@ -4870,21 +5130,25 @@ mod tests {
         let out = render_sessions_table(&lines, LISTING_NOW);
         let squeezed: Vec<String> = out.lines().map(squeeze).collect();
         assert!(
-            squeezed[0].contains("ENV NUDGE NOTIFY WAKE_ON EN ROW"),
+            squeezed[0].contains("ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW"),
             "{out}"
         );
         assert!(squeezed[0].contains("HEALTH WAKE FLAG SNAP"), "{out}");
         // NUDGE: `default` for none, the text otherwise (shown through `printable`); NOTIFY and
         // WAKE_ON `-` for none
         assert!(
-            squeezed[1].contains(" {} default - - 1 ok yes 4242 1m compact-stuck cannot-wake - 1m"),
+            squeezed[1]
+                .contains(" {} default - - - - - 1 ok yes 4242 1m compact-stuck cannot-wake - 1m"),
             "{out}"
         );
         assert!(
-            squeezed[2].contains(" {} go on aib:claude-code:NUC aib:b:t2 1 ok - "),
+            squeezed[2].contains(" {} go on aib:claude-code:NUC aib:b:t2 - - - 1 ok - "),
             "{out}"
         );
-        assert!(squeezed[3].contains(" {} tab\\u{9}here - - 1 ok "), "{out}");
+        assert!(
+            squeezed[3].contains(" {} tab\\u{9}here - - - - - 1 ok "),
+            "{out}"
+        );
         // the JSON: nudge, notify and wake_on as given, null for none; wake in `actual`
         let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
         assert_eq!(
@@ -4896,5 +5160,427 @@ mod tests {
         assert_eq!(v[1]["wake_on"], "aib:b:t2");
         assert_eq!(v[0]["actual"]["wake"], "cannot-wake");
         assert!(v[1]["actual"].is_null());
+    }
+
+    // ---- the aib names: --group, --aib-alias, AIB_NAME and AIB_AUTHOR ---------------------
+
+    /// `base()` with a group and aliases, started new, with no flags of its own.
+    fn grouped(group: Option<&str>, aliases: &[&str]) -> SessionRow {
+        SessionRow {
+            args: vec![],
+            start: Start::New,
+            group: group.map(str::to_owned),
+            aib_aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+            ..base()
+        }
+    }
+
+    #[test]
+    fn a_group_and_an_alias_are_held_to_their_characters_and_length() {
+        let longest = "a".repeat(32);
+        for good in ["bsr", "wf-2", "0", &longest] {
+            assert_eq!(check_row(&grouped(Some(good), &[])), Ok(()), "{good}");
+            assert_eq!(check_row(&grouped(None, &[good])), Ok(()), "{good}");
+        }
+        // upper case: an alias only
+        assert_eq!(check_row(&grouped(None, &["NUC", "mGpu"])), Ok(()));
+        assert_eq!(
+            check_row(&grouped(Some("NUC"), &[])),
+            Err(format!("group {GROUP_RULE}"))
+        );
+        let long = "a".repeat(33);
+        for bad in ["", "-a", "a b", "a,b", "a_b", "a.b", "é", "a\n", &long] {
+            assert_eq!(
+                check_row(&grouped(Some(bad), &[])),
+                Err(format!("group {GROUP_RULE}")),
+                "{bad:?}"
+            );
+            // any one of the aliases
+            assert_eq!(
+                check_row(&grouped(None, &["fine", bad])),
+                Err(format!("aib-alias {AIB_ALIAS_RULE}")),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_group_and_aliases_are_written_and_read_back_in_the_cells_after_wake_on() {
+        let membership = Membership::default();
+        let args = |row: &SessionRow| {
+            upsert_session_request(row, &membership)["stmt"]["args"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let none = args(&base());
+        assert_eq!(
+            (&none[16], &none[17]),
+            (&json!({"type":"null"}), &text("[]"))
+        );
+        let set = args(&grouped(Some("bsr"), &["NUC", "mgpu"]));
+        assert_eq!(
+            (&set[16], &set[17]),
+            (&text("bsr"), &text("[\"NUC\",\"mgpu\"]"))
+        );
+        let with = |group: Value, aliases: Value| {
+            read("bsrnuc", move |c| {
+                let null = || json!({"type":"null"});
+                c.extend([text("{}"), null(), null(), null(), null(), null()]);
+                c.extend([group, aliases]);
+            })
+        };
+        let r = with(text("bsr"), text("[\"NUC\",\"mgpu\"]"));
+        assert_eq!(r.group.as_deref(), Some("bsr"));
+        assert_eq!(
+            r.aib_aliases,
+            Some(vec!["NUC".to_owned(), "mgpu".to_owned()])
+        );
+        assert_eq!(r.reason, None);
+        let r = with(json!({"type":"null"}), text("[]"));
+        assert_eq!((r.group, r.aib_aliases), (None, Some(vec![])));
+        // a local copy from before them: no cell, none
+        let r = read("bsrnuc", |_| {});
+        assert_eq!((r.group, r.aib_aliases), (None, Some(vec![])));
+        // a cell that cannot be read makes the row invalid, and says which
+        let one = || json!({"type":"integer","value":"1"});
+        for (group, aliases, said) in [
+            (one(), text("[]"), "group_name is not text (integer)"),
+            (text("g"), one(), "aib_aliases is not text (integer)"),
+            (text("g"), json!({"type":"null"}), "aib_aliases is NULL"),
+            (
+                text("g"),
+                text("NUC"),
+                "aib_aliases is not a JSON array of strings",
+            ),
+        ] {
+            let r = with(group, aliases);
+            assert_eq!(
+                r.reason.as_deref(),
+                Some(format!("cannot be read: {said}").as_str())
+            );
+        }
+    }
+
+    /// A `group_name` / `aib_aliases` cell that reads back as text but breaks the names' rules
+    /// makes the row `invalid` on revalidation, as `fleet sessions` reads it: `validate`'s
+    /// refusal, not the cell's shape, says so. A NULL group is none, and refuses nothing.
+    #[test]
+    fn revalidate_refuses_a_bad_group_or_aliases_read_back_as_text() {
+        let read_back = |group: Value, aliases: Value| {
+            let r = base();
+            let null = || json!({"type":"null"});
+            let mut c = vec![
+                text(&r.host),
+                text(&r.session),
+                null(),
+                text(&r.dir),
+                text(&r.name),
+                text(r.start.as_str()),
+                text(&r.launcher),
+                text(&serde_json::to_string(&r.args).unwrap()),
+                json!({"type":"integer","value":"1"}),
+                text(&r.updated_at),
+            ];
+            c.extend([text("{}"), null(), null(), null(), null(), null()]);
+            c.extend([group, aliases]);
+            read_cells(
+                &[Value::Array(c)],
+                &Allow::default(),
+                "/home/u",
+                Some("nuc"),
+            )
+            .into_iter()
+            .next()
+            .unwrap()
+        };
+        let good = read_back(text("bsr"), text("[\"mgpu\",\"NUC\"]"));
+        assert_eq!((good.state, good.reason.as_deref()), ("ok", None));
+        let none = read_back(json!({"type":"null"}), text("[]"));
+        assert_eq!(
+            (none.state, none.reason.as_deref()),
+            ("ok", None),
+            "no group is no fault"
+        );
+        for (group, aliases, said) in [
+            (text("NUC"), text("[]"), format!("group {GROUP_RULE}")),
+            (text("-bsr"), text("[]"), format!("group {GROUP_RULE}")),
+            (
+                text("bsr"),
+                text("[\"a,b\"]"),
+                format!("aib-alias {AIB_ALIAS_RULE}"),
+            ),
+            (
+                text("bsr"),
+                text("[\"\"]"),
+                format!("aib-alias {AIB_ALIAS_RULE}"),
+            ),
+            (
+                text("bsr"),
+                text("[\"-x\"]"),
+                format!("aib-alias {AIB_ALIAS_RULE}"),
+            ),
+        ] {
+            let r = read_back(group, aliases);
+            assert_eq!(r.state, "invalid", "{said}");
+            assert!(
+                r.reason.as_deref().is_some_and(|why| why.contains(&said)),
+                "{said}: {:?}",
+                r.reason
+            );
+            assert_eq!(r.row(), None, "an invalid row is no row to act on");
+        }
+    }
+
+    /// In `--json`, `aib_aliases` is as `args` and `env` are: on a desired row's line only
+    /// where its cell could be read (there as `[]` for none), omitted where it could not, and
+    /// absent from a line with no row at all.
+    #[test]
+    fn aib_aliases_in_json_follows_args_and_env() {
+        let row = a_row("nuc", "bsr", None);
+        let (lines, _) = sessions_lines(std::slice::from_ref(&row), Some(&[]));
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        assert_eq!(
+            v[0]["aib_aliases"],
+            json!([]),
+            "a readable cell, none given"
+        );
+        assert!(v[0].get("args").is_some() && v[0].get("env").is_some());
+
+        let mut unreadable = row;
+        unreadable.aib_aliases = None;
+        let (lines, _) = sessions_lines(&[unreadable], Some(&[]));
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        assert!(
+            v[0].get("aib_aliases").is_none(),
+            "a cell that could not be read omits the field, as args and env do: {}",
+            v[0]
+        );
+
+        let stray = UndesiredSession {
+            tmux: "stray".to_owned(),
+            pid: 9,
+            cwd: Some("/srv/stray".to_owned()),
+            running: true,
+            activity_at: None,
+            health: None,
+            flag: "running-not-desired".to_owned(),
+        };
+        let snapshots = vec![a_snapshot("nuc", 60, vec![], vec![stray])];
+        let (_, undesired) = sessions_lines(&[], Some(&snapshots));
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&undesired)).unwrap();
+        for key in ["aib_aliases", "args", "env"] {
+            assert!(v[0].get(key).is_none(), "no row, no {key}: {}", v[0]);
+        }
+        assert_eq!(v[0]["group"], Value::Null);
+    }
+
+    #[test]
+    fn aib_name_is_the_session_then_the_group_then_the_aliases_without_repeats() {
+        let name = |session: &str, group: Option<&str>, aliases: &[&str]| {
+            let aliases: Vec<String> = aliases.iter().map(|a| (*a).to_owned()).collect();
+            generated_aib_name(session, group, &aliases)
+        };
+        let is = |s: &str| Some(s.to_owned());
+        assert_eq!(name("bsrgpu", None, &[]), is("bsrgpu"));
+        assert_eq!(
+            name("bsrgpu", Some("bsr"), &["mgpu", "NUC"]),
+            is("bsrgpu,bsr,mgpu,NUC")
+        );
+        // no group: the aliases follow the session, in the order given
+        assert_eq!(name("bsrgpu", None, &["z", "a"]), is("bsrgpu,z,a"));
+        // a name given twice stays where it came first; the session is first whatever repeats it
+        assert_eq!(
+            name("cat", Some("cat"), &["mgpu", "cat", "mgpu", "NUC"]),
+            is("cat,mgpu,NUC")
+        );
+        // a session that is no aib name gets nothing, and the reason names it
+        let long = "a".repeat(65);
+        for bad in ["two words", "a,b", "a:b", "", &long] {
+            assert_eq!(name(bad, Some("bsr"), &["NUC"]), None, "{bad:?}");
+            assert!(aib_left_out(bad).is_some(), "{bad:?}");
+        }
+        assert_eq!(aib_left_out("bsr_gpu"), None);
+    }
+
+    #[test]
+    fn the_pane_line_exports_the_aib_names_quoted_and_the_rows_own_env_wins() {
+        let home = "/home/u";
+        let line = |r: &SessionRow| pane_command(Shell::Bash, r, home).unwrap();
+        let cd = "cd -- '/home/u/c/agent-portal-tpm' &&";
+        let mut r = grouped(Some("bsr"), &["mgpu", "NUC"]);
+        assert_eq!(
+            line(&r),
+            format!("{cd} env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=bsrnuc,bsr,mgpu,NUC' 'claude' '-n' 'Bsr nuc'")
+        );
+        // `--continue` and its fallback alike
+        r.start = Start::Continue;
+        let words = "env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=bsrnuc,bsr,mgpu,NUC' 'claude'";
+        assert_eq!(
+            line(&r),
+            format!("{cd} {{ {words} '--continue' '-n' 'Bsr nuc' || {words} '-n' 'Bsr nuc'; }}")
+        );
+        r.start = Start::New;
+        // the row's own AIB_NAME wins and is quoted as any env value; the author is still made
+        r.env = BTreeMap::from([("AIB_NAME".to_owned(), "it's,me".to_owned())]);
+        assert_eq!(
+            line(&r),
+            format!("{cd} env 'AIB_AUTHOR=bsrnuc' 'AIB_NAME=it'\\''s,me' 'claude' '-n' 'Bsr nuc'")
+        );
+        assert_eq!(exported_aib_name(&r, home).as_deref(), Some("it's,me"));
+        r.env = BTreeMap::from([("AIB_AUTHOR".to_owned(), "someone".to_owned())]);
+        assert_eq!(
+            line(&r),
+            format!("{cd} env 'AIB_AUTHOR=someone' 'AIB_NAME=bsrnuc,bsr,mgpu,NUC' 'claude' '-n' 'Bsr nuc'")
+        );
+        // a session that is no aib name: nothing generated, only what the row itself gives
+        r.session = "two words".to_owned();
+        r.env.clear();
+        assert_eq!(line(&r), format!("{cd} 'claude' '-n' 'Bsr nuc'"));
+        assert_eq!(exported_aib_name(&r, home), None);
+        r.env = BTreeMap::from([("AIB_NAME".to_owned(), "own".to_owned())]);
+        assert_eq!(
+            line(&r),
+            format!("{cd} env 'AIB_NAME=own' 'claude' '-n' 'Bsr nuc'")
+        );
+    }
+
+    #[test]
+    fn restart_to_apply_is_told_only_where_the_running_claudes_environment_says_so() {
+        let ok = |session: &str, env: &[(&str, &str)]| Listed {
+            state: "ok",
+            session: session.into(),
+            ..Listed::from_row(&SessionRow {
+                env: env
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                ..grouped(Some("bsr"), &[])
+            })
+        };
+        let rows = vec![
+            ok("same", &[]),
+            ok("differs", &[]),
+            ok("unset", &[]),
+            ok("unreadable", &[]),
+            ok("reused", &[]),
+            ok("stopped", &[]),
+            Listed {
+                state: "invalid",
+                reason: Some("no".into()),
+                ..ok("invalid", &[])
+            },
+            ok("own", &[("AIB_NAME", "chosen")]),
+            Listed {
+                host: "gpu".into(),
+                ..ok("elsewhere", &[])
+            },
+        ];
+        let pid = |row: &Listed| match row.session.as_str() {
+            "same" => Some(1),
+            "differs" => Some(2),
+            "unset" => Some(3),
+            "unreadable" => Some(4),
+            "reused" => Some(5),
+            "stopped" => None,
+            "own" => Some(7),
+            _ => Some(2),
+        };
+        let mut snapshots = Vec::new();
+        for host in ["nuc", "gpu"] {
+            let told = rows
+                .iter()
+                .filter(|r| r.host == host)
+                .map(|r| {
+                    let mut d = desired(&r.session, None, Some(pid(r).is_some()), None, None);
+                    d.pid = pid(r);
+                    // every pid was started at 500, except `reused`'s, whose snapshot recorded
+                    // another start than the process now at that pid has
+                    d.pid_start = pid(r).map(|_| if r.session == "reused" { 999 } else { 500 });
+                    d
+                })
+                .collect();
+            snapshots.push(a_snapshot(host, 60, told, vec![]));
+        }
+        let (mut lines, _) = sessions_lines(&rows, Some(&snapshots));
+        // as `ProcFs::claude_aib_name` answers: a start other than the one the process at the
+        // pid has (500 here) is cannot tell, whatever pid and environment say
+        note_aib(&mut lines, "/home/u", Some("nuc"), &|pid, start| {
+            if start != Some(500) {
+                return None;
+            }
+            match pid {
+                1 => Some(Some("same,bsr".to_owned())),
+                2 => Some(Some("the-whole-machine".to_owned())),
+                3 => Some(None),
+                7 => Some(Some("chosen".to_owned())),
+                _ => None,
+            }
+        });
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| (l.session.as_str(), l.restart_to_apply))
+                .collect::<Vec<_>>(),
+            [
+                ("same", Some(false)),
+                ("differs", Some(true)),
+                ("unset", Some(true)),
+                ("unreadable", None),
+                ("reused", None),
+                ("stopped", None),
+                ("invalid", None),
+                ("own", Some(false)),
+                ("elsewhere", None),
+            ]
+        );
+        assert_eq!(lines[1].aib_name.as_deref(), Some("differs,bsr"));
+        assert_eq!(lines[7].aib_name.as_deref(), Some("chosen"));
+        // an invalid row would export nothing and is compared against nothing
+        assert_eq!(lines[6].aib_name, None);
+        assert_eq!(lines[4].aib_name.as_deref(), Some("reused,bsr"));
+        // a machine whose name cannot be told compares nothing
+        let (mut unknown, _) = sessions_lines(&rows, Some(&snapshots));
+        note_aib(&mut unknown, "/home/u", None, &|_, _| Some(None));
+        assert!(unknown.iter().all(|l| l.restart_to_apply.is_none()));
+
+        // FLAG carries the mark; the JSON says true, false or null
+        let table = render_sessions_table(&lines, LISTING_NOW);
+        let squeezed: Vec<String> = table.lines().map(squeeze).collect();
+        assert!(
+            squeezed[2].contains(" bsr - differs,bsr 1 ok ")
+                && squeezed[2].ends_with(" restart-to-apply 1m"),
+            "{table}"
+        );
+        assert!(!squeezed[1].contains("restart-to-apply"), "{table}");
+        assert!(
+            !squeezed[5].contains("restart-to-apply"),
+            "a reused pid is cannot tell, so the table's FLAG says nothing of it: {table}"
+        );
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        assert_eq!(v[1]["restart_to_apply"], json!(true));
+        assert_eq!(v[0]["restart_to_apply"], json!(false));
+        assert_eq!(v[3]["restart_to_apply"], Value::Null);
+        assert_eq!(v[1]["aib_name"], "differs,bsr");
+        assert_eq!(v[1]["group"], "bsr");
+        assert_eq!(
+            v[6]["aib_name"],
+            Value::Null,
+            "the invalid row exports none"
+        );
+        assert_eq!(v[4]["restart_to_apply"], Value::Null, "a reused pid");
+        assert!(
+            v[1]["actual"].get("pid_start").is_none(),
+            "the recorded start is the listing's own, not written out: {}",
+            v[1]["actual"]
+        );
+
+        // beside the snapshot's own flag, not over it
+        lines[1].actual.as_mut().unwrap().flag = Some("running-not-desired".to_owned());
+        let table = render_sessions_table(&lines, LISTING_NOW);
+        assert!(
+            table.contains("running-not-desired,restart-to-apply"),
+            "{table}"
+        );
     }
 }
