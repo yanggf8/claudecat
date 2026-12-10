@@ -243,7 +243,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 `updated_at`、`age_secs`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、`load_headroom`、`mem_available_mb`、
 `mem_headroom_mb`、`blocked`、`warming`、`holders`、`compiling`、`sessions_busy`、`sessions_total`、`sessions_unsupported`，
 有小名時另有 `nick`；有回報期望清單時另有 `desired_missing`、`desired_no_rc`（MISS、NORC）；`build` 是 BUILD 的完整值，舊版的列是 `null`。
-有回報工具時另有 `tools`，裡面是 `codex`、`turso`、`wrangler` 三項，各有 `version`（原始第一行）、`logged_in`、`login_expires_at`，回報不到的欄位省略、找不到該工具的機器是 `null`；`fleet tools --json` 的陣列與 `fleet --json` 相同，只是這一欄的用法一樣。
+有回報工具時另有 `tools`，裡面是 `codex`、`turso`、`wrangler` 三項，各有 `version`（原始第一行）、`logged_in`、`login_expires_at`，回報不到的欄位省略、找不到該工具的機器是 `null`；`fleet tools --json` 的陣列與 `fleet --json` 相同，只是這一欄的用法一樣。每台另有 `supervisor`（監督的 AFK 狀態，讀 cort 的那一份，欄位見下面「監督在不在」一節；同一個值抄進每一列，不包在頂層，以免破壞照陣列解析的讀者）；`fleet sessions --json` 每列同理。
 `holders`、`compiling` 是上面 RUN、COMP 的兩個數；說不上來時是 `null`（`IDLE` 的列、沒有該欄位的舊版列），不是 0。
 `fleet pick --json` 每筆有 `host`、`load_headroom`、`mem_headroom_mb`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、
 `blocked`（列得出來的主機一律是 `[]`）、`idle`、`age_secs`（報告年齡，秒）、`stale`（是否超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘）
@@ -298,6 +298,35 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
   暖機中的工作（WARM）在暖機窗過後當 0。CPU 與記憶體總量照最後一次回報；負載、負載餘裕與記憶體餘裕是最後一次回報的值，
   表格以 `*` 標示（AGE 為資料年齡），pick JSON 的 `idle: true` 同義。
   因此不需要 crontab 或常駐程式定時回報；讀不到資源的機器（`UNKNOWN`）不論新舊都不選。
+
+### 監督在不在：claudecat 只讀 cort 的 AFK 狀態
+
+需要人按一次（UAC、對話框選項）的事，得先知道監督在不在。claudecat **只讀** `cort afk status --format json`（沿用 `CORT_BIN` 的找法，5 秒限時），不另存一份（沒有表、沒有快存檔），也**絕不寫 cort**——`cort afk on/off` 與問題袋都由人或被叫醒的 agent 自己決定。cort 回的形狀是 `{"afk":true|false,"since":"RFC3339"|null,"until":"RFC3339"|null,"note":"…"|null}`（cort 另帶的 `maybe_back_at`、`overdue` 不讀）；每一次讀只認三種結果：
+
+- **AFK**：`afk` 是 `true`，`since` 是可解析的時間（`until` 有給時也得可解析，否則算讀不到）。`until` 已過但監督還沒 `cort afk off`，照 cort 的回答算 AFK，只標「已過」，絕不自動 off。
+- **在**：`afk` 是 `false`（這時 `since`/`until` 不用看）。
+- **不知道**：cort 找不到、逾時、結束碼不是 0、回的不是那個形狀（`afk` 缺或不是 bool、AFK 時 `since` 缺或不是時間）——每種都帶一行原因。不知道就是不知道，不當成在，也不當成不在。
+
+**顯示**：`claudecat fleet` 與 `claudecat fleet sessions` 的表格上方一行，三選一（時間是本機的 HH:MM）：
+
+```
+監督：AFK，自 18:12（預定 20:00 回）        # until 已過：監督：AFK，自 18:12（預定 20:00 回，已過）；沒有 until 就沒有括號那段
+監督：在
+監督：不知道（cort not found）
+```
+
+`--json` 兩處照舊是**陣列**（`fleet --json` 每台一個物件、`fleet sessions --json` 每列一個物件）——把陣列包成物件會讓所有照陣列解析的讀者（協調者用程式讀的那條路徑包括在內）直接壞掉，所以頂層的 `supervisor` 物件改放**每一列裡**，欄位是 `state`（`afk`／`present`／`unknown`），有 `since`／`until` 時給原文（RFC3339）、有 `until` 時給 `overdue`（bool，是否已過）、不知道時給 `reason`；不適用的欄位省略，不寫 `null`。清單是空的時沒有列可放，就沒有這個欄位（表格那一行照印）。
+
+**install 先讀狀態**：`claudecat fleet wsl-keepalive install`（不帶 `--print` 時）在寫檔與提權之前先讀一次——AFK 或不知道時 exit 3、一行說明後停手，什麼都不寫、不提權，也沒有任何旗標可以繞過；`--print` 的 install 與 `rm` 完全不啟動 cort，`status` 只在報告要人看時讀一次來接 AFK 尾巴（見下「要人的通知」），不需要人時不啟動 cort：
+
+```
+wsl-keepalive install: 監督 AFK，需要人按 UAC 的事請改放 cort question；監督本人回來後 cort afk off 再裝
+wsl-keepalive install: 不知道監督在不在：<reason>，需要人按 UAC 的事請改放 cort question；監督本人回來後 cort afk off 再裝
+```
+
+**叫醒字句**：claudecat 打進 claude 的每一行字都以固定前綴 `[claudecat wake] ` 開頭——卡住叫醒的預設字句、列上自訂的 `--nudge`（前綴在打字時加，不存進列裡；本來就帶前綴的列不重複加）、板子叫醒的字句都一樣。叫醒在 Claude Code 裡就是一則使用者訊息，前綴讓 cort 的 hook 不會把它誤認成監督回來（名單由 cort 那邊維護，新加的叫醒路徑也要進名單）。字句後面接監督狀態的一句：AFK 時 `（監督 AFK，自 HH:MM，自己決定，不行就放 cort question，不要停下來等）`、不知道時 `（監督在不在：不知道）`、在時不接。狀態是整輪 ensure 讀一次，不是每列讀一次。列上 `--nudge` 的 500 字上限（`NUDGE_RULE`）算的是打出去的全句：超出時接上去的那句改用短句 `（監督 AFK）`，連短句也放不下就不接——不會截成半句，也絕不截列上的字句；前綴加列上字句本身已超過上限的，照原樣打（那是列上定的字句，截它等於改了人設定的話）。畫面檢查（框裡是不是自己打的那句）比對的正是打出的全句，前綴與接句都包括在內。板子叫醒已經在等（pending）的那批保留存檔的字句原文——那就是當初打出的字，不重加前綴也不補接句。卡住叫醒也一樣：同一段卡住（episode）的字句在第一次嘗試存檔時就定下來、寫進狀態檔，之後每次重試都打同一句、拿同一句比對框裡的字——就算這中間監督狀態變了（接句會變），前一次留在框裡的那份還是認得是自己打的，不會被當成人草稿而永遠跳過；新的卡住重新定字句。舊狀態檔沒有這份字句的，第一個嘗試照舊當場組。
+
+**要人的通知**：對話框卡住的通知、開機回報、`wsl-keepalive status` 要人看的理由，照舊貼板／照實回報；監督 AFK 時內文多一句 `（監督 AFK，請改放 cort question）`（開機回報是最後一行、`status` 的每條理由尾巴都接）。`status` 只在有要人看的理由時才讀一次監督狀態，不需要人時不啟動 cort。被叫醒的 agent 要不要同時開 cort question，由它自己判斷，claudecat 不寫 cort。
 
 ## Fleet sessions：期望清單、開機自動起與巡檢
 
@@ -413,7 +442,7 @@ Claude 有時在 compaction 之後或 API 錯誤之後停在提示字元，沒�
 
 **列上的三個設定**（`fleet sessions set … [--nudge TEXT] [--notify aib:BOARD:TO] [--wake-on aib:BOARD:TO]`；整列取代，不給就是 NULL）：
 
-- `--nudge TEXT`：叫醒時打的字句，1–500 個字元、不得含控制字元（換行也是；字句打完另按一個 Enter，第二行會是第二則訊息）。打字時前面加固定前綴 `[claudecat wake] `（見下面「叫醒前綴」；列上存的是原句，本來就帶前綴的不重複加）。NULL＝預設字句，一行（前綴是字句本身的一部份）：
+- `--nudge TEXT`：叫醒時打的字句，1–500 個字元、不得含控制字元（換行也是；字句打完另按一個 Enter，第二行會是第二則訊息）。打字時前面加固定前綴 `[claudecat wake] `（見下面「叫醒前綴」；列上存的是原句，本來就帶前綴的不重複加；AFK／不知道時後面再接一句監督狀態的話，500 字上限算打出的全句，放不下時接句改短句或不接，不截列上的字句，見「監督在不在」一節）。NULL＝預設字句，一行（前綴是字句本身的一部份）：
   `[claudecat wake] this session stopped after a compaction or an API error. Continue the work in progress. This is a scheduled wake, not a reply from the user.`
 
 **叫醒前綴**：claudecat 打進 claude 的每一行字——卡住叫醒的預設字句、列上自訂的 `--nudge`、板子叫醒的固定字句——都以 `[claudecat wake] ` 開頭。叫醒是真的打字並按 Enter 送出，Claude Code 收到的就是一則使用者訊息；cort 的 AFK hook 靠這個前綴認出這是排程叫醒、不是監督回來（板 #8550、#8552，前綴名單由 cort 維護）。前綴在打字時才加、不存進列；畫面檢查（框裡是不是自己打的那句）比對的正是含前綴的全句。升級的兩個例外：(1) 升級前已在等（pending）的那批板子叫醒保留存檔的原文，所以可能沒有前綴——那是當初打出的字，那批結束後新的一批就有前綴；(2) 舊版送不出去、留在框裡的字句（舊的預設字句，或列上字句不帶前綴的樣子）跟現在要打的那句不同，畫面上也分不出它是不是人打的，所以一律算人的草稿：不清、不打、不算一次（輪到叫醒時 log `skip:input-has-draft`；還在重試間隔內的照舊先記間隔的 skip）。草稿不增加次數：升級前次數還沒用完的，不會因此走到 `cannot-wake`、不發通知，那一列在 `fleet sessions` 上一直是 compact-stuck／api-error，要人看到後自己清掉框裡的字；升級前次數已經用完的，照舊記 `cannot-wake` 並照列上的 notify 通知（這在讀框之前，框裡的字一樣不動）。這和舊版放棄後留在框裡的字句是同一個已知限制。
@@ -437,7 +466,7 @@ Claude 有時在 compaction 之後或 API 錯誤之後停在提示字元，沒�
 
 **每一次按鍵之前**（第一次讀之後的每個 `C-u`、打字、每個 Enter，含重按的）都再讀一次該 claude 的 pid 檔狀態與輸入框：狀態必須還是 `idle`（對話框是 `waiting`），框要是這一步預期的樣子——`C-u` 之前只有那句字句的份數、打字之前是空的、Enter 之前恰好一份。看到草稿（任何時候）立刻停、不碰它，`skip:input-has-draft`；其他不符一律 `skip:changed-mid-wake`；已經按過鍵就計次，沒按過就不計。
 3. **Enter 單獨按**（`send-keys Enter`）。
-4. **確認**：每 1 秒讀一次畫面，最多 10 秒；框空了、或下橫線之下 3 行內（Claude Code 的 footer 行，working 時如 `⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · …`）出現 `esc to interrupt` 就是成功（上橫線之上出現的同一句話是 transcript 文字，不算），action `woken`。沒成功就只再按 Enter（不重打）再等一輪，最多再按 2 次；還是沒有＝`not-submitted`，**算一次叫醒**；下一輪（隔 `CLAUDECAT_WAKE_RETRY_MIN`）會看到框裡一份字句，只按 Enter。
+4. **確認**：每 1 秒讀一次畫面，最多 10 秒；框空了、或下橫線之下 3 行內（Claude Code 的 footer 行，working 時如 `⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · …`）出現 `esc to interrupt` 就是成功（上橫線之上出現的同一句話是 transcript 文字，不算），action `woken`。沒成功就只再按 Enter（不重打）再等一輪，最多再按 2 次；還是沒有＝`not-submitted`，**算一次叫醒**；下一輪（隔 `CLAUDECAT_WAKE_RETRY_MIN`）會看到框裡一份字句，只按 Enter。字句存檔只留到它還可能在框裡的時候：`woken` 後把存的那份清掉（框已空、沒有內容可比對），下一輪同一 episode 的叫醒重新依當下監督狀態組字句；`not-submitted` 或結果不明的試保留存的那份，下一輪認出框裡那份是自己的、只按 Enter。
 
 任何一步 guard 拒絕：立刻停，`skip:guard`；還沒有任何鍵送出就不計次，已經送出過就保留計次。tmux 出錯（含讀畫面失敗）照 `skip:send-failed (…)`，計次。等待的秒數與次數是程式裡的常數（每次 `C-u` 後 0.3 秒、打字後 1 秒、確認 1 秒×10 次、再按 2 次），沒有環境變數也沒有旗標。一次叫醒最壞約 31 秒、跑很多次 tmux，這是刻意的，不另外縮短。
 
@@ -463,7 +492,7 @@ llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<se
 - **`To:` 標頭**（照板子自己的契約，同 `aib wait --to`）：標頭是第 1 行（以 `To:` 開頭），或是第 1 行去空白後恰為 `Re #<數字>`、第 2 行以 `To:` 開頭——沒有別的形狀（`Re #1` 後面再一行 `Re #2`、`Re #x` 都不算）。`To:` 不分大小寫，第 1 行開頭的 BOM（U+FEFF）略過，CRLF 換行照常。名字以逗號分開、去空白、空名字略過，名字之間**不分大小寫（ASCII）**比對；標頭裡有 `all` 或 `*` 是廣播，對每一列都算。
 - **游標**：ensure 狀態檔每個有 wake_on 的列記一個游標（該板已處理到的最後 id），以**列的 session 名**為鍵（同一台上唯一），所以 `sessions set` 改了列（`updated_at` 變了）游標還在，不會把 `set` 之前的訊息當歷史。第一次看到一個板先讀 `--last 1`，游標設成那則的 id（空板是 0）、log `board-cursor-set`，**歷史訊息一律不叫醒**。列的 wake_on 換了板，游標重來；列的 wake_on 被拿掉或列不在了，它的游標一併刪掉。沒有給這列的訊息時，游標照樣推進到這輪讀到的最大 id，什麼都不留。板子回 `truncated: true` 時（`--since` 給的是最舊的最多 200 則，更新的可能還有）游標仍推到讀到的最大 id，其餘的下一輪接著讀。
 - **什麼時候打字**：只有 claude 的 health 是 `idle`、沒有進行中的卡住 episode 或對話框的那輪（卡住與對話框走它們自己的路；busy 或讀不出來就不打字，游標也不越過還沒處理的訊息，等它閒下來）。接著同卡住叫醒的 `can_type` 檢查（held、attended、mode、前景……），再走同一條 `submit_nudge`（讀框、草稿不碰、清自己的份數、單獨打字、單獨 Enter、確認、只補 Enter、每個鍵前重讀）。一輪最多叫一次，卡住叫醒已動手的那輪絕不再叫。
-- **固定字句**：`[claudecat wake] 看 <board> 板 #<first> 起給 <to> 的新訊息`，`<first>` 是這批訊息最小的 id、`<to>` 是列上 TO 的原文。這批還在等（有未完成的叫醒）時 `<first>` 取狀態檔記下的那個，不是這輪重讀的最小 id，所以字句不變，前一輪留在框裡的一份會被認出是自己打的，只補 Enter。
+- **固定字句**：`[claudecat wake] 看 <board> 板 #<first> 起給 <to> 的新訊息`，`<first>` 是這批訊息最小的 id、`<to>` 是列上 TO 的原文；AFK／不知道時後面接監督狀態那一句（見「監督在不在」一節），已經在等的 pending 那批保留存的原文不變。這批還在等（有未完成的叫醒）時 `<first>` 取狀態檔記下的那個，不是這輪重讀的最小 id，所以字句不變，前一輪留在框裡的一份會被認出是自己打的，只補 Enter。
 - **先存檔再打字**：每次試之前先把這次的計次寫進狀態檔並存檔（同卡住叫醒的 `type_nudge`），存不了就不打字、log `skip:state-unwritable`；之後沒有任何按鍵送出就把這次計次退回。讀板最多 30 秒，讀完後會重讀 pane、程序與 claude 的檔案，claude 不再閒置、session 被 hold 等都只 log 那個 `skip:*` 然後等，不算一次。
 - **結果立刻存檔**：按鍵送出後馬上套用結果（游標推過、或留下最終計次）並存檔，不等整輪 ensure 結束；所以 ensure 在後面的列被殺掉，也不會重打，一批訊息即使跨過崩潰也絕不超過 `BOARD_WAKE_MAX` 次（進場時已用完次數的批次直接放棄、不送任何鍵）。叫醒字句也存在這批的狀態裡，列的 TO 中途被改也不變。
 - **次數**：一批訊息最多試 `BOARD_WAKE_MAX`＝3 次（常數，沒有環境變數）；只有真的送出過按鍵才計次，框裡有草稿或 claude 忙只是等。用完就放棄：游標推過這批、log `board-gave-up:#<first>`、**不發任何通知**。讀板失敗：log `board-read-failed: <原因>`，其他什麼都不動。
@@ -626,7 +655,7 @@ WSL 只有在 **Windows 那邊**有 `wsl.exe` 在跑時才保住它的 VM；WSL 
 
 | 指令 | 做什麼 |
 |---|---|
-| `claudecat fleet wsl-keepalive install [--distro D] [--print]` | distro 是 `--distro`，否則 `$WSL_DISTRO_NAME`，再否則 `/` 的 Windows 路徑（`wslpath -w /`，如 `\\wsl.localhost\<distro>\`）裡的名字——開機時 `su -` 起的 tmux 沒有這個環境變數；三個都沒有才拒絕；使用者是目前的 Linux 使用者。兩個名字只收 `A-Z a-z 0-9 . _ -`、不以 `-` 開頭。在 `%USERPROFILE%\claudecat\` 寫 `wsl-keepalive.ps1`（迴圈：`wsl.exe -d D -u U -e sleep infinity`，結束了記一行到旁邊的 `wsl-keepalive.log`、10 秒後再起；每次啟動只留 log 最後 1000 行，執行中每 60 輪（`wsl.exe` 每結束一次算一輪）再只留最後 1000 行，所以 `wsl.exe` 每 10 秒失敗一次時 log 不會一直長到下次重啟）與 `wsl-keepalive-register.ps1`（提權的部分，不過那份只是留檔看的副本，檔頭會說明它不是真正執行的內容）。提權的部分不從檔案執行：腳本文字（裡面寫的是從 `%USERPROFILE%` 產生的 loop 與 result 檔絕對路徑，路徑含控制字元、`'` 或排版引號就拒絕）以 `-EncodedCommand` 交給 PowerShell，所以寫檔到按 UAC 之間沒人能改它再提權執行；工作的 principal 是核准 UAC 的人的 `DOMAIN\USERNAME`（由另一個管理員核准，工作就以那個帳號跑，`status` 會列為要人看，見下）。要求提權，最多等 5 分鐘讀它留下的 `wsl-keepalive-result.json`；沒等到、失敗或 UAC 被拒，結束碼 `1`。重跑會重寫檔案、以 `-Force` 重新註冊，並停掉舊的那一次再啟動。loop 腳本照舊是檔案：它以非提權身分由使用者自己跑，改它也得不到比本人更高的權限，提權保護它沒有意義 |
+| `claudecat fleet wsl-keepalive install [--distro D] [--print]` | distro 是 `--distro`，否則 `$WSL_DISTRO_NAME`，再否則 `/` 的 Windows 路徑（`wslpath -w /`，如 `\\wsl.localhost\<distro>\`）裡的名字——開機時 `su -` 起的 tmux 沒有這個環境變數；三個都沒有才拒絕；使用者是目前的 Linux 使用者。兩個名字只收 `A-Z a-z 0-9 . _ -`、不以 `-` 開頭。在 `%USERPROFILE%\claudecat\` 寫 `wsl-keepalive.ps1`（迴圈：`wsl.exe -d D -u U -e sleep infinity`，結束了記一行到旁邊的 `wsl-keepalive.log`、10 秒後再起；每次啟動只留 log 最後 1000 行，執行中每 60 輪（`wsl.exe` 每結束一次算一輪）再只留最後 1000 行，所以 `wsl.exe` 每 10 秒失敗一次時 log 不會一直長到下次重啟）與 `wsl-keepalive-register.ps1`（提權的部分，不過那份只是留檔看的副本，檔頭會說明它不是真正執行的內容）。提權的部分不從檔案執行：腳本文字（裡面寫的是從 `%USERPROFILE%` 產生的 loop 與 result 檔絕對路徑，路徑含控制字元、`'` 或排版引號就拒絕）以 `-EncodedCommand` 交給 PowerShell，所以寫檔到按 UAC 之間沒人能改它再提權執行；工作的 principal 是核准 UAC 的人的 `DOMAIN\USERNAME`（由另一個管理員核准，工作就以那個帳號跑，`status` 會列為要人看，見下）。要求提權，最多等 5 分鐘讀它留下的 `wsl-keepalive-result.json`；沒等到、失敗或 UAC 被拒，結束碼 `1`。監督 AFK 或讀不到監督在不在時（先讀 cort 的狀態，`--print` 除外），exit `3` 一行說明後停手，什麼都不寫、不提權，沒有旗標可繞（見「監督在不在」一節的原句）。重跑會重寫檔案、以 `-Force` 重新註冊，並停掉舊的那一次再啟動。loop 腳本照舊是檔案：它以非提權身分由使用者自己跑，改它也得不到比本人更高的權限，提權保護它沒有意義 |
 | `claudecat fleet wsl-keepalive status [--json]` | 不需提權，讀 Windows 實際的樣子：工作在不在、狀態、工作是哪個使用者（自己的 `task user` 一行，`--json` 是 `task.user_id`，空、只有空白或缺就寫 `-`／`null`）、logon type、run level、觸發條件、上次執行時間與結果、`wsl.exe … sleep infinity` 有沒有在跑（讀 **Linux 這邊**的 `/proc`：這個使用者自己的 `sleep infinity`，父的 `comm` 是 `Relay(<pid>)`、祖父是 `SessionLeader`——Windows 端 `wsl.exe -e` 起的命令就是這個形狀，tmux 或 shell 下的是別的；S4U 工作的 `wsl.exe` 命令列對非提權讀者是隱藏的，所以不看它）、在哪個 Windows session（命令列看得到時才說得出）、其他和 WSL 有關的工作、log 最後 10 行、Windows 開機時間、這個 WSL（distro 的 pid 1）啟動時間、近 10 分鐘 WSL 開機次數。工作的使用者與這次查詢的身分（`me`，`DOMAIN\USERNAME`，就是工作該跑的那個使用者）比對：大小寫不敏感；`UserId` 有時有 `DOMAIN\` 有時沒有，任一邊沒有 `\` 時只比最後一個 `\` 之後的名稱，兩邊都有時比完整身分；任一邊是本機形式 `.\name` 時只比名稱（`PC\name` 與 `.\name` 是同一個人）；`name@domain` 這種 UPN 形式沒有 `\`，照裸名稱比，所以與 `PC\name` 視為不同人（fleet 裡沒見過這種形式）。工作使用者是 SID（`S-1-…`）時無法用名字比對，見結束碼；查詢的身分有一邊為空（`\name`、`DOMAIN\`、`\`）時視為未知，見結束碼。結束碼：`0` 正常；`3` 要人看（沒安裝、不是 S4U、run level 不是 `Limited`（會提權執行）、沒有開機觸發、沒在跑、工作不是以查詢的那個使用者身分跑（理由寫出兩個身分，請先 `rm` 再重新 `install`，並以那個使用者核准 UAC）、說不出工作是哪個使用者的（`user_id` 空、只有空白或缺）、10 分鐘內開機 ≥ 3 次、Windows 比 WSL 早開機超過 10 分鐘）；`1` 讀不到（有項目說不出來，而且沒有已知要人看的事，例如查詢的身分未知、`me` 缺／空／只有空白或有一邊為空、或工作使用者是 SID 無法比對名字）。說不出來的寫 `-`（`--json` 是 `null`），不當成 0 或否 |
 | `claudecat fleet wsl-keepalive rm [--print]` | 同 install 的流程，以 `-EncodedCommand` 執行 unregister 腳本（`wsl-keepalive-unregister.ps1` 只是留檔副本）：只停掉並移除 `claudecat-wsl-keepalive`（有 `claudecat-wsl-keepalive-probe` 的話一併移除，並說出來），不碰其他工作；寫過的檔案與 log 留著 |
 

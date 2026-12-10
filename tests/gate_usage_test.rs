@@ -34,6 +34,8 @@ impl Fixture {
     fn cmd(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
         cmd.args(args)
+            // never the machine's real cort: a path that is not there (see gate_test)
+            .env("CORT_BIN", self.temp.path().join("no-cort"))
             .env("CLAUDECAT_PROC_ROOT", self.temp.path().join("proc"))
             .env("CLAUDECAT_GATE_DIR", self.temp.path().join("gate"))
             .env(

@@ -44,6 +44,8 @@ fn claudecat(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
     cmd.args(args)
         .current_dir(dir)
+        // never the machine's real cort: a path that is not there (see gate_test)
+        .env("CORT_BIN", dir.join("no-cort"))
         .env("CLAUDECAT_DATA_DIR", dir.join("data"))
         .env("HOME", dir.join("home"))
         .env("CORT_CACHE_DIR", dir.join("cort-cache"))
@@ -395,6 +397,8 @@ fn the_rules_file_has_no_seeded_block_and_names_the_table_prefix() {
 fn version_tells_the_commit_the_binary_was_built_from() {
     let o = Command::new(env!("CARGO_BIN_EXE_claudecat"))
         .arg("--version")
+        // never the machine's real cort, even for `--version` (see `claudecat` above)
+        .env("CORT_BIN", "no-such-cort")
         .output()
         .unwrap();
     assert!(o.status.success());

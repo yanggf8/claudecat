@@ -256,7 +256,9 @@ pub struct PickAsk {
     pub fresh_only: bool,
 }
 
-/// Seconds since the epoch for `YYYY-MM-DDTHH:MM:SSZ`; None for anything else.
+/// Seconds since the epoch for `YYYY-MM-DDTHH:MM:SSZ`; None for anything else. Every
+/// field is ASCII digits only, of its exact width: a bare `parse` would take a sign
+/// (`2026-+1-01T…`, an hour of `+1` or `-1`), which is not a field of that width.
 pub fn parse_rfc3339_utc(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     if b.len() != 20
@@ -269,7 +271,13 @@ pub fn parse_rfc3339_utc(s: &str) -> Option<u64> {
     {
         return None;
     }
-    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let num = |r: std::ops::Range<usize>| {
+        let field = s.get(r)?;
+        if field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        field.parse::<i64>().ok()
+    };
     let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
@@ -1160,6 +1168,19 @@ mod tests {
             Some(1_709_251_199)
         );
         assert_eq!(parse_rfc3339_utc("yesterday"), None);
+        // a sign in a field is not a digit, whatever the field: `parse` alone would
+        // read `+1` (and `-1`) as a number of the right width -- and `-1` as an hour
+        for bad in [
+            "2026-+1-01T00:00:00Z",
+            "2026-01-+1T00:00:00Z",
+            "2026-01-01T+1:00:00Z",
+            "2026-01-01T-1:00:00Z",
+            "2026-01-01T00:+1:00Z",
+            "2026-01-01T00:00:+1Z",
+            "2026-01-01T00:00:-1Z",
+        ] {
+            assert_eq!(parse_rfc3339_utc(bad), None, "{bad}");
+        }
     }
 
     #[test]

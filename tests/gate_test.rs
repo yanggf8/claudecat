@@ -53,6 +53,11 @@ impl Fixture {
     fn cmd(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
         cmd.args(args)
+            // never the machine's real cort: a path that is not there, so a run that
+            // ever read the supervisor's state would say `cort not found`, deterministically
+            .env("CORT_BIN", self.temp.path().join("no-cort"))
+            // for a child script that runs the binary again (it inherits this env)
+            .env("BIN", env!("CARGO_BIN_EXE_claudecat"))
             .env("CLAUDECAT_PROC_ROOT", self.proc())
             .env("CLAUDECAT_GATE_DIR", self.gate())
             .env(
@@ -3919,6 +3924,8 @@ fn status_pair(f: &Fixture, env: &[(&str, &str)]) -> (String, serde_json::Value)
 fn native_status(dir: &std::path::Path, json: bool) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
     cmd.arg("status")
+        // never the machine's real cort (see `Fixture::cmd`)
+        .env("CORT_BIN", dir.join("no-cort"))
         .env("CLAUDECAT_GATE_DIR", dir.join("gate"))
         .env("CLAUDECAT_GATE_LOG", dir.join("state/gate-denies.jsonl"))
         .env("CLAUDECAT_FLEET_AUTOPUSH", "0")
@@ -4110,7 +4117,8 @@ fn a_hold_lasts_as_long_as_its_holder() {
             "-c",
             &script,
         ])
-        .env("BIN", env!("CARGO_BIN_EXE_claudecat"))
+        // `BIN` (the binary, for the child script above) is set by `Fixture::cmd`, as
+        // is `CORT_BIN`: the nested run inherits both, never the real cort
         // A warm-up of 1s: whatever holds the load after it is the hold.
         .env("CLAUDECAT_RESERVE_WARMUP_SECS", "1")
         .stdout(Stdio::null())

@@ -25,9 +25,12 @@ use crate::fleet_actual::{
     wakeable_idle, ClaudeFiles, API_ERROR, BUSY, COMPACT_STUCK, DIALOG, IDLE, IDLE_SHELLS,
     STATUS_BUSY,
 };
+use crate::fleet_afk::Supervisor;
 use crate::fleet_ensure::{append_log, Env, RowOutcome, StateFile};
 use crate::fleet_proc::ProcSnapshot;
-use crate::fleet_sessions::{parse_notify, parse_wake_on, printable, SessionRow, DEFAULT_NUDGE};
+use crate::fleet_sessions::{
+    parse_notify, parse_wake_on, printable, SessionRow, DEFAULT_NUDGE, NUDGE_MAX_CHARS,
+};
 use crate::fleet_tmux::{Guard, Keys, Pane, Sent};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -48,6 +51,53 @@ pub const DIALOG_STUCK_MIN_ENV: &str = "CLAUDECAT_DIALOG_STUCK_MIN";
 pub const DIALOG_STUCK_MIN_DEFAULT: u64 = 10;
 /// A notice that is still true is told again after this many minutes, not before.
 pub const NOTIFY_REPEAT_MIN: u64 = 60;
+
+/// The text typed for one wake: `base` under the fixed prefix and, where the supervisor is
+/// AFK (`（監督 AFK，自 HH:MM，自己決定，不行就放 cort question，不要停下來等）`) or cannot be told
+/// (`（監督在不在：不知道）`), that sentence after it; while present, nothing is appended. A
+/// `base` that already starts with the prefix is not doubled, and a board batch that is
+/// already pending keeps its stored text in `board_round` instead of coming here, because
+/// that text is what was typed; a stuck episode keeps its text the same way, in
+/// `Episode::nudge`, once its first try has built it -- until a try ends `woken`, which
+/// clears it (see there). `submit_nudge` compares the box against exactly this text.
+///
+/// `NUDGE_MAX_CHARS` (the row nudge limit, `NUDGE_RULE`) applies to what is typed: where
+/// prefix + text + sentence would pass it, the sentence gives way to its short form
+/// (`（監督 AFK）`), and to nothing where that does not fit either -- never cut mid-way, and
+/// never the row's own text. A text
+/// (prefix included) already past the limit stays past it: shortening it would cut the row's
+/// words, which the limit already held when the row was set.
+pub fn wake_text(base: &str, supervisor: &Supervisor) -> String {
+    let mut text = prefixed(base);
+    let sentence = match supervisor {
+        Supervisor::Afk { since, .. } => {
+            format!(
+                "（監督 AFK，自 {}，自己決定，不行就放 cort question，不要停下來等）",
+                crate::fleet_afk::local_hhmm(since)
+            )
+        }
+        Supervisor::Unknown { .. } => "（監督在不在：不知道）".to_owned(),
+        Supervisor::Present => String::new(),
+    };
+    if sentence.is_empty() {
+        return text;
+    }
+    // a sentence cut mid-way says nothing: the whole one where it fits, else the short form,
+    // else none (the row's own text is never shortened)
+    let short = match supervisor {
+        Supervisor::Afk { .. } => "（監督 AFK）",
+        _ => "（監督在不在：不知道）",
+    };
+    let room = NUDGE_MAX_CHARS.saturating_sub(text.chars().count());
+    if let Some(fits) = [sentence.as_str(), short]
+        .into_iter()
+        .find(|s| s.chars().count() < room)
+    {
+        text.push(' ');
+        text.push_str(fits);
+    }
+    text
+}
 
 /// What `wake` reports of a row.
 pub const WOKEN: &str = "woken";
@@ -182,6 +232,19 @@ pub struct Episode {
     /// `not-submitted` (a wake that stopped half way says nothing): what the WAKE column shows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<String>,
+    /// The wake text typed for this episode, fixed when its first try was saved before the
+    /// keys (the same save, and taken back with the count where no key went): every later
+    /// try of the same episode types and compares against exactly this text, even where
+    /// the supervisor state -- and so the sentence `wake_text` would build now -- changed
+    /// meanwhile, so a copy an earlier try left in the box is recognised as this wake's
+    /// own and never read as a person's draft. It is kept only while an earlier try's text
+    /// may still be in the box: a try that ended `woken` (the Enter confirmed, the box
+    /// empty) clears it, so the next try of the same episode builds its text again from
+    /// the row's nudge and the supervisor state then; `not-submitted`, and a try whose
+    /// outcome is unknown, keep it. A new episode builds its text again; a state file
+    /// from before this field has none, and its first try builds it as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nudge: Option<String>,
 }
 
 /// A dialog on the screen, since when.
@@ -461,7 +524,14 @@ fn notify(
     };
     let host = env.self_host.as_deref().unwrap_or("?");
     let author = format!("claudecat@{}", printable(host));
-    let body = format!("{}/{}: {text}", printable(host), row.session);
+    // a notice that needs a person gains the AFK line while the supervisor is away; it still
+    // goes to the board the row names -- claudecat writes no cort question
+    let body = format!(
+        "{}/{}: {text}{}",
+        printable(host),
+        row.session,
+        env.supervisor.notice_suffix()
+    );
     match env.board.post(&board, &to, &author, &body) {
         Ok(()) => {
             *notified_at = Some(now);
@@ -879,10 +949,14 @@ fn board_round(
         return None;
     };
     let first = kept.pending.as_ref().map_or(lowest, |p| p.first);
-    // a batch that is pending keeps its own text; a new one (or a file without it) builds it
+    // a batch that is pending keeps its stored text exactly (it is what was typed, prefix and
+    // any AFK sentence included); a new one is built through `wake_text`
     let nudge = match kept.pending.as_ref().map(|p| p.nudge.as_str()) {
         Some(text) if !text.is_empty() => text.to_owned(),
-        _ => prefixed(&format!("看 {board} 板 #{first} 起給 {to} 的新訊息")),
+        _ => wake_text(
+            &format!("看 {board} 板 #{first} 起給 {to} 的新訊息"),
+            &env.supervisor,
+        ),
     };
     // a batch that used its tries is over, even if a run was killed before it said so: no key
     if kept
@@ -1009,6 +1083,7 @@ fn stuck(
             notified_at: None,
             claude: Some(*claude),
             last: None,
+            nudge: None,
         });
     }
     let episode = wake.episode.as_mut().expect("set above");
@@ -1106,25 +1181,46 @@ fn type_nudge(
     let now = env.clock.now();
     let procs = env.procs.snapshot();
     can_type(env, session_panes, &procs, pid, files)?;
-    // counted before the keys; a file that cannot be written means no keys
+    // counted before the keys; a file that cannot be written means no keys. The text of
+    // this episode is fixed in the same save (built where the episode has none yet, as a
+    // file from before the field): later tries type and compare against it exactly, so
+    // a copy this try leaves in the box stays recognisable as ours even where the
+    // supervisor state changed before the retry -- and where no key goes, the revert
+    // below takes the text back with the count, nothing having been typed. A try that
+    // ends `woken` clears the text again below: the box is empty, nothing of it can
+    // still be there to recognise, and the next try builds it from the state then.
     let before = {
         let episode = state
             .rows
             .get_mut(key)
             .and_then(|e| e.wake.episode.as_mut())
             .expect("the episode is there");
-        let before = (episode.wakes, episode.last_wake_at);
+        let before = (episode.wakes, episode.last_wake_at, episode.nudge.clone());
         episode.wakes = episode.wakes.saturating_add(1);
         episode.last_wake_at = Some(now);
+        if episode.nudge.is_none() {
+            // the prefix is added here, when typed, never stored in the row;
+            // `DEFAULT_NUDGE` already carries it, which `wake_text` does not double
+            episode.nudge = Some(wake_text(
+                row.nudge.as_deref().unwrap_or(DEFAULT_NUDGE),
+                &env.supervisor,
+            ));
+        }
         before
     };
+    let nudge = state
+        .rows
+        .get(key)
+        .and_then(|e| e.wake.episode.as_ref())
+        .and_then(|e| e.nudge.clone())
+        .expect("the episode's text is there");
     let revert = |state: &mut StateFile| {
         if let Some(episode) = state
             .rows
             .get_mut(key)
             .and_then(|e| e.wake.episode.as_mut())
         {
-            (episode.wakes, episode.last_wake_at) = before;
+            (episode.wakes, episode.last_wake_at, episode.nudge) = before.clone();
         }
     };
     if state.save(&env.paths.state()).is_err() {
@@ -1174,9 +1270,25 @@ fn type_nudge(
         idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
         comm,
     };
-    // the prefix is added here, when typed, never stored in the row
-    let nudge = prefixed(row.nudge.as_deref().unwrap_or(DEFAULT_NUDGE));
+    // the episode's own text, fixed when the try was saved above -- never rebuilt here,
+    // so the box is compared against exactly what an earlier try typed
     match submit_nudge(env, &pane.pane_id, pid, &nudge, &guard) {
+        Ok(WOKEN) => {
+            // the Enter was confirmed and the box is empty: no copy of this text can
+            // still be there, so nothing needs recognising any more -- clear it, and the
+            // next try of this episode builds its text again from the row's nudge and
+            // the supervisor state then. `not-submitted` (below, `Ok(done)`) and a try
+            // whose outcome is unknown (`Err`) keep it, as an earlier copy may sit in
+            // the box. Saved with the rest of the run's state at its end.
+            if let Some(episode) = state
+                .rows
+                .get_mut(key)
+                .and_then(|e| e.wake.episode.as_mut())
+            {
+                episode.nudge = None;
+            }
+            Ok(WOKEN)
+        }
         Ok(done) => Ok(done),
         Err(stop) => {
             if stop.revert {
@@ -1598,6 +1710,82 @@ mod tests {
     }
 
     #[test]
+    fn every_wake_text_starts_with_the_fixed_prefix_and_is_not_doubled() {
+        for base in ["go on, please", DEFAULT_NUDGE, "[claudecat wake] go on"] {
+            let got = wake_text(base, &Supervisor::Present);
+            assert!(got.starts_with(WAKE_PREFIX), "{got}");
+            assert_eq!(got.matches("[claudecat wake]").count(), 1, "{got}");
+        }
+        assert_eq!(
+            wake_text("go on, please", &Supervisor::Present),
+            "[claudecat wake] go on, please"
+        );
+        assert_eq!(
+            wake_text("[claudecat wake] go on", &Supervisor::Present),
+            "[claudecat wake] go on"
+        );
+        assert!(DEFAULT_NUDGE.starts_with(WAKE_PREFIX));
+    }
+
+    #[test]
+    fn the_wake_text_gains_the_afk_or_unknown_sentence_and_nothing_while_present() {
+        let afk = Supervisor::Afk {
+            since: "2026-01-01T00:00:00Z".to_owned(),
+            until: None,
+            note: None,
+        };
+        let got = wake_text("go on", &afk);
+        assert!(
+            got.starts_with("[claudecat wake] go on （監督 AFK，自 "),
+            "{got}"
+        );
+        assert!(
+            got.ends_with("，自己決定，不行就放 cort question，不要停下來等）"),
+            "{got}"
+        );
+        let unknown = Supervisor::Unknown {
+            reason: "cort not found".to_owned(),
+        };
+        assert_eq!(
+            wake_text("go on", &unknown),
+            "[claudecat wake] go on （監督在不在：不知道）"
+        );
+        assert_eq!(
+            wake_text("go on", &Supervisor::Present),
+            "[claudecat wake] go on"
+        );
+    }
+
+    #[test]
+    fn the_wake_text_is_capped_at_500_by_shortening_the_sentence_never_the_rows_text() {
+        let afk = Supervisor::Afk {
+            since: "2026-01-01T00:00:00Z".to_owned(),
+            until: None,
+            note: None,
+        };
+        // a row text that with the prefix fills the limit leaves no room: the sentence is
+        // dropped whole and the row text stands complete
+        let full = "x".repeat(NUDGE_MAX_CHARS - WAKE_PREFIX.chars().count());
+        let got = wake_text(&full, &afk);
+        assert_eq!(got, format!("{WAKE_PREFIX}{full}"));
+        assert_eq!(got.chars().count(), NUDGE_MAX_CHARS);
+        // a row text with room for the short form only: it gets `（監督 AFK）`, never a cut
+        // sentence, and every character of the row text stays
+        let roomy = "y".repeat(NUDGE_MAX_CHARS - WAKE_PREFIX.len() - 10);
+        let got = wake_text(&roomy, &afk);
+        assert_eq!(got, format!("{WAKE_PREFIX}{roomy} （監督 AFK）"));
+        assert!(got.chars().count() <= NUDGE_MAX_CHARS, "{got}");
+        // room for neither: nothing is appended
+        let tight = "z".repeat(NUDGE_MAX_CHARS - WAKE_PREFIX.len() - 3);
+        assert_eq!(wake_text(&tight, &afk), format!("{WAKE_PREFIX}{tight}"));
+        // while present nothing is appended, so a long text stands as the prefix plus itself
+        assert_eq!(
+            wake_text(&roomy, &Supervisor::Present).chars().count(),
+            NUDGE_MAX_CHARS - 10
+        );
+    }
+
+    #[test]
     fn the_input_box_is_read_between_the_last_two_rules() {
         // the ticket's example: a line and a continuation line, indent and prompt not input
         assert_eq!(
@@ -1911,6 +2099,7 @@ mod tests {
             notified_at: None,
             claude: None,
             last: None,
+            nudge: None,
         });
         assert_eq!(
             w.label(),

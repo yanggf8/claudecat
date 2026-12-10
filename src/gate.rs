@@ -2893,7 +2893,7 @@ pub fn hook() -> i32 {
     }
 }
 
-fn cort_path() -> Option<PathBuf> {
+pub(crate) fn cort_path() -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let executable = |p: &PathBuf| {
         p.is_file()

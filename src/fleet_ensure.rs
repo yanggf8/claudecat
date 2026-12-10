@@ -224,6 +224,9 @@ pub struct Env<'a> {
     pub wake: crate::fleet_wake::WakeConfig,
     /// Where a notice of a row that cannot be woken is posted.
     pub board: &'a dyn crate::fleet_wake::Board,
+    /// The supervisor's AFK state (`fleet_afk`), read once for the whole run in `ensure_cmd`:
+    /// it shapes the wake texts and the notices, and is never re-read per row.
+    pub supervisor: crate::fleet_afk::Supervisor,
 }
 
 pub const OK: &str = "ok";
@@ -1809,6 +1812,7 @@ fn gave_up(env: &Env, booted_at: Option<u64>, why: &str, found: Found) -> i32 {
                 before: found.before,
                 now: found.now,
                 wsl: (env.wsl_boot)(),
+                afk: env.supervisor.is_afk(),
             },
         );
     }
@@ -2027,6 +2031,7 @@ pub fn run(env: &Env) -> i32 {
             before: ran.before.as_deref(),
             now: last.seen.as_deref(),
             wsl: env.boot.then(env.wsl_boot).flatten(),
+            afk: env.supervisor.is_afk(),
         };
         if env.boot {
             crate::fleet_report::tell_boot(env, ran.listed.as_deref(), &report);
@@ -2745,6 +2750,8 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
             eprintln!("{line}")
         }),
         board: &board,
+        // read once per ensure run, not per row
+        supervisor: crate::fleet_afk::read_at(clock.now()),
     };
     run(&env)
 }
@@ -3594,6 +3601,8 @@ mod tests {
         /// Posts to this board fail, the others go.
         refused_board: RefCell<String>,
         wake_config: Cell<crate::fleet_wake::WakeConfig>,
+        /// The supervisor state a run is given; present unless a test says otherwise.
+        supervisor: RefCell<crate::fleet_afk::Supervisor>,
         /// What each board read was asked for, in order: (board, since; `None` is the first
         /// read, `--last 1`).
         board_reads: RefCell<Vec<(String, Option<u64>)>>,
@@ -3678,6 +3687,7 @@ mod tests {
                 post_fails: Cell::new(false),
                 refused_board: RefCell::new(String::new()),
                 wake_config: Cell::new(crate::fleet_wake::WakeConfig::default()),
+                supervisor: RefCell::new(crate::fleet_afk::Supervisor::Present),
                 board_reads: RefCell::new(Vec::new()),
                 board_replies: RefCell::new(VecDeque::new()),
                 on_board_read: RefCell::new(None),
@@ -3811,6 +3821,7 @@ mod tests {
                 say: &|l| said.borrow_mut().push(l.to_owned()),
                 wake: self.wake_config.get(),
                 board: &FakeBoard(self),
+                supervisor: self.supervisor.borrow().clone(),
             };
             // a crash is a panic where the keys go, caught as a crash leaves nothing to clean up
             let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&env))) {
@@ -6664,6 +6675,48 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_stuck_wake_carries_the_afk_sentence_while_afk_and_the_unknown_one_while_unknown() {
+        // AFK: the default nudge (prefix already in it) gains the AFK sentence, compared
+        // against the box as exactly that text
+        let h = H::new();
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Afk {
+            since: crate::fleet::rfc3339_utc(h.now.get().saturating_sub(3600)),
+            until: None,
+            note: None,
+        };
+        let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(code, 0, "{said:?}");
+        let sent = &h.w.sent()[0].1;
+        assert_eq!(h.w.sent()[0].0, pane_id);
+        assert!(sent.starts_with(DEFAULT_NUDGE), "{sent}");
+        assert!(sent.contains("（監督 AFK，自 "), "{sent}");
+        assert!(
+            sent.ends_with("，自己決定，不行就放 cort question，不要停下來等）"),
+            "{sent}"
+        );
+        assert_eq!(sent.matches("[claudecat wake]").count(), 1, "{sent}");
+        // Unknown: the unknown sentence, and still the prefix on a row's own text
+        let h = H::new();
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Unknown {
+            reason: "cort not found".to_owned(),
+        };
+        stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        let (code, said) = wake_run(&h, wake_cells("bsr", Some("go on"), None));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            h.w.sent()[0].1,
+            "[claudecat wake] go on （監督在不在：不知道）"
+        );
+        // Present (the harness default): neither sentence, as the tests above pin
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.sent()[0].1, DEFAULT_NUDGE);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn nothing_is_typed_unless_claude_is_idle_unattended_unheld_and_in_the_foreground() {
         type Setup = fn(&H, u32);
         let cases: Vec<(&str, Setup, &str)> = vec![
@@ -6948,6 +7001,97 @@ mod tests {
         assert_eq!(h.w.sent().len(), 1, "retyped");
         assert_eq!(h.w.keys().last().map(String::as_str), Some("Enter"));
         assert_eq!(wake_actions(&h), [crate::fleet_wake::NOT_SUBMITTED, WOKEN]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retry_finds_the_text_its_own_first_try_typed_even_after_the_supervisor_state_changed() {
+        // first try while present, never taken: PRESENT text (the default) is left in
+        // the box and stored on the episode
+        let h = H::new();
+        let (_, claude, pane_id) = stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        h.w.swallow_enter.set(true);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(wake_actions(&h), [crate::fleet_wake::NOT_SUBMITTED]);
+        assert_eq!(
+            wake_state(&h).episode.as_ref().unwrap().nudge.as_deref(),
+            Some(DEFAULT_NUDGE)
+        );
+        // the supervisor goes AFK before the retry: rebuilding the text now would gain
+        // the AFK sentence and read the copy in the box as a person's draft
+        // (`skip:input-has-draft`, no try, possibly forever); the episode's stored text
+        // is found instead -- one copy, Enter only, no retyping
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Afk {
+            since: crate::fleet::rfc3339_utc(h.now.get().saturating_sub(3600)),
+            until: None,
+            note: None,
+        };
+        h.w.swallow_enter.set(false);
+        minutes(&h, 16);
+        let keys_before = h.w.keys().len();
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(
+            wake_actions(&h),
+            [crate::fleet_wake::NOT_SUBMITTED, WOKEN],
+            "{:?}",
+            h.w.keys()
+        );
+        assert_eq!(h.w.sent().len(), 1, "retyped");
+        assert_eq!(
+            h.w.keys()[keys_before..],
+            ["Enter".to_owned()],
+            "the second try sent only Enter"
+        );
+        // a new episode after the change -- a new compaction stop -- builds its text
+        // again, now with the AFK sentence; that try ended `woken`, so the text is
+        // cleared again once typed (nothing of it can still be in the box)
+        claude_files(
+            &h,
+            claude,
+            "idle",
+            &format!("{}/bsr", h.home()),
+            &[compact_line(&h, "c-2", 60)],
+        );
+        wake_run(&h, wake_cells("bsr", None, None));
+        let sent = &h.w.sent()[1].1;
+        assert_eq!(h.w.sent()[1].0, pane_id);
+        assert!(sent.starts_with(DEFAULT_NUDGE), "{sent}");
+        assert!(sent.contains("（監督 AFK，自 "), "{sent}");
+        assert_eq!(wake_state(&h).episode.as_ref().unwrap().nudge, None);
+        assert_eq!(wake_actions(&h)[2], WOKEN);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_woken_try_clears_the_stored_text_so_the_next_try_of_the_same_episode_rebuilds_it() {
+        // first try while AFK, and taken: the AFK sentence is typed, and because the
+        // box is empty afterwards the stored text is cleared with it
+        let h = H::new();
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Afk {
+            since: crate::fleet::rfc3339_utc(h.now.get().saturating_sub(3600)),
+            until: None,
+            note: None,
+        };
+        stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(wake_actions(&h), [WOKEN]);
+        let first = &h.w.sent()[0].1;
+        assert!(first.contains("（監督 AFK，自 "), "{first}");
+        assert_eq!(wake_state(&h).episode.as_ref().unwrap().nudge, None);
+        // the supervisor comes back before the next try of the same episode (the same
+        // stop, after the retry interval): the text is built again from the row's
+        // nudge and the state now, so no AFK sentence is typed -- a stored text kept
+        // past `woken` would type the first try's sentence again
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Present;
+        minutes(&h, 16);
+        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(wake_actions(&h), [WOKEN, WOKEN], "{:?}", h.w.keys());
+        assert_eq!(h.w.sent().len(), 2);
+        assert_eq!(h.w.sent()[1].1, DEFAULT_NUDGE);
+        assert!(!h.w.sent()[1].1.contains("監督 AFK"), "{}", h.w.sent()[1].1);
+        assert_eq!(wake_state(&h).episode.as_ref().unwrap().wakes, 2);
     }
 
     #[cfg(target_os = "linux")]
@@ -7690,6 +7834,47 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_dialog_stuck_notice_gains_the_afk_line_while_afk() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "waiting", &[]);
+        h.wake_config.set(WakeConfig {
+            dialog_secs: 60,
+            ..WakeConfig::default()
+        });
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Afk {
+            since: crate::fleet::rfc3339_utc(h.now.get().saturating_sub(3600)),
+            until: None,
+            note: None,
+        };
+        let row = || wake_cells("bsr", None, Some(NOTIFY));
+        wake_run(&h, row());
+        minutes(&h, 1);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, crate::fleet_ensure::WAKE_EXIT, "{said:?}");
+        assert_eq!(
+            h.posts.borrow().clone(),
+            [(
+                "claude-code".to_owned(),
+                "NUC".to_owned(),
+                "claudecat@me".to_owned(),
+                "me/bsr: dialog for 1 min（監督 AFK，請改放 cort question）".to_owned()
+            )]
+        );
+        // while present the same notice is the old words alone
+        let h = H::new();
+        stuck_session(&h, "bsr", "waiting", &[]);
+        h.wake_config.set(WakeConfig {
+            dialog_secs: 60,
+            ..WakeConfig::default()
+        });
+        wake_run(&h, wake_cells("bsr", None, Some(NOTIFY)));
+        minutes(&h, 1);
+        wake_run(&h, wake_cells("bsr", None, Some(NOTIFY)));
+        assert_eq!(h.posts.borrow()[0].3, "me/bsr: dialog for 1 min");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn the_dialog_minutes_come_from_the_wake_config() {
         let h = H::new();
         stuck_session(&h, "bsr", "waiting", &[]);
@@ -7869,7 +8054,8 @@ mod tests {
         )
     }
 
-    /// The fixed nudge of a batch that starts at `first`, for the row the tests give a wake_on.
+    /// The fixed nudge of a batch that starts at `first`, for the row the tests give a wake_on,
+    /// as typed while the supervisor is present: the fixed wake prefix, then the board nudge.
     #[cfg(target_os = "linux")]
     fn board_nudge(first: u64, to: &str) -> String {
         format!("[claudecat wake] 看 claude-code 板 #{first} 起給 {to} 的新訊息")
@@ -8043,6 +8229,50 @@ mod tests {
         assert!(
             said.iter().all(|l| !l.contains("SECRET-BOARD-BODY")),
             "{said:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_board_wake_carries_the_prefix_and_the_afk_sentence_and_a_pending_batch_keeps_its_text() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        assert_eq!(wake_run(&h, row()).0, 0);
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Afk {
+            since: crate::fleet::rfc3339_utc(h.now.get().saturating_sub(3600)),
+            until: None,
+            note: None,
+        };
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        let sent = &h.w.sent()[0].1;
+        assert!(sent.starts_with(&board_nudge(101, "catgpu")), "{sent}");
+        assert!(sent.contains("（監督 AFK，自 "), "{sent}");
+        assert_eq!(sent.matches("[claudecat wake]").count(), 1, "{sent}");
+        // a batch already pending keeps its stored text exactly -- here a text from before
+        // the prefix existed, typed while AFK: neither the prefix nor the sentence is added
+        let h = H::new();
+        let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[]);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        assert_eq!(wake_run(&h, row()).0, 0);
+        write_pending(&h, 101, 1, "看 claude-code 板 #101 起給 catgpu 的新訊息");
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Afk {
+            since: crate::fleet::rfc3339_utc(h.now.get().saturating_sub(3600)),
+            until: None,
+            note: None,
+        };
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            h.w.sent(),
+            [(
+                pane_id,
+                "看 claude-code 板 #101 起給 catgpu 的新訊息".to_owned()
+            )]
         );
     }
 
@@ -8922,6 +9152,7 @@ mod tests {
                     start: Some(6),
                 }),
                 last: Some(crate::fleet_wake::NOT_SUBMITTED.into()),
+                nudge: Some("[claudecat wake] go on".into()),
             }),
             dialog: Some(crate::fleet_wake::Dialog {
                 since: 3,

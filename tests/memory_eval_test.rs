@@ -74,6 +74,8 @@ fn paired_report_counts_improvements_and_excludes_incomplete_pairs() {
 
     let cli = Command::new(env!("CARGO_BIN_EXE_claudecat"))
         .current_dir(&t.0)
+        // never the machine's real cort: a path that is not there (see gate_test)
+        .env("CORT_BIN", t.0.join("no-cort"))
         .args(["memory", "eval-report", "eval.json", "--json"])
         .output()
         .unwrap();

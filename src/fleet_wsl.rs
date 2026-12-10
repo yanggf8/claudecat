@@ -92,6 +92,13 @@ pub struct Ctx<'a> {
     pub say: &'a dyn Fn(&str),
     /// An error, one line.
     pub warn: &'a dyn Fn(&str),
+    /// Reads the supervisor's AFK state (`fleet_afk`) where a command needs it:
+    /// `install` without `--print` calls this once, because it acts on the state (it
+    /// refuses while AFK or unknown), and `status` calls it once only where its report
+    /// needs a person, to add the AFK line to those reasons then. Creating it runs
+    /// nothing: `rm`, `install --print` and a `status` that needs no person never
+    /// call it, so they never start cort at all.
+    pub read_supervisor: &'a dyn Fn() -> crate::fleet_afk::Supervisor,
 }
 
 /// The loop the task runs. The one `wsl.exe` it holds is what keeps the VM; only space-free
@@ -801,6 +808,16 @@ fn elevate(
 
 pub fn install(ctx: &Ctx, distro: Option<&str>, print: bool) -> i32 {
     let what = "install";
+    // the state is read first, and only here: while the supervisor is AFK, or cannot be
+    // told present, the UAC prompt of an install has nobody to press it, so nothing is
+    // written or elevated and no flag gets around it -- `--print` alone still shows the
+    // scripts, as it writes nothing, and never reads the state (never starts cort)
+    if !print {
+        if let Some(line) = (ctx.read_supervisor)().install_refusal_line() {
+            (ctx.warn)(&line);
+            return NEEDS_PERSON_EXIT;
+        }
+    }
     if !ctx.wsl {
         return not_wsl(ctx, what);
     }
@@ -1194,10 +1211,21 @@ pub fn status(ctx: &Ctx, json: bool) -> i32 {
     if !ctx.wsl {
         return not_wsl(ctx, what);
     }
-    let status = match machine(ctx.win) {
+    let mut status = match machine(ctx.win) {
         Ok(m) => read_status(ctx, m),
         Err(e) => return failed(ctx, what, &e),
     };
+    // a status that needs a person gains the AFK line while the supervisor is away;
+    // the state is read only then, once -- a status that needs no person never
+    // starts cort, and claudecat writes no cort question either way
+    if !status.needs_person.is_empty() {
+        let suffix = (ctx.read_supervisor)().notice_suffix();
+        if !suffix.is_empty() {
+            for need in &mut status.needs_person {
+                need.push_str(suffix);
+            }
+        }
+    }
     if json {
         (ctx.say)(&crate::fleet_sessions::shown_value(&status).to_string());
     } else {
@@ -1342,6 +1370,10 @@ fn with_ctx(f: impl FnOnce(&Ctx) -> i32) -> i32 {
         wsl_booted_at: distro_started_at(),
         say: &|line| println!("{line}"),
         warn: &|line| eprintln!("{line}"),
+        // read on demand only: building this closure starts nothing -- only `install`
+        // without `--print`, and a `status` that needs a person, call it, so `rm`,
+        // `install --print` and a status that needs no person never run cort at all
+        read_supervisor: &|| crate::fleet_afk::read_at(crate::gate::unix_now()),
     })
 }
 
@@ -1442,6 +1474,10 @@ mod tests {
         booted: Cell<Option<u64>>,
         said: RefCell<Vec<String>>,
         warned: RefCell<Vec<String>>,
+        /// The supervisor state a run is given; present unless a test says otherwise.
+        supervisor: RefCell<crate::fleet_afk::Supervisor>,
+        /// How often the run read that state through `Ctx::read_supervisor`.
+        supervisor_reads: Cell<usize>,
     }
 
     impl H {
@@ -1469,6 +1505,8 @@ mod tests {
                 booted: Cell::new(Some(NOW - 3600)),
                 said: RefCell::default(),
                 warned: RefCell::default(),
+                supervisor: RefCell::new(crate::fleet_afk::Supervisor::Present),
+                supervisor_reads: Cell::new(0),
             }
         }
 
@@ -1495,6 +1533,10 @@ mod tests {
                 wsl_booted_at: self.booted.get(),
                 say: &|l| self.said.borrow_mut().push(l.to_owned()),
                 warn: &|l| self.warned.borrow_mut().push(l.to_owned()),
+                read_supervisor: &|| {
+                    self.supervisor_reads.set(self.supervisor_reads.get() + 1);
+                    self.supervisor.borrow().clone()
+                },
             };
             f(&ctx)
         }
@@ -2098,6 +2140,155 @@ mod tests {
         assert!(said.contains(&elevation_line(&command)), "{said}");
         assert!(!h.dir().exists());
         assert!(h.elevations().is_empty());
+    }
+
+    #[test]
+    fn install_is_refused_while_afk_or_unknown_and_runs_while_present() {
+        // AFK: exit 3, the one line, nothing written and nothing elevated -- not even the
+        // machine is asked
+        let h = H::new();
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Afk {
+            since: "2026-01-01T00:00:00Z".to_owned(),
+            until: None,
+            note: None,
+        };
+        h.reply(&machine());
+        assert_eq!(h.run(|c| install(c, None, false)), 3, "{}", h.warned());
+        assert_eq!(h.warned.borrow().len(), 1, "{}", h.warned());
+        assert!(
+            h.warned()
+                .starts_with("wsl-keepalive install: 監督 AFK，需要人按 UAC 的事請改放 cort question；監督本人回來後 cort afk off 再裝"),
+            "{}",
+            h.warned()
+        );
+        assert!(!h.dir().exists());
+        assert!(h.elevations().is_empty());
+        assert!(
+            h.win.calls.borrow().is_empty(),
+            "{:?}",
+            h.win.calls.borrow()
+        );
+        // `--print` writes nothing either, so it is not refused
+        assert_eq!(h.run(|c| install(c, None, true)), 0, "{}", h.warned());
+        // Unknown refuses the same way, with its reason in the line
+        let h = H::new();
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Unknown {
+            reason: "cort not found".to_owned(),
+        };
+        h.reply(&machine());
+        assert_eq!(h.run(|c| install(c, None, false)), 3, "{}", h.warned());
+        assert!(
+            h.warned()
+                .starts_with("wsl-keepalive install: 不知道監督在不在：cort not found，需要人按 UAC 的事請改放 cort question；監督本人回來後 cort afk off 再裝"),
+            "{}",
+            h.warned()
+        );
+        assert!(!h.dir().exists());
+        assert!(h.win.calls.borrow().is_empty());
+        // Present: install runs as it always did (asserted in full by the next test)
+        let h = H::new();
+        h.reply(&machine());
+        assert_eq!(h.run(|c| install(c, None, false)), 0, "{}", h.warned());
+        assert_eq!(h.elevations().len(), 1);
+    }
+
+    #[test]
+    fn a_status_needing_a_person_gains_the_afk_line_while_afk() {
+        let h = H::new();
+        h.no_keepalive();
+        h.reply(&machine());
+        // present: the needs are the reasons alone -- but a status that needs a
+        // person reads the state once to tell present from AFK
+        assert_eq!(h.run(|c| status(c, true)), 3, "{}", h.warned());
+        assert_eq!(h.supervisor_reads.get(), 1, "status read the state once");
+        let present = h.said();
+        h.said.borrow_mut().clear();
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Afk {
+            since: "2026-01-01T00:00:00Z".to_owned(),
+            until: None,
+            note: None,
+        };
+        h.reply(&machine());
+        assert_eq!(h.run(|c| status(c, true)), 3, "{}", h.warned());
+        assert_eq!(
+            h.supervisor_reads.get(),
+            2,
+            "status needing a person read the state once more"
+        );
+        let v: Value = serde_json::from_str(&h.said()).unwrap();
+        let needs = v["needs_person"].as_array().unwrap();
+        assert!(!needs.is_empty(), "{v}");
+        for need in needs {
+            assert!(
+                need.as_str()
+                    .unwrap()
+                    .ends_with("（監督 AFK，請改放 cort question）"),
+                "{need}"
+            );
+        }
+        let present: Value = serde_json::from_str(&present).unwrap();
+        assert!(
+            present["needs_person"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|n| !n.as_str().unwrap().contains("監督 AFK")),
+            "{present}"
+        );
+    }
+
+    #[test]
+    fn only_install_and_a_status_needing_a_person_read_the_supervisor_state() {
+        // `rm` and `install --print` never read the state, nor does a `status` that
+        // needs no person, so in a real run they never start cort at all;
+        // `install` without `--print` and a `status` that needs a person each read
+        // it once
+        let h = H::new();
+        h.reply(&machine());
+        assert_eq!(h.run(|c| install(c, None, true)), 0, "{}", h.warned());
+        assert_eq!(
+            h.supervisor_reads.get(),
+            0,
+            "install --print read the state"
+        );
+        let h = H::new();
+        h.reply(&machine());
+        assert_eq!(h.run(|c| rm(c, true)), 0, "{}", h.warned());
+        assert_eq!(h.supervisor_reads.get(), 0, "rm --print read the state");
+        let h = H::new();
+        h.reply(&machine());
+        assert_eq!(h.run(|c| rm(c, false)), 0, "{}", h.warned());
+        assert_eq!(h.supervisor_reads.get(), 0, "rm read the state");
+        // healthy: no person needed, so no read
+        let h = H::new();
+        h.reply(&machine());
+        assert_eq!(h.run(|c| status(c, false)), 0, "{}", h.warned());
+        assert_eq!(h.supervisor_reads.get(), 0, "status read the state");
+        // cannot tell (exit 1), still no person needed: no read either
+        let h = H::new();
+        h.booted.set(None);
+        h.reply(&machine());
+        assert_eq!(h.run(|c| status(c, false)), 1, "{}", h.said());
+        assert!(!h.said().contains("needs a person: "), "{}", h.said());
+        assert_eq!(
+            h.supervisor_reads.get(),
+            0,
+            "a status that cannot tell read the state"
+        );
+        // needs a person: read once (the AFK tail itself is the test above)
+        let h = H::new();
+        h.no_keepalive();
+        h.reply(&machine());
+        assert_eq!(h.run(|c| status(c, false)), 3, "{}", h.said());
+        assert_eq!(
+            h.supervisor_reads.get(),
+            1,
+            "status needing a person read the state once"
+        );
+        let h = H::new();
+        h.reply(&machine());
+        assert_eq!(h.run(|c| install(c, None, false)), 0, "{}", h.warned());
+        assert_eq!(h.supervisor_reads.get(), 1, "install read the state once");
     }
 
     #[test]

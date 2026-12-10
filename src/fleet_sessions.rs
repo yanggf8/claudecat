@@ -1441,16 +1441,20 @@ fn launch_env(row: &SessionRow) -> BTreeMap<String, String> {
 /// What a row's nudge may be: 1-500 characters, none a control character (a newline is one: the
 /// line is typed, then Enter, and a second line would be a second message).
 pub const NUDGE_RULE: &str = "must be 1-500 characters";
+/// The 500 of `NUDGE_RULE` as a number: what is typed (prefix, a row's text and the sentence
+/// `fleet_wake` appends) is held to it by shortening the appended sentence, never the row text.
+pub const NUDGE_MAX_CHARS: usize = 500;
 
 /// The nudge a row has when its `nudge` is NULL: typed, as one line, to wake a session stopped
 /// after a compaction or an API error. It begins with the fixed wake prefix
-/// (`fleet_wake::WAKE_PREFIX`), as every line claudecat types into a claude does.
+/// (`fleet_wake::WAKE_PREFIX`): every line claudecat types into a claude begins with it, so
+/// cort never takes a scheduled wake for the supervisor coming back.
 pub const DEFAULT_NUDGE: &str = "[claudecat wake] this session stopped after a compaction or an API error. Continue the work in progress. This is a scheduled wake, not a reply from the user.";
 
 /// `nudge` held to its rule. `Err` names the rule it breaks.
 pub fn check_nudge(nudge: &str) -> Result<(), String> {
     no_control("nudge", nudge)?;
-    if (1..=500).contains(&nudge.chars().count()) {
+    if (1..=NUDGE_MAX_CHARS).contains(&nudge.chars().count()) {
         Ok(())
     } else {
         Err(format!("nudge {NUDGE_RULE}"))
@@ -2234,12 +2238,23 @@ pub fn render_hosts_table(rows: &[ListedHost]) -> String {
 /// as `\u{…}`, as the table shows it: JSON's own escapes cover C0 only, and would let DEL and
 /// C1 through as they are.
 pub fn render_sessions_json(lines: &[SessionsLine]) -> String {
-    let values: Vec<Value> = lines.iter().map(line_value).collect();
+    let values: Vec<Value> = lines.iter().map(|l| line_value(l, None)).collect();
     shown_json(&values)
 }
 
-/// One line as the JSON above writes it.
-fn line_value(line: &SessionsLine) -> Value {
+/// The lines as JSON with the supervisor's state (`fleet_afk`) in every row. The output stays
+/// the array of rows it always was: wrapping it in an object for a top-level `supervisor`
+/// would break every reader that parses an array, so the object rides in each row instead.
+pub fn render_sessions_json_with_supervisor(lines: &[SessionsLine], supervisor: &Value) -> String {
+    let values: Vec<Value> = lines
+        .iter()
+        .map(|l| line_value(l, Some(supervisor)))
+        .collect();
+    shown_json(&values)
+}
+
+/// One line as the JSON above writes it, with `supervisor` where one is given.
+fn line_value(line: &SessionsLine, supervisor: Option<&Value>) -> Value {
     let mut value = match &line.row {
         Some(row) => serde_json::to_value(row).unwrap_or(Value::Null),
         None => {
@@ -2261,6 +2276,9 @@ fn line_value(line: &SessionsLine) -> Value {
             value
         }
     };
+    if let Some(supervisor) = supervisor {
+        value["supervisor"] = supervisor.clone();
+    }
     value["aib_name"] = json!(line.aib_name);
     value["restart_to_apply"] = json!(line.restart_to_apply);
     value["actual"] = line.actual.as_ref().map_or(Value::Null, |a| {
@@ -4414,6 +4432,30 @@ mod tests {
             (Value::Null, json!(false))
         );
         assert!(v[1].as_object().unwrap().contains_key("squad"));
+    }
+
+    #[test]
+    fn the_sessions_json_with_a_supervisor_keeps_the_array_and_puts_it_in_each_row() {
+        let (lines, _) = sessions_lines(
+            &[
+                in_squad("nuc", "bsrnuc", Some("bsr"), true),
+                in_squad("gpu", "lone", None, false),
+            ],
+            None,
+        );
+        let supervisor = json!({"state": "unknown", "reason": "cort not found"});
+        let v: Value =
+            serde_json::from_str(&render_sessions_json_with_supervisor(&lines, &supervisor))
+                .unwrap();
+        // still an array of rows, as every reader parses it; the supervisor rides in each row
+        let rows = v.as_array().expect("sessions --json is an array");
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["supervisor"], supervisor);
+        }
+        // without one, the field is not there at all, as before
+        let v: Value = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        assert!(v[0].as_object().unwrap().get("supervisor").is_none(), "{v}");
     }
 
     #[test]

@@ -379,8 +379,50 @@ fn run(stub: &Stub, args: &[&str]) -> Output {
     run_home(tempfile::tempdir().unwrap().path(), stub, args)
 }
 
+/// A fake `cort` in `home` answering `cort afk status --format json` with `body`: the supervisor
+/// state a run is tested under, written per run so no test reads the machine's real cort
+/// (which may not know `afk` at all). The program a test wants is named by `CORT_BIN`
+/// (see `fake_cort` below for a run that says otherwise).
+fn write_fake_cort(home: &std::path::Path, body: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let program = home.join("fake-cort");
+    let _ = std::fs::create_dir_all(home);
+    // only the one command claudecat is to run: any other arguments are an error, as the real
+    // cort's are, so a run that asks cort the wrong way is never answered (`--json` once was)
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\n[ \"$*\" = 'afk status --format json' ] || {{ echo \"unexpected: $*\" >&2; exit 2; }}\nprintf '%s' '{body}'\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program
+}
+
+/// The fake cort that says the supervisor is present: the state the older tests were written
+/// under, where claudecat read no state at all.
+fn present_cort(home: &std::path::Path) -> std::path::PathBuf {
+    write_fake_cort(home, r#"{"afk":false}"#)
+}
+
+/// The one way this file starts the claudecat binary: `CORT_BIN` is set by default to a fake
+/// cort in `home` that says the supervisor is present, so no run reads the cort of the machine
+/// running the tests (which may not know `afk`, or may say the supervisor is away and change
+/// wake text, table headers and install refusals). A run that is tested under another state
+/// overrides `CORT_BIN` afterwards (see `run_vars` and `cort_answering`). `home` must outlive
+/// the run: the fake is a file in it.
+// The scan test `every_binary_launch_goes_through_claudecat_command` fails any launch that
+// sets no fake `CORT_BIN` of its own: a launch here goes through this helper (or a chain
+// setting `CORT_BIN` itself), never a bare one naming the binary.
+fn claudecat_command(home: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    cmd.env("CORT_BIN", present_cort(home));
+    cmd
+}
+
 fn run_home(home: &std::path::Path, stub: &Stub, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_claudecat"))
+    claudecat_command(home)
         .args(args)
         .env("CLAUDECAT_FLEET_URL", &stub.url)
         .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
@@ -394,7 +436,7 @@ fn run_home(home: &std::path::Path, stub: &Stub, args: &[&str]) -> Output {
 /// `run` with more of the environment set (or unset, by a value of `None`).
 fn run_vars(stub: &Stub, vars: &[(&str, Option<&str>)], args: &[&str]) -> Output {
     let home = tempfile::tempdir().unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    let mut cmd = claudecat_command(home.path());
     cmd.args(args)
         .env("CLAUDECAT_FLEET_URL", &stub.url)
         .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
@@ -435,7 +477,7 @@ fn text(b: &[u8]) -> String {
 #[test]
 fn no_config_prints_the_one_step_fix_and_exits_1() {
     let t = tempfile::tempdir().unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+    let o = claudecat_command(t.path())
         .args(["fleet"])
         .env_remove("CLAUDECAT_FLEET_URL")
         .env_remove("CLAUDECAT_FLEET_TOKEN")
@@ -592,7 +634,7 @@ fn a_push_under_a_fixture_proc_root_tells_no_tools() {
     )
     .unwrap();
     let home = tempfile::tempdir().unwrap();
-    let o = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+    let o = claudecat_command(home.path())
         .args(["fleet", "push"])
         .env("CLAUDECAT_FLEET_URL", &s.url)
         .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
@@ -655,6 +697,244 @@ fn fleet_json_lists_every_host_with_its_state() {
     assert_eq!(v[0]["load_headroom"], 5.5);
 }
 
+/// Every launch of the claudecat binary anywhere in `tests/` and `src/` goes through a
+/// helper (or a chain) that sets `CORT_BIN` to a fake cort: a launch that bypasses it
+/// would read the real cort of the machine running the tests, so once cort knows `afk`
+/// these tests would pass or fail by whether the supervisor is away. A launch is the
+/// binary named in `Command::new(..)` or handed to a child as its `BIN` env; naming it
+/// as an expected string launches nothing and is not a launch. A launch is safe where
+/// the function holding it sets `CORT_BIN` (the helpers: `claudecat_command` here, the
+/// fixture `cmd`s, v3's `claudecat`), or where its own chain sets it before running
+/// (`memory_test` et al.). Files with no launch at all reach no cort either:
+/// `tests/claudecat.rs` calls the library in-process, `tests/fleet_macos_test.rs` starts
+/// copies of its own test binary as fake claudes, and in `src/` the only processes a
+/// `mod tests` re-executes are test binaries (`current_exe`), whose `main` is the test
+/// harness, never the claudecat CLI -- so `fleet_afk::read_at` cannot be reached there.
+#[test]
+fn every_binary_launch_goes_through_claudecat_command() {
+    fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    // built in two pieces so this test's own source is not itself a naming of the binary
+    let needle = ["CARGO_BIN_EXE", "claudecat"].join("_");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    collect(&root.join("tests"), &mut files);
+    collect(&root.join("src"), &mut files);
+    files.sort();
+    let fn_starts = ["\nfn ", "\npub fn ", "\n    fn ", "\n    pub fn "];
+    let mut bare: Vec<String> = Vec::new();
+    for path in &files {
+        let source = std::fs::read_to_string(path).unwrap();
+        let shown = path.strip_prefix(root).unwrap().display().to_string();
+        for (at, _) in source.match_indices(&needle) {
+            let line_start = source[..at].rfind('\n').map_or(0, |i| i + 1);
+            let prefix = &source[line_start..at];
+            let launch = prefix.contains("Command::new(")
+                || (prefix.contains(".env(") && prefix.contains("\"BIN\""));
+            if !launch {
+                continue;
+            }
+            // the function holding the launch, and this launch's own chain after it
+            let seg_start = fn_starts
+                .iter()
+                .filter_map(|p| source[..at].rfind(p).map(|i| i + 1))
+                .max()
+                .unwrap_or(0);
+            let seg_end = fn_starts
+                .iter()
+                .filter_map(|p| source[at..].find(p).map(|i| at + i + 1))
+                .min()
+                .unwrap_or(source.len());
+            let chain_end = source[at..].find(';').map_or(source.len(), |i| at + i);
+            let safe = source[seg_start..seg_end].contains("\"CORT_BIN\"")
+                || source[at..chain_end].contains("\"CORT_BIN\"");
+            if !safe {
+                let line = source[..at].matches('\n').count() + 1;
+                bare.push(format!("{shown}:{line}"));
+            }
+        }
+    }
+    assert!(
+        bare.is_empty(),
+        "launches of the claudecat binary that set no fake CORT_BIN (a helper that sets CORT_BIN, or .env(\"CORT_BIN\", ..) in the chain, so no run reads the real cort): {}",
+        bare.join(", ")
+    );
+}
+
+/// `CORT_BIN` naming a fake cort that answers `body`: the supervisor state a display run is
+/// made under.
+fn cort_answering(body: &str) -> (tempfile::TempDir, String) {
+    let t = tempfile::tempdir().unwrap();
+    let program = write_fake_cort(t.path(), body);
+    let program = program.to_string_lossy().into_owned();
+    (t, program)
+}
+
+#[test]
+fn fleet_shows_the_supervisor_line_and_the_json_keeps_the_array_with_it_in_each_row() {
+    use claudecat::fleet::rfc3339_utc;
+    let s = stub(vec![db_row("nuc", 10, Ok(status(5000, 0.5, 1)))], 200);
+    // AFK with a planned return: the line above the table, and the object in the JSON row
+    let (since, until) = (rfc3339_utc(now() - 3600), rfc3339_utc(now() + 3600));
+    let (_t, cort) = cort_answering(&format!(
+        r#"{{"afk":true,"since":"{since}","until":"{until}","note":"away"}}"#
+    ));
+    let o = run_vars(&s, &[("CORT_BIN", Some(cort.as_str()))], &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let line = text(&o.stdout).lines().next().unwrap().to_owned();
+    assert!(line.starts_with("監督：AFK，自 "), "{line}");
+    assert!(line.contains("（預定 "), "{line}");
+    assert!(line.ends_with("回）"), "{line}");
+    let o = run_vars(
+        &s,
+        &[("CORT_BIN", Some(cort.as_str()))],
+        &["fleet", "--json"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    // still the array of hosts every reader parses; the supervisor rides in the row
+    let rows = v.as_array().expect("fleet --json is an array");
+    assert_eq!(rows[0]["host"], "nuc");
+    assert_eq!(
+        rows[0]["supervisor"],
+        json!({"state": "afk", "since": since, "until": until, "overdue": false})
+    );
+    // overdue: until already past while cort still says afk -- still afk, marked
+    let (_t, cort) = cort_answering(&format!(
+        r#"{{"afk":true,"since":"{}","until":"{}"}}"#,
+        rfc3339_utc(now() - 7200),
+        rfc3339_utc(now() - 60)
+    ));
+    let o = run_vars(&s, &[("CORT_BIN", Some(cort.as_str()))], &["fleet"]);
+    let line = text(&o.stdout).lines().next().unwrap().to_owned();
+    assert!(line.ends_with("回，已過）"), "{line}");
+    let o = run_vars(
+        &s,
+        &[("CORT_BIN", Some(cort.as_str()))],
+        &["fleet", "--json"],
+    );
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v[0]["supervisor"]["state"], "afk");
+    assert_eq!(v[0]["supervisor"]["overdue"], true);
+    // present: the plain line, and only the state in the JSON
+    let o = run(&s, &["fleet"]);
+    assert_eq!(text(&o.stdout).lines().next().unwrap(), "監督：在");
+    let v = json_of(&s, &["fleet", "--json"]);
+    assert_eq!(v[0]["supervisor"], json!({"state": "present"}));
+    // unknown (a cort that is not there): said as unknown, never as present or absent
+    let missing = cort_answering(r#"{}"#)
+        .1
+        .replace("fake-cort", "no-cort-here");
+    let o = run_vars(&s, &[("CORT_BIN", Some(missing.as_str()))], &["fleet"]);
+    let line = text(&o.stdout).lines().next().unwrap().to_owned();
+    assert_eq!(line, "監督：不知道（cort not found）");
+    let o = run_vars(
+        &s,
+        &[("CORT_BIN", Some(missing.as_str()))],
+        &["fleet", "--json"],
+    );
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        v[0]["supervisor"],
+        json!({"state": "unknown", "reason": "cort not found"})
+    );
+}
+
+#[test]
+fn fleet_sessions_shows_the_supervisor_line_and_the_json_keeps_the_array_with_it_in_each_row() {
+    let db = sqlited();
+    let o = run(
+        &db.stub,
+        &[
+            "fleet", "sessions", "set", "nuc", "a", "--dir", "/srv/a", "--name", "n",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let (_t, cort) = cort_answering(r#"{"afk":false}"#);
+    let o = run_vars(
+        &db.stub,
+        &[("CORT_BIN", Some(cort.as_str()))],
+        &["fleet", "sessions"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout).lines().next().unwrap(), "監督：在");
+    let o = run_vars(
+        &db.stub,
+        &[("CORT_BIN", Some(cort.as_str()))],
+        &["fleet", "sessions", "--json"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let rows = v.as_array().expect("sessions --json is an array");
+    assert_eq!(rows.len(), 1, "{v}");
+    assert_eq!(rows[0]["supervisor"], json!({"state": "present"}));
+}
+
+/// Off WSL, `fleet wsl-keepalive` starts cort only for `install` without `--print`
+/// (which reads the state before the WSL check): `rm`, `install --print` and
+/// `status` never start cort here, because `status` exits 2 before it can tell
+/// whether its report would need a person (a recording fake cort proves it, and
+/// the plain `install` at the end proves the recording works). On WSL a `status`
+/// that needs a person does read the state once, for its AFK line; the lib
+/// counting test (`only_install_and_a_status_needing_a_person_read_the_supervisor_state`
+/// in `fleet_wsl`) pins that rule on every machine, and the AFK-tail test there
+/// pins the line itself. Run only off WSL: on WSL these commands go on to talk
+/// to Windows through PowerShell, which a test must not do.
+#[test]
+fn wsl_keepalive_off_wsl_starts_cort_only_for_install_without_print() {
+    if std::path::Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let t = tempfile::tempdir().unwrap();
+    let marker = t.path().join("cort-ran");
+    let cort = t.path().join("recording-cort");
+    std::fs::write(
+        &cort,
+        format!(
+            "#!/bin/sh\nprintf ran >> '{}'\nprintf '%s' '{{\"afk\":false}}'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cort, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run_wsl = |args: &[&str]| {
+        claudecat_command(t.path())
+            .env("CORT_BIN", &cort)
+            .env_remove("WSL_DISTRO_NAME")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["fleet", "wsl-keepalive", "status"][..],
+        &["fleet", "wsl-keepalive", "rm"],
+        &["fleet", "wsl-keepalive", "rm", "--print"],
+        &["fleet", "wsl-keepalive", "install", "--print"],
+    ] {
+        let o = run_wsl(args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", text(&o.stderr));
+        assert!(
+            !marker.exists(),
+            "{args:?} started cort: {:?}",
+            std::fs::read_to_string(&marker)
+        );
+    }
+    // install without --print uses the state even here (it reads before the WSL
+    // check, then exits 2)
+    let o = run_wsl(&["fleet", "wsl-keepalive", "install"]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o.stderr));
+    assert!(marker.exists(), "install without --print did not read cort");
+}
+
 /// `fleet --json` is what a coordinator reads by program: the capacity of each host in figures
 /// every build reports the same way, and no slot count from any build. Who runs is two figures,
 /// `holders` (the `gate run` registrations: one job each, whatever the number of compilers it has
@@ -701,6 +981,7 @@ fn fleet_json_reports_the_capacity_of_each_host_and_no_slot_count() {
             "sessions_total",
             "sessions_unsupported",
             "state",
+            "supervisor",
             "updated_at",
             "warming",
         ],
@@ -764,7 +1045,7 @@ fn an_idle_machine_does_not_report_that_nothing_runs() {
     let o = run(&s, &["fleet"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let out = text(&o.stdout);
-    let cells: Vec<&str> = out.lines().nth(1).unwrap().split_whitespace().collect();
+    let cells: Vec<&str> = out.lines().nth(2).unwrap().split_whitespace().collect();
     assert_eq!(cells[..3], ["quiet", "-", "IDLE"], "{out}");
     assert_eq!(cells[11..13], ["-", "-"], "{out}");
 }
@@ -833,7 +1114,7 @@ fn fleet_table_marks_idle_and_unknown() {
     );
     let o = run(&s, &["fleet"]);
     let out = text(&o.stdout);
-    assert!(out.lines().next().unwrap().starts_with("HOST"), "{out}");
+    assert!(out.lines().nth(1).unwrap().starts_with("HOST"), "{out}");
     assert!(
         out.lines()
             .any(|l| l.starts_with("old") && l.contains("IDLE") && l.contains("8.8*")),
@@ -873,8 +1154,9 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
         .lines()
         .map(|l| l.split_whitespace().collect())
         .collect();
+    assert_eq!(lines[0], ["\u{76e3}\u{7763}\u{ff1a}\u{5728}"], "{out}");
     assert_eq!(
-        lines[0],
+        lines[1],
         [
             "HOST", "NICK", "STATE", "AGE", "CPUS", "MEM_GB", "LOAD", "HEADROOM", "FREE_GB",
             "BLOCKED", "WARM", "RUN", "COMP", "SESS", "MISS", "NORC", "BUILD",
@@ -886,7 +1168,7 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
     let b = b.as_str();
     // The age is 10s or 11s, by when the clock last turned over: not what this is about.
     let row = |i: usize| {
-        let mut cells = lines[i].clone();
+        let mut cells = lines[i + 1].clone();
         cells.remove(3);
         cells
     };
@@ -967,7 +1249,7 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
         ["mac", "-", "UNKNOWN", "-", "-", "-", "-", "-", "-", "-", "-", "-", "0", "-", "-", b],
         "{out}"
     );
-    assert!(lines[5][0].starts_with('*'), "{out}");
+    assert!(lines[6][0].starts_with('*'), "{out}");
 }
 
 /// Most load headroom first, then most memory. A row of any build counts, an IDLE one too with its
@@ -1609,6 +1891,9 @@ fn listed(stub: &Stub, args: &[&str]) -> Vec<Value> {
             assert_eq!(updated_at.len(), 20, "{updated_at}");
             assert!(updated_at.ends_with('Z'), "{updated_at}");
             r.as_object_mut().unwrap().remove("updated_at");
+            // the supervisor state is this run's, like the stamp: said and checked where it
+            // is the subject, left out of the rows these tests compare whole
+            r.as_object_mut().unwrap().remove("supervisor");
             r
         })
         .collect()
@@ -1619,7 +1904,8 @@ fn sessions_list_is_empty_with_exit_0_in_text_and_json_and_host_narrows_it() {
     let db = sqlited();
     let o = run(&db.stub, &["fleet", "sessions"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
-    assert!(o.stdout.is_empty(), "{}", text(&o.stdout));
+    // no table, but the supervisor line is still said above where it would stand
+    assert_eq!(text(&o.stdout), "監督：在\n");
     assert_eq!(
         text(&o.stderr).trim(),
         "fleet sessions: none recorded; add one with `claudecat fleet sessions set <host> <session> --dir D --name N`"
@@ -1936,7 +2222,11 @@ fn sessions_set_nudge_and_notify_round_trip_show_and_are_checked() {
     // the table: NUDGE is `default` for none, the text otherwise; NOTIFY and WAKE_ON `-` for none
     let o = run(&db.stub, &["fleet", "sessions"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
-    let lines: Vec<String> = text(&o.stdout).lines().map(squeeze).collect();
+    let lines: Vec<String> = text(&o.stdout)
+        .lines()
+        .skip(1) // the supervisor line above the table
+        .map(squeeze)
+        .collect();
     assert!(
         lines[0].contains(" ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW "),
         "{}",
@@ -2033,7 +2323,11 @@ fn sessions_set_wake_on_round_trips_shows_and_is_checked_as_a_notify_is() {
     // the table: WAKE_ON `-` for none, the text otherwise
     let o = run(&db.stub, &["fleet", "sessions"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
-    let lines: Vec<String> = text(&o.stdout).lines().map(squeeze).collect();
+    let lines: Vec<String> = text(&o.stdout)
+        .lines()
+        .skip(1) // the supervisor line above the table
+        .map(squeeze)
+        .collect();
     assert!(
         lines[0].contains("NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN"),
         "{}",
@@ -2389,6 +2683,7 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
     assert_eq!(
         lines,
         [
+            "監督：在",
             "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
             "- gpu attach - - n ~/c/u claude [] {} - - - - - - 1 invalid cannot be read: start `attach` is unknown - - - - - - -",
             "- gpu evil - continue n ~/c/v claude [\"--dangerously-skip-permissions\",\"x\"] {} - - - - - - 1 invalid flag `--dangerously-skip-permissions` is not in this machine's allowlist - - - - - - -",
@@ -2576,6 +2871,7 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
     assert_eq!(
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
+            "監督：在",
             "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
             "bsr nuc bsrnuc - continue Bsr ~/c/y claude [] {} default - - - - bsrnuc 1 ok no - - - - desired-not-running 2m",
             "- gpu bsrgpu - continue Bsr ~/b/x claude [] {} default - - - - bsrgpu 1 ok yes 4242 5m busy - - 2m",
@@ -2668,6 +2964,7 @@ fn sessions_listing_without_readable_snapshots_warns_once_and_shows_dashes() {
     assert_eq!(
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
+            "監督：在",
             "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
             "- nuc bsrnuc - continue Bsr ~/c/y claude [] {} default - - - - bsrnuc 1 ok - - - - - - -",
         ]
@@ -2879,6 +3176,7 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
     assert_eq!(
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
+            "監督：在",
             "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
             "- nuc new - continue New ~/y claude [] {} default - - - - new 1 ok - - - - - - -",
         ]
@@ -2923,9 +3221,10 @@ fn nick_is_set_listed_shown_in_the_table_and_removed() {
     let o = run(&db.stub, &["fleet"]);
     let out = text(&o.stdout);
     let lines: Vec<&str> = out.lines().collect();
-    assert!(lines[0].starts_with("HOST  NICK  STATE"), "{out}");
-    assert!(lines[1].starts_with("gpu   珠機  ok"), "{out}");
-    assert!(lines[2].starts_with("nuc   -     ok"), "{out}");
+    assert!(lines[0].starts_with("監督："), "{out}");
+    assert!(lines[1].starts_with("HOST  NICK  STATE"), "{out}");
+    assert!(lines[2].starts_with("gpu   珠機  ok"), "{out}");
+    assert!(lines[3].starts_with("nuc   -     ok"), "{out}");
     let v = json_of(&db.stub, &["fleet", "--json"]);
     assert_eq!(v[0]["nick"], "珠機");
     assert!(v[1].get("nick").is_none(), "{}", v[1]);
@@ -3135,7 +3434,7 @@ fn a_missing_nick_table_is_made_and_shows_dashes() {
     assert_eq!(text(&o.stderr), "");
     let out = text(&o.stdout);
     assert_eq!(
-        out.lines().nth(1).unwrap().split_whitespace().nth(1),
+        out.lines().nth(2).unwrap().split_whitespace().nth(1),
         Some("-"),
         "{out}"
     );
@@ -3411,7 +3710,7 @@ fn sessions_and_hosts_without_config_print_the_one_step_fix_and_exit_1() {
         &["fleet", "hosts", "rm", "nuc"][..],
     ];
     for args in commands {
-        let o = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+        let o = claudecat_command(t.path())
             .args(args)
             .env_remove("CLAUDECAT_FLEET_URL")
             .env_remove("CLAUDECAT_FLEET_TOKEN")
@@ -3628,10 +3927,10 @@ fn on_its_own_host_two_rows_in_one_directory_are_both_invalid() {
     let o = run_home(home.path(), &db.stub, &["fleet", "sessions"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let lines: Vec<String> = text(&o.stdout).lines().map(squeeze).collect();
-    assert_eq!(lines.len(), 4);
+    assert_eq!(lines.len(), 5);
     for (line, session, mine, other) in [
-        (1, "first", "~/real", "link"),
-        (2, "link", "~/link/", "first"),
+        (2, "first", "~/real", "link"),
+        (3, "link", "~/link/", "first"),
     ] {
         assert!(
             lines[line].contains(&format!(" {session} - continue "))
@@ -3643,11 +3942,11 @@ fn on_its_own_host_two_rows_in_one_directory_are_both_invalid() {
         );
     }
     assert!(
-        lines[3].ends_with(
+        lines[4].ends_with(
             " own - continue Own ~/own claude [] {} default - - - - own 1 ok - - - - - - -"
         ),
         "{}",
-        lines[3]
+        lines[4]
     );
     // another host's rows are not guessed at from here: same text, no link followed
     exec(
@@ -3815,7 +4114,7 @@ fn wait_for(s: &Stub, n: usize) -> usize {
 
 /// Run `claudecat <args>` on the real /proc (no fixture marker), as an agent would.
 fn run_live(s: &Stub, data: &std::path::Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_claudecat"))
+    claudecat_command(data)
         .args(args)
         .env("CLAUDECAT_FLEET_URL", &s.url)
         .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
@@ -3909,7 +4208,7 @@ fn fixture_proc_root_never_pushes() {
         "MemAvailable: 4096000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
     )
     .unwrap();
-    Command::new(env!("CARGO_BIN_EXE_claudecat"))
+    claudecat_command(data.path())
         .args(["status"])
         .env("CLAUDECAT_FLEET_URL", &s.url)
         .env("CLAUDECAT_FLEET_TOKEN", "T")
@@ -4245,7 +4544,7 @@ impl Rig {
 
     /// The binary with `args`, on this rig's environment as it is.
     fn binary(&self, args: &[&str]) -> Output {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        let mut c = claudecat_command(self.home.path());
         c.args(args);
         self.env(&mut c);
         c.output().unwrap()
@@ -4301,7 +4600,7 @@ impl Rig {
 
     /// `fleet ensure <args>`: its exit code, what it said, what it complained of.
     fn ensure(&self, args: &[&str]) -> (i32, Vec<String>, String) {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        let mut c = claudecat_command(self.home.path());
         c.args(["fleet", "ensure"]).args(args);
         self.env(&mut c);
         let out = c.output().unwrap();
@@ -5355,7 +5654,7 @@ fn boot_ensure_starts_the_server_through_systemd_run_and_closes_the_temporary_se
     std::fs::set_permissions(&board, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     // no server will come by itself here: the wait for one is cut short
     let out = {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        let mut c = claudecat_command(rig.home.path());
         c.args(["fleet", "ensure", "--boot", "--tmux-wait-secs", "1"]);
         rig.env(&mut c);
         c.env("CLAUDECAT_LLM4CC", &board).output().unwrap()
@@ -5614,7 +5913,7 @@ fn ensure_takes_no_runtime_directory_but_the_users_own_under_the_root() {
     std::fs::create_dir_all(&dir).unwrap();
     rig.row("bsr", &dir.to_string_lossy(), "claude");
     // the root itself: refused before anything is read
-    let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    let mut c = claudecat_command(rig.home.path());
     c.args(["fleet", "ensure"]);
     rig.env(&mut c);
     c.env("XDG_RUNTIME_DIR", rig.path_of("run"));
@@ -5631,7 +5930,7 @@ fn ensure_takes_no_runtime_directory_but_the_users_own_under_the_root() {
         "something was read or asked: {said}"
     );
     // 0755 instead of 0700: refused, and not closed by ensure
-    let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    let mut c = claudecat_command(rig.home.path());
     c.args(["fleet", "ensure"]);
     rig.env(&mut c);
     std::fs::set_permissions(rig.runtime(), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -5665,7 +5964,7 @@ fn a_socket_by_any_other_name_is_refused_and_the_seams_say_so() {
     std::fs::create_dir_all(&dir).unwrap();
     rig.row("bsr", &dir.to_string_lossy(), "claude");
     // the machine's own socket is no test's
-    let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    let mut c = claudecat_command(rig.home.path());
     c.args(["fleet", "ensure"]);
     rig.env(&mut c);
     c.env("CLAUDECAT_TMUX_SOCKET_NAME", "default");
@@ -5707,7 +6006,7 @@ fn seams_are_ignored_without_their_gate() {
     rig.row("bsr", &dir.to_string_lossy(), "claude");
     // no gate: the runtime root is no seam either, so the temporary runtime directory is refused
     // as any other would be, and no tmux is asked anything
-    let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    let mut c = claudecat_command(rig.home.path());
     c.args(["fleet", "ensure", "--now", "1"]);
     rig.env(&mut c);
     c.env_remove("CLAUDECAT_TEST_SEAMS");
@@ -5993,7 +6292,7 @@ impl PatrolRig {
 
     /// The binary on `url`, with everything of this rig and no tmux socket of any test.
     fn command(&self, url: &str, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        let mut c = claudecat_command(self.home.path());
         c.args(args)
             .env("HOME", self.home.path())
             .env("PATH", &self.path)
@@ -6375,11 +6674,11 @@ fn patrol_assign_writes_both_roles_and_show_and_the_fleet_table_list_them() {
         "{line}"
     );
     assert!(out_lines(&rig.run(&["fleet", "patrol", "show"]))[1].contains("WARNING: over 30 min"));
-    // no role assigned: nothing is put above the table
+    // no role assigned: no patrol line above the table (the supervisor line stands there)
     exec(&rig.db, "DELETE FROM claudecat_fleet_patrol");
     assert!(text(&rig.run(&["fleet"]).stdout)
         .lines()
-        .next()
+        .nth(1)
         .unwrap()
         .starts_with("HOST"));
 }
@@ -8611,7 +8910,11 @@ fn set_writes_the_squad_and_the_flagship_and_the_listing_shows_them() {
     // the table: SQUAD first, the flagship marked with `*`, no squad `-`
     let o = run(&db.stub, &["fleet", "sessions"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
-    let lines: Vec<String> = text(&o.stdout).lines().map(squeeze).collect();
+    let lines: Vec<String> = text(&o.stdout)
+        .lines()
+        .skip(1) // the supervisor line above the table
+        .map(squeeze)
+        .collect();
     assert!(lines[0].starts_with("SQUAD HOST SESSION "), "{}", lines[0]);
     assert!(lines[1].starts_with("bsr* NUC11i5 bsrnuc "), "{}", lines[1]);
     assert!(
@@ -8780,7 +9083,7 @@ fn the_listing_orders_by_squad_flagship_first_then_host_and_session_and_squadles
     let o = run(&db.stub, &["fleet", "sessions"]);
     let firsts: Vec<String> = text(&o.stdout)
         .lines()
-        .skip(1)
+        .skip(2) // the supervisor line and the header
         .map(|l| {
             let w: Vec<&str> = l.split_whitespace().collect();
             format!("{} {}/{}", w[0], w[1], w[2])
@@ -9504,12 +9807,16 @@ fn fleet_puts_a_line_per_squad_above_its_table_and_leaves_its_json_alone() {
     let db = sqlited();
     exec(&db, claudecat::fleet_store::CREATE_SQL);
     put_snapshot(&db, "NUC11i5");
-    // no squad: nothing above the table, and an empty list in the JSON
+    // no squad: no squad line above the table (the supervisor line stands there), and the JSON unchanged
     let (code, _, err) = set_in(&db, "gpu", "lone", &[]);
     assert_eq!(code, 0, "{err}");
     let o = run(&db.stub, &["fleet"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
-    assert!(text(&o.stdout).starts_with("HOST"), "{}", text(&o.stdout));
+    assert!(
+        text(&o.stdout).lines().nth(1).unwrap().starts_with("HOST"),
+        "{}",
+        text(&o.stdout)
+    );
     let before = fleet_json(&db);
 
     for (host, session, extra) in [
@@ -9534,8 +9841,9 @@ fn fleet_puts_a_line_per_squad_above_its_table_and_leaves_its_json_alone() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let out = text(&o.stdout);
     let lines: Vec<&str> = out.lines().collect();
+    assert!(lines[0].starts_with("監督："), "{out}");
     assert_eq!(
-        lines[..3],
+        lines[1..4],
         [
             "squad bsr: flagship NUC11i5/bsrnuc (enabled); members: Thinkpade15/bsrthink (disabled), gpu/bsrgpu (enabled)",
             "squad nolead: flagship -; members: ccc/sl (enabled)",
@@ -9543,7 +9851,7 @@ fn fleet_puts_a_line_per_squad_above_its_table_and_leaves_its_json_alone() {
         ],
         "{out}"
     );
-    assert!(lines[3].starts_with("HOST"), "{out}");
+    assert!(lines[4].starts_with("HOST"), "{out}");
     // the JSON is what it was before squads: the array of hosts, squads or no squads; a squad
     // is in each row of `fleet sessions --json`, not here
     assert_eq!(fleet_json(&db), before);
@@ -9592,12 +9900,13 @@ fn fleet_puts_the_squad_lines_after_the_patrol_lines() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let out = text(&o.stdout);
     let lines: Vec<&str> = out.lines().collect();
-    assert!(lines[0].starts_with("patrol primary nuc:"), "{out}");
+    assert!(lines[0].starts_with("監督："), "{out}");
+    assert!(lines[1].starts_with("patrol primary nuc:"), "{out}");
     assert_eq!(
-        lines[1], "squad bsr: flagship nuc/bsrnuc (enabled); members: -",
+        lines[2], "squad bsr: flagship nuc/bsrnuc (enabled); members: -",
         "{out}"
     );
-    assert!(lines[2].starts_with("HOST"), "{out}");
+    assert!(lines[3].starts_with("HOST"), "{out}");
 }
 
 // ---- `fleet keys`: publish, list, trust, untrust, sync -------------------------------------------
@@ -10197,7 +10506,7 @@ fn keys_listing_reads_authorized_keys_only_as_a_real_file_and_never_waits_on_one
     std::fs::write(&elsewhere, format!("{K_A}\n")).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &file).unwrap();
     let list = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        let mut c = claudecat_command(home.path());
         c.args(args)
             .env("CLAUDECAT_FLEET_URL", &db.stub.url)
             .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
@@ -10242,7 +10551,7 @@ fn keys_listing_and_sync_refuse_an_authorized_keys_with_two_names_or_a_private_k
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
     let file = ssh.join("authorized_keys");
     let run = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        let mut c = claudecat_command(home.path());
         c.args(args)
             .env("CLAUDECAT_FLEET_URL", &db.stub.url)
             .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
@@ -10308,7 +10617,7 @@ fn ensure_gives_up_on_a_held_trust_lock_within_its_time_with_one_warning_and_its
     let out = rig.binary(&["fleet", "keys", "trust", "peer", K_B_FP]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let ensure = || {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        let mut c = claudecat_command(rig.home.path());
         c.args(["fleet", "ensure"]);
         rig.env(&mut c);
         output_within(c, 90)
@@ -10382,7 +10691,11 @@ fn sessions_set_group_and_aliases_round_trip_clear_and_are_checked() {
     assert_eq!(of("plain")["aib_aliases"], json!([]));
     assert_eq!(of("plain")["aib_name"], "plain");
     let o = run(&db.stub, &["fleet", "sessions"]);
-    let lines: Vec<String> = text(&o.stdout).lines().map(squeeze).collect();
+    let lines: Vec<String> = text(&o.stdout)
+        .lines()
+        .skip(1) // the supervisor line above the table
+        .map(squeeze)
+        .collect();
     assert!(
         lines[0].contains("WAKE_ON GROUP ALIASES AIB_NAME EN"),
         "{}",

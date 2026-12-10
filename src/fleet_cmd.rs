@@ -2,9 +2,8 @@
 use crate::fleet_allow::{allow_path, load_allow, Allow};
 use crate::fleet_sessions::{
     check_key, check_row, check_ssh, doubled_flagships, note_aib, parse_env, printable,
-    render_hosts_json, render_hosts_table, render_sessions_json, render_sessions_table,
-    sessions_lines, squad_lines, squads, Doubled, HostRow, Membership, SessionRow, Start,
-    OLD_SESSIONS_TABLE, UNIQUE_FAILED,
+    render_hosts_json, render_hosts_table, render_sessions_table, sessions_lines, squad_lines,
+    squads, Doubled, HostRow, Membership, SessionRow, Start, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
 };
 use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
 use crate::fleet_view::{
@@ -89,8 +88,25 @@ fn fleet_squads() -> Vec<crate::fleet_sessions::Squad> {
     }
 }
 
+/// `rows` as `--json` writes them, with the supervisor's state in every row. The output stays
+/// the array of hosts it always was -- wrapping it in an object would break every reader that
+/// parses an array (the coordinator's included), so the state rides in each row instead of
+/// the top level a wrapper would have given it.
+fn fleet_json(rows: &[Summary], supervisor: &crate::fleet_afk::Supervisor, now: u64) -> String {
+    let mut value = crate::fleet_sessions::shown_value(rows);
+    if let Some(items) = value.as_array_mut() {
+        for item in items {
+            if let Some(object) = item.as_object_mut() {
+                object.insert("supervisor".to_owned(), supervisor.json(now));
+            }
+        }
+    }
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "[]".into())
+}
+
 /// Every machine's latest snapshot: a table, or JSON. The JSON is the array of hosts it always
-/// was; the squads are in the table's lines only, and in `fleet sessions --json`.
+/// was, each row gaining a `supervisor` object; the squads are in the table's lines only, and
+/// in `fleet sessions --json`. Above the table stands the supervisor line (`fleet_afk`).
 pub fn show(json: bool) -> i32 {
     let rows = match summaries() {
         Ok(r) if r.is_empty() => r,
@@ -98,12 +114,17 @@ pub fn show(json: bool) -> i32 {
         Err(e) => return fail(&e),
     };
     if json {
-        println!("{}", crate::fleet_sessions::shown_json(&rows));
+        let now = crate::gate::unix_now();
+        let supervisor = crate::fleet_afk::read_at(now);
+        println!("{}", fleet_json(&rows, &supervisor, now));
     } else if rows.is_empty() {
         return fail(
             "fleet: no machine has pushed yet; run `claudecat fleet push` on each machine",
         );
     } else {
+        // the supervisor's state first, read once: AFK, present, or cannot be told
+        let now = crate::gate::unix_now();
+        println!("{}", crate::fleet_afk::read_at(now).line(now));
         // 5.1: who patrols, and how long ago each last did; nothing while no role is assigned,
         // and a table that cannot be read is no reason to hide this one
         match with_store("patrol", |s| s.list_patrol()) {
@@ -562,14 +583,25 @@ pub fn sessions_cmd(host: Option<String>, squad: Option<String>, json: bool) -> 
             );
         }
     }
+    // the supervisor's state, read once: a line above the table, or a `supervisor` object in
+    // each row of the JSON (which stays the array it always was, like `fleet --json`)
+    let supervisor = crate::fleet_afk::read_at(now);
     if json {
-        println!("{}", render_sessions_json(&lines));
+        println!(
+            "{}",
+            crate::fleet_sessions::render_sessions_json_with_supervisor(
+                &lines,
+                &supervisor.json(now)
+            )
+        );
     } else if lines.is_empty() {
+        println!("{}", supervisor.line(now));
         let _ = writeln!(
             std::io::stderr(),
             "fleet sessions: none recorded; add one with `claudecat fleet sessions set <host> <session> --dir D --name N`"
         );
     } else {
+        println!("{}", supervisor.line(now));
         print!("{}", render_sessions_table(&lines, now));
     }
     0

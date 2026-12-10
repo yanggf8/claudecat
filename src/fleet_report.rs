@@ -154,6 +154,9 @@ pub struct Report<'a> {
     /// Of a `--boot` on a WSL machine (`fleet_wsl`); `None` elsewhere: no line of it. It changes
     /// neither how the boot went nor the exit code.
     pub wsl: Option<BootFacts>,
+    /// The supervisor was AFK when the run read the state (`fleet_afk`): the report, which
+    /// needs a person, gains the AFK line at its end. It changes nothing else.
+    pub afk: bool,
 }
 
 impl Report<'_> {
@@ -270,6 +273,9 @@ impl Report<'_> {
                         }),
                 ),
             }
+        }
+        if self.afk {
+            lines.push(crate::fleet_afk::AFK_NOTICE_SUFFIX.to_owned());
         }
         lines.join("\n")
     }
@@ -565,4 +571,38 @@ fn recovered(host: &str, were: &[(String, String)], checks: &[Check]) -> String 
         lines.push(format!("  {who}: {now}"));
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(afk: bool) -> Report<'static> {
+        Report {
+            boot: true,
+            booted_at: Some(1_700_000_000),
+            attempts: 1,
+            why: None,
+            checks: Some(&[]),
+            before: Some(&[]),
+            now: Some(&[]),
+            wsl: None,
+            afk,
+        }
+    }
+
+    #[test]
+    fn a_boot_report_gains_the_afk_line_while_the_supervisor_is_afk() {
+        let afk = report(true).body("gpu");
+        assert!(afk.ends_with("（監督 AFK，請改放 cort question）"), "{afk}");
+        assert!(
+            report(true)
+                .patrol_body("gpu")
+                .ends_with("（監督 AFK，請改放 cort question）"),
+            "{}",
+            report(true).patrol_body("gpu")
+        );
+        let present = report(false).body("gpu");
+        assert!(!present.contains("監督 AFK"), "{present}");
+    }
 }
