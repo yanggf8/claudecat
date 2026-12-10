@@ -427,6 +427,11 @@ pub enum BoundedOutcome {
     Failed,
 }
 
+/// The most of a bounded run's stdout that is kept: 64 KiB. Named, and computed apart from the
+/// room left, since `64 * 1024usize.saturating_sub(len)` reads as `64 * (1024 - len)` and kept
+/// only the first read of the pipe (a `wsl-keepalive status` answer was cut at 4864 bytes).
+pub const BOUNDED_STDOUT_CAP: usize = 64 * 1024;
+
 /// Run `program` with `args` (an argv array, never a shell), taking at most `budget`. Stdin and
 /// stderr are null, stdout is piped and capped at 64 KiB (more is drained and dropped, so the
 /// child is never blocked on a full pipe). The child runs in a process group of its own and the
@@ -463,7 +468,7 @@ pub fn run_bounded(program: &str, args: &[&str], budget: Duration) -> BoundedOut
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let mut kept = mine.lock().unwrap();
-                        let room = 64 * 1024usize.saturating_sub(kept.len());
+                        let room = BOUNDED_STDOUT_CAP.saturating_sub(kept.len());
                         kept.extend_from_slice(&chunk[..n.min(room)]);
                     }
                 }
@@ -1102,6 +1107,20 @@ mod tests {
                 assert_eq!(out, "out-line\nsecond\n");
             }
             other => panic!("ran: {other:?}"),
+        }
+        // a long stdout, written in many pieces, is kept whole up to the cap, and cut there
+        for (written, kept) in [(40_000usize, 40_000usize), (200_000, BOUNDED_STDOUT_CAP)] {
+            let script = format!(
+                "i=0; while [ $i -lt {} ]; do printf '%0999d\\n' 0; i=$((i+1)); done",
+                written / 1000
+            );
+            match run_bounded("sh", &["-c", &script], Duration::from_secs(20)) {
+                BoundedOutcome::Ran(status, out) => {
+                    assert!(status.success());
+                    assert_eq!(out.len(), kept, "{written} bytes written");
+                }
+                other => panic!("ran: {other:?}"),
+            }
         }
         // past the budget: killed whole, and told as failed, promptly
         let began = Instant::now();
