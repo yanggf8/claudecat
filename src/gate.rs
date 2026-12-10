@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -2446,39 +2446,120 @@ fn read_log(path: &Path) -> io::Result<Vec<GateLogRow>> {
         .collect())
 }
 
-pub(crate) fn compact_log(path: &Path, now: u64) -> io::Result<()> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let old_first = {
-        use std::io::BufRead;
-        let mut line = Vec::new();
-        io::BufReader::new(File::open(path)?).read_until(b'\n', &mut line)?;
-        serde_json::from_slice::<crate::gate_stats::LogTs>(&line)
-            .ok()
-            .is_some_and(|row| row.ts < now.saturating_sub(7 * 86400))
-    };
-    if metadata.len() <= 256 * 1024 && !old_first {
-        return Ok(());
-    }
-    let bytes = fs::read(path)?;
+/// Most bytes of recent rows compaction keeps; see `compact_kept_lines`.
+const COMPACT_KEEP_BYTES: usize = 128 * 1024;
+/// How much `compact_kept_lines` reads at a time, backwards from the end of the log.
+const COMPACT_CHUNK_BYTES: u64 = 64 * 1024;
+
+/// The lines compaction keeps, newest first: a recent (last 7 days, not future) JSON row, taken
+/// from the end of `reader` until the kept bytes would pass `COMPACT_KEEP_BYTES`. Lines that are
+/// not JSON rows with a `ts`, or whose `ts` is older or in the future, are skipped and the scan
+/// goes on past them; the first kept-eligible line that would pass the limit stops it. That is
+/// exactly the selection the old whole-file `split_inclusive(...).rev()` loop made, line for
+/// line. The reader is read backwards in `COMPACT_CHUNK_BYTES` chunks, so the bytes read are
+/// bounded by what is kept, what is skipped, the line it stops at and about two chunks, whatever
+/// the size of the log: the scan stops at the same line the old loop broke on, and no chunk before that line is
+/// touched. A line's bytes are held whole while it is judged, as they were when the whole file
+/// was in memory, multi-byte characters split across chunks included.
+fn compact_kept_lines<R: io::Read + io::Seek>(
+    reader: &mut R,
+    now: u64,
+) -> io::Result<Vec<Vec<u8>>> {
+    let len = reader.seek(SeekFrom::End(0))?;
+    let mut buf: VecDeque<u8> = VecDeque::new();
+    let mut pos = len;
     let mut kept = Vec::new();
-    let mut size = 0;
-    for line in bytes.split_inclusive(|b| *b == b'\n').rev() {
-        let Ok(row) = serde_json::from_slice::<crate::gate_stats::LogTs>(line) else {
+    let mut size = 0usize;
+    let mut searched = 0;
+    while pos > 0 || !buf.is_empty() {
+        let Some(line) = take_tail_line(&mut buf, pos == 0, &mut searched) else {
+            let chunk_len = pos.min(COMPACT_CHUNK_BYTES) as usize;
+            let chunk_start = pos - chunk_len as u64;
+            reader.seek(SeekFrom::Start(chunk_start))?;
+            let mut chunk = vec![0u8; chunk_len];
+            reader.read_exact(&mut chunk)?;
+            pos = chunk_start;
+            // Prepending a chunk is what a deque is for; a Vec would move the whole
+            // buffered tail on every chunk.
+            for byte in chunk.iter().rev() {
+                buf.push_front(*byte);
+            }
+            continue;
+        };
+        let Ok(row) = serde_json::from_slice::<crate::gate_stats::LogTs>(&line) else {
             continue;
         };
         if row.ts < now.saturating_sub(7 * 86400) || row.ts > now {
             continue;
         }
-        if size + line.len() > 128 * 1024 {
+        if size + line.len() > COMPACT_KEEP_BYTES {
             break;
         }
-        kept.push(line);
         size += line.len();
+        kept.push(line);
     }
+    Ok(kept)
+}
+
+/// Removes and returns the last line in `buf`, `split_inclusive(b'\n')` style: it keeps its
+/// trailing newline when it has one, and a final line without one is returned as-is. The end of
+/// the returned line is known (it is the end of `buf`, which always reaches the end of the
+/// buffered region), but its start is only known once the newline before it is buffered, or at
+/// the start of the file (`at_start`); `None` means more bytes must be read first. `searched` is
+/// how many bytes at the end of `buf` earlier calls have looked through for that newline in vain:
+/// only what was prepended since is looked at, so each byte of a line over many chunks is looked
+/// at once.
+fn take_tail_line(buf: &mut VecDeque<u8>, at_start: bool, searched: &mut usize) -> Option<Vec<u8>> {
+    if buf.is_empty() {
+        return None;
+    }
+    let end = buf.len();
+    // The trailing newline, if any, ends this line; the newline that starts it is the last
+    // one before it. Without a trailing newline this is the file's last line, whose start
+    // is after the last newline in the buffer.
+    let own_newline = usize::from(buf[end - 1] == b'\n');
+    let search_end = end - own_newline.max(*searched);
+    let newline = (0..search_end).rev().find(|&i| buf[i] == b'\n');
+    let Some(start) = newline.map(|i| i + 1).or_else(|| at_start.then_some(0)) else {
+        *searched = end;
+        return None;
+    };
+    *searched = 0;
+    let line = (start..end).map(|i| buf[i]).collect();
+    for _ in start..end {
+        let _ = buf.pop_back();
+    }
+    Some(line)
+}
+
+/// Compacts the gate log at `path` to its recent tail (see `compact_kept_lines`), by writing a
+/// temp file beside it and renaming it over `path`.
+///
+/// The log is opened once, for the size check, the first line and the backward scan; the scan
+/// begins at the end the file has then. Where the file changes underneath a compaction: rows
+/// appended after the scan began are lost to the rename, as they were after the old read; a
+/// path replaced since the open is read through the old handle and overwritten; a file that
+/// shrinks during the scan is a read error where bytes still to be read are gone.
+pub(crate) fn compact_log(path: &Path, now: u64) -> io::Result<()> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    let old_first = {
+        use std::io::BufRead;
+        file.seek(SeekFrom::Start(0))?;
+        let mut line = Vec::new();
+        io::BufReader::new(&mut file).read_until(b'\n', &mut line)?;
+        serde_json::from_slice::<crate::gate_stats::LogTs>(&line)
+            .ok()
+            .is_some_and(|row| row.ts < now.saturating_sub(7 * 86400))
+    };
+    if len <= 256 * 1024 && !old_first {
+        return Ok(());
+    }
+    let kept = compact_kept_lines(&mut file, now)?;
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no log parent"))?;
@@ -4309,5 +4390,371 @@ mod estimate_tests {
         for bad in ["0", "-0.5", "1.01", "2", "x", "", "NaN", "inf"] {
             assert_eq!(timed_factor(Some(bad)), 0.7, "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const NOW: u64 = 1_800_000_000;
+    const WEEK: u64 = 7 * 86400;
+
+    /// The selection compaction made when it read the whole log: newest first, skipping lines
+    /// that are not JSON rows with a `ts`, older than a week or in the future, and stopping at
+    /// the first eligible line that would take the kept bytes past 128 KiB. The limit is a
+    /// literal here, not `COMPACT_KEEP_BYTES`, so the reference stays the old rule even if the
+    /// constant moves.
+    fn reference_kept(bytes: &[u8], now: u64) -> Vec<Vec<u8>> {
+        let mut kept = Vec::new();
+        let mut size = 0;
+        for line in bytes.split_inclusive(|b| *b == b'\n').rev() {
+            let Ok(row) = serde_json::from_slice::<crate::gate_stats::LogTs>(line) else {
+                continue;
+            };
+            if row.ts < now.saturating_sub(7 * 86400) || row.ts > now {
+                continue;
+            }
+            if size + line.len() > 128 * 1024 {
+                break;
+            }
+            kept.push(line.to_vec());
+            size += line.len();
+        }
+        kept
+    }
+
+    fn new_kept(bytes: &[u8]) -> Vec<Vec<u8>> {
+        compact_kept_lines(&mut Cursor::new(bytes), NOW).unwrap()
+    }
+
+    fn check(label: &str, bytes: &[u8]) {
+        assert_eq!(new_kept(bytes), reference_kept(bytes, NOW), "{label}");
+    }
+
+    /// A JSON row with `ts` padded with `x` in a string field to exactly `total_len` bytes,
+    /// newline included.
+    fn row(ts: u64, total_len: usize) -> Vec<u8> {
+        let prefix = format!("{{\"ts\":{ts},\"p\":\"");
+        let suffix = "\"}\n";
+        assert!(total_len >= prefix.len() + suffix.len(), "row length");
+        let prefix_len = prefix.len();
+        let mut line = prefix.into_bytes();
+        line.resize(line.len() + total_len - prefix_len - suffix.len(), b'x');
+        line.extend(suffix.as_bytes());
+        assert_eq!(line.len(), total_len);
+        line
+    }
+
+    fn rows(ts: u64, len: usize, count: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for _ in 0..count {
+            bytes.extend(row(ts, len));
+        }
+        bytes
+    }
+
+    fn concat(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for part in parts {
+            bytes.extend(part);
+        }
+        bytes
+    }
+
+    #[test]
+    fn tail_selection_matches_whole_file_selection() {
+        let old = NOW - WEEK - 1;
+        let boundary = NOW - WEEK;
+        // A multi-byte character split by a chunk boundary read backwards from the end: the
+        // 64 KiB chunk boundary lands between the two bytes of `é`, which sits in a valid
+        // row behind a long invalid row. The invalid row after it is sized so that the split
+        // falls exactly there.
+        let mut split = b"x\n".repeat(50);
+        let mut split_row = format!("{{\"ts\":{NOW},\"p\":\"").into_bytes();
+        split_row.extend(vec![b'a'; 100]);
+        split_row.extend("é".as_bytes());
+        split_row.extend(b"\"}\n");
+        split.extend(&split_row);
+        split.extend(vec![b'y'; 65531]);
+        split.push(b'\n');
+        let chunk_boundary = split.len() - 64 * 1024;
+        assert_eq!(
+            &split[chunk_boundary - 1..chunk_boundary + 1],
+            "é".as_bytes()
+        );
+
+        let mut no_trailing_newline = row(NOW, 48);
+        no_trailing_newline.pop();
+        let mut old_no_trailing_newline = concat(&[row(NOW, 48), b"not a row".to_vec()]);
+        old_no_trailing_newline.truncate(old_no_trailing_newline.len() - 1);
+
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("one newline", b"\n".to_vec()),
+            ("invalid, no newline", b"abc".to_vec()),
+            ("valid, no trailing newline", no_trailing_newline),
+            (
+                "valid then invalid, no trailing newline",
+                old_no_trailing_newline,
+            ),
+            (
+                "valid then a blank line",
+                concat(&[row(NOW, 48), b"\n".to_vec()]),
+            ),
+            ("CRLF row", {
+                let mut crlf = row(NOW, 48);
+                crlf.insert(crlf.len() - 1, b'\r');
+                crlf
+            }),
+            (
+                "skipped lines among kept ones",
+                concat(&[
+                    row(boundary, 48),
+                    b"not json\n".to_vec(),
+                    b"{\"ts\":\"soon\"}\n".to_vec(),
+                    b"{\"other\":1}\n".to_vec(),
+                    vec![0xff, 0xfe, b'\n'],
+                    row(old, 48),
+                    row(NOW + 1, 48),
+                    row(NOW, 48),
+                    b"\n".to_vec(),
+                    row(NOW - 60, 48),
+                ]),
+            ),
+            (
+                "a line longer than a chunk, valid",
+                concat(&[row(NOW, 48), row(NOW, 70_000), row(NOW, 48)]),
+            ),
+            (
+                "a line longer than a chunk, invalid",
+                concat(&[
+                    row(NOW, 48),
+                    {
+                        let mut long = vec![b'y'; 70_000];
+                        long.push(b'\n');
+                        long
+                    },
+                    row(NOW, 48),
+                ]),
+            ),
+            (
+                "a valid line longer than the kept size, first from the end",
+                concat(&[row(NOW, 200_000), row(NOW, 48)]),
+            ),
+            (
+                "a valid line longer than the kept size, behind kept lines",
+                concat(&[row(NOW, 48), row(NOW, 132_000), row(NOW, 48)]),
+            ),
+            (
+                "an invalid line longer than the kept size",
+                concat(&[row(NOW, 48), {
+                    let mut long = vec![b'y'; 200_000];
+                    long.push(b'\n');
+                    long
+                }]),
+            ),
+            ("around the chunk size", rows(NOW, 1024, 65)),
+            ("around the kept size", rows(NOW, 1024, 129)),
+            ("past the compaction trigger size", rows(NOW, 1024, 300)),
+            (
+                "kept size filled exactly",
+                concat(&[row(NOW, 48), row(NOW, 72), rows(NOW, 100, 1310)]),
+            ),
+            (
+                "kept size exceeded by one byte",
+                concat(&[row(NOW, 48), row(NOW, 73), rows(NOW, 100, 1310)]),
+            ),
+            ("multi-byte character across two chunks", split),
+            (
+                "multi-byte character in a row",
+                concat(&[
+                    row(NOW, 48),
+                    format!("{{\"ts\":{NOW},\"p\":\"héllo\"}}\n").into_bytes(),
+                    row(NOW, 48),
+                ]),
+            ),
+        ];
+        for (label, bytes) in &cases {
+            check(label, bytes);
+        }
+
+        // Sizes around both the chunk and the kept limits, and just either side of the exact
+        // fill, with the boundary rows in different positions.
+        for len in [
+            63 * 1024,
+            64 * 1024 - 1,
+            64 * 1024,
+            64 * 1024 + 1,
+            128 * 1024 - 48,
+        ] {
+            check("valid rows filling the length", &rows(NOW, 48, len / 48));
+        }
+    }
+
+    /// The same comparison over generated logs mixing every line kind, at sizes that cross
+    /// chunk and kept boundaries in varying places.
+    #[test]
+    fn tail_selection_matches_on_generated_logs() {
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for case in 0..40 {
+            let mut bytes = Vec::new();
+            for _ in 0..150 + next() % 150 {
+                match next() % 10 {
+                    0 => bytes.extend(row(NOW, 48 + next() % 200)),
+                    1 => bytes.extend(row(NOW - next() as u64 % WEEK, 48 + next() % 200)),
+                    2 => bytes.extend(row(NOW - WEEK - 1 - next() as u64 % 1000, 48)),
+                    3 => bytes.extend(row(NOW + 1 + next() as u64 % 1000, 48)),
+                    4 => bytes.extend(b"not json\n"),
+                    5 => bytes.extend([0xff, 0xfe, b'\n']),
+                    6 => bytes.extend(b"\n"),
+                    7 => bytes.extend(row(NOW, 65_000 + next() % 5_000)),
+                    8 => bytes.extend(row(boundary_ts(), 48 + next() % 100)),
+                    _ => bytes.extend(row(NOW, 1024)),
+                }
+            }
+            if case % 3 == 0 && bytes.last() == Some(&b'\n') {
+                bytes.pop();
+            }
+            check("generated log", &bytes);
+        }
+    }
+
+    /// A line over many chunks is searched once, not again from its end with every chunk.
+    #[test]
+    fn what_was_searched_for_a_newline_is_not_searched_again() {
+        let mut buf: VecDeque<u8> = b"yyyy\n".iter().copied().collect();
+        let mut searched = 0;
+        assert_eq!(take_tail_line(&mut buf, false, &mut searched), None);
+        assert_eq!(searched, 5);
+        // a newline put into the searched part is not looked at: the line goes on past it
+        buf[2] = b'\n';
+        buf.push_front(b'x');
+        assert_eq!(take_tail_line(&mut buf, false, &mut searched), None);
+        assert_eq!(searched, 6);
+        buf.push_front(b'\n');
+        let line = take_tail_line(&mut buf, false, &mut searched);
+        assert_eq!(line.as_deref(), Some(&b"xyy\ny\n"[..]));
+        // the next line is searched from its own end
+        assert_eq!((searched, buf.len()), (0, 1));
+        let line = take_tail_line(&mut buf, true, &mut searched);
+        assert_eq!(line.as_deref(), Some(&b"\n"[..]));
+    }
+
+    fn boundary_ts() -> u64 {
+        NOW - WEEK
+    }
+
+    /// A log of `len` bytes that is never materialised: `x\n` lines up to `suffix`, then
+    /// `suffix` itself. Seeking and short reads behave like a file's.
+    struct VirtualLog {
+        len: u64,
+        suffix: Vec<u8>,
+        pos: u64,
+    }
+
+    impl VirtualLog {
+        fn suffix_start(&self) -> u64 {
+            self.len - self.suffix.len() as u64
+        }
+
+        fn byte_at(&self, pos: u64) -> u8 {
+            if pos >= self.suffix_start() {
+                self.suffix[(pos - self.suffix_start()) as usize]
+            } else if pos.is_multiple_of(2) {
+                b'x'
+            } else {
+                b'\n'
+            }
+        }
+    }
+
+    impl io::Read for VirtualLog {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.len {
+                return Ok(0);
+            }
+            let n = buf.len().min((self.len - self.pos) as usize);
+            for (i, byte) in buf[..n].iter_mut().enumerate() {
+                *byte = self.byte_at(self.pos + i as u64);
+            }
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl io::Seek for VirtualLog {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            let new = match position {
+                SeekFrom::Start(n) => n as i128,
+                SeekFrom::End(off) => self.len as i128 + off as i128,
+                SeekFrom::Current(off) => self.pos as i128 + off as i128,
+            };
+            if new < 0 || new > self.len as i128 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "seek outside the virtual log",
+                ));
+            }
+            self.pos = new as u64;
+            Ok(self.pos)
+        }
+    }
+
+    /// Counts the bytes actually read through it.
+    struct CountingReader<R> {
+        inner: R,
+        bytes_read: u64,
+    }
+
+    impl<R: io::Read> io::Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.bytes_read += n as u64;
+            Ok(n)
+        }
+    }
+
+    impl<R: io::Seek> io::Seek for CountingReader<R> {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(position)
+        }
+    }
+
+    /// The bound the old whole-file read could not give: on a 64 MiB log whose kept tail
+    /// fills the 128 KiB limit, compaction reads only that tail plus the chunk it stops in,
+    /// never the 64 MiB in front of it. Reading the whole log (the old behaviour) reads
+    /// 64 MiB here and fails.
+    #[test]
+    fn tail_reads_are_bounded_however_large_the_log_is() {
+        let suffix = rows(NOW, 1024, 200);
+        let mut reader = CountingReader {
+            inner: VirtualLog {
+                len: 64 * 1024 * 1024,
+                suffix: suffix.clone(),
+                pos: 0,
+            },
+            bytes_read: 0,
+        };
+        let kept = compact_kept_lines(&mut reader, NOW).unwrap();
+        assert_eq!(kept, reference_kept(&suffix, NOW));
+        assert_eq!(
+            kept.iter().map(Vec::len).sum::<usize>(),
+            128 * 1024,
+            "the kept tail fills the limit, so the scan stops inside the suffix"
+        );
+        assert!(
+            reader.bytes_read <= 128 * 1024 + 2 * 64 * 1024,
+            "read {} bytes of a 64 MiB log",
+            reader.bytes_read
+        );
+        assert!(reader.bytes_read < 64 * 1024 * 1024 / 16);
     }
 }

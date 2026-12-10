@@ -350,39 +350,22 @@ fn large_log_compacts_on_deny_and_allow() {
         75
     );
     let row = fs::read_to_string(log_path(&f)).unwrap();
+    // within the size limit it is read as it is
     fs::write(log_path(&f), row.repeat(140 * 1024 / row.len() + 1)).unwrap();
     let within_window = logged_hook(&f, Some("large-session"), "cargo test");
     assert_eq!(code(&within_window), 75);
     assert!(String::from_utf8_lossy(&within_window.stdout).contains("retry"));
-    // Best of three refilled runs, judged against the same hook on a one-row log measured right
-    // beside it: process start-up and a busy runner inflate both alike, so only the extra cost of
-    // reading the whole 1 MB file (what compaction must not do) can push the difference over.
-    let fastest_of_three = |rows: usize, load: &str, expected: i32| {
-        fs::write(f.proc().join("loadavg"), format!("{load} 0 0 1/1 1\n")).unwrap();
-        (0..3)
-            .map(|_| {
-                fs::write(log_path(&f), row.repeat(rows)).unwrap();
-                // Each allowed hook admits cargo; start every run from an empty reservation.
-                let _ = fs::remove_file(f.gate().join("admitted.jsonl"));
-                let start = Instant::now();
-                assert_eq!(
-                    code(&logged_hook(&f, Some("large-session"), "cargo test")),
-                    expected
-                );
-                let elapsed = start.elapsed().as_millis();
-                assert!(fs::metadata(log_path(&f)).unwrap().len() <= 256 * 1024);
-                elapsed
-            })
-            .min()
-            .unwrap()
-    };
+    // A 1 MB log is compacted on the deny path and on the allow path alike. That compaction does
+    // not read the whole of it is not timed here (a wall-clock comparison failed on a slow
+    // runner): `tail_reads_are_bounded_however_large_the_log_is` in src/gate.rs counts the bytes.
     for (load, expected) in [("7", 75), ("0.5", 0)] {
-        let baseline = fastest_of_three(1, load, expected);
-        let fastest = fastest_of_three(1024 * 1024 / row.len() + 1, load, expected);
-        assert!(
-            fastest <= baseline + 40,
-            "1 MB log took {fastest} ms vs {baseline} ms for a one-row log"
+        fs::write(f.proc().join("loadavg"), format!("{load} 0 0 1/1 1\n")).unwrap();
+        fs::write(log_path(&f), row.repeat(1024 * 1024 / row.len() + 1)).unwrap();
+        assert_eq!(
+            code(&logged_hook(&f, Some("large-session"), "cargo test")),
+            expected
         );
+        assert!(fs::metadata(log_path(&f)).unwrap().len() <= 256 * 1024);
     }
 }
 
