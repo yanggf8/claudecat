@@ -2054,8 +2054,10 @@ while True:
         // the pane's process is a shell the line is written for, whatever argv[0] says, and its
         // name as the system gives it is what a `Guard` carries. On Linux, where tmux's guard
         // compares that name with the tree's: to /proc it is `sh`, while argv[0] says `-sh`. (On a
-        // Mac the private server runs `/bin/bash`, which `ps` names `bash`.)
-        let comm = pane_comm(pane.pane_pid).expect("the pane's process is not named");
+        // Mac the private server runs `/bin/bash`, which `ps` names `bash`.) Read once the shell
+        // is settled: straight after the start it can still be tmux's forked child (`tmux:
+        // server`), and the guard below would carry that name (Ember review, as #8570).
+        let comm = settled_shell(&tmux, pane);
         assert!(
             crate::fleet_sessions::Shell::from_comm(&comm).is_supported(),
             "{pane:?}: {comm}"
@@ -2346,23 +2348,10 @@ while True:
             .into_iter()
             .find(|p| p.session == "bsr")
             .unwrap();
-        assert!(wait_idle(pane.pane_pid));
-        let comm = pane_comm(pane.pane_pid).expect("the pane's process is not named");
-        // The shell at its prompt, as tmux sees it too: while it starts, a program it runs can be
-        // in front for a moment, and the guard then rightly refuses (seen once on Ubuntu 26.04).
-        #[cfg(target_os = "linux")]
-        assert!(
-            wait_until(|| tmux
-                .checked(&[
-                    "display-message",
-                    "-p",
-                    "-t",
-                    &pane.pane_id,
-                    "#{pane_current_command}"
-                ])
-                .is_ok_and(|c| c.trim() == comm)),
-            "tmux never named the pane's process {comm}"
-        );
+        // the private server's own shell, settled and named so by tmux and the process table:
+        // a name read straight after `wait_idle` can be tmux's forked child before it execs the
+        // shell (`tmux: server`), which tmux then never names (CI run 48599233695; as #8570)
+        let comm = settled_shell(&tmux, &pane);
         let activity: u64 = tmux
             .checked(&[
                 "display-message",
