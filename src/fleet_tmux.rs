@@ -659,14 +659,20 @@ impl RealTmux<'_> {
         })
     }
 
-    /// stdout of a listing; `None` when no server is there to list, which is an answer.
+    /// stdout of a listing; `None` when there is nothing to list — no server there, or one that
+    /// has no session yet — which is an answer.
     fn listed(&self, output: Output, what: &str) -> Result<Option<String>, String> {
         let said = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
         }
-        // tmux's own words for a socket nothing listens on
-        if said.contains("no server running") || said.contains("error connecting") {
+        // tmux's own words for a socket nothing listens on, and for a server with no session
+        // (as one is while a boot script or a restore is still filling it)
+        if said.contains("no server running")
+            || said.contains("error connecting")
+            || said.contains("no current target")
+            || said.contains("no sessions")
+        {
             return Ok(None);
         }
         Err(format!(
@@ -737,7 +743,7 @@ impl Tmux for RealTmux<'_> {
         }
     }
 
-    /// Every pane. No server on the socket is no panes, not an error: an ensure that is not
+    /// Every pane. No server on the socket, or a server with no session, is no panes, not an error: an ensure that is not
     /// `--boot` has to be able to make the first server (a socket whose server is running and
     /// does not answer is the loss 4.1 step 4.2 stops on, and `prepare` looks for that).
     fn panes(&self) -> Result<Vec<Pane>, String> {
@@ -1458,6 +1464,18 @@ mod tests {
         };
         assert_eq!(tmux.panes(), Ok(Vec::new()));
         assert_eq!(tmux.clients(), Ok(Vec::new()));
+        // so is a server that has no session yet
+        for said in ["no current target", "no sessions"] {
+            let empty = RealTmux {
+                program: PathBuf::from("sh"),
+                socket: vec![fake(&record, &format!("echo '{said}' >&2"), 1)
+                    .to_string_lossy()
+                    .into_owned()],
+                scope: &DirectScope,
+                child: ChildWatch::new(),
+            };
+            assert_eq!(empty.panes(), Ok(Vec::new()), "{said}");
+        }
         // any other failure is still an error
         let broken = RealTmux {
             program: PathBuf::from("sh"),

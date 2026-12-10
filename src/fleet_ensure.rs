@@ -5,6 +5,7 @@
 use crate::fleet::{rfc3339_utc, tmux_session_for};
 use crate::fleet_allow::{allow_path, load_allow, Allow};
 use crate::fleet_proc::{ProcFs, ProcSnapshot, ProcTree};
+use crate::fleet_report::{Check, ClaudePane, Report, Verdict};
 use crate::fleet_sessions::{
     dir_key, expand, pane_command, printable, read_cells, Listed, SessionRow, Shell,
 };
@@ -29,8 +30,28 @@ pub const STATE_FILE: &str = "fleet-ensure-state.json";
 /// One JSON line per row and ensure (4.3).
 pub const LOG_FILE: &str = "fleet-ensure.log";
 pub const LOCK_FILE: &str = "fleet-ensure.lock";
-/// Written when a `--boot` ensure is done: on the tmpfs, so a new boot has none.
+/// Written when a `--boot` ensure has finished — whether it succeeded or not, so that a failed
+/// boot never holds the regular ensure off for `boot_grace`: on the tmpfs, so a new boot has
+/// none. A boot ensure killed before its end leaves none.
 pub const MARKER_FILE: &str = "boot-done";
+/// The panes claude was seen in, in the user's state directory: it has to outlive a boot, which
+/// the runtime directory does not (`fleet_report`).
+pub const CLAUDE_PANES_FILE: &str = "fleet-claude-panes.json";
+/// What each recipient was last told is failing, and when, beside the pane list (`fleet_report`).
+pub const FAILURES_FILE: &str = "fleet-failures-posted.json";
+/// How often a `--boot` run tries the whole ensure, the first time included, before it gives up
+/// and tells so; the regular ensure goes on from there.
+pub const BOOT_ATTEMPTS: u32 = 3;
+/// `TimeoutStartSec=` of the boot unit in the README, which a test compares: `lock_wait` for a
+/// regular ensure that is running; three attempts of up to `tmpfiles_wait`, `turso_retry_total`,
+/// `tmux_wait` and `continuum_wait` each, two waits of `boot_retry_every` between them; and
+/// `turso_retry_total` again for the patrol notify at the end (28 minutes in all). Then every row
+/// of every attempt, up to `pane_start` and `confirm_timeout`: 27 minutes for 12 rows. Then, at the
+/// end, the posts, up to `POST_TIMEOUT` each (13 of them, 6.5 minutes, where each of the 12 rows
+/// names another recipient and the patrol watcher is one more), and the push with the keys sync
+/// after it, a few requests of `DEFAULT_TIMEOUT_SECS` each. The rest is slack. A host with more
+/// than 12 rows may need a larger value.
+pub const BOOT_UNIT_TIMEOUT: &str = "75min";
 /// The session that keeps a server up while continuum restores, closed last.
 pub const BOOT_SESSION: &str = "claudecat-boot";
 
@@ -44,6 +65,8 @@ pub struct Paths {
     pub runtime_base: PathBuf,
     pub uid: u32,
     pub data_dir: PathBuf,
+    /// `$XDG_STATE_HOME/claudecat` or `~/.local/state/claudecat`.
+    pub state_dir: PathBuf,
     /// Claude Code's own file, read only (4.4).
     pub claude_json: PathBuf,
     /// Claude Code's file of each running process, read only (4.8).
@@ -62,6 +85,14 @@ impl Paths {
     pub fn log(&self) -> PathBuf {
         self.data_dir.join(LOG_FILE)
     }
+
+    pub fn claude_panes(&self) -> PathBuf {
+        self.state_dir.join(CLAUDE_PANES_FILE)
+    }
+
+    pub fn failures_posted(&self) -> PathBuf {
+        self.state_dir.join(FAILURES_FILE)
+    }
 }
 
 /// How long things are waited for. Tests run on a clock they turn themselves.
@@ -72,6 +103,14 @@ pub struct Timing {
     pub turso_retry_every: Duration,
     pub turso_retry_total: Duration,
     pub tmpfiles_wait: Duration,
+    /// How long a `--boot` ensure waits for a tmux server with a session in it: what starts the
+    /// server at boot, and what restores into it, may come after ensure.
+    pub tmux_wait: Duration,
+    /// Between two attempts of a `--boot` run (`BOOT_ATTEMPTS`).
+    pub boot_retry_every: Duration,
+    /// How long a `--boot` ensure waits for another ensure to let go of the lock: one regular
+    /// ensure's longest run, which the patrol ends after 10 minutes (`fleet_patrol`).
+    pub lock_wait: Duration,
     /// The pane set has to stay the same this long for continuum to be done.
     pub continuum_stable: Duration,
     pub continuum_wait: Duration,
@@ -102,6 +141,9 @@ impl Default for Timing {
             turso_retry_every: Duration::from_secs(5),
             turso_retry_total: Duration::from_secs(60),
             tmpfiles_wait: Duration::from_secs(60),
+            tmux_wait: Duration::from_secs(120),
+            boot_retry_every: Duration::from_secs(60),
+            lock_wait: Duration::from_secs(10 * 60),
             continuum_stable: Duration::from_secs(5),
             continuum_wait: Duration::from_secs(60),
             confirm_timeout: Duration::from_secs(30),
@@ -166,6 +208,9 @@ pub struct Env<'a> {
     pub timing: Timing,
     /// This host's rows as Turso sent them, one more attempt at each call.
     pub rows: &'a dyn Fn() -> Result<Vec<Vec<Value>>, String>,
+    /// The fleet's `patrol_notify` as Turso has it (`None`: not set), one more attempt at each
+    /// call.
+    pub patrol_notify: &'a dyn Fn() -> Result<Option<String>, String>,
     /// `fleet push`, once everything is done.
     pub push: Option<&'a dyn Fn() -> i32>,
     /// `fleet keys publish` and `sync`, after the push: what fails is a warning, never the
@@ -224,12 +269,19 @@ pub struct RowOutcome {
     /// What the wake of the row's stopped claude has come to while its episode lasts (`woken`,
     /// `cannot-wake`, `dialog-stuck`); `None` where none lasts.
     pub wake: Option<&'static str>,
+    /// The claude the start was confirmed by, where the row was started.
+    pub started: Option<u32>,
 }
 
 /// The exit code of an ensure whose finding is a Claude that stopped and was not woken in as many
 /// tries as there are, or a dialog that stays on its screen (`wake`): what a person has to do
 /// something about. Below `4` and above `3`; the patrol tells of it as `attention`.
 pub const WAKE_EXIT: i32 = 5;
+
+/// The exit code of an ensure after which an enabled row of this host has no running Claude as
+/// the row asks for it (`post_check`), where nothing made it `1`. Not in the boot unit's
+/// `SuccessExitStatus`, so systemd records the unit as failed.
+pub const POSTCHECK_FAILED: i32 = 6;
 
 /// 4.1 step 8: `0` all ok, started or held; `3` what needs a person but is no error (busy,
 /// attended, running elsewhere, indeterminate, untrusted); `1` failed, flapping, invalid, or
@@ -397,6 +449,16 @@ fn lock_file(path: &Path, create: bool) -> io::Result<Option<Lock>> {
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
+}
+
+/// claudecat's directory of the user's state: `$XDG_STATE_HOME/claudecat` where that is an
+/// absolute path, else `~/.local/state/claudecat`.
+fn state_dir(home: &str) -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| Path::new(home).join(".local/state"))
+        .join("claudecat")
 }
 
 /// A file for this machine only: created under a name of its own with mode 0600, written and
@@ -1045,6 +1107,139 @@ fn remote_control_now(env: &Env, row: &SessionRow, outcome: &mut RowOutcome) {
     }
 }
 
+/// Whether one row's Claude runs as the row asks, by the reading `view`: its pane is there, an
+/// outermost claude below the panes of its session (the test `judge` and the report go by) is the
+/// foreground program of its pane and runs under the remote control name the row asks for. A
+/// claude that has exited is not in the reading at all (`ProcFs`). A row without remote control
+/// stays what it was found (`no-rc`, exit 4), and so does one whose wake gave up: neither is a
+/// failure besides. A claude started a moment ago has not connected its remote control yet, so
+/// `started` is not asked whether it is off.
+fn check_row(env: &Env, view: &View, row: &SessionRow, outcome: &mut RowOutcome) -> Verdict {
+    let session: Vec<&Pane> = view
+        .panes
+        .iter()
+        .filter(|p| p.session == row.session)
+        .collect();
+    let state = outcome.state;
+    let failed = |why: &str| match state {
+        FAILED | FLAPPING => Verdict::Failed(format!("{why} (ensure: {state})")),
+        _ => Verdict::Failed(why.to_owned()),
+    };
+    if session.is_empty() {
+        return failed("no tmux pane");
+    }
+    let pane_pids: Vec<u32> = session.iter().map(|p| p.pane_pid).collect();
+    let claudes = crate::fleet_actual::outermost(
+        view.procs,
+        &crate::fleet_actual::claudes_below(view.procs, &pane_pids),
+    );
+    if claudes.is_empty() {
+        return match outcome.started {
+            Some(pid) => failed(&format!("claude (pid {pid}) died after it was started")),
+            None if matches!(view.target(row, &session), Ok(None)) => failed("no tmux pane"),
+            None => failed("claude is not running in the pane"),
+        };
+    }
+    // as the wake goes by it; a claude whose terminal cannot be told is not said to be wrong
+    let front: Vec<u32> = claudes
+        .into_iter()
+        .filter(|pid| {
+            view.procs.is_foreground(*pid)
+                || view.procs.procs.get(pid).is_some_and(|c| c.tpgid.is_none())
+        })
+        .collect();
+    if front.is_empty() {
+        return failed("claude is not the foreground program of its pane");
+    }
+    if outcome.state == OK && remote_control_off(view, row, &env.paths.claude_sessions).is_some() {
+        outcome.state = NO_RC;
+    }
+    if outcome.state == NO_RC {
+        return Verdict::Left(NO_RC);
+    }
+    if let Some(asked) = row
+        .args
+        .chunks(2)
+        .find(|pair| pair[0] == REMOTE_CONTROL_FLAG)
+        .and_then(|pair| pair.get(1))
+    {
+        // a name that cannot be told is not a wrong one
+        let names: Vec<Option<String>> = front
+            .iter()
+            .map(|pid| env.procs.remote_control_name(*pid))
+            .collect();
+        if names.iter().all(|n| n.as_ref().is_some_and(|n| n != asked)) {
+            return failed("remote control name differs from the row's");
+        }
+    }
+    match outcome.wake {
+        Some(wake @ (crate::fleet_wake::CANNOT_WAKE | crate::fleet_wake::DIALOG_STUCK)) => {
+            Verdict::Left(wake)
+        }
+        _ => Verdict::Ok,
+    }
+}
+
+/// The check after the rows were handled, from a new reading of tmux and the processes: every row
+/// of this host, in the order listed — the valid ones that ensure did not leave alone for a reason
+/// of its own are checked (`check_row`), a disabled one among them when `--include-disabled` had
+/// ensure handle it — and the windows claude runs in (`None`:
+/// tmux could not be read).
+fn post_check(
+    env: &Env,
+    listed: &[Listed],
+    outcomes: &mut [RowOutcome],
+) -> (Vec<Check>, Option<Vec<ClaudePane>>) {
+    let panes = env.tmux.panes();
+    let procs = env.procs.snapshot();
+    let checks = listed
+        .iter()
+        .zip(outcomes.iter_mut())
+        .map(|(l, outcome)| {
+            let who = match &outcome.window {
+                Some(window) => format!("{}/{window}", outcome.session),
+                None => outcome.session.clone(),
+            };
+            let verdict = match (l.row(), &panes) {
+                (None, _) => Verdict::Left(INVALID),
+                _ if matches!(
+                    outcome.state,
+                    DISABLED
+                        | HELD
+                        | ATTENDED
+                        | BUSY
+                        | ELSEWHERE
+                        | INDETERMINATE
+                        | UNTRUSTED
+                        | INVALID
+                ) =>
+                {
+                    Verdict::Left(outcome.state)
+                }
+                (Some(_), Err(_)) => {
+                    Verdict::Failed("cannot be checked: tmux could not be read".to_owned())
+                }
+                (Some(row), Ok(panes)) => {
+                    let view = View {
+                        panes,
+                        clients: &[],
+                        procs: &procs,
+                        now: env.clock.now(),
+                        attended_window: env.timing.attended_window,
+                        home: &env.home,
+                    };
+                    check_row(env, &view, &row, outcome)
+                }
+            };
+            Check { who, verdict }
+        })
+        .collect();
+    let seen = panes
+        .ok()
+        .map(|panes| crate::fleet_report::claude_panes(&panes, &procs, listed));
+    (checks, seen)
+}
+
 fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) -> RowOutcome {
     let timing = &env.timing;
     let mut outcome = RowOutcome {
@@ -1056,6 +1251,7 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         typed: false,
         attempted: false,
         wake: None,
+        started: None,
     };
     let Some(row) = listed.row() else {
         outcome.detail = printable(
@@ -1282,6 +1478,7 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
             .find(|p| procs.comm(*p).is_some_and(crate::fleet::is_claude_comm))
         {
             outcome.state = STARTED;
+            outcome.started = Some(pid);
             outcome.detail = printable(&format!(
                 "typed into {}; claude is pid {pid}{noted}",
                 target.pane_id
@@ -1411,11 +1608,24 @@ fn desired_cells(env: &Env) -> Result<(Vec<Vec<Value>>, bool), i32> {
     Err(1)
 }
 
-/// 4.1 step 4: the boot rule, systemd's tmpfiles, the server check, the boot session,
-/// continuum. `Ok(None)`: not `--boot`, booted less than a quarter of an hour ago, marker not
-/// there: nothing is done. Otherwise: whether the temporary session was started here, and
-/// whether a server answers.
-fn prepare(env: &Env, marker: &Path, booted_at: u64) -> Result<Option<(bool, bool)>, i32> {
+/// What `prepare` found.
+struct Prepared {
+    /// A server answered before anything was started here.
+    tmux_up: bool,
+    /// What makes this attempt of a `--boot` a failure though the rows are still handled.
+    unready: Vec<String>,
+}
+
+/// 4.1 step 4: the boot rule, systemd's tmpfiles, the wait of a `--boot` for a server with a
+/// session, the server check, the boot session, continuum. `Ok(None)`: not `--boot`, booted less
+/// than a quarter of an hour ago, marker not there: nothing is done. `temporary` is set once the
+/// temporary session is started here, whatever comes after. `Err`: why the rows are not handled.
+fn prepare(
+    env: &Env,
+    marker: &Path,
+    booted_at: u64,
+    temporary: &mut bool,
+) -> Result<Option<Prepared>, String> {
     let timing = &env.timing;
     if !env.boot {
         if !marker.exists() && env.clock.now().saturating_sub(booted_at) < timing.boot_grace {
@@ -1456,6 +1666,21 @@ fn prepare(env: &Env, marker: &Path, booted_at: u64) -> Result<Option<(bool, boo
             ));
         }
     }
+    // a boot: what starts the server may come after this ensure. No server, or one with no
+    // session yet, is waited for; the check for a lost socket comes after, since a tmux client
+    // that is starting the server is a tmux of the default socket with no server answering
+    let boots = env.boot && !env.dry_run;
+    let mut waited_out = false;
+    if boots {
+        let deadline = env.clock.now() + timing.tmux_wait.as_secs();
+        while pane_ids(env)?.is_empty() {
+            if env.clock.now() >= deadline {
+                waited_out = true;
+                break;
+            }
+            env.clock.sleep(timing.poll_every);
+        }
+    }
     // 4.2, every ensure: a server of the default socket that the socket cannot reach
     let server = match env.tmux.server_pid() {
         Ok(server) => server,
@@ -1463,7 +1688,7 @@ fn prepare(env: &Env, marker: &Path, booted_at: u64) -> Result<Option<(bool, boo
             (env.say)(&format!(
                 "fleet ensure: tmux cannot be asked ({e}): nothing is done."
             ));
-            return Err(1);
+            return Err("tmux cannot be asked".to_owned());
         }
     };
     if server.is_none()
@@ -1473,18 +1698,23 @@ fn prepare(env: &Env, marker: &Path, booted_at: u64) -> Result<Option<(bool, boo
         (env.say)(
             "fleet ensure: a tmux server of the default socket is running but the socket does not answer (the socket is lost): nothing is done on this machine.",
         );
-        return Err(1);
+        return Err("the tmux server's socket is lost".to_owned());
     }
-    let mut temporary = false;
-    if env.boot && !env.dry_run {
+    let mut unready = Vec::new();
+    if boots {
         if server.is_none() {
             if let Err(e) = env.tmux.start_session(BOOT_SESSION, &env.home) {
                 (env.say)(&format!(
                     "fleet ensure: the tmux server could not be started in a scope ({e}): nothing is done, and it is not started directly."
                 ));
-                return Err(1);
+                return Err("the tmux server could not be started".to_owned());
             }
-            temporary = true;
+            *temporary = true;
+        } else if waited_out {
+            unready.push(format!(
+                "tmux has no session after {} s",
+                timing.tmux_wait.as_secs()
+            ));
         }
         // 4.4: continuum restores into the server; wait for its panes to stop changing
         let deadline = env.clock.now() + timing.continuum_wait.as_secs();
@@ -1494,32 +1724,109 @@ fn prepare(env: &Env, marker: &Path, booted_at: u64) -> Result<Option<(bool, boo
             && env.clock.now() < deadline
         {
             env.clock.sleep(timing.poll_every);
-            match pane_ids(env) {
-                Ok(ids) if ids == last => {}
-                Ok(ids) => {
-                    last = ids;
-                    stable_since = env.clock.now();
-                }
-                Err(code) => return Err(code),
+            let ids = pane_ids(env)?;
+            if ids != last {
+                last = ids;
+                stable_since = env.clock.now();
             }
         }
+        if env.clock.now().saturating_sub(stable_since) < timing.continuum_stable.as_secs() {
+            unready.push(format!(
+                "tmux restore not settled after {} s",
+                timing.continuum_wait.as_secs()
+            ));
+        }
+        for why in &unready {
+            (env.say)(&format!("fleet ensure: {why}."));
+        }
     }
-    Ok(Some((temporary, server.is_some())))
+    Ok(Some(Prepared {
+        tmux_up: server.is_some(),
+        unready,
+    }))
 }
 
-fn pane_ids(env: &Env) -> Result<Vec<String>, i32> {
+fn pane_ids(env: &Env) -> Result<Vec<String>, String> {
     match env.tmux.panes() {
         Ok(panes) => Ok(panes.into_iter().map(|p| p.pane_id).collect()),
         Err(e) => {
             (env.say)(&format!(
                 "fleet ensure: tmux could not be read ({e}): nothing is done."
             ));
-            Err(1)
+            Err("tmux could not be read".to_owned())
         }
     }
 }
 
-/// One ensure (4.1), in the order of the steps.
+/// A `--boot` run that ends before its rows: the patrol watcher is told why, and the rows'
+/// recipients only where `listed` says who they are. Always exit 1.
+fn gave_up(env: &Env, booted_at: Option<u64>, why: &str, found: Found) -> i32 {
+    if env.boot && !env.dry_run {
+        crate::fleet_report::tell_boot(
+            env,
+            found.listed,
+            &Report {
+                boot: true,
+                booted_at,
+                attempts: 0,
+                why: Some(why),
+                checks: None,
+                before: found.before,
+                now: found.now,
+            },
+        );
+    }
+    1
+}
+
+/// What a run that gave up could still read.
+#[derive(Default)]
+struct Found<'a> {
+    listed: Option<&'a [Listed]>,
+    before: Option<&'a [ClaudePane]>,
+    now: Option<&'a [ClaudePane]>,
+}
+
+/// A `--boot` that waited `waited` seconds for the lock and did not get it: nothing is done to any
+/// session, but the boot ensure has finished (the marker), and the rows and the claude windows are
+/// read so that everyone affected can be told.
+fn lock_held(env: &Env, runtime: &Path, marker: &Path, waited: u64) -> i32 {
+    let why = format!("lock held by another ensure for {waited} s");
+    (env.say)(&format!("fleet ensure: {why}; nothing was done."));
+    mark_boot_done(env, marker);
+    let listed = desired_cells(env).ok().map(|(cells, _)| {
+        let cells: Vec<Value> = cells.into_iter().map(Value::Array).collect();
+        read_cells(&cells, env.allow, &env.home, env.self_host.as_deref())
+    });
+    let boot = boot_identity(runtime).ok();
+    let before = boot.as_ref().and_then(|(identity, _)| {
+        crate::fleet_report::before_boot(&env.paths.claude_panes(), identity)
+    });
+    let now = env.tmux.panes().ok().map(|panes| {
+        let procs = env.procs.snapshot();
+        crate::fleet_report::claude_panes(&panes, &procs, listed.as_deref().unwrap_or_default())
+    });
+    let found = Found {
+        listed: listed.as_deref(),
+        before: before.as_deref(),
+        now: now.as_deref(),
+    };
+    gave_up(env, boot.map(|(_, at)| at), &why, found)
+}
+
+fn mark_boot_done(env: &Env, marker: &Path) {
+    let now = rfc3339_utc(env.clock.now());
+    if let Err(e) = write_private(marker, format!("{now}\n").as_bytes()) {
+        (env.say)(&format!(
+            "fleet ensure: the boot marker {} could not be written: {e}.",
+            marker.display()
+        ));
+    }
+}
+
+/// One ensure (4.1), in the order of the steps. A `--boot` waits for another ensure's lock, and
+/// one that fails is tried again in the same run, `BOOT_ATTEMPTS` times in all; only what the last
+/// one came to is told.
 pub fn run(env: &Env) -> i32 {
     let say = |line: String| (env.say)(&line);
     // 1. a Mac is restored by the system
@@ -1531,7 +1838,14 @@ pub fn run(env: &Env) -> i32 {
     // user's manager. Without it nothing is started, in a scope or out of one.
     if env.systemd.present() && !env.systemd.user_manager().unwrap_or(false) {
         say("fleet ensure: systemd is running here but its user manager does not answer `systemctl --user`, so nothing can be started through `systemd-run --user` -- and nothing is started without a scope: nothing is done.".to_owned());
-        return 1;
+        let booted_at = env
+            .paths
+            .runtime_dir
+            .as_deref()
+            .and_then(|dir| boot_identity(dir).ok())
+            .map(|(_, at)| at);
+        let why = "systemd's user manager does not answer";
+        return gave_up(env, booted_at, why, Found::default());
     }
     let Some(runtime) = env
         .paths
@@ -1540,13 +1854,14 @@ pub fn run(env: &Env) -> i32 {
         .filter(|dir| dir.is_absolute())
     else {
         say("fleet ensure: no XDG_RUNTIME_DIR (an absolute /run/user/<uid>): the lock, the boot marker and the boot identity live there and nowhere else, so nothing is done.".to_owned());
-        return 1;
+        return gave_up(env, None, "no XDG_RUNTIME_DIR", Found::default());
     };
     if let Err(why) = runtime_directory(&env.paths) {
         say(format!(
             "fleet ensure: XDG_RUNTIME_DIR {why}. Nothing is done."
         ));
-        return 1;
+        let why = format!("XDG_RUNTIME_DIR {why}");
+        return gave_up(env, None, &why, Found::default());
     }
     // 2. the lock, before anything else. A dry run makes nothing: no directory and no file, so
     // it takes the lock only where the directory and the file are there already.
@@ -1554,7 +1869,7 @@ pub fn run(env: &Env) -> i32 {
     let lock = dir.join(LOCK_FILE);
     let there = fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) && lock.exists();
     let skipped = env.dry_run && !there;
-    let taken = if skipped {
+    let mut taken = if skipped {
         say(format!(
             "fleet ensure: a dry run makes nothing, so it takes no lock: {} is not there to take, and an ensure running now is not waited for.",
             lock.display()
@@ -1566,7 +1881,9 @@ pub fn run(env: &Env) -> i32 {
                 "fleet ensure: {} cannot be made (or is not a directory): nothing is done.",
                 dir.display()
             ));
-            return 1;
+            let booted_at = boot_identity(runtime).ok().map(|(_, at)| at);
+            let why = "the claudecat runtime directory cannot be made";
+            return gave_up(env, booted_at, why, Found::default());
         }
         if env.dry_run {
             take_lock_that_is(&lock)
@@ -1574,8 +1891,29 @@ pub fn run(env: &Env) -> i32 {
             take_lock(&lock)
         }
     };
+    // a boot waits: a regular ensure the patrol started may be running, and a boot that left it
+    // at that would tell nobody
+    let waits = env.boot && !env.dry_run;
+    let marker = dir.join(MARKER_FILE);
+    let asked = env.clock.now();
+    if waits && matches!(taken, Ok(None)) {
+        say(format!(
+            "fleet ensure: another ensure holds the lock: waiting up to {} s.",
+            env.timing.lock_wait.as_secs()
+        ));
+        while matches!(taken, Ok(None))
+            && env.clock.now().saturating_sub(asked) < env.timing.lock_wait.as_secs()
+        {
+            env.clock.sleep(env.timing.poll_every);
+            taken = take_lock(&lock);
+        }
+    }
     let _lock = match taken {
         Ok(Some(lock)) => Some(lock),
+        Ok(None) if waits => {
+            let waited = env.clock.now().saturating_sub(asked);
+            return lock_held(env, runtime, &marker, waited);
+        }
         Ok(None) if !skipped => {
             say("fleet ensure: another ensure holds the lock; nothing was done.".to_owned());
             return 0;
@@ -1586,7 +1924,9 @@ pub fn run(env: &Env) -> i32 {
                 "fleet ensure: the lock {} cannot be taken: {e}. Nothing is done.",
                 lock.display()
             ));
-            return 1;
+            let booted_at = boot_identity(runtime).ok().map(|(_, at)| at);
+            let why = format!("the lock cannot be taken: {e}");
+            return gave_up(env, booted_at, &why, Found::default());
         }
     };
     let (identity, booted_at) = match boot_identity(runtime) {
@@ -1596,10 +1936,10 @@ pub fn run(env: &Env) -> i32 {
                 "fleet ensure: the creation time of {} cannot be read ({e}): nothing is done.",
                 runtime.display()
             ));
-            return 1;
+            let why = "the boot identity cannot be read";
+            return gave_up(env, None, why, Found::default());
         }
     };
-    let marker = dir.join(MARKER_FILE);
     let mut state = StateFile::load(&env.paths.state(), &identity);
     if let Some(session) = &env.retry {
         state.forget_session(session);
@@ -1609,27 +1949,130 @@ pub fn run(env: &Env) -> i32 {
     }
     if env.self_host.is_none() {
         say("fleet ensure: this machine's host name cannot be determined, so its rows cannot be told: nothing is done.".to_owned());
-        return 1;
+        let why = "this machine's host name cannot be determined";
+        return gave_up(env, Some(booted_at), why, Found::default());
     }
+    let before = crate::fleet_report::before_boot(&env.paths.claude_panes(), &identity);
+    let attempts = if env.boot && !env.dry_run {
+        BOOT_ATTEMPTS
+    } else {
+        1
+    };
+    let mut ran = Ran {
+        marker,
+        identity,
+        booted_at,
+        before,
+        temporary: false,
+        listed: None,
+        handled: false,
+    };
+    let mut tried = 1;
+    let last = loop {
+        let last = attempt(env, &mut state, &mut ran);
+        if !last.failed() || tried >= attempts {
+            break last;
+        }
+        say(format!(
+            "fleet ensure: attempt {tried} of {attempts} failed: trying again in {} s.",
+            env.timing.boot_retry_every.as_secs()
+        ));
+        env.clock.sleep(env.timing.boot_retry_every);
+        tried += 1;
+    };
+    if !env.dry_run {
+        finish(env, &ran);
+        let report = Report {
+            boot: env.boot,
+            booted_at: Some(ran.booted_at),
+            attempts: tried,
+            why: last.why.as_deref(),
+            checks: last.checks.as_deref(),
+            before: ran.before.as_deref(),
+            now: last.seen.as_deref(),
+        };
+        if env.boot {
+            crate::fleet_report::tell_boot(env, ran.listed.as_deref(), &report);
+        } else if let (Some(listed), Some(checks)) = (&ran.listed, &last.checks) {
+            // rows that were not checked are neither failing nor over it: nothing is said
+            crate::fleet_report::tell_ensure(env, listed, checks, &report);
+        }
+    }
+    last.code
+}
+
+/// What the attempts of one run share.
+struct Ran {
+    marker: PathBuf,
+    identity: String,
+    booted_at: u64,
+    /// The claude windows of before this boot (`fleet_report`).
+    before: Option<Vec<ClaudePane>>,
+    /// The temporary session was started here: closed when the run ends.
+    temporary: bool,
+    /// This host's rows, as the latest attempt that could read them did.
+    listed: Option<Vec<Listed>>,
+    /// An attempt got as far as the rows.
+    handled: bool,
+}
+
+/// What one attempt came to.
+#[derive(Default)]
+struct Attempt {
+    code: i32,
+    /// Why it failed apart from its rows.
+    why: Option<String>,
+    /// `None`: the rows were not handled, or this is a dry run.
+    checks: Option<Vec<Check>>,
+    /// The claude windows seen after the rows.
+    seen: Option<Vec<ClaudePane>>,
+}
+
+impl Attempt {
+    fn failed(&self) -> bool {
+        self.why.is_some()
+            || self
+                .checks
+                .iter()
+                .flatten()
+                .any(|c| matches!(c.verdict, Verdict::Failed(_)))
+    }
+}
+
+/// One attempt, everything read anew: the rows, tmux, each row, the check after them, and what is
+/// written down of them.
+fn attempt(env: &Env, state: &mut StateFile, ran: &mut Ran) -> Attempt {
+    let say = |line: String| (env.say)(&line);
     // 3. the rows
     let (cells, _from_copy) = match desired_cells(env) {
         Ok(found) => found,
-        Err(code) => return code,
+        Err(code) => {
+            return Attempt {
+                code,
+                why: Some("the desired sessions cannot be read".to_owned()),
+                ..Attempt::default()
+            }
+        }
     };
     let cells: Vec<Value> = cells.iter().map(|c| Value::Array(c.clone())).collect();
     let listed = read_cells(&cells, env.allow, &env.home, env.self_host.as_deref());
+    ran.listed = Some(listed.clone());
     // 4. tmux
-    let prepared = match prepare(env, &marker, booted_at) {
-        Ok(prepared) => prepared,
-        Err(code) => return code,
-    };
-    let Some((temporary, tmux_up)) = prepared else {
-        return 0;
+    let prepared = match prepare(env, &ran.marker, ran.booted_at, &mut ran.temporary) {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => return Attempt::default(),
+        Err(why) => {
+            return Attempt {
+                code: 1,
+                why: Some(why),
+                ..Attempt::default()
+            }
+        }
     };
     // 5. each row
     let mut outcomes = Vec::with_capacity(listed.len());
     for l in &listed {
-        let mut outcome = ensure_row(env, &mut state, l, tmux_up);
+        let mut outcome = ensure_row(env, state, l, prepared.tmux_up);
         if outcome.long_missing {
             if matches!(
                 outcome.state,
@@ -1653,12 +2096,45 @@ pub fn run(env: &Env) -> i32 {
         ));
         outcomes.push(outcome);
     }
+    ran.handled = true;
+    let why = (!prepared.unready.is_empty()).then(|| prepared.unready.join("; "));
+    let (mut checks, mut seen) = (None, None);
     if !env.dry_run {
-        finish(
-            env, &mut state, &listed, &outcomes, temporary, &marker, &identity,
-        );
+        let (checked, windows) = post_check(env, &listed, &mut outcomes);
+        say("fleet ensure: the check after ensure:".to_owned());
+        for check in &checked {
+            say(format!("  {}", check.line()));
+        }
+        record(env, state, &listed, &outcomes, &ran.identity);
+        if let Some(windows) = &windows {
+            let file = env.paths.claude_panes();
+            if let Err(e) = crate::fleet_report::save_panes(
+                &file,
+                &ran.identity,
+                windows,
+                ran.before.as_deref(),
+            ) {
+                say(format!(
+                    "fleet ensure: the list of claude panes {} could not be written ({e}).",
+                    file.display()
+                ));
+            }
+        }
+        (checks, seen) = (Some(checked), windows);
     }
-    exit_code(&outcomes)
+    let mut attempt = Attempt {
+        code: exit_code(&outcomes),
+        why,
+        checks,
+        seen,
+    };
+    // an error stays 1; a row left without its Claude is above what only needs a person
+    if attempt.why.is_some() {
+        attempt.code = 1;
+    } else if attempt.code != 1 && attempt.failed() {
+        attempt.code = POSTCHECK_FAILED;
+    }
+    attempt
 }
 
 /// `--hold` / `--release`: `@claudecat-hold` on a session that exists; nothing else.
@@ -1696,26 +2172,16 @@ fn set_hold(env: &Env, session: &str, on: bool) -> i32 {
     }
 }
 
-/// 4.1 steps 4.5–4.6 and 7: the temporary session closed last, the marker, the log, the
-/// state file, one push.
-fn finish(
+/// What one attempt writes down of its rows (4.1 step 7): the state file and the log.
+fn record(
     env: &Env,
     state: &mut StateFile,
     listed: &[Listed],
     outcomes: &[RowOutcome],
-    temporary: bool,
-    marker: &Path,
     identity: &str,
 ) {
     let say = |line: String| (env.say)(&line);
     let now = env.clock.now();
-    if temporary {
-        if let Err(e) = env.tmux.kill_session(BOOT_SESSION) {
-            say(format!(
-                "fleet ensure: the temporary session `{BOOT_SESSION}` could not be closed ({e})."
-            ));
-        }
-    }
     state.boot = identity.to_owned();
     for (l, o) in listed.iter().zip(outcomes) {
         let (Some(row), true) = (l.row(), o.state != DISABLED) else {
@@ -1752,14 +2218,6 @@ fn finish(
             _ => {}
         }
     }
-    if env.boot {
-        if let Err(e) = write_private(marker, format!("{}\n", rfc3339_utc(now)).as_bytes()) {
-            say(format!(
-                "fleet ensure: the boot marker {} could not be written: {e}.",
-                marker.display()
-            ));
-        }
-    }
     for o in outcomes {
         let line = json!({
             "ts": rfc3339_utc(now),
@@ -1784,6 +2242,25 @@ fn finish(
             "fleet ensure: the state file {} could not be written ({e}).",
             env.paths.state().display()
         ));
+    }
+}
+
+/// The end of a run that is not a dry one (4.1 steps 4.5–4.6 and 7): the temporary session closed
+/// last, the boot marker (the boot ensure has finished, however it went), one push.
+fn finish(env: &Env, ran: &Ran) {
+    let say = |line: String| (env.say)(&line);
+    if ran.temporary {
+        if let Err(e) = env.tmux.kill_session(BOOT_SESSION) {
+            say(format!(
+                "fleet ensure: the temporary session `{BOOT_SESSION}` could not be closed ({e})."
+            ));
+        }
+    }
+    if env.boot {
+        mark_boot_done(env, &ran.marker);
+    }
+    if !ran.handled {
+        return;
     }
     if let Some(push) = env.push {
         if push() != 0 {
@@ -1953,6 +2430,7 @@ pub fn collect_desired(
         // SAFETY: `geteuid` has no preconditions.
         uid: unsafe { libc::geteuid() },
         data_dir: crate::data_dir::data_dir(),
+        state_dir: state_dir(&home),
         claude_json: PathBuf::from(&home).join(".claude.json"),
         claude_sessions: claude_sessions_dir(
             &home,
@@ -2016,6 +2494,8 @@ pub struct EnsureArgs {
     pub confirm_timeout: Option<Duration>,
     /// Tests: the moment the run is taken to start at.
     pub now: Option<u64>,
+    /// Tests: a short wait of `--boot` for a tmux server with a session.
+    pub tmux_wait: Option<Duration>,
 }
 
 /// What the tests may make the binary do that no real run may: none of it without the gate.
@@ -2027,6 +2507,7 @@ pub struct Seams {
     pub runtime_root: Option<PathBuf>,
     pub now: Option<u64>,
     pub confirm_timeout: Option<Duration>,
+    pub tmux_wait: Option<Duration>,
     /// Stands in for the `llm4cc` that posts a notice: a program of the tests, so that none
     /// reaches a board.
     pub llm4cc: Option<PathBuf>,
@@ -2042,6 +2523,7 @@ impl Seams {
             (self.now.is_some(), "--now"),
             (self.confirm_timeout.is_some(), "--confirm-timeout-secs"),
             (self.llm4cc.is_some(), "CLAUDECAT_LLM4CC"),
+            (self.tmux_wait.is_some(), "--tmux-wait-secs"),
         ] {
             if on {
                 all.push(name);
@@ -2078,6 +2560,7 @@ pub fn seams(get: &dyn Fn(&str) -> Option<String>, args: &EnsureArgs) -> Result<
     seams.runtime_root = get("CLAUDECAT_RUNTIME_ROOT").map(PathBuf::from);
     seams.now = args.now;
     seams.confirm_timeout = args.confirm_timeout;
+    seams.tmux_wait = args.tmux_wait;
     seams.llm4cc = get("CLAUDECAT_LLM4CC")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
@@ -2123,6 +2606,9 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
     if let Some(t) = seams.confirm_timeout {
         timing.confirm_timeout = t.max(Duration::from_secs(1));
     }
+    if let Some(t) = seams.tmux_wait {
+        timing.tmux_wait = t;
+    }
     let systemd = SystemdHost::new("systemctl".into(), PathBuf::from("/run"));
     let scope = scope_runner(systemd.present(), PathBuf::from("systemd-run"));
     let paths = Paths {
@@ -2135,20 +2621,23 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute()),
         data_dir: crate::data_dir::data_dir(),
+        state_dir: state_dir(&home),
         claude_json: PathBuf::from(&home).join(".claude.json"),
         claude_sessions: claude_sessions_dir(
             &home,
             std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
         ),
     };
-    let rows = || -> Result<Vec<Vec<Value>>, String> {
-        let config = resolve_config(&|k| std::env::var(k).ok())?;
-        let store = Store {
-            config,
+    let store = || -> Result<Store<UreqHttp>, String> {
+        Ok(Store {
+            config: resolve_config(&|k| std::env::var(k).ok())?,
             http: &UreqHttp,
             timeout: Duration::from_secs(crate::fleet_cmd::DEFAULT_TIMEOUT_SECS),
-        };
-        store.session_cells(&host)
+        })
+    };
+    let rows = || -> Result<Vec<Vec<Value>>, String> { store()?.session_cells(&host) };
+    let patrol_notify = || -> Result<Option<String>, String> {
+        store()?.setting(crate::fleet_settings::PATROL_NOTIFY)
     };
     let (procs, clock) = (
         ProcFs {
@@ -2191,6 +2680,7 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
         clock: &clock,
         timing,
         rows: &rows,
+        patrol_notify: &patrol_notify,
         push: Some(&|| crate::fleet_cmd::push(crate::fleet_cmd::DEFAULT_TIMEOUT_SECS)),
         keys: Some(&crate::fleet_keys::after_ensure),
         say: &|line| println!("{line}"),
@@ -2341,6 +2831,12 @@ mod tests {
         /// Run at every reading of the tree, before it is shown: the world changes at a moment
         /// the closure picks by what it sees (the state file, say).
         at_snapshot: RefCell<Option<Change>>,
+        /// This many `panes()` from now answer as a server with no session yet does: nothing.
+        hidden: Cell<usize>,
+        /// Every `panes()` shows one more pane under an id of its own: a restore that goes on.
+        churn: Cell<bool>,
+        /// The `--remote-control` name on the command line of a claude, by pid.
+        rc_names: RefCell<BTreeMap<u32, String>>,
     }
 
     impl W {
@@ -2381,6 +2877,9 @@ mod tests {
                 after_press: RefCell::new(Vec::new()),
                 at_capture: RefCell::new(Vec::new()),
                 at_snapshot: RefCell::new(None),
+                hidden: Cell::new(0),
+                churn: Cell::new(false),
+                rc_names: RefCell::new(BTreeMap::new()),
             }
         }
 
@@ -2632,7 +3131,22 @@ mod tests {
 
         fn panes(&self) -> Result<Vec<Pane>, String> {
             self.0.calls.borrow_mut().push("panes".to_owned());
-            Ok(self.0.panes.borrow().clone())
+            if self.0.hidden.get() > 0 {
+                self.0.hidden.set(self.0.hidden.get() - 1);
+                return Ok(Vec::new());
+            }
+            let mut panes = self.0.panes.borrow().clone();
+            if self.0.churn.get() {
+                if let Some(first) = panes.first().cloned() {
+                    panes.push(Pane {
+                        session: "restoring".to_owned(),
+                        pane_id: format!("%{}", 9000 + self.0.id()),
+                        pane_pid: 1,
+                        ..first
+                    });
+                }
+            }
+            Ok(panes)
         }
 
         fn clients(&self) -> Result<Vec<Client>, String> {
@@ -2920,6 +3434,10 @@ mod tests {
             }
             shown
         }
+
+        fn remote_control_name(&self, pid: u32) -> Option<String> {
+            self.0.rc_names.borrow().get(&pid).cloned()
+        }
     }
 
     struct FakeSystemd {
@@ -2945,8 +3463,13 @@ mod tests {
         }
     }
 
-    /// The moment, and each wait asked for.
-    struct FakeClock(Cell<u64>, RefCell<Vec<Duration>>);
+    /// The moment, each wait asked for, and a lock of another ensure: held until as many waits
+    /// as said were taken.
+    struct FakeClock(
+        Cell<u64>,
+        RefCell<Vec<Duration>>,
+        RefCell<Option<(usize, Lock)>>,
+    );
 
     impl Clock for FakeClock {
         fn now(&self) -> u64 {
@@ -2956,6 +3479,13 @@ mod tests {
         fn sleep(&self, d: Duration) {
             self.1.borrow_mut().push(d);
             self.0.set(self.0.get() + d.as_secs().max(1));
+            let mut held = self.2.borrow_mut();
+            if let Some((waits, _)) = held.as_mut() {
+                *waits -= 1;
+                if *waits == 0 {
+                    *held = None;
+                }
+            }
         }
     }
 
@@ -2988,6 +3518,8 @@ mod tests {
         now: Cell<u64>,
         rows: RefCell<VecDeque<Result<Vec<Vec<Value>>, String>>>,
         reads: Cell<usize>,
+        /// What Turso says the patrol notify is.
+        watcher: RefCell<Result<Option<String>, String>>,
         pushes: Cell<usize>,
         /// The pushes done when the keys step ran, once for each time it ran.
         keyed: RefCell<Vec<usize>>,
@@ -2998,6 +3530,8 @@ mod tests {
         posts: RefCell<Vec<(String, String, String, String)>>,
         /// The next posts fail (llm4cc missing or failing).
         post_fails: Cell<bool>,
+        /// Posts to this board fail, the others go.
+        refused_board: RefCell<String>,
         wake_config: Cell<crate::fleet_wake::WakeConfig>,
         /// What each board read was asked for, in order: (board, since; `None` is the first
         /// read, `--last 1`).
@@ -3013,7 +3547,7 @@ mod tests {
 
     impl crate::fleet_wake::Board for FakeBoard<'_> {
         fn post(&self, board: &str, to: &str, author: &str, body: &str) -> Result<(), String> {
-            if self.0.post_fails.get() {
+            if self.0.post_fails.get() || *self.0.refused_board.borrow() == board {
                 return Err("llm4cc cannot be run: not found".to_owned());
             }
             self.0.posts.borrow_mut().push((
@@ -3074,10 +3608,12 @@ mod tests {
                     active_after: Cell::new(1),
                     polls: Cell::new(0),
                 },
-                clock: FakeClock(Cell::new(0), RefCell::new(Vec::new())),
+                clock: FakeClock(Cell::new(0), RefCell::new(Vec::new()), RefCell::new(None)),
+                watcher: RefCell::new(Ok(None)),
                 runtime: RefCell::new("run".to_owned()),
                 posts: RefCell::new(Vec::new()),
                 post_fails: Cell::new(false),
+                refused_board: RefCell::new(String::new()),
                 wake_config: Cell::new(crate::fleet_wake::WakeConfig::default()),
                 board_reads: RefCell::new(Vec::new()),
                 board_replies: RefCell::new(VecDeque::new()),
@@ -3100,6 +3636,7 @@ mod tests {
                 runtime_base: base,
                 uid: fs::metadata(self.tmp.path()).unwrap().uid(),
                 data_dir: self.tmp.path().join("data"),
+                state_dir: self.tmp.path().join("state/claudecat"),
                 claude_json: self.tmp.path().join("home/.claude.json"),
                 claude_sessions: self.tmp.path().join("home/.claude/sessions"),
             }
@@ -3197,6 +3734,7 @@ mod tests {
                         .pop_front()
                         .unwrap_or_else(|| Err("cannot reach Turso".to_owned()))
                 },
+                patrol_notify: &|| self.watcher.borrow().clone(),
                 push: Some(&|| {
                     self.pushes.set(self.pushes.get() + 1);
                     0
@@ -4269,14 +4807,15 @@ mod tests {
         assert_eq!((code, h.reads.get()), (0, 3), "{said:?}");
         assert_eq!(
             h.clock.0.get() - h.now.get(),
-            5 + 5 + 5,
-            "asked again every 5 s, then the wait for the pane set"
+            5 + 5 + 120 + 5,
+            "asked again every 5 s, the wait for a tmux session, then for the pane set"
         );
         assert_eq!(
             read_cache(&h.paths(&Opts::default()).cache()).unwrap().rows,
             vec![row]
         );
-        // nobody answered for a minute and there is no copy: nothing
+        // nobody answered for a minute, three times over, and there is no copy: nothing, and the
+        // boot ensure has finished
         let h = H::new();
         let (code, said) = h.run(&Opts {
             boot: true,
@@ -4285,11 +4824,11 @@ mod tests {
         });
         assert_eq!(
             (code, h.reads.get(), h.w.calls().len()),
-            (1, 13, 0),
+            (1, 3 * 13, 0),
             "{said:?}"
         );
-        assert_eq!(h.clock.0.get() - h.now.get(), 60);
-        assert!(!h.paths(&Opts::default()).cache().exists() && !h.marker().exists());
+        assert_eq!(h.clock.0.get() - h.now.get(), 3 * 60 + 2 * 60);
+        assert!(!h.paths(&Opts::default()).cache().exists() && h.marker().exists());
         // no rows is an answer, kept as one; and the boot is done
         let h = H::new();
         h.push(vec![]);
@@ -4364,8 +4903,10 @@ mod tests {
         let (code, said) = h.run(&booted);
         assert_eq!(code, 0, "{said:?}");
         let calls = h.w.calls();
+        // the wait for a session (a listing every second for 120 s), then as before
+        assert!(calls[..121].iter().all(|c| c == "panes"), "{calls:?}");
         assert_eq!(
-            &calls[..2],
+            &calls[121..123],
             ["server", "start-session claudecat-boot"],
             "{calls:?}"
         );
@@ -4377,8 +4918,8 @@ mod tests {
         assert!(h.marker().exists());
         assert_eq!(
             h.clock.0.get() - h.now.get(),
-            5,
-            "waited for the pane set to be stable"
+            120 + 5,
+            "waited for a session, then for the pane set to be stable"
         );
         assert_eq!(h.w.sent().len(), 1);
         // a second --boot finds the server up: no temporary session, no closing
@@ -4386,7 +4927,7 @@ mod tests {
         h.push(my_rows(&["bsr"]));
         assert_eq!(h.run(&booted).0, 0);
         let calls = h.w.calls();
-        assert_eq!(&calls[until..until + 2], ["server", "panes"], "{calls:?}");
+        assert_eq!(&calls[until..until + 2], ["panes", "server"], "{calls:?}");
         assert!(
             !calls[until..].iter().any(|c| c.contains("claudecat-boot")),
             "{calls:?}"
@@ -4410,12 +4951,14 @@ mod tests {
             said[0].contains("systemd-run") && said[0].contains("scope"),
             "{said:?}"
         );
+        let mut calls = h.w.calls();
+        calls.retain(|c| c != "panes");
         assert_eq!(
-            h.w.calls(),
-            ["server", "start-session claudecat-boot"],
-            "no direct start, no row touched"
+            calls,
+            ["server", "start-session claudecat-boot"].repeat(3),
+            "no direct start, no row touched, in any of the three attempts"
         );
-        assert!(!h.marker().exists());
+        assert!(h.marker().exists(), "the boot ensure has finished");
     }
 
     #[cfg(target_os = "linux")]
@@ -4436,7 +4979,7 @@ mod tests {
         assert_eq!(h.run(&o).0, 0);
         assert_eq!(
             (h.systemd.polls.get(), h.clock.0.get() - h.now.get()),
-            (3, 2 + 5)
+            (3, 2 + 120 + 5)
         );
         let mut h = H::new();
         h.systemd.present = true;
@@ -4445,7 +4988,7 @@ mod tests {
         let (code, said) = h.run(&o);
         assert_eq!(
             (code, state(&said, "bsr"), h.clock.0.get() - h.now.get()),
-            (0, "started", 60 + 5),
+            (0, "started", 60 + 120 + 5),
             "goes on: {said:?}"
         );
         assert!(
@@ -4564,6 +5107,7 @@ mod tests {
             typed: false,
             attempted: false,
             wake: None,
+            started: None,
         };
         assert_eq!(exit_code(&[]), 0);
         assert_eq!(
@@ -5222,7 +5766,8 @@ mod tests {
             "typed into a pane whose foreground is another job: {said:?}"
         );
         // the reading that refused came after the attempt was on disk
-        assert_eq!(h.w.readings(), [false, false, true], "{said:?}");
+        // and the check after the rows reads once more, before the state is written
+        assert_eq!(h.w.readings(), [false, false, true, true], "{said:?}");
         // and the attempt written down for keys that never went is taken back
         let after = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
         assert_eq!(
@@ -5269,7 +5814,7 @@ mod tests {
             (3, "busy", 0),
             "{said:?}"
         );
-        assert_eq!(h.w.readings(), [false, false, true], "{said:?}");
+        assert_eq!(h.w.readings(), [false, false, true, true], "{said:?}");
         // the tree as it was read: the keys go, and tmux is given the shell's name as read
         let h = H::new();
         h.w.pane("bsr", "0", "zsh", None);
@@ -5332,6 +5877,7 @@ mod tests {
             typed: false,
             attempted: false,
             wake: None,
+            started: None,
         };
         assert_eq!(exit_code(&[outcome(INDETERMINATE), outcome(OK)]), 3);
         // the session's own claude, in a directory that cannot be read, is claude here
@@ -5616,6 +6162,7 @@ mod tests {
             typed: false,
             attempted: false,
             wake: None,
+            started: None,
         };
         assert_eq!(exit_code(&[outcome(NO_RC, false), outcome(OK, false)]), 4);
         assert_eq!(
@@ -8006,6 +8553,7 @@ mod tests {
             typed: false,
             attempted: false,
             wake,
+            started: None,
         };
         assert_eq!(WAKE_EXIT, 5);
         assert_eq!(
@@ -8026,5 +8574,894 @@ mod tests {
             exit_code(&[row(OK, Some(CANNOT_WAKE)), row(FAILED, None)]),
             1
         );
+    }
+
+    // ---- boot ensure: waits, retries, the check after, the reports ----
+
+    fn booting() -> Opts {
+        Opts {
+            boot: true,
+            no_marker: true,
+            ..Opts::default()
+        }
+    }
+
+    /// A row of `me` that notifies `target`.
+    fn telling(session: &str, target: &str) -> Vec<Value> {
+        wake_cells(session, None, Some(target))
+    }
+
+    /// The machine as its boot script leaves it: a server with the one session `0`.
+    fn booted_machine() -> H {
+        let h = H::new();
+        h.w.server.set(true);
+        h.w.pane("0", "0", "bash", None);
+        h
+    }
+
+    fn waited(h: &H) -> u64 {
+        h.clock.0.get() - h.now.get()
+    }
+
+    /// `(board, to, body)` of what was posted.
+    fn posted(h: &H) -> Vec<(String, String, String)> {
+        h.posts
+            .borrow()
+            .iter()
+            .map(|(board, to, author, body)| {
+                assert_eq!(author, "claudecat@me");
+                (board.clone(), to.clone(), body.clone())
+            })
+            .collect()
+    }
+
+    fn one_post(h: &H) -> String {
+        let posts = posted(h);
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        posts[0].2.clone()
+    }
+
+    /// The claude a start makes dies at the second reading of the tree that shows it (the first
+    /// confirms the start), as many times as `times`.
+    fn claude_dies_after_its_start(h: &H, times: usize) {
+        let (seen, left) = (Cell::new(0), Cell::new(times));
+        *h.w.at_snapshot.borrow_mut() = Some(Box::new(move |w: &W| {
+            let Some(pid) = w.claude_pids().first().copied() else {
+                return;
+            };
+            seen.set(seen.get() + 1);
+            if seen.get() == 2 && left.get() > 0 {
+                left.set(left.get() - 1);
+                seen.set(0);
+                w.kill(pid);
+            }
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boot_waits_while_tmux_has_no_session_yet_then_goes_on() {
+        let h = booted_machine();
+        h.w.hidden.set(2);
+        h.push(vec![telling("bsr", NOTIFY)]);
+        let (code, said) = h.run(&booting());
+        assert_eq!((code, state(&said, "bsr")), (0, "started"), "{said:?}");
+        assert_eq!(waited(&h), 2 + 5, "two polls, then the stable pane set");
+        assert!(
+            !h.w.calls().iter().any(|c| c.contains("claudecat-boot")),
+            "{:?}",
+            h.w.calls()
+        );
+        let body = one_post(&h);
+        assert!(body.contains("嘗試次數：1"), "{body}");
+        assert!(body.contains("已恢復：bsr"), "{body}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn boot_still_without_a_session_after_the_wait_starts_one_or_fails_that_attempt() {
+        // no server at all: after `tmux_wait`, the temporary session as before, and no failure
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&booting());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(waited(&h), 120 + 5);
+        assert!(h
+            .w
+            .calls()
+            .iter()
+            .any(|c| c == "start-session claudecat-boot"));
+        // a server that is there and has had no session for the whole wait: that attempt is a
+        // failure (the rows are still handled), and the next one finds sessions
+        let h = H::new();
+        h.w.server.set(true);
+        h.w.hidden.set(121);
+        h.push(vec![telling("bsr", NOTIFY)]);
+        h.push(vec![telling("bsr", NOTIFY)]);
+        let (code, said) = h.run(&booting());
+        assert_eq!((code, h.reads.get()), (0, 2), "{said:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("tmux has no session after 120 s")),
+            "{said:?}"
+        );
+        assert!(one_post(&h).contains("嘗試次數：2"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restore_that_never_settles_fails_every_attempt_and_the_boot_is_still_marked_done() {
+        let h = booted_machine();
+        h.w.churn.set(true);
+        for _ in 0..3 {
+            h.push(vec![telling("bsr", NOTIFY)]);
+        }
+        let (code, said) = h.run(&booting());
+        assert_eq!((code, h.reads.get()), (1, 3), "{said:?}");
+        assert_eq!(
+            waited(&h),
+            3 * 60 + 2 * 60,
+            "three settle waits, two retry waits"
+        );
+        assert!(h.marker().exists());
+        assert_eq!(h.pushes.get(), 1, "pushed once, at the end of the run");
+        let body = one_post(&h);
+        assert!(
+            body.contains("tmux restore not settled after 60 s"),
+            "{body}"
+        );
+        assert!(body.contains("嘗試次數：3"), "{body}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_row_whose_claude_dies_after_its_start_is_started_again_by_the_boot_retry() {
+        let h = booted_machine();
+        claude_dies_after_its_start(&h, 1);
+        h.push(vec![telling("bsr", NOTIFY)]);
+        h.push(vec![telling("bsr", NOTIFY)]);
+        let (code, said) = h.run(&booting());
+        assert_eq!((code, h.w.sent().len()), (0, 2), "{said:?}");
+        assert!(
+            said.iter().any(|l| l.contains("bsr failed: claude (pid ")),
+            "{said:?}"
+        );
+        assert_eq!(waited(&h), 5 + 60 + 5, "one retry wait between the two");
+        let body = one_post(&h);
+        assert!(body.contains("嘗試次數：2"), "{body}");
+        assert!(body.contains("已恢復：bsr"), "{body}");
+        assert!(body.contains("失敗：無"), "{body}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_that_fails_three_times_is_exit_6_and_does_not_hold_the_regular_ensure() {
+        let h = booted_machine();
+        claude_dies_after_its_start(&h, 3);
+        for _ in 0..3 {
+            h.push(vec![telling("bsr", NOTIFY)]);
+        }
+        let (code, said) = h.run(&booting());
+        assert_eq!(
+            (code, h.reads.get(), h.w.sent().len()),
+            (POSTCHECK_FAILED, 3, 3),
+            "{said:?}"
+        );
+        assert_eq!(POSTCHECK_FAILED, 6);
+        assert!(h.marker().exists(), "finished, though not well");
+        let body = one_post(&h);
+        assert!(body.contains("失敗：\n  bsr: claude (pid "), "{body}");
+        // a minute after the boot the regular ensure acts: the marker is there
+        h.later();
+        h.push(my_rows(&["other"]));
+        let (_, said) = h.run(&Opts {
+            no_marker: true,
+            ..Opts::default()
+        });
+        assert_eq!(state(&said, "other"), "started", "{said:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_check_after_ensure_says_why_a_row_has_no_running_claude() {
+        let check = |said: &[String]| -> Vec<String> {
+            said.iter()
+                .filter_map(|l| l.strip_prefix("  ").map(str::to_owned))
+                .collect()
+        };
+        // dead pid
+        let h = H::new();
+        claude_dies_after_its_start(&h, 1);
+        h.push(vec![telling("bsr", NOTIFY)]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, POSTCHECK_FAILED, "{said:?}");
+        assert!(
+            check(&said)[0].starts_with("bsr failed: claude (pid ")
+                && check(&said)[0].ends_with(") died after it was started"),
+            "{said:?}"
+        );
+        let body = one_post(&h);
+        assert!(
+            body.starts_with("claudecat ensure 失敗回報：me\n"),
+            "{body}"
+        );
+        assert!(!body.contains("~/"), "no directory, no args: {body}");
+        // not claude in the foreground: claude is below the pane, suspended behind its shell
+        let h = H::new();
+        let shell = h.w.pane("bsr", "0", "bash", None);
+        let pid = h.w.prog(shell, "claude", Some("/x"));
+        h.w.proc(pid, shell, "claude", pid, shell, Some("/x".to_owned()));
+        h.w.proc(shell, 1, "bash", shell, shell, None);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, POSTCHECK_FAILED, "{said:?}");
+        assert_eq!(
+            check(&said),
+            ["bsr failed: claude is not the foreground program of its pane"]
+        );
+        // never appeared: the error it already was stays 1
+        let h = H::new();
+        h.w.never_spawns.set(true);
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 1, "{said:?}");
+        assert_eq!(
+            check(&said),
+            ["bsr failed: claude is not running in the pane (ensure: failed)"]
+        );
+        // left alone for a reason of its own: said as that, no failure and no post
+        let h = H::new();
+        h.w.pane("bsr", "0", "bash", None);
+        h.w.flag("bsr", |p| p.held = true);
+        h.push(vec![telling("bsr", NOTIFY)]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!((code, check(&said)), (0, vec!["bsr held".to_owned()]));
+        assert!(posted(&h).is_empty(), "{said:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_row_whose_pane_is_gone_at_the_check_has_no_pane() {
+        // the second listing after the keys is the check's own: from it on nothing is there
+        let h = H::new();
+        let hide = Cell::new(false);
+        *h.w.at_snapshot.borrow_mut() = Some(Box::new(move |w: &W| {
+            if !w.claude_pids().is_empty() && !hide.replace(true) {
+                w.hidden.set(usize::MAX);
+            }
+        }));
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, POSTCHECK_FAILED, "{said:?}");
+        assert!(
+            said.iter().any(|l| l == "  bsr failed: no tmux pane"),
+            "{said:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_check_compares_the_remote_control_name_and_leaves_no_rc_as_it_was() {
+        let rc = |name: Option<&str>, bridge: Value| {
+            let h = H::new();
+            let shell = h.w.pane("bsr", "0", "bash", None);
+            let pid = h.w.prog(shell, "claude", Some("/x"));
+            if let Some(name) = name {
+                h.w.rc_names.borrow_mut().insert(pid, name.to_owned());
+            }
+            session_file(&h, pid, json!({"pid": pid, "bridgeSessionId": bridge}));
+            // `telling`'s row, asking for remote control
+            h.push(vec![with(
+                telling("bsr", NOTIFY),
+                7,
+                text(r#"["--remote-control","bsr"]"#),
+            )]);
+            let (code, said) = h.run(&Opts::default());
+            let line = said
+                .iter()
+                .find_map(|l| l.strip_prefix("  ").map(str::to_owned))
+                .unwrap();
+            (code, line, posted(&h).len())
+        };
+        let asked = "bsr".to_owned();
+        assert_eq!(rc(Some(&asked), json!("b1")), (0, "bsr ok".to_owned(), 0));
+        // a name that cannot be told is not a wrong one
+        assert_eq!(rc(None, json!("b1")), (0, "bsr ok".to_owned(), 0));
+        assert_eq!(
+            rc(Some("another"), json!("b1")),
+            (
+                POSTCHECK_FAILED,
+                "bsr failed: remote control name differs from the row's".to_owned(),
+                1
+            )
+        );
+        // off stays what it was: exit 4, not a failure besides
+        assert_eq!(
+            rc(Some(&asked), json!(null)),
+            (NO_RC_EXIT, "bsr no-rc".to_owned(), 0)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_board_a_row_of_this_host_names_is_told_once() {
+        let off = |row: Vec<Value>| with(row, 8, json!({"type": "integer", "value": "0"}));
+        let h = booted_machine();
+        h.push(vec![
+            telling("a", NOTIFY),
+            telling("b", NOTIFY),
+            off(telling("c", "aib:other:mgpu")),
+            cells("d", "~/d"),
+        ]);
+        let (code, said) = h.run(&booting());
+        assert_eq!(code, 0, "{said:?}");
+        let posts = posted(&h);
+        let to: Vec<(&str, &str)> = posts.iter().map(|p| (p.0.as_str(), p.1.as_str())).collect();
+        assert_eq!(to, [("claude-code", "NUC"), ("other", "mgpu")], "{said:?}");
+        assert_eq!(posts[0].2, posts[1].2);
+        let body = &posts[0].2;
+        assert!(body.starts_with("claudecat 開機回報：me\n"), "{body}");
+        assert!(body.contains("已恢復：a, b, d"), "{body}");
+        assert!(body.contains("  c: disabled"), "{body}");
+        let (_, booted_at) = boot_identity(&h.runtime()).unwrap();
+        assert!(
+            body.contains(&format!(
+                "開機時間：{}",
+                crate::fleet_report::local_time(booted_at)
+            )),
+            "{body}"
+        );
+        // nobody to tell: said, and nothing posted
+        let h = booted_machine();
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&booting());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(posted(&h).is_empty());
+        assert!(
+            said.iter()
+                .any(|l| l.contains("no row of this host has a notify")),
+            "{said:?}"
+        );
+        // a post that fails is logged and changes no exit code
+        let h = booted_machine();
+        h.post_fails.set(true);
+        h.push(vec![telling("a", NOTIFY)]);
+        let (code, said) = h.run(&booting());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(
+            said.iter().any(|l| l.contains("notify-failed: llm4cc")),
+            "{said:?}"
+        );
+        let log = fs::read_to_string(h.paths(&Opts::default()).log()).unwrap();
+        assert!(log.contains("notify-failed: llm4cc"), "{log}");
+        // a dry run tells nobody and writes no list
+        let h = booted_machine();
+        h.push(vec![telling("a", NOTIFY)]);
+        h.run(&Opts {
+            dry_run: true,
+            ..booting()
+        });
+        assert!(posted(&h).is_empty());
+        assert!(!h.paths(&Opts::default()).claude_panes().exists());
+        assert!(!h.marker().exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_boot_report_lists_the_claude_panes_of_before_the_boot_that_no_row_brings_back() {
+        // the list of before: written by an ensure of the boot before
+        let h = H::new();
+        // `off` has a row, disabled: its claude is not brought back, and it is not "unmanaged"
+        let off = || {
+            with(
+                cells("off", "~/off"),
+                8,
+                json!({"type": "integer", "value": "0"}),
+            )
+        };
+        for (session, window) in [
+            ("wf gpu", "claude"),
+            ("bsr", "0"),
+            ("back", "w"),
+            ("off", "0"),
+        ] {
+            let shell = h.w.pane(session, window, "bash", None);
+            h.w.prog(shell, "claude", Some("/x"));
+        }
+        h.push(vec![cells("bsr", "~/bsr"), off()]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        let file = h.paths(&Opts::default()).claude_panes();
+        assert_eq!(mode(&file), 0o600);
+        // the machine boots: only `back` is restored by tmux with its claude
+        h.w.panes.borrow_mut().clear();
+        *h.w.procs.borrow_mut() = ProcSnapshot::default();
+        h.w.server.set(true);
+        let shell = h.w.pane("back", "w", "bash", None);
+        h.w.prog(shell, "claude", Some("/y"));
+        let new_boot = Opts {
+            new_boot: true,
+            ..booting()
+        };
+        h.push(vec![telling("bsr", NOTIFY), off()]);
+        let (code, said) = h.run(&new_boot);
+        assert_eq!(code, 0, "{said:?}");
+        let body = one_post(&h);
+        assert!(
+            body.ends_with("未管理的 pane：\n  wf gpu:claude — 未管理，需人工重開"),
+            "{body}"
+        );
+        // a second `--boot` of the same boot still knows what was there before it
+        h.posts.borrow_mut().clear();
+        h.push(vec![telling("bsr", NOTIFY), off()]);
+        h.run(&booting());
+        assert!(one_post(&h).contains("wf gpu:claude — 未管理"));
+        // no file, or one that cannot be read: unknown, nothing made up
+        for written in [None, Some("not json")] {
+            let h = booted_machine();
+            if let Some(text) = written {
+                write_private(&h.paths(&Opts::default()).claude_panes(), text.as_bytes()).unwrap();
+            }
+            h.push(vec![telling("bsr", NOTIFY)]);
+            h.run(&booting());
+            let body = one_post(&h);
+            assert!(
+                body.ends_with("未管理的 pane：unknown（沒有這次開機前的紀錄）"),
+                "{body}"
+            );
+        }
+    }
+
+    /// `--include-disabled` starts a disabled row, and the check goes by what ensure did.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_disabled_row_that_ensure_handled_is_checked_like_an_enabled_one() {
+        let off = || {
+            with(
+                telling("bsr", NOTIFY),
+                8,
+                json!({"type": "integer", "value": "0"}),
+            )
+        };
+        let h = H::new();
+        claude_dies_after_its_start(&h, 1);
+        h.push(vec![off()]);
+        let (code, said) = h.run(&Opts {
+            include_disabled: true,
+            ..Opts::default()
+        });
+        assert_eq!(code, POSTCHECK_FAILED, "{said:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.starts_with("  bsr failed: claude (pid ")),
+            "{said:?}"
+        );
+        // not asked for: ensure leaves the row alone, and so does the check
+        let h = H::new();
+        h.push(vec![off()]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(said.iter().any(|l| l == "  bsr disabled"), "{said:?}");
+    }
+
+    #[test]
+    fn the_readme_has_the_boot_units_timeout_and_exit_code_6() {
+        let readme = include_str!("../README.md");
+        let unit = readme
+            .split("```ini")
+            .find(|block| block.contains("claudecat-fleet-ensure.service"))
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap();
+        assert!(
+            unit.contains(&format!("\nTimeoutStartSec={BOOT_UNIT_TIMEOUT}\n")),
+            "{unit}"
+        );
+        assert!(unit.contains("\nSuccessExitStatus=3 4 5\n"), "{unit}");
+        // every wait of a boot that does not depend on how many rows there are fits in it, with
+        // time over for the rows
+        let t = Timing::default();
+        let waits = t.lock_wait
+            + BOOT_ATTEMPTS
+                * (t.tmpfiles_wait + t.turso_retry_total + t.tmux_wait + t.continuum_wait)
+            + (BOOT_ATTEMPTS - 1) * t.boot_retry_every
+            + t.turso_retry_total;
+        assert_eq!(waits, Duration::from_secs(28 * 60), "as the comment says");
+        let minutes: u64 = BOOT_UNIT_TIMEOUT
+            .strip_suffix("min")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let rows = 12;
+        let per_row = BOOT_ATTEMPTS * (t.pane_start + t.confirm_timeout);
+        // a post for the recipient of each row and one for the patrol watcher, and the push, one
+        // request; as much again is the slack
+        let posts = (rows + 1) * crate::fleet_wake::POST_TIMEOUT;
+        let push = Duration::from_secs(crate::fleet_cmd::DEFAULT_TIMEOUT_SECS);
+        assert!(
+            Duration::from_secs(minutes * 60) >= waits + rows * per_row + 2 * (posts + push),
+            "{BOOT_UNIT_TIMEOUT}"
+        );
+        let row = readme
+            .lines()
+            .find(|l| l.starts_with("| `claudecat fleet ensure "))
+            .unwrap();
+        assert!(
+            row.contains(&format!("`{POSTCHECK_FAILED}` 補完後的檢查")),
+            "{row}"
+        );
+    }
+
+    // ---- the patrol watcher, the failures not said again, the lock a boot waits for ----
+
+    const WATCHER: &str = "aib:fleet:watch";
+
+    fn watched(h: &H) {
+        *h.watcher.borrow_mut() = Ok(Some(WATCHER.to_owned()));
+    }
+
+    /// The first line of the one post the patrol watcher got.
+    fn watcher_line(h: &H) -> String {
+        let posts = posted(h);
+        let bodies: Vec<&String> = posts
+            .iter()
+            .filter(|p| p.0 == "fleet" && p.1 == "watch")
+            .map(|p| &p.2)
+            .collect();
+        assert_eq!(bodies.len(), 1, "{posts:?}");
+        bodies[0].lines().next().unwrap().to_owned()
+    }
+
+    fn first_line(h: &H, went: &str) -> String {
+        let (_, booted_at) = boot_identity(&h.runtime()).unwrap();
+        format!(
+            "[boot-recover] me {} {went}",
+            crate::fleet_report::local_time(booted_at)
+        )
+    }
+
+    /// A session `good` whose claude runs already.
+    fn with_good(h: &H) {
+        let shell = h.w.pane("good", "0", "bash", None);
+        h.w.prog(shell, "claude", Some("/good"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_boot_tells_the_patrol_watcher_how_it_went_in_its_first_line() {
+        // ok: after the rows' own post, the same report under the first line
+        let h = booted_machine();
+        watched(&h);
+        h.push(vec![telling("bsr", NOTIFY)]);
+        let (code, said) = h.run(&booting());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(watcher_line(&h), first_line(&h, "ok"));
+        let posts = posted(&h);
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert_eq!(
+            (posts[0].0.as_str(), posts[0].1.as_str()),
+            ("claude-code", "NUC")
+        );
+        assert_eq!(
+            posts[1].2,
+            format!("{}\n{}", first_line(&h, "ok"), posts[0].2)
+        );
+        // partial: one row ok, one that never starts
+        let h = booted_machine();
+        watched(&h);
+        with_good(&h);
+        h.w.never_spawns.set(true);
+        for _ in 0..3 {
+            h.push(vec![cells("good", "~/good"), cells("bad", "~/bad")]);
+        }
+        let (code, said) = h.run(&booting());
+        assert_eq!(code, 1, "{said:?}");
+        assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+        // partial too: every row ok, the attempt failed for a reason of its own
+        let h = booted_machine();
+        watched(&h);
+        with_good(&h);
+        h.w.churn.set(true);
+        for _ in 0..3 {
+            h.push(vec![cells("good", "~/good")]);
+        }
+        h.run(&booting());
+        assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+        // failed: no row ok and one failed
+        let h = booted_machine();
+        watched(&h);
+        h.w.never_spawns.set(true);
+        for _ in 0..3 {
+            h.push(my_rows(&["bad"]));
+        }
+        h.run(&booting());
+        assert_eq!(watcher_line(&h), first_line(&h, "failed"));
+        // failed: the rows never checked
+        let h = booted_machine();
+        watched(&h);
+        let (code, said) = h.run(&booting());
+        assert_eq!(code, 1, "{said:?}");
+        assert_eq!(watcher_line(&h), first_line(&h, "failed"));
+        assert_eq!(posted(&h).len(), 1);
+        // a run that ends before anything of it: the boot time cannot be told
+        let h = booted_machine();
+        watched(&h);
+        let (code, said) = h.run(&Opts {
+            no_runtime: true,
+            ..booting()
+        });
+        assert_eq!(code, 1, "{said:?}");
+        assert_eq!(watcher_line(&h), "[boot-recover] me - failed");
+        // a regular ensure and a dry run tell the watcher nothing
+        for o in [
+            Opts::default(),
+            Opts {
+                dry_run: true,
+                ..booting()
+            },
+        ] {
+            let h = booted_machine();
+            watched(&h);
+            h.w.never_spawns.set(true);
+            h.push(vec![telling("bad", NOTIFY)]);
+            h.run(&o);
+            assert!(
+                posted(&h).iter().all(|p| p.0 != "fleet"),
+                "{:?}",
+                posted(&h)
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_patrol_watcher_is_told_once_and_without_one_the_rows_are_still_told() {
+        // a row notifies the watcher too: one post there, the patrol one
+        let h = booted_machine();
+        watched(&h);
+        h.push(vec![telling("a", WATCHER), telling("b", NOTIFY)]);
+        h.run(&booting());
+        assert_eq!(posted(&h).len(), 2, "{:?}", posted(&h));
+        assert_eq!(watcher_line(&h), first_line(&h, "ok"));
+        // unset, unreadable, not a recipient: said, and the rows' posts as ever
+        for (value, said_so) in [
+            (Ok(None), "the patrol notify is not set"),
+            (
+                Err("cannot reach Turso".to_owned()),
+                "the patrol notify cannot be read (cannot reach Turso)",
+            ),
+            (
+                Ok(Some("nonsense".to_owned())),
+                "the patrol notify is not a recipient",
+            ),
+        ] {
+            let h = booted_machine();
+            let unreadable = value.is_err();
+            *h.watcher.borrow_mut() = value;
+            h.push(vec![telling("a", NOTIFY)]);
+            let (code, said) = h.run(&booting());
+            assert_eq!(code, 0, "{said:?}");
+            assert!(said.iter().any(|l| l.contains(said_so)), "{said:?}");
+            assert!(one_post(&h).starts_with("claudecat 開機回報：me\n"));
+            // the retry of the rows: a minute of it
+            assert_eq!(waited(&h), 5 + if unreadable { 60 } else { 0 });
+        }
+    }
+
+    /// A regular ensure a minute later over these rows; what it posted.
+    fn round(h: &H, rows: &[Vec<Value>]) -> Vec<(String, String, String)> {
+        h.later();
+        h.posts.borrow_mut().clear();
+        h.push(rows.to_vec());
+        h.run(&Opts::default());
+        posted(h)
+    }
+
+    /// Claude starts by hand in `session`'s pane.
+    fn recovers(h: &H, session: &str) {
+        let shell =
+            h.w.panes
+                .borrow()
+                .iter()
+                .find(|p| p.session == session)
+                .map(|p| p.pane_pid)
+                .unwrap();
+        h.w.prog(shell, "claude", Some(&format!("/hand/{session}")));
+    }
+
+    fn an_hour_later(h: &H) {
+        h.now
+            .set(h.now.get() + crate::fleet_wake::NOTIFY_REPEAT_MIN * 60);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_same_failures_are_not_told_again_within_the_hour_and_their_end_is_told_once() {
+        let h = H::new();
+        h.w.never_spawns.set(true);
+        let one = [telling("bsr", NOTIFY)];
+        let two = [telling("bsr", NOTIFY), telling("api", NOTIFY)];
+        assert_eq!(round(&h, &one).len(), 1);
+        let file = h.paths(&Opts::default()).failures_posted();
+        assert_eq!(mode(&file), 0o600);
+        assert!(round(&h, &one).is_empty());
+        // another set of failures
+        let posts = round(&h, &two);
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].2.starts_with("claudecat ensure 失敗回報：me\n"));
+        assert!(round(&h, &two).is_empty());
+        // the same an hour on
+        an_hour_later(&h);
+        assert_eq!(round(&h, &two).len(), 1);
+        // over: said once, with what each row is now
+        recovers(&h, "bsr");
+        recovers(&h, "api");
+        let posts = round(&h, &two);
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(
+            posts[0].2,
+            "claudecat ensure 已恢復：me\n原本失敗的 session，現在沒有失敗：\n  api: ok\n  bsr: ok"
+        );
+        assert!(round(&h, &two).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_report_that_fails_to_post_is_tried_again_the_next_round() {
+        let h = H::new();
+        h.w.never_spawns.set(true);
+        let rows = [telling("bsr", NOTIFY), telling("api", "aib:other:mgpu")];
+        // one board refuses: only that one is tried again
+        *h.refused_board.borrow_mut() = "other".to_owned();
+        assert_eq!(round(&h, &rows).len(), 1);
+        h.refused_board.borrow_mut().clear();
+        let posts = round(&h, &rows);
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(posts[0].0, "other");
+        // and so the report that it is over
+        recovers(&h, "bsr");
+        recovers(&h, "api");
+        h.post_fails.set(true);
+        assert!(round(&h, &rows).is_empty());
+        h.post_fails.set(false);
+        let posts = round(&h, &rows);
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert!(posts.iter().all(|p| p.2.contains("已恢復")), "{posts:?}");
+        assert!(round(&h, &rows).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_that_dies_at_every_start_is_one_failure_whatever_its_pid() {
+        let h = H::new();
+        claude_dies_after_its_start(&h, 2);
+        let rows = [telling("bsr", NOTIFY)];
+        assert_eq!(round(&h, &rows).len(), 1);
+        assert!(round(&h, &rows).is_empty());
+        assert_eq!(h.w.sent().len(), 2, "started, and died, both times");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rows_that_were_not_checked_are_not_over_and_a_row_left_alone_is_not_called_ok() {
+        let h = H::new();
+        h.w.never_spawns.set(true);
+        let rows = [telling("bsr", NOTIFY)];
+        assert_eq!(round(&h, &rows).len(), 1);
+        // the rows cannot be read at all: nothing is known to be over
+        fs::remove_file(h.paths(&Opts::default()).cache()).unwrap();
+        h.later();
+        h.posts.borrow_mut().clear();
+        assert_eq!(h.run(&Opts::default()).0, 1);
+        assert!(posted(&h).is_empty());
+        // the rows are read and not checked (just booted, the boot ensure not finished): the same
+        h.later();
+        h.push(rows.to_vec());
+        let (_, said) = h.run(&Opts {
+            new_boot: true,
+            no_marker: true,
+            ..Opts::default()
+        });
+        assert!(
+            said.iter().any(|l| l.contains("has not finished")),
+            "{said:?}"
+        );
+        assert!(posted(&h).is_empty(), "{said:?}");
+        // held: nothing fails, and the row is said to be held
+        h.w.flag("bsr", |p| p.held = true);
+        let posts = round(&h, &rows);
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].2.ends_with("\n  bsr: held"), "{posts:?}");
+        // a file of what was told that cannot be read: said, and the failure told again
+        h.w.flag("bsr", |p| p.held = false);
+        write_private(&h.paths(&Opts::default()).failures_posted(), b"not json").unwrap();
+        assert_eq!(round(&h, &rows).len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_report_is_never_held_back_and_is_what_the_next_round_goes_by() {
+        let h = booted_machine();
+        h.w.never_spawns.set(true);
+        let rows = [telling("bsr", NOTIFY)];
+        // told a minute before by a regular ensure: the boot tells it all the same
+        assert_eq!(round(&h, &rows).len(), 1);
+        h.posts.borrow_mut().clear();
+        for _ in 0..3 {
+            h.push(rows.to_vec());
+        }
+        h.run(&booting());
+        assert!(one_post(&h).starts_with("claudecat 開機回報"));
+        // the same boot's failures: an hour after the boot report, not before
+        an_hour_later(&h);
+        h.posts.borrow_mut().clear();
+        for _ in 0..3 {
+            h.push(rows.to_vec());
+        }
+        h.run(&booting());
+        assert_eq!(posted(&h).len(), 1);
+        assert!(round(&h, &rows).is_empty());
+        // a boot that finds all well: nothing is left to call over
+        recovers(&h, "bsr");
+        h.push(rows.to_vec());
+        h.run(&booting());
+        assert!(round(&h, &rows).is_empty());
+    }
+
+    /// Another ensure holds the lock until `waits` waits of this run were taken.
+    fn hold_the_lock(h: &H, waits: usize) {
+        let dir = h.runtime().join("claudecat");
+        fs::create_dir_all(&dir).unwrap();
+        let lock = take_lock(&dir.join(LOCK_FILE)).unwrap().unwrap();
+        *h.clock.2.borrow_mut() = Some((waits, lock));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_waits_for_the_lock_of_another_ensure_and_goes_on() {
+        let h = booted_machine();
+        hold_the_lock(&h, 3);
+        h.push(vec![telling("bsr", NOTIFY)]);
+        let (code, said) = h.run(&booting());
+        assert_eq!((code, state(&said, "bsr")), (0, "started"), "{said:?}");
+        assert_eq!(waited(&h), 3 + 5, "three polls for the lock, then as ever");
+        assert!(one_post(&h).contains("已恢復：bsr"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_that_never_gets_the_lock_marks_itself_done_and_tells_everyone() {
+        let h = booted_machine();
+        watched(&h);
+        hold_the_lock(&h, usize::MAX);
+        h.push(vec![telling("bsr", NOTIFY)]);
+        let (code, said) = h.run(&booting());
+        assert_eq!(code, 1, "{said:?}");
+        assert_eq!(waited(&h), 10 * 60);
+        assert!(h.marker().exists());
+        assert!(h.w.sent().is_empty() && h.pushes.get() == 0, "{said:?}");
+        let posts = posted(&h);
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        for post in &posts {
+            assert!(
+                post.2.contains("lock held by another ensure for 600 s"),
+                "{posts:?}"
+            );
+        }
+        assert_eq!(watcher_line(&h), first_line(&h, "failed"));
+        // a regular ensure and a dry run of a boot do not wait, and tell nobody
+        for o in [
+            Opts::default(),
+            Opts {
+                dry_run: true,
+                ..booting()
+            },
+        ] {
+            h.posts.borrow_mut().clear();
+            let (code, said) = h.run(&o);
+            assert_eq!((code, waited(&h)), (0, 0), "{said:?}");
+            assert!(posted(&h).is_empty());
+        }
     }
 }

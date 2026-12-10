@@ -2913,6 +2913,66 @@ fn nick_is_set_listed_shown_in_the_table_and_removed() {
     assert_eq!(run(&db.stub, &["fleet", "nick"]).status.code(), Some(1));
 }
 
+#[test]
+fn patrol_notify_is_set_shown_and_removed_in_a_table_made_when_it_is_missing() {
+    let db = sqlited();
+    let notify = |args: &[&str]| {
+        let mut all = vec!["fleet", "patrol", "notify"];
+        all.extend(args);
+        let o = run(&db.stub, &all);
+        (
+            o.status.code().unwrap_or(-1),
+            text(&o.stdout).trim_end().to_owned(),
+            text(&o.stderr),
+        )
+    };
+    // no table yet: made, and nothing set
+    assert_eq!(notify(&[]), (0, "-".to_owned(), String::new()));
+    assert_eq!(
+        json_of(&db.stub, &["fleet", "patrol", "notify", "--json"]),
+        json!({"patrol_notify": null})
+    );
+    for bad in ["nonsense", "aib:board", "aib:board:-x", "aib:bo ard:to"] {
+        let (code, out, err) = notify(&["set", bad]);
+        assert_eq!((code, out.as_str()), (1, ""), "{bad}");
+        assert!(err.contains("notify must be aib:<board>:<to>"), "{err}");
+    }
+    assert_eq!(notify(&[]).1, "-", "nothing of a refused value is written");
+    assert_eq!(notify(&["set", "aib:claude-code:first"]).0, 0);
+    assert_eq!(notify(&["set", "aib:claude-code:NUC"]).0, 0);
+    assert_eq!(notify(&[]).1, "aib:claude-code:NUC");
+    assert_eq!(
+        json_of(&db.stub, &["fleet", "patrol", "notify", "--json"]),
+        json!({"patrol_notify": "aib:claude-code:NUC"})
+    );
+    let stored: (String, String) = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT key, value FROM claudecat_fleet_settings", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(
+        stored,
+        ("patrol_notify".to_owned(), "aib:claude-code:NUC".to_owned())
+    );
+    // another writer's value: shown escaped, and said to be unused
+    exec(
+        &db,
+        "UPDATE claudecat_fleet_settings SET value = 'x\u{1b}[2J'",
+    );
+    let (code, out, err) = notify(&[]);
+    assert_eq!(code, 0);
+    assert!(!has_raw_hidden(out.as_bytes()) && !has_raw_hidden(err.as_bytes()));
+    assert!(err.contains("the value set is not used"), "{err}");
+    assert_eq!(notify(&["rm"]).0, 0);
+    assert_eq!(notify(&[]).1, "-");
+    let (code, _, err) = notify(&["rm"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("it is not set"), "{err}");
+}
+
 /// No raw control, C1 or bidi/zero-width character may reach the terminal.
 fn has_raw_hidden(bytes: &[u8]) -> bool {
     text(bytes)
@@ -4136,6 +4196,7 @@ impl Rig {
             .env("CLAUDECAT_TEST_SEAMS", "1")
             .env("CLAUDECAT_RUNTIME_ROOT", self.path_of("run"))
             .env("CLAUDECAT_DATA_DIR", self.path_of("data"))
+            .env("XDG_STATE_HOME", self.path_of("state"))
             .env("CLAUDECAT_GATE_DIR", self.path_of("gate"))
             .env("CLAUDECAT_FLEET_URL", &self.db.stub.url)
             .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
@@ -5223,9 +5284,41 @@ fn boot_ensure_starts_the_server_through_systemd_run_and_closes_the_temporary_se
     let dir = rig.path_of("w");
     std::fs::create_dir_all(&dir).unwrap();
     rig.row("bsr", &dir.to_string_lossy(), "claude");
-    let (code, said, err) = rig.ensure(&["--boot"]);
+    exec(&rig.db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_settings VALUES ('patrol_notify', 'aib:fleet:watch', 'x')",
+    );
+    let (board, posted) = (rig.path_of("llm4cc"), rig.path_of("posted"));
+    std::fs::write(
+        &board,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\n",
+            posted.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&board, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // no server will come by itself here: the wait for one is cut short
+    let out = {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        c.args(["fleet", "ensure", "--boot", "--tmux-wait-secs", "1"]);
+        rig.env(&mut c);
+        c.env("CLAUDECAT_LLM4CC", &board).output().unwrap()
+    };
+    let (code, err) = (out.status.code().unwrap_or(-1), text(&out.stderr));
+    let said: Vec<String> = text(&out.stdout).lines().map(str::to_owned).collect();
     assert_eq!(code, 0, "{said:?} {err}");
     assert_eq!(state_of(&line_of(&said, "bsr")), "started", "{said:?}");
+    let posted = std::fs::read_to_string(&posted).unwrap();
+    assert!(
+        posted.contains(&format!("[boot-recover] {} ", this_host())),
+        "{posted}"
+    );
+    assert!(
+        posted.contains("fleet\n") && posted.contains("watch"),
+        "{posted}"
+    );
     // the server (kept by a session of its own for now), then the row's session: each in a scope
     let home = rig.home.path().to_string_lossy().into_owned();
     let shown = dir.to_string_lossy().into_owned();
@@ -5274,6 +5367,42 @@ fn boot_ensure_starts_the_server_through_systemd_run_and_closes_the_temporary_se
     assert_eq!(rig.invocations().len(), 2, "{said:?}");
     let (_, pane) = rig.pane_ids("=bsr");
     rig.wait_claude(pane);
+}
+
+/// A server that is up and has no session yet, as at a boot before the restore (tmux says `no
+/// current target` to `list-panes`): nothing runs in it, which is every row missing, and no error.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tmux_server_with_no_session_is_no_panes_and_the_rows_are_started() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    rig.tmux_ok(&["start-server", ";", "set-option", "-g", "exit-empty", "off"]);
+    let listed = rig.tmux(&["list-panes", "-a"]);
+    assert!(
+        !listed.status.success() || listed.stdout.is_empty(),
+        "the server has a pane already"
+    );
+    // and it says its pid, so it is not taken for a lost socket
+    rig.tmux_ok(&["display-message", "-p", "#{pid}"]);
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    let (code, said, err) = rig.ensure(&[]);
+    assert_eq!(
+        (code, state_of(&line_of(&said, "bsr"))),
+        (0, "started"),
+        "{said:?} {err}"
+    );
+    assert!(said.iter().any(|l| l == "  bsr ok"), "{said:?}");
+    // the list of claude panes is in the state directory
+    assert_eq!(
+        rig.file_mode("state/claudecat/fleet-claude-panes.json"),
+        0o600
+    );
 }
 
 #[cfg(target_os = "linux")]

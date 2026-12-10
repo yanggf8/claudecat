@@ -123,6 +123,8 @@ enum FleetAction {
         confirm_timeout_secs: Option<u64>,
         #[arg(long, hide = true)]
         now: Option<u64>,
+        #[arg(long, hide = true)]
+        tmux_wait_secs: Option<u64>,
     },
     /// Run one patrol round: ask every host with enabled sessions to ensure them (this machine does its own here, the others over ssh); exit 1 when something is an error
     Patrol {
@@ -269,7 +271,23 @@ enum HostsAction {
 }
 
 #[derive(Subcommand)]
+enum PatrolNotifyAction {
+    /// Name the recipient, `aib:<board>:<to>`
+    Set { target: String },
+    /// Tell nobody again
+    Rm,
+}
+
+#[derive(Subcommand)]
 enum PatrolAction {
+    /// Who is told how every `fleet ensure --boot` of the fleet went: shown (`-`: nobody), set or
+    /// removed
+    Notify {
+        #[command(subcommand)]
+        action: Option<PatrolNotifyAction>,
+        #[arg(long)]
+        json: bool,
+    },
     /// The primary and the backup, and how long ago each last patrolled
     Show {
         #[arg(long)]
@@ -482,6 +500,7 @@ fn main() {
                 retry,
                 confirm_timeout_secs,
                 now,
+                tmux_wait_secs,
             }) => claudecat::fleet_ensure::ensure_cmd(claudecat::fleet_ensure::EnsureArgs {
                 boot,
                 dry_run,
@@ -491,6 +510,7 @@ fn main() {
                 retry,
                 confirm_timeout: confirm_timeout_secs.map(std::time::Duration::from_secs),
                 now,
+                tmux_wait: tmux_wait_secs.map(std::time::Duration::from_secs),
             }),
             Some(FleetAction::Patrol { action }) => match action {
                 None => claudecat::fleet_patrol::cmd_run(),
@@ -505,6 +525,13 @@ fn main() {
                     skip_check,
                 }),
                 Some(PatrolAction::Check { host }) => claudecat::fleet_patrol::cmd_check(host),
+                Some(PatrolAction::Notify { action, json }) => match action {
+                    None => claudecat::fleet_cmd::patrol_notify_show(json),
+                    Some(PatrolNotifyAction::Set { target }) => {
+                        claudecat::fleet_cmd::patrol_notify_set(&target)
+                    }
+                    Some(PatrolNotifyAction::Rm) => claudecat::fleet_cmd::patrol_notify_rm(),
+                },
             },
             Some(FleetAction::Keys { action, json }) => match action {
                 None => claudecat::fleet_keys::cmd_list(json),

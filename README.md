@@ -310,11 +310,12 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 | `claudecat fleet sessions [set … \| rm …] [--host H] [--squad NAME] [--json]` | 期望清單（Turso 表 `claudecat_fleet_sessions_v2`）：每台該有哪些 tmux session。`set <host> <session> --dir D --name N [--window W] [--start continue\|new\|resume] [--launcher L] [--arg <旗標> <值>]… [--env KEY=VALUE]… [--nudge TEXT] [--notify aib:BOARD:TO] [--disable] [--squad NAME [--flagship]]` 寫一列（`.` 是本機）。分隊與環境變數見下，實際狀態欄見「實際狀態」一節，`--nudge`／`--notify` 見「叫醒卡住的 session」一節。launcher、旗標與環境變數只能選**該機本機白名單**（`~/.config/claudecat/fleet-allow.toml`）裡的；不合規則的列在讀取端列為 `invalid` 並說明原因，不會靜默丟掉 |
 | `claudecat fleet hosts [set <host> <user@addr[:port]> [--cap NAME]... \| rm <host>] [--json]` | 各台怎麼連（`claudecat_fleet_hosts`），給另一台機器跑指令用。只接受 `user@host[:port]`，不接受 `local` |
 | `claudecat fleet nick [set <host> <nick> \| rm <host>] [--json]` | 各台的小名（`claudecat_fleet_nicks`），顯示在 `fleet` 表的 NICK 欄與 `fleet --json` 的 `nick`。只是稱呼，主機名在其他地方都不變；1–16 字、不含空白、控制字元、雙向或零寬字元，也不能是 `-`（表上「沒有」的記號）；`.` 是本機。小名讀不到時 `fleet` 照樣列出各台，stderr 印一行警告；某台的小名列不合規（非文字、違反上述規則）時略過該列並每台印一行 stderr |
-| `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`4` 有列是 `no-rc`（Claude 在跑但列上要求的 remote control 沒開；不打字補開）；`5` 有列叫不醒（`cannot-wake`）或對話框一直在（`dialog-stuck`），見「叫醒卡住的 session」；`1` 有錯誤（failed、flapping、invalid、讀不到清單）。macOS 直接結束 |
+| `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`4` 有列是 `no-rc`（Claude 在跑但列上要求的 remote control 沒開；不打字補開）；`5` 有列叫不醒（`cannot-wake`）或對話框一直在（`dialog-stuck`），見「叫醒卡住的 session」；`6` 補完後的檢查發現有啟用的列沒有照列上要求在跑的 Claude（見「開機的 ensure 與補完後的檢查」）；`1` 有錯誤（failed、flapping、invalid、讀不到清單、`--boot` 時 tmux 沒就緒），`1` 優先於 `6`，`6` 優先於 `3`／`4`／`5`。除 `--dry-run` 外每次補完都逐列重新檢查並印出結果。`--boot` 撞到別的 ensure 握著鎖時最多等 10 分鐘，等不到結束碼 `1`；不是 `--boot` 的直接結束（`0`）。macOS 直接結束 |
 | `claudecat fleet patrol` | 跑一輪巡檢（只有主巡檢機與備援巡檢機會做事，見下）。結束碼 `0` 沒有錯誤、`1` 有錯誤（busy 不算）或這一輪是備援接手 |
 | `claudecat fleet patrol show [--json]` | 主巡檢／備援是誰、`heartbeat_at` 與 `effective_at` 各多久以前；超過 30 分鐘標 WARNING（primary 兩個都看；備援的 `heartbeat_at` 一律看，`effective_at` 只在 primary 停擺或沒有 primary 時才看——待命時它本來就不會動）。`claudecat fleet` 的表格上方也各有一行 |
 | `claudecat fleet patrol assign --primary <host> --backup <host> [--skip-check]` | 指定主備兩台（`assigned_by` 記本機名）。拒絕：同一台、不在 hosts 表、是 macOS、或 `patrol check` 不過（兩台**各自**都要能通知）。`--skip-check` 留給「下指令的機器 ssh 不到那兩台」的情形：檢查是從**本機**測的，不是從主巡檢機測的 |
 | `claudecat fleet patrol check [--host H]` | 對 hosts 表每台（或只對 `--host` 那台）以 BatchMode ssh 執行一個固定常數指令，只看結束碼（`0` 通了且能通知、`10` 那台沒有通知 unit、`11` 那台沒有 `AI_BOARD_KEY`、`255` ssh 不到）。查的是**那一台**上的 `~/.config/systemd/user/claudecat-fleet-patrol-notify.service` 與 `~/.secrets` 裡的 `AI_BOARD_KEY`；本機不 ssh，改在 Rust 裡查同樣兩樣。值不會印出、遠端的輸出一律丟棄，只回報在不在 |
+| `claudecat fleet patrol notify [set aib:<board>:<to> \| rm] [--json]` | 全 fleet 的巡檢看守人（Turso 表 `claudecat_fleet_settings` 的 `patrol_notify`）：每台每次 `fleet ensure --boot` 結束都發一則回報給他（見「開機的 ensure 與補完後的檢查」）。不帶參數印目前的值，沒設印 `-`（`--json`：`{"patrol_notify": …}`，沒設是 `null`）；`set` 只收 `aib:<board>:<to>`（規則同列的 `--notify`）；`rm` 沒設時結束碼 `1` |
 
 ### 啟動環境變數（`--env` 與 `[env]` 白名單）
 
@@ -453,7 +454,7 @@ llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<se
 - **一輪的內容**：對每台有 enabled 列的 host（最新快照說是 macOS 的跳過）跑 `fleet ensure`。目標是本機 → 以同一個 binary 起子程序，不經 ssh；否則以**參數陣列**（不經本機 shell）執行：
   `ssh -o BatchMode=yes -o ConnectTimeout=10 -o ForwardAgent=no -o ClearAllForwardings=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 [-p <port>] -- <user>@<host> 'sh -c "exec \"$HOME/.cargo/bin/claudecat\" fleet ensure"'`。
   遠端指令是固定常數（不含任何 Turso 的資料）；hosts 表的列每次重新驗證，不能用的列只回報、絕不執行。每台總逾時 10 分鐘，逾時殺掉該子程序與它的 process group。整輪有預算 2 小時（`ROUND_BUDGET`；unit 的 `TimeoutStartSec=2h15m`）：用完後不再開始新的主機，還沒輪到的回報 `skipped`（原因 `round budget`）。另一台超過 `CLAUDECAT_PATROL_SILENT_DAYS` 天（正整數，預設 2；不合法時印一行 stderr 並用預設）沒有回報、或根本沒有快照時，這一輪不巡檢它，結果記為 `silent`（原因寫沒回報多久），不算錯誤、也不通知；它重新回報後就恢復巡檢。被視為 `silent` 的機器不會觸發告警：如果它的 push 壞了（例如 Turso 憑證失效）而 session 也死了，巡檢不會注意到——`claudecat fleet pick` 只會看見它的 `age=` 後標 `stale`（超過 `CLAUDECAT_FLEET_STALE_MIN`，預設 120 分鐘），`claudecat fleet` 的表格裡 `STATE` 是 `IDLE`。本機永遠不跳過。
-- **結束碼分類**：`0` 正常；`3` busy／attended（attention，不算錯誤）；`4` `no-rc`（有 session 的 RC 沒開，算錯誤、會通知，第一輪就算）；`5` 有 session 叫不醒或卡在對話框（attention，不算錯誤；原因固定是「ensure answered exit 5: a session could not be woken or sits in a dialog」，哪個 session 看 `claudecat fleet sessions` 的 WAKE 欄，或該列 `notify` 發到板上的訊息）；`1` 錯誤；`2` 對方版本過舊、沒有 `ensure`；`127` 對方沒裝 claudecat；`255` unreachable（**連續 3 輪**才算錯誤）；逾時、不能用的列與 `skipped` 一律是錯誤。
+- **結束碼分類**：`0` 正常；`3` busy／attended（attention，不算錯誤）；`4` `no-rc`（有 session 的 RC 沒開，算錯誤、會通知，第一輪就算）；`5` 有 session 叫不醒或卡在對話框（attention，不算錯誤；原因固定是「ensure answered exit 5: a session could not be woken or sits in a dialog」，哪個 session 看 `claudecat fleet sessions` 的 WAKE 欄，或該列 `notify` 發到板上的訊息）；`6` ensure 補完後有 session 沒有在跑的 Claude（算錯誤；原因固定是「ensure answered exit 6: a session has no running claude after ensure (its notify boards were told)」，哪個 session 看該列 `notify` 發到板上的回報）；`1` 錯誤；`2` 對方版本過舊、沒有 `ensure`；`127` 對方沒裝 claudecat；`255` unreachable（**連續 3 輪**才算錯誤）；逾時、不能用的列與 `skipped` 一律是錯誤。
 - **心跳**：只能刷自己那一列（`WHERE role = ? AND host = <本機> AND generation = <本輪開始時讀到的世代>`）。`assign` 每次把 `generation` 加 1：被換下的機器刷不到，被換下又換回來的舊一輪也刷不到新指定的心跳。`effective_at` 只在這一輪至少連上一台**遠端**（ssh 的結束碼不是 255）時才動，或這一輪根本沒有嘗試連遠端時（其餘機器全是 `silent`、或沒有遠端可巡）也動；在**本機**跑 ensure 本身不算，ssh 255、不能用的列、預算用完而被 `skipped` 的遠端都算嘗試過，所以「連得到 Turso 但 ssh 全失敗」的 primary 30 分鐘後會被備援接手，遠端全 `silent` 的不會。`assign` 把兩個心跳都設為現在（新指定的寬限）。正確性不依賴「只有一台在巡檢」：兩台同時巡檢時，本機鎖讓多出的那份 ensure 直接結束。
 - **結果檔** `fleet-patrol-result.json`（資料目錄 `~/.local/share/claudecat/`，0600、整檔原子寫入）：`host`、`role`、`reason`（備援接手，或整輪讀不到角色表時）、`hosts[]`——每台的 `host`、`result`、`reason`、`consecutive`（連續幾輪同一結果）。不做事的輪次不寫。
 - **歷史與鎖**：`consecutive` 的來源是另一個檔 `fleet-patrol-history.json`（同樣 0600、原子寫入）：讀不到角色表而**不能開始**的一輪只寫結果檔（原因、沒有 `hosts`），不動歷史，所以 `unreachable` 的連續次數不會被歸零。同一台機器同一時間只跑一輪：資料目錄的 `fleet-patrol.lock`（flock），撞上的第二輪直接 exit 0 並說明。
@@ -471,12 +472,33 @@ Description=ClaudeCat: start the Claude sessions this machine is missing
 Type=oneshot
 # 不設 RemainAfterExit：設了之後 stop 這個 unit 會連 cgroup 裡的 tmux 與 Claude 一起殺
 ExecStart=%h/.cargo/bin/claudecat fleet ensure --boot
-# 3／4／5 是 ensure「要人看」的回答（3／4 見上面的結束碼、5 是有 session 叫不醒或卡在對話框），列為成功狀態，unit 不因它們被標 failed
+# 3／4／5 是 ensure「要人看」的回答（3／4 見上面的結束碼、5 是有 session 叫不醒或卡在對話框），列為成功狀態，unit 不因它們被標 failed。
+# 6（有 session 沒起來）刻意不列：unit 要被記成 failed
 SuccessExitStatus=3 4 5
+# `--boot` 最多先等 10 分鐘鎖；失敗會在同一個程序裡再試，最多 3 次：每次最多 60 秒 tmpfiles + 60 秒
+# Turso + 120 秒等 tmux session + 60 秒等 restore，中間兩次各等 60 秒；最後讀巡檢看守人最多 60 秒（以上
+# 合計 28 分鐘）。每次每列另有最多 15 秒等新 pane 的 shell 與 30 秒等 claude 出現（12 列時共 27 分鐘）。最後
+# 發回報每則最多 30 秒（12 列各設不同收件人、加巡檢看守人共 13 則是 6.5 分鐘），再加 push 與 key 同步的
+# 幾次請求（每次最多 10 秒），其餘是餘裕。本機超過 12 列時這個值可能要調大。
+# 被這個逾時殺掉的話不寫開機標記（fleet_ensure::BOOT_UNIT_TIMEOUT，測試會比對）
+TimeoutStartSec=75min
 
 [Install]
 WantedBy=default.target
 ```
+
+#### 開機的 ensure 與補完後的檢查
+
+- **`--boot` 等鎖**：別的 ensure（多半是巡檢剛起的）握著鎖時每秒再試，最多 10 分鐘（一輪平常 ensure 最長的時間：巡檢 10 分鐘就殺掉它）。拿到就照常做；仍拿不到就寫開機標記、不動任何 session、發回報（原因 `lock held by another ensure for N s`），結束碼 `1`。
+- **`--boot` 等什麼**：tmux server 還不在、或在但還沒有任何 session（`no current target` 之類），是「還沒就緒」不是錯誤：每秒再問一次，最多 120 秒。時間到仍沒有 server，照舊在 scope 裡起暫時的 `claudecat-boot` session；server 在卻仍沒有 session，這次嘗試算失敗（列照樣處理）。接著照舊等 pane 集合連續 5 秒不變，最多 60 秒；到時還在變，這次嘗試算失敗（`tmux restore not settled after 60 s`，列照樣處理）。所以沒有別的東西在開機時起 tmux 的機器，開機 ensure 會多等 120 秒。不是 `--boot` 的 ensure 不等：沒有 session 的 server 就是沒有任何 pane（每一列都缺）。
+- **重試**：一次嘗試失敗（上面兩種、讀不到清單或 tmux、起不了 server，或下面的檢查有列 failed）就等 60 秒，整個 ensure 重讀重做，連第一次共最多 3 次。只回報最後一次的結果。
+- **開機標記的意思**：現在是「開機 ensure **跑完了**」，不是「成功了」——最後仍失敗也寫，平常的 ensure 不會因為開機失敗被擋 15 分鐘。跑到一半被殺掉的不寫，照舊等 15 分鐘。
+- **補完後的檢查**（開機與平常的 ensure 都做，`--dry-run` 不做）：重新讀一次 pane 與程序，檢查本機每個啟用且有效的列（`--include-disabled` 時 ensure 處理過的停用列也一樣檢查）：session 有 pane、pane 下有 claude（還活著、在前景）、列上有 `--remote-control <name>` 時該 claude 命令列上的名字相同（命令列寫成 `--remote-control=<name>` 也讀得到；讀不到名字不算錯；RC 沒開仍是 `no-rc`／結束碼 4，剛起的 claude 這一輪不判 RC 開沒開）。stdout 一列一行：`<session> ok`、`<session> failed: <原因>`、`<session> <原有標籤>`（held、attended、busy、running-elsewhere、untrusted、indeterminate、no-rc、cannot-wake、dialog-stuck、disabled、invalid——不算 failed）。
+- **通知誰**：本機**所有**列（含停用的）的 `notify` 裡每個不同的 `(board, to)` 各發一則，作者 `claudecat@<host>`。`--boot`（非 dry run）每次結束都發「開機回報」，不節流；平常的 ensure 在有列 failed 時發「ensure 失敗回報」。沒有任何列設 `notify` 就不發給列的收件人，stdout 說一聲。發送失敗寫 ensure log（`notify-failed: …`），不改結束碼。
+- **巡檢看守人**：每次 `--boot`（非 dry run）不論結果，另發一則給 `fleet patrol notify` 設的收件人。第一行固定是 `[boot-recover] <host> <開機時間> ok|partial|failed`，其後是同一份開機回報。`ok`：最後一次嘗試沒有失敗原因、也沒有列 failed；`failed`：列根本沒檢查到，或有列 failed 而沒有任何列 ok；其餘是 `partial`。他同時是某列的收件人時只收這一則。值和列一樣從 Turso 讀、同樣重試 60 秒（沒有本機副本）；沒設、讀不到或格式不對時 stdout 說一聲、不發這一則，其他不變。連列都還沒讀就結束的開機 ensure（沒有 runtime 目錄、systemd user manager 不回應之類）只發給他；開機時間讀不到寫 `-`。
+- **失敗回報不每輪重複**：每個收件人上次被告知的失敗清單（排序過的「列、原因」，原因裡的 pid 不算）與時間記在 `$XDG_STATE_HOME/claudecat/fleet-failures-posted.json`（沒設就是 `~/.local/state/claudecat/`；0600、原子寫入）。平常的 ensure 只在清單和上次不同、或相同但已過 60 分鐘時再發。之後某一輪沒有任何列 failed，發一則「已恢復」給被告知過的收件人（原本失敗的列現在是 `ok`、被留著不動的標籤，或「已不在清單」），然後清掉。列沒有檢查到的一輪不算恢復。開機回報不受節流，發出後清單換成它的失敗。發送失敗時紀錄不動，下一輪再試。
+- **回報內容**：主機名、這次開機的時間（runtime 目錄建立時間，本地時區）、嘗試次數、最後一次的失敗原因、已恢復／失敗（附原因）／保留原狀的列；開機回報另列**未管理的 pane**（開機前在跑 claude、沒有任何列、現在也沒有 claude）：`<session>:<window> — 未管理，需人工重開`。不含訊息內容、畫面、環境變數或參數。
+- **claude pane 清單檔**：`$XDG_STATE_HOME/claudecat/fleet-claude-panes.json`（沒設就是 `~/.local/state/claudecat/`；0600，暫存檔再 rename）。每次 ensure 寫下看到 claude 在跑的 tmux session 名、window 名、本機是否有列對得上（session 相同，列有指定 window 時 window 也相同），並另外保留「這次開機前」的那一份。檔案不在或讀不出來，回報寫 `unknown`，不猜。
 
 ```ini
 # ~/.config/systemd/user/claudecat-fleet-patrol.timer — 每 10 分鐘一輪
@@ -502,8 +524,9 @@ OnFailure=claudecat-fleet-patrol-notify.service
 
 [Service]
 Type=oneshot
-# 一輪是逐台跑的，每台最多 10 分鐘，所以 unit 的逾時要容得下整輪；不設的話是 systemd 的預設
-# 90 秒，一輪跑不完就被殺，結果檔寫不出來。巡檢自己有整輪的預算 2 小時（ROUND_BUDGET）：用完
+# 一輪是逐台跑的，每台最多 10 分鐘，所以 unit 的逾時要容得下整輪。Type=oneshot 不設的話沒有啟動
+# 逾時（systemd 對 oneshot 預設停用），卡住的一輪會一直卡著，所以明寫一個上限；太短則一輪跑不完就
+# 被殺，結果檔寫不出來。巡檢自己有整輪的預算 2 小時（ROUND_BUDGET）：用完
 # 就不再開始新的主機。預算用完前最後開始的那台還能跑滿 10 分鐘，再加寫結果檔、歷史與心跳的
 # 5 分鐘餘裕，所以是 2h + 10min + 5min = 2h15m（fleet_patrol::UNIT_TIMEOUT，測試會比對這個數）
 TimeoutStartSec=2h15m

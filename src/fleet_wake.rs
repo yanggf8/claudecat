@@ -87,7 +87,7 @@ const ENTER_RETRIES: u32 = 2;
 const WORKING: &str = "esc to interrupt";
 
 /// How long an `llm4cc` post may take before it is given up (and tried again next round).
-const POST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const POST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The numbers of the wake, from the environment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

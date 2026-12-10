@@ -662,6 +662,9 @@ fn reason(result: &str, code: Option<i32>, timeout: Duration) -> String {
             "ensure answered {exit}: a session could not be woken or sits in a dialog (`claudecat fleet sessions` shows it in WAKE)"
         ),
         ATTENTION => format!("ensure answered {exit}: a session is busy or attended"),
+        ERROR if code == Some(crate::fleet_ensure::POSTCHECK_FAILED) => format!(
+            "ensure answered {exit}: a session has no running claude after ensure (its notify boards were told)"
+        ),
         NO_RC => format!(
             "ensure answered {exit}: a session runs claude with remote control off (`claudecat fleet ensure --dry-run` there names it)"
         ),
@@ -2444,6 +2447,14 @@ mod tests {
             reason(ATTENTION, Some(3), timeout),
             "ensure answered exit 3: a session is busy or attended"
         );
+        // a row left without its claude by ensure: an error with a reason of its own
+        assert_eq!(crate::fleet_ensure::POSTCHECK_FAILED, 6);
+        assert_eq!(classify(Some(6)), ERROR);
+        assert_eq!(
+            reason(classify(Some(6)), Some(6), timeout),
+            "ensure answered exit 6: a session has no running claude after ensure (its notify boards were told)"
+        );
+        assert_eq!(reason(ERROR, Some(1), timeout), "ensure answered exit 1");
     }
 
     #[test]

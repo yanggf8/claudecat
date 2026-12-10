@@ -217,6 +217,60 @@ pub fn nick_rm(host: &str) -> i32 {
     }
 }
 
+/// `fleet patrol notify`: who is told how every boot ensure went, or `-` where nobody is set. A
+/// value another writer left that is no `aib:<board>:<to>` is shown escaped and said to be none.
+pub fn patrol_notify_show(json: bool) -> i32 {
+    let what = "patrol notify";
+    let key = crate::fleet_settings::PATROL_NOTIFY;
+    let value = match with_store(what, |s| s.setting(key)) {
+        Ok(v) => v,
+        Err(e) => return fail(&e),
+    };
+    if let Some(Err(e)) = value.as_deref().map(crate::fleet_sessions::parse_notify) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet {what}: the value set is not used: {e}"
+        );
+    }
+    if json {
+        let shown = crate::fleet_sessions::shown_value(&serde_json::json!({ key: value }));
+        println!("{shown}");
+    } else {
+        println!(
+            "{}",
+            value.as_deref().map_or_else(|| "-".to_owned(), printable)
+        );
+    }
+    0
+}
+
+pub fn patrol_notify_set(target: &str) -> i32 {
+    let what = "patrol notify set";
+    if let Err(e) = crate::fleet_sessions::parse_notify(target) {
+        return fail(&format!("fleet {what}: {e}"));
+    }
+    let key = crate::fleet_settings::PATROL_NOTIFY;
+    if let Err(e) = with_store(what, |s| s.set_setting(key, target, &now())) {
+        return fail(&e);
+    }
+    println!("saved: patrol notify={target}");
+    0
+}
+
+pub fn patrol_notify_rm() -> i32 {
+    let what = "patrol notify rm";
+    match with_store(what, |s| {
+        s.remove_setting(crate::fleet_settings::PATROL_NOTIFY)
+    }) {
+        Ok(true) => {
+            println!("removed: patrol notify");
+            0
+        }
+        Ok(false) => fail(&format!("fleet {what}: it is not set")),
+        Err(e) => fail(&e),
+    }
+}
+
 /// What `fleet pick` is to find room for, and the notice `--kind` earns when it is given. `--kind`
 /// sets the needs of its runs where `--need-mb` and `--need-load` say nothing; where they do, theirs
 /// are the needs.

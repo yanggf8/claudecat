@@ -152,10 +152,18 @@ pub trait ProcTree {
     fn claude_config_dir(&self, _pid: u32) -> Option<String> {
         None
     }
+
+    /// The name a claude process was started with for its remote control (`--remote-control
+    /// <name>` or `--remote-control=<name>` on its command line): only that one value is ever looked for. `None` where it
+    /// cannot be told — no such flag with a value, or the command line cannot be read.
+    fn remote_control_name(&self, _pid: u32) -> Option<String> {
+        None
+    }
 }
 
 /// `/proc` (or a directory laid out like it) of one uid. Reads `comm`, `stat`, the directory's
-/// owner, `cwd` of `claude` processes only, and the command line of `tmux` processes only. A
+/// owner, `cwd` of `claude` processes only, and the command line of `tmux` processes (and, asked
+/// for one by pid, of a `claude`'s). A
 /// process that has exited (`stat` state `Z`, unreaped, or `X`) is left out: it runs nothing.
 pub struct ProcFs {
     pub root: PathBuf,
@@ -223,6 +231,25 @@ impl ProcTree for ProcFs {
         ProcSnapshot { procs, ppids }
     }
 
+    fn remote_control_name(&self, pid: u32) -> Option<String> {
+        let dir = self.root.join(pid.to_string());
+        if fs::metadata(&dir).map(|m| m.uid()).ok() != Some(self.uid) {
+            return None;
+        }
+        let cmdline = fs::read(dir.join("cmdline")).ok()?;
+        let mut words = cmdline.split(|byte| *byte == 0);
+        let flag = crate::fleet_ensure::REMOTE_CONTROL_FLAG.as_bytes();
+        let name = loop {
+            match words.next()?.strip_prefix(flag) {
+                Some([]) => break words.next()?,
+                Some([b'=', name @ ..]) => break name,
+                _ => {}
+            }
+        };
+        let name = std::str::from_utf8(name).ok()?;
+        (!name.is_empty() && !name.starts_with('-')).then(|| name.to_owned())
+    }
+
     fn claude_config_dir(&self, pid: u32) -> Option<String> {
         let dir = self.root.join(pid.to_string());
         if fs::metadata(&dir).map(|m| m.uid()).ok() != Some(self.uid) {
@@ -270,6 +297,36 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::Path;
+
+    #[test]
+    fn only_the_remote_control_name_is_read_from_a_command_line() {
+        let t = tempfile::tempdir().unwrap();
+        let uid = fs::metadata(t.path()).unwrap().uid();
+        let named = |pid: u32, cmdline: &str| {
+            let dir = t.path().join(pid.to_string());
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("cmdline"), cmdline).unwrap();
+            ProcFs {
+                root: t.path().to_path_buf(),
+                uid,
+            }
+            .remote_control_name(pid)
+        };
+        assert_eq!(
+            named(1, "claude\0--continue\0--remote-control\0fin\0"),
+            Some("fin".to_owned())
+        );
+        assert_eq!(named(2, "claude\0--remote-control\0--continue\0"), None);
+        assert_eq!(named(3, "claude\0--remote-control\0"), None);
+        assert_eq!(named(4, "claude\0-n\0fin\0"), None);
+        assert_eq!(
+            named(5, "claude\0--remote-control=fin\0--continue\0"),
+            Some("fin".to_owned())
+        );
+        assert_eq!(named(6, "claude\0--remote-control=\0fin\0"), None);
+        assert_eq!(named(7, "claude\0--remote-control=--continue\0"), None);
+        assert_eq!(named(8, "claude\0--remote-control-x=fin\0"), None);
+    }
 
     struct S {
         procs: BTreeMap<u32, Proc>,
