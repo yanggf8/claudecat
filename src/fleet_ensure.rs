@@ -6603,7 +6603,11 @@ mod tests {
         let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[api_error_line("a-7")]);
         let (code, said) = wake_run(&h, wake_cells("bsr", Some("go on, please"), None));
         assert_eq!(code, 0, "{said:?}");
-        assert_eq!(h.w.sent(), [(pane_id, "go on, please".to_owned())]);
+        // the row's own text, under the fixed wake prefix (added when typed, not stored)
+        assert_eq!(
+            h.w.sent(),
+            [(pane_id, "[claudecat wake] go on, please".to_owned())]
+        );
         let log = wake_log(&h);
         assert_eq!(
             (
@@ -6777,6 +6781,25 @@ mod tests {
         );
         assert_eq!(h.w.sent().len(), 1);
         assert_eq!(wake_actions(&h), [WOKEN]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn text_the_build_before_the_prefix_left_in_the_box_is_a_draft_and_never_erased() {
+        // a failed submit of the build before the wake prefix may have left its unprefixed
+        // default in the box; nothing on screen or in the state can prove it is not a person's
+        // text, so it is a draft: untouched, no key, no try counted. With tries left (this
+        // case) no cannot-wake comes of it -- the row stays stuck in `fleet sessions` until a
+        // person clears the box; with the tries already used before the upgrade, cannot-wake
+        // is reported as before, without reading the box (the README says so)
+        let h = H::new();
+        stuck_for_submit(&h);
+        let old = "claudecat wake: this session stopped after a compaction or an API error. Continue the work in progress. This is a scheduled wake, not a reply from the user.";
+        *h.w.input.borrow_mut() = vec![old.to_owned()];
+        let (_, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert!(h.w.keys().is_empty(), "{:?} {said:?}", h.w.keys());
+        assert_eq!(wake_actions(&h), ["skip:input-has-draft"]);
+        assert_eq!(*h.w.input.borrow(), [old]);
     }
 
     #[cfg(target_os = "linux")]
@@ -7813,7 +7836,7 @@ mod tests {
     /// The fixed nudge of a batch that starts at `first`, for the row the tests give a wake_on.
     #[cfg(target_os = "linux")]
     fn board_nudge(first: u64, to: &str) -> String {
-        format!("看 claude-code 板 #{first} 起給 {to} 的新訊息")
+        format!("[claudecat wake] 看 claude-code 板 #{first} 起給 {to} 的新訊息")
     }
 
     /// What the board wake keeps of the row in the state file.

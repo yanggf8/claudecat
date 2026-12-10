@@ -673,6 +673,23 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
     }
 }
 
+/// The fixed prefix of every line claudecat types into a claude: the stuck wake's
+/// `DEFAULT_NUDGE`, a row's own `--nudge` text and the board wake's nudge. The wake is typed
+/// into the pane, so Claude Code takes it as a user message; cort's AFK hook (board #8550,
+/// #8552) reads this prefix and does not take a wake for the supervisor coming back.
+pub const WAKE_PREFIX: &str = "[claudecat wake] ";
+
+/// The text typed for one wake: `base` under `WAKE_PREFIX`, not doubled where `base` already
+/// begins with it. The prefix is added when typed, never stored in a row; the screen checks
+/// compare the box against exactly this text.
+pub fn prefixed(base: &str) -> String {
+    if base.starts_with(WAKE_PREFIX) {
+        base.to_owned()
+    } else {
+        format!("{WAKE_PREFIX}{base}")
+    }
+}
+
 /// The `To:` names of a message body, by the board's own contract (`aib readme`, as `aib wait
 /// --to` reads it): the header is the first line when it starts with `To:`, or the second when
 /// the first, trimmed, is exactly `Re #<digits>` and the second starts with `To:`; no other
@@ -865,7 +882,7 @@ fn board_round(
     // a batch that is pending keeps its own text; a new one (or a file without it) builds it
     let nudge = match kept.pending.as_ref().map(|p| p.nudge.as_str()) {
         Some(text) if !text.is_empty() => text.to_owned(),
-        _ => format!("看 {board} 板 #{first} 起給 {to} 的新訊息"),
+        _ => prefixed(&format!("看 {board} 板 #{first} 起給 {to} 的新訊息")),
     };
     // a batch that used its tries is over, even if a run was killed before it said so: no key
     if kept
@@ -1157,8 +1174,9 @@ fn type_nudge(
         idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
         comm,
     };
-    let nudge = row.nudge.as_deref().unwrap_or(DEFAULT_NUDGE);
-    match submit_nudge(env, &pane.pane_id, pid, nudge, &guard) {
+    // the prefix is added here, when typed, never stored in the row
+    let nudge = prefixed(row.nudge.as_deref().unwrap_or(DEFAULT_NUDGE));
+    match submit_nudge(env, &pane.pane_id, pid, &nudge, &guard) {
         Ok(done) => Ok(done),
         Err(stop) => {
             if stop.revert {
@@ -1542,6 +1560,20 @@ pub const LLM4CC: &str = "llm4cc";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_line_typed_begins_with_the_wake_prefix_once() {
+        // a row's own text gains it, one that already has it is not doubled, and the default
+        // text carries it itself (cort's AFK hook reads it: board #8550, #8552)
+        assert_eq!(prefixed("go on, please"), "[claudecat wake] go on, please");
+        assert_eq!(
+            prefixed("[claudecat wake] go on, please"),
+            "[claudecat wake] go on, please"
+        );
+        assert!(DEFAULT_NUDGE.starts_with(WAKE_PREFIX));
+        assert_eq!(prefixed(DEFAULT_NUDGE), DEFAULT_NUDGE);
+        assert_eq!(prefixed(DEFAULT_NUDGE).matches("claudecat wake").count(), 1);
+    }
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::fs;

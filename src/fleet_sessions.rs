@@ -1443,8 +1443,9 @@ fn launch_env(row: &SessionRow) -> BTreeMap<String, String> {
 pub const NUDGE_RULE: &str = "must be 1-500 characters";
 
 /// The nudge a row has when its `nudge` is NULL: typed, as one line, to wake a session stopped
-/// after a compaction or an API error.
-pub const DEFAULT_NUDGE: &str = "claudecat wake: this session stopped after a compaction or an API error. Continue the work in progress. This is a scheduled wake, not a reply from the user.";
+/// after a compaction or an API error. It begins with the fixed wake prefix
+/// (`fleet_wake::WAKE_PREFIX`), as every line claudecat types into a claude does.
+pub const DEFAULT_NUDGE: &str = "[claudecat wake] this session stopped after a compaction or an API error. Continue the work in progress. This is a scheduled wake, not a reply from the user.";
 
 /// `nudge` held to its rule. `Err` names the rule it breaks.
 pub fn check_nudge(nudge: &str) -> Result<(), String> {

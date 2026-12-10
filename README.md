@@ -413,8 +413,10 @@ Claude 有時在 compaction 之後或 API 錯誤之後停在提示字元，沒�
 
 **列上的三個設定**（`fleet sessions set … [--nudge TEXT] [--notify aib:BOARD:TO] [--wake-on aib:BOARD:TO]`；整列取代，不給就是 NULL）：
 
-- `--nudge TEXT`：叫醒時打的字句，1–500 個字元、不得含控制字元（換行也是；字句打完另按一個 Enter，第二行會是第二則訊息）。NULL＝預設字句，一行：
-  `claudecat wake: this session stopped after a compaction or an API error. Continue the work in progress. This is a scheduled wake, not a reply from the user.`
+- `--nudge TEXT`：叫醒時打的字句，1–500 個字元、不得含控制字元（換行也是；字句打完另按一個 Enter，第二行會是第二則訊息）。打字時前面加固定前綴 `[claudecat wake] `（見下面「叫醒前綴」；列上存的是原句，本來就帶前綴的不重複加）。NULL＝預設字句，一行（前綴是字句本身的一部份）：
+  `[claudecat wake] this session stopped after a compaction or an API error. Continue the work in progress. This is a scheduled wake, not a reply from the user.`
+
+**叫醒前綴**：claudecat 打進 claude 的每一行字——卡住叫醒的預設字句、列上自訂的 `--nudge`、板子叫醒的固定字句——都以 `[claudecat wake] ` 開頭。叫醒是真的打字並按 Enter 送出，Claude Code 收到的就是一則使用者訊息；cort 的 AFK hook 靠這個前綴認出這是排程叫醒、不是監督回來（板 #8550、#8552，前綴名單由 cort 維護）。前綴在打字時才加、不存進列；畫面檢查（框裡是不是自己打的那句）比對的正是含前綴的全句。升級的兩個例外：(1) 升級前已在等（pending）的那批板子叫醒保留存檔的原文，所以可能沒有前綴——那是當初打出的字，那批結束後新的一批就有前綴；(2) 舊版送不出去、留在框裡的字句（舊的預設字句，或列上字句不帶前綴的樣子）跟現在要打的那句不同，畫面上也分不出它是不是人打的，所以一律算人的草稿：不清、不打、不算一次（輪到叫醒時 log `skip:input-has-draft`；還在重試間隔內的照舊先記間隔的 skip）。草稿不增加次數：升級前次數還沒用完的，不會因此走到 `cannot-wake`、不發通知，那一列在 `fleet sessions` 上一直是 compact-stuck／api-error，要人看到後自己清掉框裡的字；升級前次數已經用完的，照舊記 `cannot-wake` 並照列上的 notify 通知（這在讀框之前，框裡的字一樣不動）。這和舊版放棄後留在框裡的字句是同一個已知限制。
 - `--notify aib:BOARD:TO`：叫不醒時由跑 ensure 的那台發到哪個板。BOARD 與 TO 各是 1–64 個 `A-Z a-z 0-9 . _ , -`（TO 可用逗號列好幾個收件人），且不以 `-` 開頭（`llm4cc` 會把它當旗標讀；比 `[A-Za-z0-9._,-]{1,64}` 多這一條）。NULL＝只寫 log。
 - `--wake-on aib:BOARD:TO`：板上有人留言給這列時把它叫醒（語法同 `--notify`，TO 也可用逗號列）；見下面的「板子訊息的叫醒（wake-on）」。NULL＝不為這列讀任何板。
 - 表格多 `NUDGE`（`default`／字句；讀不出來的列 `-`）、`NOTIFY` 與 `WAKE_ON`（`-`＝只 log／不讀板）三欄，在 `ENV` 之後；`--json` 每列有 `nudge`、`notify`、`wake_on`（NULL 是 `null`）。表上多 `nudge TEXT`、`notify TEXT`、`wake_on TEXT` 三欄（可為 NULL），舊表走 squad 同一條 ALTER 補上；`fleet ensure` 讀這三欄，表上還沒有時它自己補（和 `env` 一樣）。
@@ -461,7 +463,7 @@ llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<se
 - **`To:` 標頭**（照板子自己的契約，同 `aib wait --to`）：標頭是第 1 行（以 `To:` 開頭），或是第 1 行去空白後恰為 `Re #<數字>`、第 2 行以 `To:` 開頭——沒有別的形狀（`Re #1` 後面再一行 `Re #2`、`Re #x` 都不算）。`To:` 不分大小寫，第 1 行開頭的 BOM（U+FEFF）略過，CRLF 換行照常。名字以逗號分開、去空白、空名字略過，名字之間**不分大小寫（ASCII）**比對；標頭裡有 `all` 或 `*` 是廣播，對每一列都算。
 - **游標**：ensure 狀態檔每個有 wake_on 的列記一個游標（該板已處理到的最後 id），以**列的 session 名**為鍵（同一台上唯一），所以 `sessions set` 改了列（`updated_at` 變了）游標還在，不會把 `set` 之前的訊息當歷史。第一次看到一個板先讀 `--last 1`，游標設成那則的 id（空板是 0）、log `board-cursor-set`，**歷史訊息一律不叫醒**。列的 wake_on 換了板，游標重來；列的 wake_on 被拿掉或列不在了，它的游標一併刪掉。沒有給這列的訊息時，游標照樣推進到這輪讀到的最大 id，什麼都不留。板子回 `truncated: true` 時（`--since` 給的是最舊的最多 200 則，更新的可能還有）游標仍推到讀到的最大 id，其餘的下一輪接著讀。
 - **什麼時候打字**：只有 claude 的 health 是 `idle`、沒有進行中的卡住 episode 或對話框的那輪（卡住與對話框走它們自己的路；busy 或讀不出來就不打字，游標也不越過還沒處理的訊息，等它閒下來）。接著同卡住叫醒的 `can_type` 檢查（held、attended、mode、前景……），再走同一條 `submit_nudge`（讀框、草稿不碰、清自己的份數、單獨打字、單獨 Enter、確認、只補 Enter、每個鍵前重讀）。一輪最多叫一次，卡住叫醒已動手的那輪絕不再叫。
-- **固定字句**：`看 <board> 板 #<first> 起給 <to> 的新訊息`，`<first>` 是這批訊息最小的 id、`<to>` 是列上 TO 的原文。這批還在等（有未完成的叫醒）時 `<first>` 取狀態檔記下的那個，不是這輪重讀的最小 id，所以字句不變，前一輪留在框裡的一份會被認出是自己打的，只補 Enter。
+- **固定字句**：`[claudecat wake] 看 <board> 板 #<first> 起給 <to> 的新訊息`，`<first>` 是這批訊息最小的 id、`<to>` 是列上 TO 的原文。這批還在等（有未完成的叫醒）時 `<first>` 取狀態檔記下的那個，不是這輪重讀的最小 id，所以字句不變，前一輪留在框裡的一份會被認出是自己打的，只補 Enter。
 - **先存檔再打字**：每次試之前先把這次的計次寫進狀態檔並存檔（同卡住叫醒的 `type_nudge`），存不了就不打字、log `skip:state-unwritable`；之後沒有任何按鍵送出就把這次計次退回。讀板最多 30 秒，讀完後會重讀 pane、程序與 claude 的檔案，claude 不再閒置、session 被 hold 等都只 log 那個 `skip:*` 然後等，不算一次。
 - **結果立刻存檔**：按鍵送出後馬上套用結果（游標推過、或留下最終計次）並存檔，不等整輪 ensure 結束；所以 ensure 在後面的列被殺掉，也不會重打，一批訊息即使跨過崩潰也絕不超過 `BOARD_WAKE_MAX` 次（進場時已用完次數的批次直接放棄、不送任何鍵）。叫醒字句也存在這批的狀態裡，列的 TO 中途被改也不變。
 - **次數**：一批訊息最多試 `BOARD_WAKE_MAX`＝3 次（常數，沒有環境變數）；只有真的送出過按鍵才計次，框裡有草稿或 claude 忙只是等。用完就放棄：游標推過這批、log `board-gave-up:#<first>`、**不發任何通知**。讀板失敗：log `board-read-failed: <原因>`，其他什麼都不動。
