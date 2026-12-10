@@ -1617,15 +1617,26 @@ mod tests {
         }
     }
 
-    /// A private server whose `HOME` is `home`'s, so no startup file of the user's is read, and
-    /// whose panes from here on are `/bin/sh`. A first session keeps the server up.
-    /// The shell the private server runs in its panes, and the name tmux and /proc give it.
+    /// The shell the private server runs in its panes, and the name tmux and the process table
+    /// give it. Not `/bin/sh` on macOS: there it is a shim that runs bash, which both then name
+    /// `bash` (CI run 48564192149; on the Mac host). `/bin/bash` names itself, and is a shell
+    /// the guard supports (`Shell::is_supported`), as `sh` is.
+    #[cfg(not(target_os = "macos"))]
     const PRIVATE_SHELL_PATH: &str = "/bin/sh";
+    #[cfg(not(target_os = "macos"))]
     const PRIVATE_SHELL: &str = "sh";
+    #[cfg(target_os = "macos")]
+    const PRIVATE_SHELL_PATH: &str = "/bin/bash";
+    #[cfg(target_os = "macos")]
+    const PRIVATE_SHELL: &str = "bash";
     /// The prompt the private server's shells print, set for the server so that it does not
-    /// depend on who runs the tests (root's default is `# `) or on an inherited `PS1`.
+    /// depend on who runs the tests (root's default is `# `) or on an inherited `PS1`. A login
+    /// bash on macOS may still read the system `/etc/profile`, which can set its own `PS1`;
+    /// `wait_prompt` only needs the line to end in `$`, which that one does too.
     const PRIVATE_PROMPT: &str = "$ ";
 
+    /// A private server whose `HOME` is `home`'s, so no startup file of the user's is read, and
+    /// whose panes from here on are `PRIVATE_SHELL_PATH`. A first session keeps the server up.
     fn private(home: &Path) -> Option<(Server, RealTmux<'static>)> {
         let server = Server::new()?;
         fs::create_dir_all(home).ok()?;
@@ -2042,8 +2053,8 @@ while True:
         assert!(!pane.in_mode && !pane.dead && !pane.held, "{pane:?}");
         // the pane's process is a shell the line is written for, whatever argv[0] says, and its
         // name as the system gives it is what a `Guard` carries. On Linux, where tmux's guard
-        // compares that name with the tree's: to /proc it is `sh`, while argv[0] says `-sh`. (A
-        // Mac names the same shell `bash`, argv[0] `-sh`; tmux there names it not at all.)
+        // compares that name with the tree's: to /proc it is `sh`, while argv[0] says `-sh`. (On a
+        // Mac the private server runs `/bin/bash`, which `ps` names `bash`.)
         let comm = pane_comm(pane.pane_pid).expect("the pane's process is not named");
         assert!(
             crate::fleet_sessions::Shell::from_comm(&comm).is_supported(),
@@ -2180,7 +2191,7 @@ while True:
             .into_iter()
             .find(|p| p.session == "bsr")
             .unwrap();
-        // `wait_idle` is true from tmux's fork of the pane child, before it execs `/bin/sh`,
+        // `wait_idle` is true from tmux's fork of the pane child, before it execs `PRIVATE_SHELL_PATH`,
         // and the guard below rightly refuses until tmux names the shell; then the keys go to a
         // shell that is reading its prompt, not one on its way (seen once in a full suite)
         let shell = settled_shell(&tmux, &pane);
