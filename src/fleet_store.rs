@@ -27,6 +27,15 @@ pub const CREATE_SLEEP_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_s
 pub const UPSERT_SLEEP_SQL: &str = "INSERT INTO claudecat_fleet_sleep (host, sleep_secs, hibernate_secs, read_at) VALUES (?, ?, ?, ?) ON CONFLICT(host) DO UPDATE SET sleep_secs = COALESCE(excluded.sleep_secs, claudecat_fleet_sleep.sleep_secs), hibernate_secs = COALESCE(excluded.hibernate_secs, claudecat_fleet_sleep.hibernate_secs), read_at = excluded.read_at";
 pub const SELECT_SLEEP_SQL: &str =
     "SELECT host, sleep_secs, hibernate_secs, read_at FROM claudecat_fleet_sleep ORDER BY host";
+/// What the patrol watcher was last told of one always-on host's sleep state, kept in Turso
+/// (`claudecat_fleet_sleep_told`) so that both patrol hosts see the same last-told state and a
+/// takeover does not tell it again. `state` is `sleep`, `never` or `unknown` -- the kind only,
+/// never the minutes: a changed number of minutes that still sleeps is the same state.
+pub const CREATE_SLEEP_TOLD_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sleep_told (host TEXT PRIMARY KEY, state TEXT NOT NULL, updated_at TEXT NOT NULL)";
+pub const SELECT_SLEEP_TOLD_SQL: &str =
+    "SELECT host, state, updated_at FROM claudecat_fleet_sleep_told ORDER BY host";
+pub const UPSERT_SLEEP_TOLD_SQL: &str = "INSERT INTO claudecat_fleet_sleep_told (host, state, updated_at) VALUES (?, ?, ?) ON CONFLICT(host) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at";
+pub const DELETE_SLEEP_TOLD_SQL: &str = "DELETE FROM claudecat_fleet_sleep_told WHERE host = ?";
 /// How the error of a statement Turso refused begins (`Store::pipeline`), as told apart from a
 /// database that was not reached at all.
 pub(crate) const STATEMENT_FAILED: &str = "Turso statement failed";
@@ -203,6 +212,71 @@ pub struct SleepReading {
     pub read_at: String,
 }
 
+/// What one sleep reading (or the lack of one) says about a host sleeping when idle: it will
+/// sleep after the shorter non-`never` timeout (the sleep one wins a tie), it never sleeps
+/// (both timeouts read and both `never`), or it cannot be told (no reading, or a timeout that
+/// was not read -- a value that is not known is never taken as `never`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepState {
+    WillSleep { secs: u64, which: &'static str },
+    Never,
+    Unknown,
+}
+
+impl SleepReading {
+    pub fn state(&self) -> SleepState {
+        sleep_state(Some(self))
+    }
+}
+
+/// The state of `reading`; `Unknown` where there is none.
+pub fn sleep_state(reading: Option<&SleepReading>) -> SleepState {
+    let Some(reading) = reading else {
+        return SleepState::Unknown;
+    };
+    let mut best: Option<(u64, &'static str)> = None;
+    for (secs, which) in [
+        (reading.sleep_secs, "sleep"),
+        (reading.hibernate_secs, "hibernate"),
+    ] {
+        if let Some(secs) = secs.filter(|s| *s > 0) {
+            if best.is_none_or(|(b, _)| secs < b) {
+                best = Some((secs, which));
+            }
+        }
+    }
+    if let Some((secs, which)) = best {
+        return SleepState::WillSleep { secs, which };
+    }
+    if reading.sleep_secs == Some(0) && reading.hibernate_secs == Some(0) {
+        SleepState::Never
+    } else {
+        SleepState::Unknown
+    }
+}
+
+/// An idle time as a report says it: whole minutes where it is whole, one decimal where it
+/// is not, seconds under a minute.
+pub fn idle_text(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else if secs.is_multiple_of(60) {
+        format!("{} 分鐘", secs / 60)
+    } else {
+        let mins = secs as f64 / 60.0;
+        let text = format!("{mins:.1}");
+        format!("{} 分鐘", text.trim_end_matches(".0"))
+    }
+}
+
+/// What the patrol watcher was last told of one host's sleep state (`claudecat_fleet_sleep_told`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SleepTold {
+    pub host: String,
+    pub state: String,
+    pub updated_at: String,
+}
+
 /// An `Option<u64>` as a pipeline argument: its integer, or SQL NULL where it is not known.
 fn opt_int_arg(v: Option<u64>) -> Value {
     match v.and_then(|n| i64::try_from(n).ok()) {
@@ -226,7 +300,7 @@ pub fn upsert_sleep_request(reading: &SleepReading) -> Value {
 
 /// One stored sleep reading from its cells, or `None` where they are not what the table
 /// holds (a row another writer left wrong is skipped, never read as a value).
-fn sleep_reading(row: &Value) -> Option<SleepReading> {
+pub(crate) fn sleep_reading(row: &Value) -> Option<SleepReading> {
     let secs = |i: usize| -> Option<Option<u64>> {
         match crate::fleet_sessions::cell(row, i) {
             crate::fleet_sessions::Cell::Null => Some(None),
@@ -339,11 +413,65 @@ impl<H: Http> Store<'_, H> {
     /// that host, which is never a failure of the round.
     pub fn list_sleep_readings(&self) -> Result<Vec<SleepReading>, String> {
         let results = self.pipeline(vec![execute(CREATE_SLEEP_SQL), execute(SELECT_SLEEP_SQL)])?;
+        // A reply without the rows is an error, not an empty table: read as empty, every
+        // always-on host would be told 讀不到.
         let rows = results[1]["response"]["result"]["rows"]
             .as_array()
-            .cloned()
-            .unwrap_or_default();
+            .ok_or_else(|| "Turso reply is missing the rows of the sleep table".to_owned())?;
         Ok(rows.iter().filter_map(sleep_reading).collect())
+    }
+
+    /// Every host's last-told sleep state. A row whose cells are not what the table holds is
+    /// skipped, as `list_sleep_readings` skips its rows.
+    pub fn list_sleep_told(&self) -> Result<Vec<SleepTold>, String> {
+        let results = self.pipeline(vec![
+            execute(CREATE_SLEEP_TOLD_SQL),
+            execute(SELECT_SLEEP_TOLD_SQL),
+        ])?;
+        // A reply without the rows is an error, not an empty table: read as empty, what
+        // was told would be told again.
+        let rows = results[1]["response"]["result"]["rows"]
+            .as_array()
+            .ok_or_else(|| "Turso reply is missing the rows of the sleep-told table".to_owned())?;
+        let mut told = Vec::new();
+        for row in rows {
+            let cells = [
+                crate::fleet_sessions::cell(row, 0),
+                crate::fleet_sessions::cell(row, 1),
+                crate::fleet_sessions::cell(row, 2),
+            ];
+            let (Some(host), Some(state), Some(updated_at)) =
+                (cells[0].text(), cells[1].text(), cells[2].text())
+            else {
+                continue;
+            };
+            told.push(SleepTold {
+                host: host.to_owned(),
+                state: state.to_owned(),
+                updated_at: updated_at.to_owned(),
+            });
+        }
+        Ok(told)
+    }
+
+    /// Record what the patrol watcher was last told of `host`'s sleep state.
+    pub fn upsert_sleep_told(&self, told: &SleepTold) -> Result<(), String> {
+        let upsert = json!({"type": "execute", "stmt": {
+            "sql": UPSERT_SLEEP_TOLD_SQL,
+            "args": [text_arg(&told.host), text_arg(&told.state), text_arg(&told.updated_at)],
+        }});
+        self.pipeline(vec![execute(CREATE_SLEEP_TOLD_SQL), upsert])
+            .map(|_| ())
+    }
+
+    /// Forget what the patrol watcher was last told of `host`: it is off the always-on list,
+    /// so being put back on it starts again from nothing told.
+    pub fn delete_sleep_told(&self, host: &str) -> Result<(), String> {
+        let delete = json!({"type": "execute", "stmt": {
+            "sql": DELETE_SLEEP_TOLD_SQL, "args": [text_arg(host)],
+        }});
+        self.pipeline(vec![execute(CREATE_SLEEP_TOLD_SQL), delete])
+            .map(|_| ())
     }
 }
 
@@ -610,6 +738,137 @@ mod tests {
         let reqs = calls[0].2["requests"].as_array().unwrap();
         assert_eq!(reqs[0]["stmt"]["sql"], CREATE_SLEEP_SQL);
         assert_eq!(reqs[1]["stmt"]["sql"], UPSERT_SLEEP_SQL);
+    }
+
+    #[test]
+    fn a_reading_says_will_sleep_never_or_unknown_and_unknown_is_never_never() {
+        let at = |sleep: Option<u64>, hibernate: Option<u64>| SleepReading {
+            host: "mgpu".into(),
+            sleep_secs: sleep,
+            hibernate_secs: hibernate,
+            read_at: "2026-12-11T00:00:00Z".into(),
+        };
+        // the shorter non-never wins; the sleep one wins a tie
+        assert_eq!(
+            at(Some(1800), Some(900)).state(),
+            SleepState::WillSleep {
+                secs: 900,
+                which: "hibernate"
+            }
+        );
+        assert_eq!(
+            at(Some(900), Some(900)).state(),
+            SleepState::WillSleep {
+                secs: 900,
+                which: "sleep"
+            }
+        );
+        // one known non-never is enough to know it sleeps, the other unread
+        assert_eq!(
+            at(Some(900), None).state(),
+            SleepState::WillSleep {
+                secs: 900,
+                which: "sleep"
+            }
+        );
+        assert_eq!(at(Some(0), Some(0)).state(), SleepState::Never);
+        // anything not read on both sides is unknown, never never: 0 with an unread
+        // hibernate may still sleep by hibernate
+        for reading in [
+            at(Some(0), None),
+            at(None, Some(0)),
+            at(None, None),
+            at(None, None),
+        ] {
+            assert_eq!(reading.state(), SleepState::Unknown, "{reading:?}");
+        }
+        assert_eq!(sleep_state(None), SleepState::Unknown);
+        assert_eq!(idle_text(45), "45 秒");
+        assert_eq!(idle_text(900), "15 分鐘");
+        assert_eq!(idle_text(90), "1.5 分鐘");
+    }
+
+    #[test]
+    fn told_states_round_trip_and_a_bad_row_is_skipped() {
+        let m = mock(json!({"results":[
+            {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+            {"type":"ok","response":{"type":"execute","result":{
+                "cols":[{"name":"host"},{"name":"state"},{"name":"updated_at"}],
+                "rows":[
+                    [{"type":"text","value":"mgpu"},{"type":"text","value":"sleep"},{"type":"text","value":"2026-12-11T00:00:00Z"}],
+                    [{"type":"integer","value":"3"},{"type":"text","value":"never"},{"type":"text","value":"2026-12-11T00:00:00Z"}]
+                ]}}},
+            {"type":"ok","response":{"type":"close"}}
+        ]}));
+        let told = store(&m).list_sleep_told().unwrap();
+        assert_eq!(
+            told,
+            vec![SleepTold {
+                host: "mgpu".into(),
+                state: "sleep".into(),
+                updated_at: "2026-12-11T00:00:00Z".into(),
+            }],
+            "the row whose host is not text is skipped, not read as a value"
+        );
+        let calls = m.calls.borrow();
+        assert_eq!(
+            calls[0].2["requests"][0]["stmt"]["sql"],
+            CREATE_SLEEP_TOLD_SQL
+        );
+        assert_eq!(
+            calls[0].2["requests"][1]["stmt"]["sql"],
+            SELECT_SLEEP_TOLD_SQL
+        );
+    }
+
+    #[test]
+    fn a_reply_without_rows_is_not_an_empty_sleep_or_told_table() {
+        // the select's result has no `rows`: an error, never an empty table (as empty,
+        // every always-on host read as 讀不到, or everything was told again)
+        let no_rows = mock(json!({"results":[
+            {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+            {"type":"ok","response":{"type":"execute","result":{"cols":[]}}},
+            {"type":"ok","response":{"type":"close"}}
+        ]}));
+        let err = store(&no_rows).list_sleep_readings().unwrap_err();
+        assert!(err.contains("missing the rows of the sleep table"), "{err}");
+        let err = store(&no_rows).list_sleep_told().unwrap_err();
+        assert!(
+            err.contains("missing the rows of the sleep-told table"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn recording_and_forgetting_a_told_state_bind_their_values() {
+        let m = mock(ok_results(2));
+        let store = store(&m);
+        store
+            .upsert_sleep_told(&SleepTold {
+                host: "mgpu".into(),
+                state: "never".into(),
+                updated_at: "2026-12-11T00:00:00Z".into(),
+            })
+            .unwrap();
+        store.delete_sleep_told("mgpu").unwrap();
+        let calls = m.calls.borrow();
+        let upsert = calls[0].2["requests"].as_array().unwrap();
+        assert_eq!(upsert[0]["stmt"]["sql"], CREATE_SLEEP_TOLD_SQL);
+        assert_eq!(upsert[1]["stmt"]["sql"], UPSERT_SLEEP_TOLD_SQL);
+        assert_eq!(
+            upsert[1]["stmt"]["args"],
+            json!([
+                {"type":"text","value":"mgpu"},
+                {"type":"text","value":"never"},
+                {"type":"text","value":"2026-12-11T00:00:00Z"}
+            ])
+        );
+        let delete = calls[1].2["requests"].as_array().unwrap();
+        assert_eq!(delete[1]["stmt"]["sql"], DELETE_SLEEP_TOLD_SQL);
+        assert_eq!(
+            delete[1]["stmt"]["args"],
+            json!([{"type":"text","value":"mgpu"}])
+        );
     }
 
     #[test]

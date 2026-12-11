@@ -156,22 +156,28 @@ fn serve(status_code: u16, reply: impl Fn(&Value) -> Value + Send + 'static) -> 
     Stub { url, requests }
 }
 
-/// The fleet table's SELECT gets `rows`, the hosts table's an empty table (no host is recorded),
-/// anything else succeeds, unless `status_code` says to fail every call.
+/// The fleet table's SELECT gets `rows`, every other statement an empty table (no host is
+/// recorded), unless `status_code` says to fail every call. One result per statement of the
+/// pipeline, as Turso answers, so a call with more statements than the old two is answered
+/// whole.
 fn stub(rows: Vec<Vec<Value>>, status_code: u16) -> Stub {
     serve(status_code, move |body| {
-        let is_select = body.to_string().contains("FROM claudecat_fleet ");
-        if is_select {
-            json!({"results":[
-                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
-                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":rows}}},
-                {"type":"ok","response":{"type":"close"}}]})
-        } else {
-            json!({"results":[
-                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
-                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
-                {"type":"ok","response":{"type":"close"}}]})
-        }
+        let mut results: Vec<Value> = body["requests"]
+            .as_array()
+            .map(|requests| {
+                requests
+                    .iter()
+                    .filter(|r| r["type"] == "execute")
+                    .map(|r| {
+                        let yes = r["stmt"]["sql"].as_str() == Some(claudecat::fleet_store::SELECT_SQL);
+                        json!({"type":"ok","response":{"type":"execute","result":
+                            {"cols":[],"rows": if yes { rows.clone() } else { Vec::<Vec<Value>>::new() }}} })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        results.push(json!({"type":"ok","response":{"type":"close"}}));
+        json!({"results": results})
     })
 }
 
@@ -1004,6 +1010,171 @@ fn fleet_json_lists_every_host_with_its_state() {
     assert_eq!(states, [("nuc", "ok"), ("old", "idle"), ("mac", "unknown")]);
     assert_eq!(v[0]["mem_available_mb"], 5000);
     assert_eq!(v[0]["load_headroom"], 5.5);
+}
+
+#[test]
+fn fleet_names_the_always_on_hosts_that_will_sleep_or_cannot_be_told() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    exec(&db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(&db, claudecat::fleet_store::CREATE_SLEEP_SQL);
+    for host in ["nuc", "red", "mac"] {
+        put_row(&db, host, 10, Ok(status(5000, 0.5, 0)));
+    }
+    // nuc will sleep in 15 minutes; red has no reading (讀不到, never taken as 0); mac never;
+    // ghost is on the list with no row and no reading at all: still named, as 讀不到
+    exec(
+        &db,
+        "INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[\"nuc\",\"red\",\"mac\",\"ghost\"]', '2026-12-10T00:00:00Z')",
+    );
+    exec(
+        &db,
+        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z'), ('mac', 0, 0, '2026-12-10T01:02:03Z')",
+    );
+    let before = db.stub.requests.lock().unwrap().len();
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stderr),
+        "",
+        "the sleep line reads fine: nothing to say"
+    );
+    let stdout = text(&o.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| *l == "常開主機睡眠：nuc 閒置 15 分鐘會睡（sleep）、red 讀不到、ghost 讀不到")
+        .unwrap_or_else(|| panic!("no sleep line above the table:\n{}", text(&o.stdout)));
+    assert!(
+        lines[at + 1].starts_with("HOST"),
+        "the sleep line is the line above the table: {:?}",
+        &lines[at..at + 2]
+    );
+    // both queries rode in one added Turso request, and only one such request was made
+    let fresh = db.stub.requests.lock().unwrap();
+    let sleep_calls: Vec<_> = fresh[before..]
+        .iter()
+        .filter(|(_, body)| {
+            body.to_string()
+                .contains(claudecat::fleet_store::SELECT_SLEEP_SQL)
+        })
+        .collect();
+    assert_eq!(sleep_calls.len(), 1, "one added request for the sleep line");
+    let body = sleep_calls[0].1.to_string();
+    assert!(
+        body.contains("claudecat_fleet_settings") && body.contains("always_on"),
+        "the always-on query rode in the same call: {body}"
+    );
+    drop(fresh);
+    // --json: a `sleep` field on each always-on host's own row, in the documented shape
+    let v = json_of(&db.stub, &["fleet", "--json"]);
+    let row = |host: &str| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["host"] == host)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        row("nuc")["sleep"],
+        json!({"state": "will_sleep", "idle_secs": 900, "which": "sleep"})
+    );
+    assert_eq!(row("red")["sleep"], json!({"state": "unknown"}));
+    assert_eq!(row("mac")["sleep"], json!({"state": "never"}));
+    // the list taken away: no line, no field, nothing claimed
+    exec(
+        &db,
+        "DELETE FROM claudecat_fleet_settings WHERE key = 'always_on'",
+    );
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(
+        !text(&o.stdout).contains("常開主機睡眠"),
+        "{}",
+        text(&o.stdout)
+    );
+    let v = json_of(&db.stub, &["fleet", "--json"]);
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r.get("sleep").is_none()),
+        "{v}"
+    );
+}
+
+#[test]
+fn fleet_still_lists_every_host_when_the_sleep_tables_cannot_be_read() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    // a sleep table another writer left wrong: the reading select fails on it
+    exec(&db, "CREATE TABLE claudecat_fleet_sleep (host TEXT)");
+    // `nuc` is on the always-on list, so with nothing readable it would be named 讀不到
+    // if the unreadable readings were taken as an empty table
+    exec(&db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(
+        &db,
+        "INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[\"nuc\"]', '2026-12-10T00:00:00Z')",
+    );
+    put_row(&db, "nuc", 10, Ok(status(5000, 0.5, 0)));
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).contains("nuc"), "{}", text(&o.stdout));
+    assert!(
+        !text(&o.stdout).contains("常開主機睡眠"),
+        "nothing claimed: {}",
+        text(&o.stdout)
+    );
+    let stderr = text(&o.stderr);
+    let err: Vec<&str> = stderr.lines().collect();
+    assert_eq!(err.len(), 1, "one line on stderr at most: {err:?}");
+    assert!(err[0].contains("sleep settings cannot be read"), "{err:?}");
+    let v = json_of_loose(&db.stub, &["fleet", "--json"]);
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r.get("sleep").is_none()),
+        "{v}"
+    );
+}
+
+#[test]
+fn an_always_on_value_that_does_not_parse_leaves_fleet_whole_with_one_stderr_line() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    exec(&db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(&db, claudecat::fleet_store::CREATE_SLEEP_SQL);
+    exec(
+        &db,
+        "INSERT INTO claudecat_fleet_settings VALUES ('always_on', 'not a list', '2026-12-10T00:00:00Z')",
+    );
+    exec(
+        &db,
+        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z')",
+    );
+    put_row(&db, "nuc", 10, Ok(status(5000, 0.5, 0)));
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).contains("nuc"), "{}", text(&o.stdout));
+    assert!(
+        !text(&o.stdout).contains("常開主機睡眠"),
+        "nothing claimed: {}",
+        text(&o.stdout)
+    );
+    let stderr = text(&o.stderr);
+    let err: Vec<&str> = stderr.lines().collect();
+    assert_eq!(err.len(), 1, "one line on stderr: {err:?}");
+    assert!(err[0].contains("sleep settings cannot be read"), "{err:?}");
+    let v = json_of_loose(&db.stub, &["fleet", "--json"]);
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r.get("sleep").is_none()),
+        "{v}"
+    );
 }
 
 /// Every launch of the claudecat binary anywhere in `tests/` and `src/` goes through a
@@ -7524,6 +7695,352 @@ fn the_patrol_says_when_an_always_on_host_will_sleep_and_maybe_has() {
         red.1
     );
     assert!(!red.1.contains("這台閒置"), "{}", red.1);
+}
+
+#[test]
+fn the_patrol_posts_a_sleep_state_change_to_the_watcher_once() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    rig.session("nuc", "bsrnuc", 1);
+    exec(&rig.db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[\"nuc\"]', '2026-12-10T00:00:00Z')",
+    );
+    exec(&rig.db, claudecat::fleet_store::CREATE_SLEEP_SQL);
+    exec(&rig.db, claudecat::fleet_store::CREATE_SLEEP_TOLD_SQL);
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z')",
+    );
+    // the llm4cc of the tests: each post is a POST marker plus its argv in `posted`
+    let (board, posted) = (rig.path_of("llm4cc"), rig.path_of("posted"));
+    write_program(
+        &board,
+        &format!(
+            "#!/bin/sh\nprintf 'POST\\n' >> '{}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> '{}'\n",
+            posted.display(),
+            posted.display()
+        ),
+    );
+    let run_patrol = |rig: &PatrolRig| {
+        rig.command(&rig.db.stub.url, &["fleet", "patrol"])
+            .env("CLAUDECAT_LLM4CC", &board)
+            .output()
+            .unwrap()
+    };
+    let posts = |rig: &PatrolRig| -> String {
+        std::fs::read_to_string(rig.path_of("posted")).unwrap_or_default()
+    };
+    let told = |rig: &PatrolRig| -> Option<String> {
+        rig.db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM claudecat_fleet_sleep_told WHERE host = 'nuc'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+    };
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    // watcher not set: no post, and nothing written
+    let o = run_patrol(&rig);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert_eq!(posts(&rig), "", "no post while the watcher is not set");
+    assert_eq!(
+        told(&rig),
+        None,
+        "nothing written while the watcher is not set"
+    );
+    // watcher set: the first sleeping reading posts once, as a boot ensure posts to it
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_settings VALUES ('patrol_notify', 'aib:fleet:watch', '2026-12-10T00:00:00Z')",
+    );
+    let o = run_patrol(&rig);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let said = posts(&rig);
+    assert_eq!(said.matches("POST\n").count(), 1, "{said}");
+    assert!(
+        said.contains("board\npost\nfleet\n--to\nwatch\n")
+            && said.contains(&format!("claudecat@{me}"))
+            && said.contains("nuc")
+            && said.contains("閒置 15 分鐘會睡（sleep）"),
+        "{said}"
+    );
+    assert_eq!(told(&rig).as_deref(), Some("sleep"));
+    // the same state again, and changed minutes that still sleep: no post, exit unchanged
+    for reading in ["(900, 0)", "(1800, 600)"] {
+        exec(
+            &rig.db,
+            &format!("UPDATE claudecat_fleet_sleep SET (sleep_secs, hibernate_secs) = {reading}"),
+        );
+        let o = run_patrol(&rig);
+        assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+        assert_eq!(
+            posts(&rig).matches("POST\n").count(),
+            1,
+            "reading {reading}: {}",
+            posts(&rig)
+        );
+    }
+    // back to never: one more post, and the round's own verdicts are as without it
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_sleep SET sleep_secs = 0, hibernate_secs = 0",
+    );
+    let o = run_patrol(&rig);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let said = posts(&rig);
+    assert_eq!(said.matches("POST\n").count(), 2, "{said}");
+    assert!(said.contains("現在不會睡"), "{said}");
+    assert_eq!(told(&rig).as_deref(), Some("never"));
+    let v = rig.result();
+    assert_eq!(
+        said_of(&v, "nuc"),
+        Some((json!("ok"), "ensure answered exit 0".to_owned())),
+        "no suffix once it never sleeps, and no other change: {v}"
+    );
+}
+
+#[test]
+fn a_sleep_post_that_fails_or_whose_told_table_is_broken_loses_nothing_of_the_round() {
+    use claudecat::fleet_patrol::HISTORY_FILE;
+    for broken_told in [false, true] {
+        let rig = PatrolRig::new();
+        let me = this_host();
+        rig.host(&me, "u@me");
+        rig.host("gpu", "u@gpu");
+        rig.host("nuc", "u@nuc");
+        rig.session("nuc", "bsrnuc", 1);
+        exec(&rig.db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+        exec(
+            &rig.db,
+            "INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[\"nuc\"]', '2026-12-10T00:00:00Z'), ('patrol_notify', 'aib:fleet:watch', '2026-12-10T00:00:00Z')",
+        );
+        exec(&rig.db, claudecat::fleet_store::CREATE_SLEEP_SQL);
+        exec(
+            &rig.db,
+            "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z')",
+        );
+        if broken_told {
+            // a told table another writer left wrong: reading it fails
+            exec(
+                &rig.db,
+                "CREATE TABLE claudecat_fleet_sleep_told (host TEXT)",
+            );
+        } else {
+            exec(&rig.db, claudecat::fleet_store::CREATE_SLEEP_TOLD_SQL);
+        }
+        let (board, posted) = (rig.path_of("llm4cc"), rig.path_of("posted"));
+        if broken_told {
+            write_program(
+                &board,
+                &format!(
+                    "#!/bin/sh\nprintf 'POST\\n' >> '{}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> '{}'\n",
+                    posted.display(),
+                    posted.display()
+                ),
+            );
+        } else {
+            // the watcher post fails
+            write_program(&board, "#!/bin/sh\nexit 4\n");
+        }
+        let o = rig.assign(".", "gpu");
+        assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+        exec(
+            &rig.db,
+            "UPDATE claudecat_fleet_patrol SET heartbeat_at = '2000-01-01T00:00:00Z' WHERE role = 'primary'",
+        );
+        let o = rig
+            .command(&rig.db.stub.url, &["fleet", "patrol"])
+            .env("CLAUDECAT_LLM4CC", &board)
+            .output()
+            .unwrap();
+        assert_eq!(
+            code(&o),
+            0,
+            "broken_told={broken_told}: {}",
+            text(&o.stderr)
+        );
+        assert!(
+            text(&o.stderr).contains("could not be told"),
+            "broken_told={broken_told}: {}",
+            text(&o.stderr)
+        );
+        // the exit code, the result file and the history are as a round without the
+        // posting (the sleep suffix on `nuc` is the round's own, from before the round)
+        let v = rig.result();
+        assert_eq!(
+            said_of(&v, "nuc"),
+            Some((
+                json!("ok"),
+                "ensure answered exit 0; 這台閒置 15 分鐘會睡（sleep）".to_owned()
+            )),
+            "broken_told={broken_told}: {v}"
+        );
+        let history: Value = serde_json::from_slice(
+            &std::fs::read(rig.path_of("data").join(HISTORY_FILE))
+                .expect("the history was written"),
+        )
+        .unwrap();
+        assert_eq!(
+            history["hosts"],
+            json!([{"host": "nuc", "result": "ok", "consecutive": 1}]),
+            "broken_told={broken_told}: {history}"
+        );
+        // and the heartbeat was written before the posting was even tried
+        assert!(
+            rig.age("primary", "heartbeat_at") <= 5,
+            "broken_told={broken_told}: heartbeat {} s old",
+            rig.age("primary", "heartbeat_at")
+        );
+        assert_eq!(
+            std::fs::read_to_string(rig.path_of("posted")).unwrap_or_default(),
+            "",
+            "broken_told={broken_told}: nothing was posted successfully"
+        );
+        let told_at_all: i64 = rig
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM claudecat_fleet_sleep_told", [], |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            told_at_all, 0,
+            "broken_told={broken_told}: nothing recorded"
+        );
+    }
+}
+
+#[test]
+fn a_reading_and_list_changed_during_the_round_are_what_the_last_step_posts() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // the change lands after the round read the readings for its suffixes (the pipeline
+    // that reads the sleep table alone, before `run_round`), so the report says nothing
+    // of it and the last step, reading both again, posts the new state
+    let fired = Arc::new(AtomicBool::new(false));
+    let once = Arc::clone(&fired);
+    let db = store_with(move |conn, body| {
+        let said = body.to_string();
+        if said.contains(claudecat::fleet_store::SELECT_SLEEP_SQL)
+            && !said.contains("SELECT value FROM claudecat_fleet_settings")
+            && !once.swap(true, Ordering::SeqCst)
+        {
+            conn.execute_batch(
+                "UPDATE claudecat_fleet_settings SET value = '[\"nuc\"]' WHERE key = 'always_on'; \
+                 UPDATE claudecat_fleet_sleep SET sleep_secs = 900, hibernate_secs = 0",
+            )
+            .unwrap();
+        }
+    });
+    let rig = PatrolRig::on_store(claudecat::fleet_patrol::CREATE_PATROL_SQL, db);
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    rig.session("nuc", "bsrnuc", 1);
+    exec(&rig.db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[]', '2026-12-10T00:00:00Z'), ('patrol_notify', 'aib:fleet:watch', '2026-12-10T00:00:00Z')",
+    );
+    exec(&rig.db, claudecat::fleet_store::CREATE_SLEEP_SQL);
+    exec(&rig.db, claudecat::fleet_store::CREATE_SLEEP_TOLD_SQL);
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 0, 0, '2026-12-10T01:02:03Z')",
+    );
+    let (board, posted) = (rig.path_of("llm4cc"), rig.path_of("posted"));
+    write_program(
+        &board,
+        &format!(
+            "#!/bin/sh\nprintf 'POST\\n' >> '{}'\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> '{}'\n",
+            posted.display(),
+            posted.display()
+        ),
+    );
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let o = rig
+        .command(&rig.db.stub.url, &["fleet", "patrol"])
+        .env("CLAUDECAT_LLM4CC", &board)
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the change landed during the round"
+    );
+    // the report's suffixes used what the round read before the change: nothing said
+    let v = rig.result();
+    assert_eq!(
+        said_of(&v, "nuc"),
+        Some((json!("ok"), "ensure answered exit 0".to_owned())),
+        "{v}"
+    );
+    // the last step posted the changed reading and list, and recorded it
+    let said = std::fs::read_to_string(rig.path_of("posted")).unwrap_or_default();
+    assert_eq!(said.matches("POST\n").count(), 1, "{said}");
+    assert!(
+        said.contains("nuc") && said.contains("閒置 15 分鐘會睡（sleep）"),
+        "{said}"
+    );
+    let told: String = rig
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT state FROM claudecat_fleet_sleep_told WHERE host = 'nuc'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(told, "sleep");
+}
+
+#[test]
+fn a_silent_host_whose_last_reading_will_sleep_is_said_maybe_asleep() {
+    use claudecat::fleet::rfc3339_utc;
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("old", "u@old");
+    rig.session("old", "s", 1);
+    exec(
+        &rig.db,
+        &format!(
+            "UPDATE claudecat_fleet SET updated_at = {} WHERE host = 'old'",
+            sql_text(&rfc3339_utc(now() - 5 * 86_400))
+        ),
+    );
+    exec(&rig.db, claudecat::fleet_store::CREATE_SLEEP_SQL);
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_sleep VALUES ('old', 900, 0, '2026-12-10T01:02:03Z')",
+    );
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let v = rig.result();
+    let (result, reason) = said_of(&v, "old").unwrap();
+    assert_eq!(result, json!("silent"));
+    assert!(
+        reason.contains("可能睡著了（上次讀數日期 2026-12-10）"),
+        "{reason}"
+    );
 }
 
 #[test]

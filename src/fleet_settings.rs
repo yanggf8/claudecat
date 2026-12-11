@@ -6,7 +6,9 @@
 use serde_json::{json, Value};
 
 use crate::fleet_sessions::cell;
-use crate::fleet_store::{execute, text_arg, Http, Store};
+use crate::fleet_store::{
+    execute, sleep_reading, text_arg, Http, SleepReading, Store, CREATE_SLEEP_SQL, SELECT_SLEEP_SQL,
+};
 
 pub const CREATE_SETTINGS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)";
 const UPSERT_SETTING_SQL: &str = "INSERT INTO claudecat_fleet_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at";
@@ -69,6 +71,40 @@ impl<H: Http> Store<'_, H> {
             .ok_or_else(|| format!("the value of `{key}` is not text"))
     }
 
+    /// The `always_on` value (`None` where it is not set) and every host's last sleep reading,
+    /// in one pipeline call: the one request `claudecat fleet` may add for its sleep line. A
+    /// reply without the rows, or a value that is not text, is an error, as `setting` holds it.
+    pub fn always_on_and_sleep(&self) -> Result<(Option<String>, Vec<SleepReading>), String> {
+        let select = json!({"type": "execute", "stmt": {
+            "sql": SELECT_SETTING_SQL, "args": [text_arg(ALWAYS_ON)],
+        }});
+        let results = self.pipeline(vec![
+            execute(CREATE_SETTINGS_SQL),
+            execute(CREATE_SLEEP_SQL),
+            select,
+            execute(SELECT_SLEEP_SQL),
+        ])?;
+        let rows = results[2]["response"]["result"]["rows"]
+            .as_array()
+            .ok_or_else(|| "Turso reply is missing the rows of the settings table".to_owned())?;
+        let value = match rows.first() {
+            None => None,
+            Some(row) => Some(
+                cell(row, 0)
+                    .text()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("the value of `{ALWAYS_ON}` is not text"))?,
+            ),
+        };
+        // The readings half is held to the same rule as the setting half above: a reply
+        // without the rows is an error, not an empty table.
+        let reading_rows = results[3]["response"]["result"]["rows"]
+            .as_array()
+            .ok_or_else(|| "Turso reply is missing the rows of the sleep table".to_owned())?;
+        let readings = reading_rows.iter().filter_map(sleep_reading).collect();
+        Ok((value, readings))
+    }
+
     pub fn set_setting(&self, key: &str, value: &str, updated_at: &str) -> Result<(), String> {
         let upsert: Value = json!({"type": "execute", "stmt": {
             "sql": UPSERT_SETTING_SQL,
@@ -91,6 +127,106 @@ impl<H: Http> Store<'_, H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    struct Mock {
+        calls: RefCell<Vec<Value>>,
+        reply: String,
+    }
+
+    impl Http for Mock {
+        fn post(
+            &self,
+            _url: &str,
+            _token: &str,
+            body: &str,
+            _t: Duration,
+        ) -> Result<String, String> {
+            self.calls
+                .borrow_mut()
+                .push(serde_json::from_str(body).unwrap());
+            Ok(self.reply.clone())
+        }
+    }
+
+    #[test]
+    fn the_always_on_list_and_the_sleep_readings_come_back_in_one_call() {
+        let ok = |rows: Value| json!({"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":rows}}});
+        let m = Mock {
+            calls: RefCell::new(Vec::new()),
+            reply: json!({"results": [
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([[{"type":"text","value":"[\"mgpu\"]"}]])),
+                ok(json!([[
+                    {"type":"text","value":"mgpu"},
+                    {"type":"integer","value":"900"},
+                    {"type":"integer","value":"0"},
+                    {"type":"text","value":"2026-12-11T00:00:00Z"}
+                ]])),
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string(),
+        };
+        let store = Store {
+            config: crate::fleet_store::Config {
+                url: "turso://db.example.io".into(),
+                token: "T".into(),
+            },
+            http: &m,
+            timeout: Duration::from_secs(2),
+        };
+        let (value, readings) = store.always_on_and_sleep().unwrap();
+        assert_eq!(value.as_deref(), Some("[\"mgpu\"]"));
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0].sleep_secs, Some(900));
+        let calls = m.calls.borrow();
+        assert_eq!(calls.len(), 1, "both queries in one pipeline call");
+        let sqls: Vec<&str> = calls[0]["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["stmt"]["sql"].as_str())
+            .collect();
+        assert_eq!(
+            sqls,
+            [
+                CREATE_SETTINGS_SQL,
+                crate::fleet_store::CREATE_SLEEP_SQL,
+                SELECT_SETTING_SQL,
+                crate::fleet_store::SELECT_SLEEP_SQL
+            ]
+        );
+    }
+
+    #[test]
+    fn a_reply_without_rows_is_not_an_empty_sleep_table_in_the_one_call() {
+        // the settings half has its rows, the readings half has none: an error, as the
+        // settings half is held to
+        let ok = |rows: Value| json!({"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":rows}}});
+        let m = Mock {
+            calls: RefCell::new(Vec::new()),
+            reply: json!({"results": [
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([[{"type":"text","value":"[\"mgpu\"]"}]])),
+                {"type":"ok","response":{"type":"execute","result":{"cols":[]}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string(),
+        };
+        let store = Store {
+            config: crate::fleet_store::Config {
+                url: "turso://db.example.io".into(),
+                token: "T".into(),
+            },
+            http: &m,
+            timeout: Duration::from_secs(2),
+        };
+        let err = store.always_on_and_sleep().unwrap_err();
+        assert!(err.contains("missing the rows of the sleep table"), "{err}");
+    }
 
     #[test]
     fn the_always_on_value_is_a_json_array_of_hosts() {

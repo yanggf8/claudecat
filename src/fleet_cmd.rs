@@ -7,8 +7,8 @@ use crate::fleet_sessions::{
 };
 use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
 use crate::fleet_view::{
-    format_age, pick, render_table, render_tools_table, stale_secs, summarize, Need, PickAsk, Pool,
-    Routes, Summary,
+    attach_sleep, format_age, pick, render_table, render_tools_table, sleep_line, stale_secs,
+    summarize, Need, PickAsk, Pool, Routes, Summary,
 };
 use std::io::Write;
 use std::path::PathBuf;
@@ -390,15 +390,57 @@ fn fleet_json(rows: &[Summary], supervisor: &crate::fleet_afk::Supervisor, now: 
     serde_json::to_string_pretty(&value).unwrap_or_else(|_| "[]".into())
 }
 
+/// The always-on list and the last sleep readings for `fleet`'s sleep line and `sleep`
+/// fields: one added Turso request (both queries in one pipeline call, `always_on_and_sleep`).
+/// `None` where the list is not set (nothing claimed), and where a table or the setting value
+/// cannot be read: then one line on stderr at most, and nothing else of `fleet` changes. An
+/// empty list is set and claims nothing.
+fn fleet_sleep_context() -> Option<(Vec<String>, Vec<crate::fleet_store::SleepReading>)> {
+    match open_store().and_then(|s| s.always_on_and_sleep()) {
+        Ok((Some(value), readings)) => match crate::fleet_settings::parse_always_on(&value) {
+            Ok(hosts) => Some((hosts, readings)),
+            Err(e) => {
+                // `printable`: the error text stays within this one line
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "fleet: the always-on hosts' sleep settings cannot be read: {}",
+                    printable(&e)
+                );
+                None
+            }
+        },
+        Ok((None, _)) => None,
+        Err(e) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "fleet: the always-on hosts' sleep settings cannot be read: {}",
+                printable(&e)
+            );
+            None
+        }
+    }
+}
+
 /// Every machine's latest snapshot: a table, or JSON. The JSON is the array of hosts it always
 /// was, each row gaining a `supervisor` object; the squads are in the table's lines only, and
 /// in `fleet sessions --json`. Above the table stands the supervisor line (`fleet_afk`).
 pub fn show(json: bool) -> i32 {
-    let rows = match summaries() {
+    let mut rows = match summaries() {
         Ok(r) if r.is_empty() => r,
         Ok(r) => with_nicks(r),
         Err(e) => return fail(&e),
     };
+    // the sleep line (`fleet_view::sleep_line`) and the `sleep` field of an always-on host's
+    // row ride on this one read; nothing is read for an empty fleet, which says its failure
+    // as it always did
+    let sleep_context = if rows.is_empty() {
+        None
+    } else {
+        fleet_sleep_context()
+    };
+    if let Some((hosts, readings)) = &sleep_context {
+        attach_sleep(&mut rows, hosts, readings);
+    }
     if json {
         let now = crate::gate::unix_now();
         let supervisor = crate::fleet_afk::read_at(now);
@@ -430,6 +472,13 @@ pub fn show(json: bool) -> i32 {
         // one line per squad, after the patrol's; nothing while no row is in a squad
         for line in squad_lines(&fleet_squads()) {
             println!("{line}");
+        }
+        // the always-on hosts that will sleep or cannot be told, just above the table;
+        // nothing where no host qualifies, the list is not set, or it could not be read
+        if let Some((hosts, readings)) = &sleep_context {
+            if let Some(line) = sleep_line(hosts, readings) {
+                println!("{line}");
+            }
         }
         print!("{}", render_table(&rows));
     }

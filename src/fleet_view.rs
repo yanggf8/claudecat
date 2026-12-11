@@ -1,6 +1,6 @@
 //! Reading fleet rows: per-host summary, the human table, and `pick` ordering.
 use crate::fleet_nicks::{display_width, pad};
-use crate::fleet_store::Row;
+use crate::fleet_store::{idle_text, sleep_state, Row, SleepReading, SleepState};
 use serde::Serialize;
 
 /// A row older than this (seconds) is reported IDLE: machines only report while running gates, so
@@ -77,6 +77,47 @@ pub struct Summary {
     /// nicknames could not be read; not written then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nick: Option<String>,
+    /// The host's sleep state (`sleep`), set only where the host is on the always-on list and
+    /// that list could be read: `will_sleep` with `idle_secs` and `which`, `never`, or
+    /// `unknown` where the setting cannot be told -- never read as `never`. Not written
+    /// otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sleep: Option<SleepInfo>,
+}
+
+/// One always-on host's sleep state, as `fleet --json` writes it in that host's row under
+/// `sleep`: `{"state":"will_sleep","idle_secs":900,"which":"sleep"}` where it will sleep,
+/// `{"state":"never"}` where both timeouts are `never`, and `{"state":"unknown"}` where the
+/// setting cannot be told.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct SleepInfo {
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub which: Option<&'static str>,
+}
+
+impl SleepInfo {
+    fn of(state: SleepState) -> SleepInfo {
+        match state {
+            SleepState::WillSleep { secs, which } => SleepInfo {
+                state: "will_sleep",
+                idle_secs: Some(secs),
+                which: Some(which),
+            },
+            SleepState::Never => SleepInfo {
+                state: "never",
+                idle_secs: None,
+                which: None,
+            },
+            SleepState::Unknown => SleepInfo {
+                state: "unknown",
+                idle_secs: None,
+                which: None,
+            },
+        }
+    }
 }
 
 /// The BUILD cell: the commit's first 7 hex, `-dirty` kept, `unknown` as it is; a dash where the
@@ -454,6 +495,47 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
             .map(crate::fleet_ensure::no_rc_count),
         tools: snap.tools.clone(),
         nick: None,
+        sleep: None,
+    }
+}
+
+/// The `sleep` field of every always-on host's row, from its last reading: a host with no
+/// reading, or a value that is not known, is `unknown`, never `never`. A host off the list
+/// keeps no field.
+pub fn attach_sleep(rows: &mut [Summary], always_on: &[String], readings: &[SleepReading]) {
+    for row in rows {
+        if always_on.iter().any(|h| h == &row.host) {
+            let reading = readings.iter().find(|r| r.host == row.host);
+            row.sleep = Some(SleepInfo::of(sleep_state(reading)));
+        }
+    }
+}
+
+/// The line `claudecat fleet` puts above its table: every always-on host whose last reading
+/// is not `never`, each with how long it may idle and which of the two timeouts, and every
+/// always-on host whose setting cannot be told as 「讀不到」 -- never taken as `never`, so the
+/// line is printed for it too. `None` where no host qualifies, and where the list is empty
+/// (not set claims nothing).
+pub fn sleep_line(always_on: &[String], readings: &[SleepReading]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for host in always_on {
+        let reading = readings.iter().find(|r| r.host == *host);
+        match sleep_state(reading) {
+            SleepState::WillSleep { secs, which } => parts.push(format!(
+                "{} 閒置 {}會睡（{which}）",
+                crate::fleet_sessions::printable(host),
+                idle_text(secs)
+            )),
+            SleepState::Never => {}
+            SleepState::Unknown => {
+                parts.push(format!("{} 讀不到", crate::fleet_sessions::printable(host)))
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("常開主機睡眠：{}", parts.join("、")))
     }
 }
 
@@ -899,6 +981,82 @@ mod tests {
         );
         assert_eq!(json_of(&mine)["build"], crate::BUILD_COMMIT);
         assert!(json_of(&older)["build"].is_null());
+    }
+
+    fn sleep_reading(
+        host: &str,
+        sleep: Option<u64>,
+        hibernate: Option<u64>,
+    ) -> crate::fleet_store::SleepReading {
+        crate::fleet_store::SleepReading {
+            host: host.into(),
+            sleep_secs: sleep,
+            hibernate_secs: hibernate,
+            read_at: "2026-12-11T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn the_sleep_line_names_will_sleep_and_unknown_but_never_never() {
+        let always_on = vec!["mgpu".to_owned(), "red".to_owned(), "nuc".to_owned()];
+        // mgpu will sleep, red's setting cannot be told (no reading), nuc never sleeps
+        let readings = vec![
+            sleep_reading("mgpu", Some(900), Some(0)),
+            sleep_reading("nuc", Some(0), Some(0)),
+        ];
+        assert_eq!(
+            sleep_line(&always_on, &readings).as_deref(),
+            Some("常開主機睡眠：mgpu 閒置 15 分鐘會睡（sleep）、red 讀不到")
+        );
+        // a value that is not known is 讀不到 too, never taken as 0
+        let readings = vec![sleep_reading("mgpu", Some(0), None)];
+        assert_eq!(
+            sleep_line(&["mgpu".into()], &readings).as_deref(),
+            Some("常開主機睡眠：mgpu 讀不到")
+        );
+        // the shorter of the two, and which
+        let readings = vec![sleep_reading("mgpu", Some(1800), Some(600))];
+        assert_eq!(
+            sleep_line(&["mgpu".into()], &readings).as_deref(),
+            Some("常開主機睡眠：mgpu 閒置 10 分鐘會睡（hibernate）")
+        );
+        // no host qualifies: no line; an unset (empty) list: nothing either
+        assert_eq!(
+            sleep_line(&["nuc".into()], &[sleep_reading("nuc", Some(0), Some(0))]),
+            None
+        );
+        assert_eq!(sleep_line(&[], &readings), None);
+    }
+
+    #[test]
+    fn the_sleep_field_rides_only_on_an_always_on_hosts_row() {
+        let mut rows = vec![
+            unreported("mgpu", 0, 0.0, 4000),
+            unreported("red", 0, 0.0, 4000),
+            unreported("nuc", 0, 0.0, 4000),
+        ];
+        let readings = vec![
+            sleep_reading("mgpu", Some(900), Some(0)),
+            sleep_reading("nuc", Some(0), Some(0)),
+        ];
+        attach_sleep(
+            &mut rows,
+            &["mgpu".into(), "red".into(), "nuc".into()],
+            &readings,
+        );
+        assert_eq!(
+            json_of(&rows[0])["sleep"],
+            json!({"state": "will_sleep", "idle_secs": 900, "which": "sleep"})
+        );
+        assert_eq!(json_of(&rows[1])["sleep"], json!({"state": "unknown"}));
+        assert_eq!(json_of(&rows[2])["sleep"], json!({"state": "never"}));
+        // off the list: no field at all, as where the list could not be read (no attach)
+        let mut rows = vec![unreported("mgpu", 0, 0.0, 4000)];
+        attach_sleep(&mut rows, &["red".into()], &readings);
+        assert!(json_of(&rows[0]).get("sleep").is_none());
+        assert!(json_of(&unreported("mgpu", 0, 0.0, 4000))
+            .get("sleep")
+            .is_none());
     }
 
     #[test]
