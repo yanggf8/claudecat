@@ -519,6 +519,27 @@ fn push_upserts_this_host_with_a_bearer_token_and_prints_no_secret() {
 }
 
 #[test]
+fn a_plain_fleet_push_never_reads_the_windows_sleep_timeouts() {
+    // Only `fleet ensure`'s closing push refreshes the sleep reading; a plain
+    // `fleet push` -- and the gate's automatic push, which spawns exactly this command
+    // (`maybe_push_background`) -- never starts PowerShell for one: no sleep write in
+    // the requests, and no hourly stamp left behind.
+    let home = tempfile::tempdir().unwrap();
+    let s = stub(vec![], 200);
+    let o = run_home(home.path(), &s, &["fleet", "push"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        s.requests.lock().unwrap().len(),
+        1,
+        "only the snapshot push, no sleep-reading write"
+    );
+    assert!(
+        !home.path().join("data/fleet-sleep-read").exists(),
+        "a plain push leaves no sleep-refresh stamp"
+    );
+}
+
+#[test]
 fn push_failure_is_one_error_line_and_nonzero() {
     let s = stub(vec![], 500);
     let o = run(&s, &["fleet", "push"]);
@@ -3587,6 +3608,81 @@ fn patrol_notify_is_set_shown_and_removed_in_a_table_made_when_it_is_missing() {
     assert!(err.contains("it is not set"), "{err}");
 }
 
+#[test]
+fn patrol_always_on_is_set_shown_and_removed_in_a_table_made_when_it_is_missing() {
+    let db = sqlited();
+    let always_on = |args: &[&str]| {
+        let mut all = vec!["fleet", "patrol", "always-on"];
+        all.extend(args);
+        let o = run(&db.stub, &all);
+        (
+            o.status.code().unwrap_or(-1),
+            text(&o.stdout).trim_end().to_owned(),
+            text(&o.stderr),
+        )
+    };
+    // nothing set: `-`, and `null` in JSON -- nothing claimed
+    assert_eq!(always_on(&[]), (0, "-".to_owned(), String::new()));
+    assert_eq!(
+        json_of(&db.stub, &["fleet", "patrol", "always-on", "--json"]),
+        json!({"always_on": null})
+    );
+    // a value that is no host list is refused and nothing is written
+    let (code, out, err) = always_on(&["set", ""]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.contains("must be non-empty"), "{err}");
+    assert_eq!(always_on(&[]).1, "-");
+    // set replaces the whole list; a host named twice is kept once
+    assert_eq!(
+        always_on(&["set", "nuc", "mgpu", "nuc"]).0,
+        0,
+        "{}",
+        always_on(&[]).2
+    );
+    assert_eq!(always_on(&[]).1, "nuc\nmgpu");
+    assert_eq!(
+        json_of(&db.stub, &["fleet", "patrol", "always-on", "--json"]),
+        json!({"always_on": ["nuc", "mgpu"]})
+    );
+    let stored: String = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT value FROM claudecat_fleet_settings WHERE key = 'always_on'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, r#"["nuc","mgpu"]"#);
+    assert_eq!(always_on(&["set", "red"]).0, 0);
+    assert_eq!(always_on(&[]).1, "red", "set replaces, never appends");
+    // another writer's value: not shown at all -- `-` (an empty list in JSON) -- and
+    // said to be unused; nothing of the value reaches either stream
+    exec(
+        &db,
+        "UPDATE claudecat_fleet_settings SET value = 'x\u{1b}[2J'",
+    );
+    let (code, out, err) = always_on(&[]);
+    assert_eq!(code, 0);
+    assert_eq!(out, "-", "the unreadable value itself is never shown");
+    assert!(!out.contains('x') && !err.contains('x'), "{out} / {err}");
+    assert!(!has_raw_hidden(out.as_bytes()) && !has_raw_hidden(err.as_bytes()));
+    assert!(err.contains("the value set is not used"), "{err}");
+    let (code, out, _err) = always_on(&["--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap(),
+        json!({"always_on": []}),
+        "JSON shows the empty list, never the unreadable value"
+    );
+    assert_eq!(always_on(&["rm"]).0, 0);
+    assert_eq!(always_on(&[]).1, "-");
+    let (code, _, err) = always_on(&["rm"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("it is not set"), "{err}");
+}
+
 /// No raw control, C1 or bidi/zero-width character may reach the terminal.
 fn has_raw_hidden(bytes: &[u8]) -> bool {
     text(bytes)
@@ -4539,6 +4635,13 @@ fn gate_run_and_check_also_trigger_the_push() {
     assert_eq!(wait_for(&s, 2), 2);
     // The stub's two requests show both pushes started; now wait for the last to end.
     wait_no_fleet_push_child(data.path());
+    // The gate's push is a plain `fleet push`: it never refreshes the Windows sleep
+    // reading -- no third (sleep) request, and no hourly sleep stamp in the data dir.
+    assert_eq!(s.requests.lock().unwrap().len(), 2);
+    assert!(
+        !data.path().join("fleet-sleep-read").exists(),
+        "the gate's push leaves no sleep-refresh stamp"
+    );
 }
 
 #[test]
@@ -7344,6 +7447,121 @@ fn the_primary_patrols_over_ssh_and_only_a_reached_round_is_effective() {
     let o = rig.run(&["fleet", "patrol"]);
     assert_eq!(code(&o), 1);
     assert_eq!(rig.result()["hosts"][0]["consecutive"], 3);
+}
+
+#[test]
+fn the_patrol_says_when_an_always_on_host_will_sleep_and_maybe_has() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    rig.host("red", "u@red");
+    rig.session("nuc", "bsrnuc", 1);
+    rig.session("red", "bsrred", 1);
+    // nuc is expected to stay up; both hosts' last readings say idle 15 minutes sleeps them
+    exec(&rig.db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[\"nuc\"]', '2026-12-10T00:00:00Z')",
+    );
+    exec(&rig.db, claudecat::fleet_store::CREATE_SLEEP_SQL);
+    for host in ["nuc", "red"] {
+        exec(
+            &rig.db,
+            &format!(
+                "INSERT INTO claudecat_fleet_sleep VALUES ({host}, 900, 0, '2026-12-10T01:02:03Z')",
+                host = sql_text(host)
+            ),
+        );
+    }
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    // both reached: only the always-on one is told it will sleep; neither is an error
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let v = rig.result();
+    let nuc = said_of(&v, "nuc").unwrap();
+    assert_eq!(nuc.0, json!("ok"));
+    assert!(nuc.1.contains("這台閒置 15 分鐘會睡（sleep）"), "{}", nuc.1);
+    let red = said_of(&v, "red").unwrap();
+    assert_eq!(
+        red.1, "ensure answered exit 0",
+        "off the list: no sleep warning"
+    );
+    assert!(
+        out_lines(&o)
+            .iter()
+            .any(|l| l.contains("這台閒置 15 分鐘會睡")),
+        "{}",
+        text(&o.stdout)
+    );
+    // both go away: unreachable beside 可能睡著了 with the reading's date, counts and exit
+    // codes as without the readings (first unreachable round: still 0)
+    std::fs::write(rig.ssh.join("exit/u@nuc"), "255\n").unwrap();
+    std::fs::write(rig.ssh.join("exit/u@red"), "255\n").unwrap();
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let v = rig.result();
+    let nuc = said_of(&v, "nuc").unwrap();
+    let nuc_row = v["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["host"] == "nuc")
+        .unwrap();
+    assert_eq!(nuc_row["consecutive"], json!(1));
+    assert!(nuc.1.contains("這台閒置 15 分鐘會睡（sleep）"), "{}", nuc.1);
+    assert!(
+        nuc.1.contains("可能睡著了（上次讀數日期 2026-12-10）"),
+        "{}",
+        nuc.1
+    );
+    let red = said_of(&v, "red").unwrap();
+    assert!(
+        red.1.contains("可能睡著了（上次讀數日期 2026-12-10）"),
+        "{}",
+        red.1
+    );
+    assert!(!red.1.contains("這台閒置"), "{}", red.1);
+}
+
+#[test]
+fn a_sleep_reading_turso_cannot_read_changes_nothing_else_of_the_round() {
+    // The sleep table another writer left with the wrong shape: the patrol's sleep read
+    // fails, says so on one stderr line, and the round is exactly as without any
+    // readings -- same hosts, same reasons, same exit code.
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    rig.session("nuc", "bsrnuc", 1);
+    exec(&rig.db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[\"nuc\"]', '2026-12-10T00:00:00Z')",
+    );
+    exec(
+        &rig.db,
+        "CREATE TABLE claudecat_fleet_sleep (host TEXT PRIMARY KEY)",
+    );
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert!(
+        text(&o.stderr).contains("the sleep readings cannot be read and say nothing"),
+        "{}",
+        text(&o.stderr)
+    );
+    let v = rig.result();
+    let nuc = said_of(&v, "nuc").unwrap();
+    assert_eq!(nuc.0, json!("ok"));
+    assert_eq!(
+        nuc.1, "ensure answered exit 0",
+        "no sleep note, and nothing else of the round changed"
+    );
 }
 
 /// A host whose last snapshot is five days old is not ssh'd to: the round says `silent` for it,

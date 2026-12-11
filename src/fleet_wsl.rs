@@ -61,6 +61,25 @@ pub struct BootFacts {
     pub wsl_boots: Option<u32>,
 }
 
+/// How long after going idle this WSL's Windows falls asleep on mains power, and how long
+/// until it hibernates: the active power scheme's AC timeouts in seconds (`0` is never).
+/// `None` in a field: it could not be read -- never 0 for that. On a machine that is no WSL
+/// there is no reading at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SleepTimeouts {
+    pub sleep_secs: Option<u64>,
+    pub hibernate_secs: Option<u64>,
+}
+
+/// The automatic sleep setting (`STANDBYIDLE`) and the hibernate setting (`HIBERNATEIDLE`),
+/// by the GUIDs their CIM rows carry: `powercfg`'s text is in the machine's language and
+/// code page, so nothing here is read by a translated word.
+const SLEEP_SETTING: &str = "29f6c1db-86da-48c5-9fdb-f2b67b1f44da";
+const HIBERNATE_SETTING: &str = "9d7815a6-7ee4-497e-8888-515a05f02364";
+/// How long one reading of the timeouts may take: finding `powershell.exe` and asking it,
+/// together. Measured at under a second; this bound only ends a reading that hangs.
+pub const SLEEP_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The programs of the Windows side and the translation of its paths.
 pub trait Windows {
     /// PowerShell with `args`, at most `budget`: its stdout.
@@ -204,6 +223,28 @@ const QUERY_BOOT: &str = concat!(
     "$answer = @{ windows_booted_at = $booted }\n"
 );
 
+/// The AC sleep and hibernate timeouts of the active power scheme, read without elevation.
+/// The scheme is the registry's `ActivePowerScheme`; each value is the `SettingIndexValue`
+/// (seconds) of the CIM row `Microsoft:PowerSettingDataIndex\{scheme}\AC\{setting}` for the
+/// setting's GUID -- no other scheme's row counts, and CS/DC rows are never read. Every step
+/// is guarded like `QUERY_BOOT`: a missing scheme or row leaves its value `null` (not known),
+/// never 0, and never takes the other value with it. No double quote in it, as in
+/// `QUERY_MACHINE`.
+const QUERY_SLEEP: &str = r"$scheme = $null
+$props = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' -ErrorAction SilentlyContinue
+if ($props -and $props.ActivePowerScheme) { $scheme = [string]$props.ActivePowerScheme }
+$sleep = $null; $hibernate = $null
+if ($scheme) {
+    $rows = Get-CimInstance -Namespace 'root\cimv2\power' -ClassName Win32_PowerSettingDataIndex -ErrorAction SilentlyContinue
+    foreach ($r in @($rows)) {
+        $id = [string]$r.InstanceID
+        if ($id -eq ('Microsoft:PowerSettingDataIndex\{' + $scheme + '}\AC\{@SLEEP@}')) { $sleep = $r.SettingIndexValue }
+        if ($id -eq ('Microsoft:PowerSettingDataIndex\{' + $scheme + '}\AC\{@HIBERNATE@}')) { $hibernate = $r.SettingIndexValue }
+    }
+}
+$answer = @{ sleep_secs = $sleep; hibernate_secs = $hibernate }
+";
+
 /// The whole state, read without elevation. No double quote in it: it goes as one argument of
 /// `-Command`. A command line that Windows does not show this user is `null`.
 const QUERY_MACHINE: &str = r"$task = $null
@@ -283,6 +324,14 @@ struct Process {
 #[derive(Deserialize)]
 struct Booted {
     windows_booted_at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SleepAnswer {
+    #[serde(default)]
+    sleep_secs: Option<u64>,
+    #[serde(default)]
+    hibernate_secs: Option<u64>,
 }
 
 /// What an elevated script left.
@@ -686,6 +735,39 @@ pub fn read_boot_facts(
     wsl_booted_at: Option<u64>,
 ) -> BootFacts {
     read_boot_facts_within(win, reboots, now, wsl_booted_at, BOOT_READ_TIMEOUT)
+}
+
+/// This machine's AC sleep and hibernate timeouts, within `budget` in all; `None` where the
+/// reading could not be taken at all (no answer, or none that is the JSON asked for): what
+/// cannot be read is not known, never 0. A reading taken with a value missing still answers,
+/// with that value `None`.
+pub fn read_sleep_within(win: &dyn Windows, budget: Duration) -> Option<SleepTimeouts> {
+    if budget.is_zero() {
+        return None;
+    }
+    let body = QUERY_SLEEP
+        .replace("@SLEEP@", SLEEP_SETTING)
+        .replace("@HIBERNATE@", HIBERNATE_SETTING);
+    query::<SleepAnswer>(win, &body, budget)
+        .ok()
+        .map(|a| SleepTimeouts {
+            sleep_secs: a.sleep_secs,
+            hibernate_secs: a.hibernate_secs,
+        })
+}
+
+/// Whether this machine is a WSL: only there is Windows' sleep told.
+pub(crate) fn is_wsl_this_machine() -> bool {
+    this_is_wsl()
+}
+
+/// This machine's AC sleep and hibernate timeouts, within `budget`; `None` where this machine
+/// is no WSL or the reading could not be taken. Behind the tests' seams gate no program of
+/// Windows runs, as at boot.
+pub fn sleep_timeouts_this_machine(budget: Duration) -> Option<SleepTimeouts> {
+    (this_is_wsl() && reads_windows_at_boot(&|k| std::env::var(k).ok()))
+        .then(|| read_sleep_within(&Interop, budget))
+        .flatten()
 }
 
 /// A run behind the gate of the tests' seams runs no program of Windows.
@@ -2093,6 +2175,105 @@ mod tests {
         assert!(
             left < Duration::from_secs(30) && left > Duration::from_secs(29),
             "{left:?}"
+        );
+    }
+
+    #[test]
+    fn the_sleep_reading_takes_the_active_schemes_ac_values_by_guid() {
+        let h = H::new();
+        h.reply(&json!({"sleep_secs": 900, "hibernate_secs": 0}));
+        let read = read_sleep_within(&h.win, Duration::from_secs(5));
+        assert_eq!(
+            read,
+            Some(SleepTimeouts {
+                sleep_secs: Some(900),
+                hibernate_secs: Some(0),
+            })
+        );
+        let calls = h.win.calls.borrow();
+        let script = calls[0].last().unwrap();
+        // by GUID and the active scheme: never a translated word of `powercfg`, never DC
+        assert!(
+            script.contains("29f6c1db-86da-48c5-9fdb-f2b67b1f44da"),
+            "{script}"
+        );
+        assert!(
+            script.contains("9d7815a6-7ee4-497e-8888-515a05f02364"),
+            "{script}"
+        );
+        assert!(script.contains("ActivePowerScheme"), "{script}");
+        assert!(script.contains("Win32_PowerSettingDataIndex"), "{script}");
+        assert!(script.contains(r"}\AC\{"), "{script}");
+        assert!(!script.contains("powercfg"), "{script}");
+        assert!(!script.contains(r"}\DC\{"), "{script}");
+    }
+
+    #[test]
+    fn the_sleep_reading_keeps_each_value_separate_where_one_cannot_be_told() {
+        let h = H::new();
+        // only hibernate set: sleep unknown is `None`, never 0
+        h.reply(&json!({"sleep_secs": null, "hibernate_secs": 1800}));
+        assert_eq!(
+            read_sleep_within(&h.win, Duration::from_secs(5)),
+            Some(SleepTimeouts {
+                sleep_secs: None,
+                hibernate_secs: Some(1800),
+            })
+        );
+        // 0/0: never sleeps, never hibernates -- both read, both zero
+        h.reply(&json!({"sleep_secs": 0, "hibernate_secs": 0}));
+        assert_eq!(
+            read_sleep_within(&h.win, Duration::from_secs(5)),
+            Some(SleepTimeouts {
+                sleep_secs: Some(0),
+                hibernate_secs: Some(0),
+            })
+        );
+        // no scheme / no rows: both unknown, and the reading itself still answers
+        h.reply(&json!({"sleep_secs": null, "hibernate_secs": null}));
+        assert_eq!(
+            read_sleep_within(&h.win, Duration::from_secs(5)),
+            Some(SleepTimeouts {
+                sleep_secs: None,
+                hibernate_secs: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_localised_or_garbled_answer_is_not_known_never_zero() {
+        let h = H::new();
+        h.win
+            .replies
+            .borrow_mut()
+            .push_back(Ok("睡眠與休眠逾時設定".to_owned()));
+        assert_eq!(read_sleep_within(&h.win, Duration::from_secs(5)), None);
+        h.win
+            .replies
+            .borrow_mut()
+            .push_back(Ok(r#"{"sleep_secs":"900"}"#.to_owned()));
+        assert_eq!(read_sleep_within(&h.win, Duration::from_secs(5)), None);
+        h.win
+            .replies
+            .borrow_mut()
+            .push_back(Err("powershell.exe did not end within 5 s".to_owned()));
+        assert_eq!(read_sleep_within(&h.win, Duration::from_secs(5)), None);
+    }
+
+    #[test]
+    fn the_sleep_query_holds_no_double_quote() {
+        // as `QUERY_MACHINE`: it goes as one argument of `-Command`, and a `"` in it is
+        // what interop mangles on the way to PowerShell
+        assert!(!QUERY_SLEEP.contains('"'), "{QUERY_SLEEP}");
+    }
+
+    #[test]
+    fn a_sleep_reading_with_no_time_is_not_started() {
+        let h = H::new();
+        assert_eq!(read_sleep_within(&h.win, Duration::ZERO), None);
+        assert!(
+            h.win.calls.borrow().is_empty(),
+            "no budget, no PowerShell start"
         );
     }
 
