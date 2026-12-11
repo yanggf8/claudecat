@@ -61,6 +61,14 @@ pub const TAKEOVER: &str = "primary 停擺";
 /// What runs on every other host. A constant: no value from Turso is in it (4.5). `sh -c`
 /// because the login shells are zsh, which expands `=name`.
 pub const REMOTE_COMMAND: &str = "sh -c \"exec \\\"$HOME/.cargo/bin/claudecat\\\" fleet ensure\"";
+/// What asks a host this round did not reach to report: a constant like `REMOTE_COMMAND`,
+/// nothing from Turso in it. A plain `fleet push` there, so the host tells the fleet of
+/// itself again and the next round patrols it as any other.
+pub const PUSH_COMMAND: &str = "sh -c \"exec \\\"$HOME/.cargo/bin/claudecat\\\" fleet push\"";
+/// The most one asked host may take to answer the push; past it the child and its process
+/// group are killed and reaped. All asked hosts run at the same time, so the whole step
+/// takes about this long, not the sum over hosts.
+pub const PUSH_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most one host may take; past it the child and its process group are killed.
 pub const HOST_TIMEOUT: Duration = Duration::from_secs(600);
 /// The round's budget. Once this much of `fleet patrol` has run (what it reads from Turso
@@ -283,6 +291,14 @@ pub trait Runner {
     fn local(&self, program: &Path, argv: &[String], timeout: Duration) -> Outcome {
         self.ssh(program, argv, timeout)
     }
+    /// Every call at the same time, each within `timeout`: one outcome per call, in order.
+    /// The default runs them one after another; the machine's runner starts them all.
+    fn ssh_many(&self, program: &Path, calls: &[Vec<String>], timeout: Duration) -> Vec<Outcome> {
+        calls
+            .iter()
+            .map(|argv| self.ssh(program, argv, timeout))
+            .collect()
+    }
 }
 /// How much of the round is spent, by the clock the round was given.
 pub trait Clock {
@@ -328,8 +344,14 @@ pub struct Round {
     pub reached: bool,
     /// A remote host was attempted this round: ssh was run for it, would have been run had
     /// the budget lasted, or its row cannot be used. A silent host is not attempted, and
-    /// ensure run on this machine is not a remote attempt.
+    /// ensure run on this machine is not a remote attempt. The push at the end of the round
+    /// never changes this (or `reached`): it is only asked of hosts neither set names.
     pub attempted_remote: bool,
+    /// The remote hosts this round reached: ssh ended by exiting with a code of its own.
+    pub reached_hosts: Vec<String>,
+    /// The remote hosts whose ssh failed this round (255, killed, timed out, or never
+    /// started): asking them to push would only fail again in the same round.
+    pub ssh_failed_hosts: Vec<String>,
 }
 
 pub struct RoundEnv<'a> {
@@ -887,6 +909,13 @@ pub fn run_round(env: &RoundEnv) -> Round {
         // which 255 (ssh itself failed) is not. What ran on this machine is not a remote
         let reached = !local && matches!(&outcome, Outcome::Exited(Some(code)) if *code != 255);
         round.reached |= reached;
+        if !local {
+            if reached {
+                round.reached_hosts.push(target.host.clone());
+            } else {
+                round.ssh_failed_hosts.push(target.host.clone());
+            }
+        }
         round.hosts.push(HostResult {
             host: target.host.clone(),
             result: result.to_owned(),
@@ -895,6 +924,126 @@ pub fn run_round(env: &RoundEnv) -> Round {
         });
     }
     round
+}
+
+/// One host asked to push after the round, and the ssh argv it is asked with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushCall {
+    pub host: String,
+    pub argv: Vec<String>,
+}
+
+/// Who is asked to push once the round's ensures are done, and what is said of the rows
+/// that cannot be asked. When the round ran out of budget (`SKIPPED` hosts) the step is
+/// not started at all: `budget_spent` says so, and the caller logs it once.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PushPlan {
+    pub calls: Vec<PushCall>,
+    /// One log line per unusable row of the hosts table: logged, and never run.
+    pub unusable: Vec<String>,
+    pub budget_spent: bool,
+}
+
+/// Every usable row of the hosts table that this round did not reach is asked to push:
+/// a macOS host (never ensured), a `silent` one, and one whose rows are all disabled
+/// (never planned) alike. Not this machine, not a host ensure reached, and not one
+/// whose ssh just failed this round -- it would only fail again. A row that cannot be
+/// used is logged in `unusable` and never run.
+pub fn plan_push(hosts: &[ListedHost], me: &str, round: &Round) -> PushPlan {
+    if round.hosts.iter().any(|h| h.result == SKIPPED) {
+        return PushPlan {
+            budget_spent: true,
+            ..PushPlan::default()
+        };
+    }
+    let mut plan = PushPlan::default();
+    let mut seen = std::collections::BTreeSet::new();
+    for listed in hosts {
+        if !seen.insert(listed.host.as_str()) || listed.host == me {
+            continue;
+        }
+        if round.reached_hosts.iter().any(|h| h == &listed.host)
+            || round.ssh_failed_hosts.iter().any(|h| h == &listed.host)
+        {
+            continue;
+        }
+        let why = match listed.row() {
+            None => format!(
+                "invalid ssh row: {}",
+                listed.reason.as_deref().unwrap_or("cannot be read")
+            ),
+            Some(row) => {
+                match check_ssh(&row.ssh).and_then(|()| ssh_argv(&row.ssh, PUSH_COMMAND)) {
+                    Err(e) => format!("invalid ssh row: {e}"),
+                    Ok(argv) => {
+                        plan.calls.push(PushCall {
+                            host: listed.host.clone(),
+                            argv,
+                        });
+                        continue;
+                    }
+                }
+            }
+        };
+        plan.unusable.push(format!(
+            "fleet patrol: {}: not asked to push: {why}",
+            printable(&listed.host)
+        ));
+    }
+    plan
+}
+
+/// The one log line a failed push asking says of its host; `None` when it answered.
+fn push_failure_line(host: &str, outcome: &Outcome, timeout: Duration) -> Option<String> {
+    let said = match outcome {
+        Outcome::Exited(Some(0)) => return None,
+        Outcome::Exited(Some(code)) => format!("ssh exited {code}"),
+        Outcome::Exited(None) => "ssh was killed by a signal".to_owned(),
+        Outcome::TimedOut => format!(
+            "ssh did not end within {} s and was killed",
+            timeout.as_secs()
+        ),
+        Outcome::NotRun(e) => e.clone(),
+    };
+    Some(format!(
+        "fleet patrol: {}: asking it to push failed: {said}",
+        printable(host)
+    ))
+}
+
+/// Ask every host of `plan` to push, all at the same time within `timeout` each. A
+/// failure is one log line per host and changes nothing of the round: this runs after
+/// the result file, the history and the heartbeat are written, and touches none of the
+/// round's results, counts, exit code or heartbeat -- so none of them is held up by it.
+///
+/// What past the limit is killed, said plainly: the process group of an ssh still
+/// running at the limit, leader and descendants in its group alike. A patrol that is
+/// itself killed kills nothing, and a descendant of an ssh that had already ended is
+/// no longer tracked by any child here, so neither is covered -- either may outlive
+/// this step. What such an ssh asked for is one `fleet push` on that machine, which has its
+/// own deadline for collecting and sending and replaces that machine's one fleet row.
+/// Two at once can at worst leave the older of two readings taken close together on the
+/// row until the next push. The same for a second hosts row that
+/// leads to this machine under another host name: `plan_push` keeps one call per host
+/// name, so it is asked too and pushes once more.
+fn ask_unreached_to_push(runner: &dyn Runner, ssh: &Path, plan: &PushPlan, timeout: Duration) {
+    if plan.budget_spent {
+        eprintln!("fleet patrol: the round budget is spent: no host is asked to push");
+        return;
+    }
+    for line in &plan.unusable {
+        eprintln!("{line}");
+    }
+    if plan.calls.is_empty() {
+        return;
+    }
+    let argvs: Vec<Vec<String>> = plan.calls.iter().map(|c| c.argv.clone()).collect();
+    let outcomes = runner.ssh_many(ssh, &argvs, timeout);
+    for (call, outcome) in plan.calls.iter().zip(outcomes.iter()) {
+        if let Some(line) = push_failure_line(&call.host, outcome, timeout) {
+            eprintln!("{line}");
+        }
+    }
 }
 
 /// The state the patrol watcher was last told of one always-on host's sleep setting, as
@@ -1533,7 +1682,12 @@ pub fn all_ok(lines: &[Line]) -> bool {
 pub struct SystemRunner;
 
 impl SystemRunner {
-    fn start(&self, program: &Path, argv: &[String], show: bool, timeout: Duration) -> Outcome {
+    fn spawn(
+        &self,
+        program: &Path,
+        argv: &[String],
+        show: bool,
+    ) -> Result<std::process::Child, Outcome> {
         let mut command = std::process::Command::new(program);
         command
             .args(argv)
@@ -1544,10 +1698,16 @@ impl SystemRunner {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
         }
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        command.spawn().map_err(|e| {
             // the OS says why (not found, no permission); it names nothing of ours
-            Err(e) => return Outcome::NotRun(format!("cannot start `{}`: {e}", program.display())),
+            Outcome::NotRun(format!("cannot start `{}`: {e}", program.display()))
+        })
+    }
+
+    fn start(&self, program: &Path, argv: &[String], show: bool, timeout: Duration) -> Outcome {
+        let mut child = match self.spawn(program, argv, show) {
+            Ok(child) => child,
+            Err(outcome) => return outcome,
         };
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -1594,6 +1754,51 @@ impl Runner for SystemRunner {
     fn local(&self, program: &Path, argv: &[String], timeout: Duration) -> Outcome {
         self.start(program, argv, true, timeout)
     }
+
+    /// All calls started together, each within `timeout` of the step's start: past the
+    /// limit every child still running has its process group killed and is reaped, so
+    /// one sleeping machine does not lengthen the step past about `timeout`.
+    fn ssh_many(&self, program: &Path, calls: &[Vec<String>], timeout: Duration) -> Vec<Outcome> {
+        let began = std::time::Instant::now();
+        let mut outcomes: Vec<Option<Outcome>> = vec![None; calls.len()];
+        let mut pending: Vec<(usize, std::process::Child)> = Vec::new();
+        for (i, argv) in calls.iter().enumerate() {
+            match self.spawn(program, argv, false) {
+                Ok(child) => pending.push((i, child)),
+                Err(outcome) => outcomes[i] = Some(outcome),
+            }
+        }
+        let deadline = began + timeout;
+        while !pending.is_empty() {
+            let mut still: Vec<(usize, std::process::Child)> = Vec::new();
+            for (i, mut child) in pending {
+                match child.try_wait() {
+                    Ok(Some(status)) => outcomes[i] = Some(Outcome::Exited(status.code())),
+                    Ok(None) => still.push((i, child)),
+                    Err(e) => {
+                        kill_group(&mut child);
+                        outcomes[i] = Some(Outcome::NotRun(format!("cannot wait: {e}")));
+                    }
+                }
+            }
+            pending = still;
+            if pending.is_empty() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                for (i, mut child) in pending {
+                    kill_group(&mut child);
+                    outcomes[i] = Some(Outcome::TimedOut);
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        outcomes
+            .into_iter()
+            .map(|o| o.unwrap_or_else(|| Outcome::NotRun("the call was not run".to_owned())))
+            .collect()
+    }
 }
 
 /// What the tests may make the binary do that no real run may; nothing without their gate.
@@ -1603,6 +1808,8 @@ struct Seams {
     host_timeout: Option<Duration>,
     /// The round's budget, in milliseconds.
     round_budget: Option<Duration>,
+    /// The most one host asked to push may take, in milliseconds.
+    push_timeout: Option<Duration>,
     /// The `ssh` to run, instead of the one on the PATH.
     ssh: Option<PathBuf>,
     /// Stands in for `~/.config/systemd/user`.
@@ -1630,6 +1837,7 @@ fn seams() -> Result<Seams, String> {
     };
     seams.host_timeout = ms("CLAUDECAT_PATROL_HOST_TIMEOUT_MS")?;
     seams.round_budget = ms("CLAUDECAT_PATROL_ROUND_BUDGET_MS")?;
+    seams.push_timeout = ms("CLAUDECAT_PATROL_PUSH_TIMEOUT_MS")?;
     seams.ssh = get("CLAUDECAT_SSH_PROGRAM").map(PathBuf::from);
     seams.unit_dir = get("CLAUDECAT_SYSTEMD_UNIT_DIR").map(PathBuf::from);
     seams.secrets = get("CLAUDECAT_SECRETS_PATH").map(PathBuf::from);
@@ -1856,16 +2064,19 @@ pub fn cmd_run() -> i32 {
         clock: &clock,
         budget: seams.round_budget.unwrap_or(ROUND_BUDGET),
     });
-    let mut hosts = round.hosts;
-    annotate_sleep(&mut hosts, &sleep_readings, &always_on);
-    for h in &hosts {
+    // Who is asked to push once the round is written up: planned here, from the round as
+    // the ensures left it, and asked only after the heartbeat below.
+    let push_plan = plan_push(&hosts, &me, &round);
+    let mut results = round.hosts;
+    annotate_sleep(&mut results, &sleep_readings, &always_on);
+    for h in &results {
         println!("{}: {} — {}", h.host, h.result, h.reason);
     }
     let result = PatrolResult {
         host: me.clone(),
         role: Some(role.as_str().to_owned()),
         reason: why.map(str::to_owned),
-        hosts,
+        hosts: results,
     };
     if let Err(e) = result.save(&path) {
         return fail(&format!(
@@ -1886,6 +2097,19 @@ pub fn cmd_run() -> i32 {
     if let Err(reason) = write_heartbeat(&store, role, &me, generation, effective) {
         return fail(&format!("fleet patrol: {reason}"));
     }
+    // After the result, the history and the heartbeat, before the sleep-state posting:
+    // every host this round did not reach is asked once to push, all at the same time,
+    // so a machine the ensures skip (a Mac, a silent one, one with disabled rows only)
+    // still reports and is patrolled from the next round on. Nothing of it can hold up
+    // the writes above, and `code`, `reached` and `attempted_remote` were decided
+    // before it and never change by it. Together with the sleep posting below it stays
+    // well inside `ROUND_MARGIN` (asserted in the tests).
+    ask_unreached_to_push(
+        &SystemRunner,
+        &seams.ssh.clone().unwrap_or_else(|| PathBuf::from("ssh")),
+        &push_plan,
+        seams.push_timeout.unwrap_or(PUSH_TIMEOUT),
+    );
     // The very end of the round, after the result, the history and the heartbeat succeeded:
     // a change of an always-on host's sleep state is posted once to the patrol watcher, so
     // a round that exits 0 still tells somebody (the lines above stay in this log alone).
@@ -4042,44 +4266,37 @@ mod tests {
         }
     }
 
-    /// What one read of a `/proc/{pid}/stat` says about whether the process runs anything:
-    /// `Some(true)` for a stat naming a running state, `Some(false)` for a stat that is
-    /// gone (the read fails because the process is gone: NotFound / ESRCH) or names Z, X
-    /// or x — a zombie runs nothing, and neither does a dead task init is releasing; a
-    /// reaped zombie passes through X before its `/proc` entry goes — and `None`, cannot
-    /// tell, for a read that succeeded but names no state or for any other read error.
-    /// The state in the line sits after the last `)` (the comm in parens may hold parens
-    /// of its own).
-    ///
-    /// Measured on red: an amplified run captured a pid going Z -> X between two reads;
-    /// before: 3 of 120 amplified scenarios failed, after: 0 of 200; full `--lib` 25 runs:
-    /// 0 failures.
-    fn stat_alive(read: std::io::Result<String>) -> Option<bool> {
-        match read {
-            Ok(s) => s
-                .rsplit(')')
-                .next()
-                .and_then(|rest| rest.split_whitespace().next())
-                .map(|state| !matches!(state, "Z" | "X" | "x")),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::NotFound
-                    || e.raw_os_error() == Some(libc::ESRCH) =>
-            {
-                Some(false)
+    /// What one `kill(pid, 0)` says about whether the process is gone: `Some(true)` when it
+    /// answered ESRCH (no such process), `Some(false)` when it is still there (the kill
+    /// succeeded, or EPERM: there, and not ours to signal), and `None`, cannot tell, for
+    /// any other error. Signal 0 asks without signalling, on every system here: unlike a
+    /// `/proc/{pid}/stat` read it also says so on macOS, which has no `/proc` -- there such
+    /// a read failed NotFound at once and every pid looked gone whether it was or not. A
+    /// zombie still answers until it is reaped, so `gone` polls (a generous bound): the
+    /// leader here is reaped by the runner, and a descendant whose leader died is reaped
+    /// by init once it is killed.
+    fn kill_gone(rc: i32, errno: Option<i32>) -> Option<bool> {
+        if rc == 0 {
+            Some(false)
+        } else {
+            match errno {
+                Some(libc::ESRCH) => Some(true),
+                Some(libc::EPERM) => Some(false),
+                _ => None,
             }
-            Err(_) => None,
         }
     }
 
-    /// Whether every pid is proven gone; `Err` with what the deciding reads saw where one
-    /// is not. A pid that cannot be told from its stat keeps `gone` polling until the
-    /// deadline; the last round's reads are the ones reported, not a later re-read that
-    /// could have changed since (Codex review).
+    /// Whether every pid is proven gone; `Err` with what the deciding probes saw where one
+    /// is not. A pid that cannot be told keeps `gone` polling until the deadline; the last
+    /// round's probes are the ones reported, not a later re-read that could have changed
+    /// since (Codex review). The bound is generous: a slow machine (macOS scans a program
+    /// at its first start) and init reaping an orphan take their seconds.
     fn gone(pids: &[u32]) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            let seen: Vec<(Option<bool>, String)> = pids.iter().map(|&p| observe(p)).collect();
-            if seen.iter().all(|(alive, _)| *alive == Some(false)) {
+            let seen: Vec<(Option<bool>, String)> = pids.iter().map(|&p| probe(p)).collect();
+            if seen.iter().all(|(gone, _)| *gone == Some(true)) {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -4093,39 +4310,35 @@ mod tests {
         }
     }
 
-    /// One read of a pid's `/proc/{pid}/stat`: its `stat_alive` result and, for a failure
-    /// message, what that same read saw -- the raw state letter where the stat could be read,
-    /// else the read error's kind and OS error.
-    fn observe(pid: u32) -> (Option<bool>, String) {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(s) => {
-                let state = s
-                    .rsplit(')')
-                    .next()
-                    .and_then(|rest| rest.split_whitespace().next())
-                    .map(str::to_owned);
-                let alive = stat_alive(Ok(s));
-                (
-                    alive,
-                    format!("pid {pid}: stat_alive={alive:?} state={state:?}"),
-                )
-            }
-            Err(e) => {
-                let kind = e.kind();
-                let os = e.raw_os_error();
-                let alive = stat_alive(Err(e));
-                (
-                    alive,
-                    format!(
-                        "pid {pid}: stat_alive={alive:?} read_error_kind={kind:?} raw_os_error={os:?}"
-                    ),
-                )
-            }
-        }
+    /// One `kill(pid, 0)`: its `kill_gone` result and, for a failure message, what that same
+    /// call answered -- the return value and the errno behind it. A pid `kill` cannot be
+    /// asked about (not a positive `pid_t`) cannot tell, and is never asked: `kill(-1, 0)`
+    /// would ask about every process there is.
+    fn probe(pid: u32) -> (Option<bool>, String) {
+        let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0) else {
+            return (
+                None,
+                format!("pid {pid}: not a pid kill can be asked about"),
+            );
+        };
+        // SAFETY: `kill(2)` with signal 0 sends nothing; it only asks, and has no other
+        // precondition.
+        let rc = unsafe { libc::kill(pid, 0) };
+        let errno = (rc != 0)
+            .then(|| std::io::Error::last_os_error().raw_os_error())
+            .flatten();
+        let gone = kill_gone(rc, errno);
+        (
+            gone,
+            format!(
+                "pid {}: kill(pid, 0)={rc} errno={errno:?} gone={gone:?}",
+                pid as u32
+            ),
+        )
     }
 
     fn describe_pid(pid: u32) -> String {
-        observe(pid).1
+        probe(pid).1
     }
 
     fn describe_pids(pids: &[u32]) -> String {
@@ -4140,62 +4353,35 @@ mod tests {
     }
 
     #[test]
-    fn a_zombie_or_dead_task_runs_nothing_and_a_stat_naming_no_state_cannot_tell() {
-        // `/proc/{pid}/stat`: pid, comm in parens, then the state letter
-        for state in ["Z", "X", "x"] {
-            assert_eq!(
-                stat_alive(Ok(format!("4242 (sleep) {state} 1 4241 0 -1 0"))),
-                Some(false),
-                "state {state} runs nothing"
-            );
-        }
-        for state in ["R", "S", "D", "T"] {
-            assert_eq!(
-                stat_alive(Ok(format!("4242 (sleep) {state} 1 4241 0 -1 0"))),
-                Some(true),
-                "state {state} is running"
-            );
-        }
-        // a read racing teardown may come back short or empty: it names no state, so it
-        // cannot tell -- it is no proof the process is dead, and `gone` keeps polling
-        for s in ["", "4242 (sleep)", "4242 (sleep) "] {
-            assert_eq!(
-                stat_alive(Ok(s.to_owned())),
-                None,
-                "a stat naming no state cannot tell: {s:?}"
-            );
-        }
-        // a stat that is gone is dead: the process is no longer there to be read
+    fn no_such_process_is_gone_and_a_successful_kill_or_eperm_is_not() {
+        // ESRCH: `kill(pid, 0)` failed because there is no such process: gone, on a
+        // machine with a `/proc` and on one without (macOS)
         assert_eq!(
-            stat_alive(Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "no such process"
-            ))),
-            Some(false),
-            "a NotFound read is a process gone"
-        );
-        assert_eq!(
-            stat_alive(Err(std::io::Error::from_raw_os_error(libc::ESRCH))),
-            Some(false),
-            "an ESRCH read is a process gone"
-        );
-        // any other read error cannot tell either
-        assert_eq!(
-            stat_alive(Err(std::io::Error::from_raw_os_error(libc::EACCES))),
-            None,
-            "a read error other than the process being gone cannot tell"
-        );
-        // a comm holding a paren does not move where the state sits
-        assert_eq!(
-            stat_alive(Ok("4242 (sl)eep) Z 1 4241".to_owned())),
-            Some(false),
-            "a paren in the comm"
-        );
-        assert_eq!(
-            stat_alive(Ok("4242 (sl)eep) S 1 4241".to_owned())),
+            kill_gone(-1, Some(libc::ESRCH)),
             Some(true),
-            "a paren in the comm"
+            "an ESRCH answer is a process gone"
         );
+        // the kill succeeded: signal 0 was delivered to a living process, so not gone
+        assert_eq!(
+            kill_gone(0, None),
+            Some(false),
+            "a successful kill is a process still there"
+        );
+        // EPERM: there, and not ours to signal: still there
+        assert_eq!(
+            kill_gone(-1, Some(libc::EPERM)),
+            Some(false),
+            "an EPERM answer is a process still there"
+        );
+        // any other error cannot tell, and `gone` keeps polling for it
+        for errno in [libc::EINVAL, libc::EACCES] {
+            assert_eq!(
+                kill_gone(-1, Some(errno)),
+                None,
+                "errno {errno} cannot tell"
+            );
+        }
+        assert_eq!(kill_gone(-1, None), None, "no errno cannot tell");
     }
 
     /// A program of the test: `#!/bin/sh`, then `body`; mode 755.
@@ -5334,6 +5520,301 @@ mod tests {
         );
         assert!(done.attempted_remote, "{done:?}");
         assert!(!(done.reached || !done.attempted_remote), "{done:?}");
+    }
+
+    /// The push at the end of the round asks exactly the usable hosts table rows this
+    /// round did not reach: a macOS host, a silent one and a disabled-only one alike;
+    /// never this machine, never one ensure reached, never one whose ssh just failed,
+    /// and never a row that cannot be used (which is logged instead).
+    #[test]
+    fn only_the_unreached_usable_hosts_are_asked_to_push() {
+        assert_eq!(
+            PUSH_COMMAND,
+            r#"sh -c "exec \"$HOME/.cargo/bin/claudecat\" fleet push""#
+        );
+        let hosts = vec![
+            host_row("me", "u@me", true),
+            host_row("reached", "u@reached:2222", true),
+            host_row("failed", "u@failed", true),
+            host_row("timedout", "u@timedout", true),
+            host_row("mac", "u@mac", true),
+            host_row("silent", "u@silent", true),
+            host_row("disabled", "u@disabled", true),
+            host_row("badrow", "-oProxyCommand=touch x@y", false),
+            host_row("badssh", "-oProxyCommand=touch x@y", true),
+            host_row("mac", "u@mac", true),
+        ];
+        let mut round = Round {
+            reached: true,
+            attempted_remote: true,
+            reached_hosts: vec!["reached".into()],
+            ssh_failed_hosts: vec!["failed".into(), "timedout".into()],
+            ..Round::default()
+        };
+        round.hosts.push(HostResult {
+            host: "silent".into(),
+            result: SILENT.into(),
+            reason: "no report for 5 d".into(),
+            consecutive: 3,
+        });
+        let plan = plan_push(&hosts, "me", &round);
+        assert!(!plan.budget_spent);
+        let asked: Vec<(&str, Vec<String>)> = plan
+            .calls
+            .iter()
+            .map(|c| (c.host.as_str(), c.argv.clone()))
+            .collect();
+        assert_eq!(
+            asked,
+            [
+                (
+                    "mac",
+                    ssh_argv("u@mac", PUSH_COMMAND).unwrap()
+                ),
+                (
+                    "silent",
+                    ssh_argv("u@silent", PUSH_COMMAND).unwrap()
+                ),
+                (
+                    "disabled",
+                    ssh_argv("u@disabled", PUSH_COMMAND).unwrap()
+                ),
+            ],
+            "macOS, silent and disabled-only are asked; me, reached, just-failed and\n             unusable rows are not, and a repeated row is asked once: {plan:?}"
+        );
+        // the exact argv: the ssh options, the port only when there is one, `--`, the
+        // destination once, and the fixed push command (nothing from Turso in it)
+        let reached_argv = ssh_argv("u@reached:2222", PUSH_COMMAND).unwrap();
+        assert_eq!(
+            reached_argv,
+            [
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ForwardAgent=no",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=4",
+                "-p",
+                "2222",
+                "--",
+                "u@reached",
+                PUSH_COMMAND,
+            ]
+            .map(String::from)
+        );
+        assert_eq!(plan.unusable.len(), 2, "{plan:?}");
+        assert!(
+            plan.unusable[0].contains("badrow")
+                && plan.unusable[0].contains("not asked to push")
+                && plan.unusable[0].contains("invalid ssh row"),
+            "{:?}",
+            plan.unusable
+        );
+        assert!(
+            plan.unusable[1].contains("badssh") && plan.unusable[1].contains("not asked to push"),
+            "{:?}",
+            plan.unusable
+        );
+    }
+
+    /// A round that ran out of budget (`SKIPPED` hosts) asks nobody to push afterwards,
+    /// and says so when it is asked; the push and sleep steps together stay well inside
+    /// the round's margin.
+    #[test]
+    fn a_round_out_of_budget_asks_no_host_to_push() {
+        assert_eq!(PUSH_TIMEOUT, Duration::from_secs(30));
+        assert!(
+            PUSH_TIMEOUT + SLEEP_POST_BUDGET < ROUND_MARGIN,
+            "the push step and the sleep posting together ({:?} + {:?}) are well inside \
+             the round's margin ({ROUND_MARGIN:?})",
+            PUSH_TIMEOUT,
+            SLEEP_POST_BUDGET
+        );
+        let hosts = vec![host_row("mac", "u@mac", true)];
+        let mut round = Round::default();
+        round.hosts.push(HostResult {
+            host: "nuc".into(),
+            result: SKIPPED.into(),
+            reason: BUDGET_SPENT.into(),
+            consecutive: 1,
+        });
+        let plan = plan_push(&hosts, "me", &round);
+        assert!(plan.budget_spent && plan.calls.is_empty(), "{plan:?}");
+        let tape = Tape::default();
+        ask_unreached_to_push(
+            &Fake::new(&tape, Outcome::Exited(Some(0)), &[]),
+            Path::new("ssh"),
+            &plan,
+            PUSH_TIMEOUT,
+        );
+        assert!(tape.0.borrow().is_empty(), "nothing was started");
+    }
+
+    /// A failed push is one log line for its host and changes nothing of the round:
+    /// results, reason-bearing counts, exit code, `reached` and `attempted_remote` are
+    /// byte for byte what the ensures made them.
+    #[test]
+    fn a_failed_push_is_one_line_and_changes_nothing_of_the_round() {
+        assert_eq!(
+            push_failure_line("mac", &Outcome::Exited(Some(0)), PUSH_TIMEOUT),
+            None
+        );
+        assert_eq!(
+            push_failure_line("mac", &Outcome::Exited(Some(255)), PUSH_TIMEOUT).unwrap(),
+            "fleet patrol: mac: asking it to push failed: ssh exited 255"
+        );
+        assert_eq!(
+            push_failure_line("mac", &Outcome::TimedOut, PUSH_TIMEOUT).unwrap(),
+            "fleet patrol: mac: asking it to push failed: ssh did not end within 30 s and was killed"
+        );
+        assert_eq!(
+            push_failure_line("mac", &Outcome::Exited(None), PUSH_TIMEOUT).unwrap(),
+            "fleet patrol: mac: asking it to push failed: ssh was killed by a signal"
+        );
+        assert_eq!(
+            push_failure_line(
+                "mac",
+                &Outcome::NotRun("cannot start `ssh`: x".into()),
+                PUSH_TIMEOUT
+            )
+            .unwrap(),
+            "fleet patrol: mac: asking it to push failed: cannot start `ssh`: x"
+        );
+        let hosts = vec![
+            host_row("okhost", "u@okhost", true),
+            host_row("badhost", "u@badhost", true),
+        ];
+        let mut round = Round {
+            reached: true,
+            attempted_remote: true,
+            reached_hosts: vec!["nuc".into()],
+            ..Round::default()
+        };
+        round.hosts.push(HostResult {
+            host: "nuc".into(),
+            result: OK.into(),
+            reason: "ensure answered exit 0".into(),
+            consecutive: 2,
+        });
+        let before = (
+            round.hosts.clone(),
+            round.reached,
+            round.attempted_remote,
+            exit_code(None, &round.hosts),
+        );
+        let plan = plan_push(&hosts, "me", &round);
+        assert_eq!(plan.calls.len(), 2, "{plan:?}");
+        let tape = Tape::default();
+        let fake = Fake::new(
+            &tape,
+            Outcome::Exited(Some(0)),
+            &[("u@badhost", Outcome::Exited(Some(255)))],
+        );
+        ask_unreached_to_push(&fake, Path::new("ssh"), &plan, PUSH_TIMEOUT);
+        // both were asked, by ssh with the push argv, and nothing else was run
+        assert_eq!(
+            tape.0.borrow().clone(),
+            [
+                (
+                    "ssh".to_owned(),
+                    ssh_argv("u@okhost", PUSH_COMMAND).unwrap()
+                ),
+                (
+                    "ssh".to_owned(),
+                    ssh_argv("u@badhost", PUSH_COMMAND).unwrap()
+                ),
+            ]
+        );
+        assert_eq!(
+            (
+                round.hosts.clone(),
+                round.reached,
+                round.attempted_remote,
+                exit_code(None, &round.hosts)
+            ),
+            before,
+            "the failed push changed no result, count, exit code, reached or attempted"
+        );
+    }
+
+    /// On the machine's own runner the asked hosts run at the same time, proved by a
+    /// meeting and not by comparing durations: each child writes its mark and waits
+    /// until it sees the other's, then ends; one after another the first could never
+    /// meet (the second is not started) and is killed at the limit instead. Several
+    /// hanging children then all end at one limit, none of them (nor the process each
+    /// started) left behind.
+    #[test]
+    fn asked_hosts_run_at_the_same_time_and_are_killed_at_one_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        // the meeting: $1 own mark, $2 the other's, $3 where the meeting is left. The
+        // wait is bounded and generous (200 tries), but the limit matters: the two meet
+        // at once when they run together and both end well within it.
+        let meets = program(
+            dir.path(),
+            "meets",
+            ": > \"$1\"\ni=0\nwhile [ ! -e \"$2\" ]; do\n\
+             i=$((i + 1)); [ \"$i\" -gt 200 ] && exit 7\n\
+             sleep 0.1 2>/dev/null || sleep 1\ndone\n: > \"$3\"",
+        );
+        let (mark_a, mark_b) = (dir.path().join("mark-a"), dir.path().join("mark-b"));
+        let (met_a, met_b) = (dir.path().join("met-a"), dir.path().join("met-b"));
+        let text = |p: &Path| p.to_string_lossy().into_owned();
+        let calls = vec![
+            vec![text(&mark_a), text(&mark_b), text(&met_a)],
+            vec![text(&mark_b), text(&mark_a), text(&met_b)],
+        ];
+        let outcomes = SystemRunner.ssh_many(&meets, &calls, Duration::from_secs(20));
+        assert_eq!(
+            outcomes,
+            vec![Outcome::Exited(Some(0)), Outcome::Exited(Some(0))],
+            "the two children met and ended: {outcomes:?}"
+        );
+        for met in [&met_a, &met_b] {
+            assert!(
+                met.exists(),
+                "no meeting was left at {met:?}: the children did not run at the same time"
+            );
+        }
+        let lingers = program(
+            dir.path(),
+            "lingers-many",
+            "sleep 40 &\nprintf '%s %s' \"$$\" \"$!\" > \"$1\"\nwait",
+        );
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for i in 0..3 {
+            let file = dir.path().join(format!("pids{i}"));
+            files.push(file.clone());
+            calls.push(vec![file.to_string_lossy().into_owned()]);
+        }
+        // generous for a slow first start (macOS scans a new program): what is proved
+        // here is that every child is killed at the one limit, and `gone` below that
+        // none of them is left; that they ran together the meeting above proved
+        let outcomes = SystemRunner.ssh_many(&lingers, &calls, Duration::from_secs(5));
+        assert_eq!(outcomes, vec![Outcome::TimedOut; 3], "{outcomes:?}");
+        let mut all: Vec<u32> = Vec::new();
+        let mut guards: Vec<KillGroup> = Vec::new();
+        for file in &files {
+            let said = std::fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("{file:?} could not be read: {e}"));
+            let own: Vec<u32> = said
+                .split(' ')
+                .map(|p| p.trim().parse().expect("a pid the child wrote"))
+                .collect();
+            guards.push(KillGroup(own[0]));
+            all.extend(own);
+        }
+        if let Err(seen) = gone(&all) {
+            panic!("a child past the limit was left running: {seen}");
+        }
+        // gone: these ids may be another group's from here on, and are not to be killed
+        guards.into_iter().for_each(std::mem::forget);
     }
 
     /// What says the key is there, as a shell would read the line: one table for this machine's

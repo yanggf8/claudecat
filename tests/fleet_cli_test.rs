@@ -6293,6 +6293,43 @@ impl Drop for Group {
     }
 }
 
+/// Whether `pid` is gone, as `kill(pid, 0)` tells it: ESRCH says no such process. Signal
+/// 0 asks without signalling, on macOS as on Linux -- unlike a `/proc/{pid}` look, which
+/// on a Mac finds nothing whether the process is there or not, and so proved nothing. A
+/// successful kill or EPERM says it is still there; a pid `kill` cannot be asked about,
+/// or any other error, is not proven gone. A zombie still answers until it is reaped, so
+/// callers poll: the leader is reaped by whoever started it, and an orphan by init.
+fn pid_gone(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: `kill(2)` with signal 0 sends nothing; it only asks, and has no other
+    // precondition.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Whether every pid is gone, waited for up to a generous bound (`secs`): a slow machine
+/// and init reaping an orphan take their seconds. True only when `pid_gone` said so of
+/// every pid there was.
+fn wait_gone(pids: &[u32], secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if pids.iter().all(|&p| pid_gone(p)) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn ensure_creates_a_missing_session_types_the_line_and_sees_the_fake_claude() {
@@ -7602,13 +7639,31 @@ const FAKE_SSH: &str = r#"#!/bin/sh
 # ssh of the tests: says its argv; for the destination it is sent to, it lingers in a process of
 # its own while `group/<dest>` is there (which then gets both pids), sleeps as long as
 # `sleep/<dest>` says, and exits with what `exit/<dest>` says. Asked for the readiness check, it
-# answers as the remote home `home/<dest>` would: the command's own body runs there.
-{ for a; do printf '%s\n' "$a"; done; printf -- '---\n'; } >> "$CLAUDECAT_FAKE_SSH_LOG"
+# answers as the remote home `home/<dest>` would: the command's own body runs there. While
+# `meet/<dest>` is there (holding the other destinations), it leaves its mark in `mark/<dest>`
+# and waits -- bounded, generously -- until every other's mark is there, then leaves
+# `met/<dest>`: one after another they can never meet.
+{ for a; do printf '%s\n' "$a"; done; printf -- '---\n'; } > "$CLAUDECAT_FAKE_SSH_DIR/.call.$$"
+cat "$CLAUDECAT_FAKE_SSH_DIR/.call.$$" >> "$CLAUDECAT_FAKE_SSH_LOG"
+rm -f "$CLAUDECAT_FAKE_SSH_DIR/.call.$$"
 # as OpenSSH would: a first word that is no option is the destination, and the call is wrong
 [ "${1:-}" = "-o" ] || { echo "ssh of the tests: the first argument is '${1:-}', not -o" >&2; exit 99; }
 dest= prev= last=
 for a; do [ "$prev" = "--" ] && dest=$a; prev=$a; last=$a; done
 d="$CLAUDECAT_FAKE_SSH_DIR"
+if [ -e "$d/meet/$dest" ]; then
+  mkdir -p "$d/mark" "$d/met"
+  : > "$d/mark/$dest"
+  n=0; ok=0
+  while [ $n -lt 20 ]; do
+    ok=1
+    for peer in $(cat "$d/meet/$dest"); do [ -e "$d/mark/$peer" ] || ok=0; done
+    [ $ok = 1 ] && break
+    n=$((n+1)); sleep 1
+  done
+  [ $ok = 1 ] || exit 7
+  : > "$d/met/$dest"
+fi
 if [ -e "$d/group/$dest" ]; then sleep 40 & echo "$$ $!" > "$d/group/$dest"; fi
 if [ -e "$d/sleep/$dest" ]; then sleep "$(cat "$d/sleep/$dest")"; fi
 code=0
@@ -7627,6 +7682,8 @@ exit "$code"
 
 /// What the patrol runs on every other host, as the design writes it.
 const ENSURE_THERE: &str = "sh -c \"exec \\\"$HOME/.cargo/bin/claudecat\\\" fleet ensure\"";
+/// What the patrol asks a host it did not reach this round to do at the round's end.
+const PUSH_THERE: &str = "sh -c \"exec \\\"$HOME/.cargo/bin/claudecat\\\" fleet push\"";
 /// Everything the ssh program is given before `--`: its own name is not among it (OpenSSH would
 /// read that as the destination).
 const SSH_OPTIONS: [&str; 12] = [
@@ -7723,7 +7780,7 @@ impl PatrolRig {
             "the ssh of the tests is not there to be run"
         );
         let ssh = home.path().join("ssh");
-        for dir in ["exit", "sleep", "group"] {
+        for dir in ["exit", "sleep", "group", "meet"] {
             std::fs::create_dir_all(ssh.join(dir)).unwrap();
         }
         let mut path = std::ffi::OsString::from(&bin);
@@ -7767,6 +7824,7 @@ impl PatrolRig {
             .env("CLAUDECAT_RUNTIME_ROOT", self.path_of("run"))
             .env("CLAUDECAT_SSH_PROGRAM", self.path_of("bin/ssh"))
             .env("CLAUDECAT_PATROL_HOST_TIMEOUT_MS", "20000")
+            .env("CLAUDECAT_PATROL_PUSH_TIMEOUT_MS", "20000")
             .env(
                 "CLAUDECAT_SYSTEMD_UNIT_DIR",
                 self.path_of(".config/systemd/user"),
@@ -7812,6 +7870,24 @@ impl PatrolRig {
             .filter(|call| !call.trim().is_empty())
             .map(|call| call.lines().map(str::to_owned).collect())
             .collect()
+    }
+
+    /// Every call of the ssh of the tests that ran `command` there, as its argv.
+    fn calls_with(&self, command: &str) -> Vec<Vec<String>> {
+        self.ssh_calls()
+            .into_iter()
+            .filter(|c| c.last().map(String::as_str) == Some(command))
+            .collect()
+    }
+
+    /// The calls that ran `fleet ensure` there.
+    fn ensure_calls(&self) -> Vec<Vec<String>> {
+        self.calls_with(ENSURE_THERE)
+    }
+
+    /// The calls that asked the host to `fleet push` at a round's end.
+    fn push_calls(&self) -> Vec<Vec<String>> {
+        self.calls_with(PUSH_THERE)
     }
 
     fn host(&self, host: &str, ssh: &str) {
@@ -8275,11 +8351,13 @@ fn the_primary_patrols_over_ssh_and_only_a_reached_round_is_effective() {
     // a round that reaches nuc: its row is the only one with an enabled session
     let o = rig.run(&["fleet", "patrol"]);
     assert_eq!(code(&o), 0, "{}", text(&o.stderr));
-    let calls = rig.ssh_calls();
+    let calls = rig.ensure_calls();
     assert_eq!(calls.len(), 1, "{calls:?}");
     let mut expected = SSH_OPTIONS.map(String::from).to_vec();
     expected.extend(["--".to_owned(), "u@nuc".to_owned(), ENSURE_THERE.to_owned()]);
     assert_eq!(calls[0], expected);
+    // at the round's end gpu, which this round did not reach, was asked to push
+    assert_eq!(dests_of(&rig.push_calls()), ["u@gpu"]);
     assert!(
         out_lines(&o).iter().any(|l| l.starts_with("nuc: ok")),
         "{}",
@@ -8830,12 +8908,15 @@ fn a_host_silent_for_days_is_not_patrolled_and_the_round_exits_0() {
     assert_eq!(code(&o), 0, "{}", text(&o.stderr));
     let o = rig.run(&["fleet", "patrol"]);
     assert_eq!(code(&o), 0, "{}", text(&o.stderr));
-    let calls = rig.ssh_calls();
+    let calls = rig.ensure_calls();
     assert_eq!(
         calls.len(),
         1,
-        "only the fresh host was ssh'd to: {calls:?}"
+        "only the fresh host was ensured over ssh: {calls:?}"
     );
+    // but at the round's end both unreached hosts were asked to push: the silent one
+    // (so it reports again) and gpu, which has no enabled row
+    assert_eq!(dests_of(&rig.push_calls()), ["u@gpu", "u@old"]);
     assert!(
         calls[0].contains(&"u@fresh".to_owned()),
         "the fresh host: {:?}",
@@ -8855,10 +8936,19 @@ fn a_host_silent_for_days_is_not_patrolled_and_the_round_exits_0() {
         said_of(&v, "fresh"),
         Some((json!("ok"), "ensure answered exit 0".to_owned()))
     );
-    // and again: still silent, still no ssh to it, still no error; the count goes on
+    // and again: still silent, still no ensure to it, still no error; the count goes on
     let o = rig.run(&["fleet", "patrol"]);
     assert_eq!(code(&o), 0, "{}", text(&o.stderr));
-    assert_eq!(rig.ssh_calls().len(), 2, "fresh again, old never");
+    assert_eq!(
+        rig.ensure_calls().len(),
+        2,
+        "fresh again, old never ensured"
+    );
+    assert_eq!(
+        dests_of(&rig.push_calls()),
+        ["u@gpu", "u@gpu", "u@old", "u@old"],
+        "old is asked to push every round, as gpu is"
+    );
     let v = rig.result();
     let said = |host: &str| {
         v["hosts"]
@@ -8877,6 +8967,240 @@ fn a_host_silent_for_days_is_not_patrolled_and_the_round_exits_0() {
         .find(|h| h["host"] == "old")
         .unwrap();
     assert_eq!(old["consecutive"], 2, "{v}");
+}
+
+/// The destinations of `calls`, after `--`, sorted.
+fn dests_of(calls: &[Vec<String>]) -> Vec<String> {
+    let mut dests: Vec<String> = calls
+        .iter()
+        .map(|c| {
+            let at = c
+                .iter()
+                .position(|a| a == "--")
+                .expect("no `--` in the call");
+            c[at + 1].clone()
+        })
+        .collect();
+    dests.sort();
+    dests
+}
+
+/// At a round's end the hosts it did not reach are asked to push once over ssh: a macOS
+/// host, a silent one and one with disabled rows only. This machine, a host ensure
+/// reached, one whose ssh just failed and a row that cannot be used are not asked. A
+/// failed push changes no result file, history or exit code: the same round with the
+/// push answering writes both files byte for byte the same.
+#[test]
+fn the_hosts_not_reached_are_asked_to_push_and_a_failed_push_changes_nothing() {
+    use claudecat::fleet::rfc3339_utc;
+    use claudecat::fleet_patrol::HISTORY_FILE;
+    let build = |push_fails: bool| {
+        let rig = PatrolRig::new();
+        let me = this_host();
+        rig.host(&me, "u@me");
+        rig.host("gpu", "u@gpu");
+        for host in ["nuc", "down", "mac", "old", "dead"] {
+            rig.host(host, &format!("u@{host}"));
+        }
+        rig.session("nuc", "s", 1);
+        rig.session("down", "s", 1);
+        rig.session("mac", "s", 1);
+        rig.pushed("mac", "macos");
+        rig.session("old", "s", 1);
+        rig.session("dead", "s", 0);
+        exec(
+            &rig.db,
+            "INSERT INTO claudecat_fleet_hosts (host, ssh, updated_at) VALUES ('bad', '-oProxyCommand=touch x@y', '2026-11-29T00:00:00Z')",
+        );
+        rig.session("bad", "s", 1);
+        // `old` last reported five days ago; `down`'s ssh fails this round (255)
+        exec(
+            &rig.db,
+            &format!(
+                "UPDATE claudecat_fleet SET updated_at = {} WHERE host = 'old'",
+                sql_text(&rfc3339_utc(now() - 5 * 86_400))
+            ),
+        );
+        std::fs::write(rig.ssh.join("exit/u@down"), "255\n").unwrap();
+        if push_fails {
+            std::fs::write(rig.ssh.join("exit/u@dead"), "255\n").unwrap();
+        }
+        assert_eq!(code(&rig.assign(".", "gpu")), 0);
+        rig
+    };
+    let failing = build(true);
+    let o = failing.run(&["fleet", "patrol"]);
+    // `bad` is invalid: an error either way. The push failure adds nothing.
+    assert_eq!(code(&o), 1, "{}{}", text(&o.stdout), text(&o.stderr));
+    // ensure ran only where it always did: nuc reached, down failed
+    assert_eq!(dests_of(&failing.ensure_calls()), ["u@down", "u@nuc"]);
+    // push asked of gpu (no enabled row), mac, old (silent) and dead (disabled only):
+    // not me, not nuc (reached), not down (just failed), not bad (unusable)
+    let pushes = failing.push_calls();
+    assert_eq!(
+        dests_of(&pushes),
+        ["u@dead", "u@gpu", "u@mac", "u@old"],
+        "{pushes:?}"
+    );
+    let mut expected = SSH_OPTIONS.map(String::from).to_vec();
+    expected.extend(["--".to_owned(), "u@mac".to_owned(), PUSH_THERE.to_owned()]);
+    assert!(
+        pushes.contains(&expected),
+        "mac's push is ssh_argv with the fixed command: {pushes:?}"
+    );
+    assert!(
+        failing
+            .ssh_calls()
+            .iter()
+            .all(|c| !c.contains(&"u@me".to_owned()) && !c.contains(&"u@bad".to_owned())),
+        "this machine and the unusable row were never ssh'd to: {:?}",
+        failing.ssh_calls()
+    );
+    let err = text(&o.stderr);
+    let dead_lines: Vec<&str> = err
+        .lines()
+        .filter(|l| l.contains("dead") && l.contains("asking it to push failed"))
+        .collect();
+    assert_eq!(dead_lines.len(), 1, "one line for the failed push: {err}");
+    assert!(dead_lines[0].contains("ssh exited 255"), "{err}");
+    assert_eq!(
+        err.lines()
+            .filter(|l| l.contains("asking it to push failed"))
+            .count(),
+        1,
+        "only the failed push is told: {err}"
+    );
+    assert!(
+        err.lines()
+            .any(|l| l.contains("bad") && l.contains("not asked to push")),
+        "the unusable row is logged: {err}"
+    );
+    let v = failing.result();
+    assert!(
+        said_of(&v, "mac").is_none(),
+        "macOS is still not a result: {v}"
+    );
+    assert!(said_of(&v, "dead").is_none(), "a push is no result: {v}");
+    assert_eq!(said_of(&v, "old").unwrap().0, json!("silent"));
+    assert_eq!(said_of(&v, "nuc").unwrap().0, json!("ok"));
+    assert_eq!(said_of(&v, "down").unwrap().0, json!("unreachable"));
+    assert!(
+        failing.age("primary", "heartbeat_at") <= 5 && failing.age("primary", "effective_at") <= 5,
+        "the heartbeat is what the reached ensure made it"
+    );
+    // the same round with the push answering: result, history and exit byte for byte
+    // the same (the heartbeat stamps are the wall clock's own, so their freshness is
+    // what is compared, above and here)
+    let answering = build(false);
+    let o2 = answering.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o2), code(&o), "the push changed the exit code");
+    assert_eq!(
+        std::fs::read(answering.result_file()).unwrap(),
+        std::fs::read(failing.result_file()).unwrap(),
+        "the push changed the result file"
+    );
+    assert_eq!(
+        std::fs::read(answering.path_of("data").join(HISTORY_FILE)).unwrap(),
+        std::fs::read(failing.path_of("data").join(HISTORY_FILE)).unwrap(),
+        "the push changed the history"
+    );
+    assert!(
+        answering.age("primary", "heartbeat_at") <= 5
+            && answering.age("primary", "effective_at") <= 5
+    );
+}
+
+/// The hosts asked to push are asked at the same time, proved by a meeting and not by
+/// comparing durations: each hanging one's ssh of the tests leaves its mark and waits
+/// until it sees the others' (bounded, generously in the fake), then hangs as before;
+/// one after another the first could never meet. All of them then end at the one push
+/// limit, each killed with its process group and left with nothing running.
+#[test]
+fn hosts_asked_to_push_run_at_the_same_time_and_are_killed_at_the_limit() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    rig.session("nuc", "bsrnuc", 1);
+    for host in ["p1", "p2", "p3"] {
+        rig.host(host, &format!("u@{host}"));
+        std::fs::write(rig.ssh.join(format!("sleep/u@{host}")), "30\n").unwrap();
+        std::fs::write(rig.ssh.join(format!("group/u@{host}")), "").unwrap();
+        let peers: Vec<String> = ["p1", "p2", "p3"]
+            .iter()
+            .filter(|p| **p != host)
+            .map(|p| format!("u@{p}"))
+            .collect();
+        std::fs::write(
+            rig.ssh.join(format!("meet/u@{host}")),
+            format!("{}\n", peers.join(" ")),
+        )
+        .unwrap();
+    }
+    assert_eq!(code(&rig.assign(".", "gpu")), 0);
+    // a generous push limit: the three have to start and meet within it, and macOS is
+    // slow to start a new program. What proves they ran together is the meeting below,
+    // not how long the round took.
+    let began = std::time::Instant::now();
+    let o = rig
+        .command_in(
+            &rig.path_of("data"),
+            None,
+            &[("CLAUDECAT_PATROL_PUSH_TIMEOUT_MS", "10000")],
+            &["fleet", "patrol"],
+        )
+        .output()
+        .unwrap();
+    let elapsed = began.elapsed();
+    assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
+    for host in ["p1", "p2", "p3"] {
+        assert!(
+            rig.ssh.join(format!("met/u@{host}")).exists(),
+            "{host} never met the others: the pushes did not run at the same time \
+             (elapsed {elapsed:?})"
+        );
+    }
+    // a wide sanity bound on the whole round only, for slow starts: the meeting above
+    // is the proof, this only says the round came back at all in good time
+    assert!(
+        elapsed < std::time::Duration::from_secs(60),
+        "the whole round took {elapsed:?}"
+    );
+    assert_eq!(
+        dests_of(&rig.push_calls()),
+        ["u@gpu", "u@p1", "u@p2", "u@p3"],
+        "the three hanging hosts, and gpu which has no enabled row"
+    );
+    assert_eq!(dests_of(&rig.ensure_calls()), ["u@nuc"]);
+    let err = text(&o.stderr);
+    assert_eq!(
+        err.lines()
+            .filter(|l| l.contains("asking it to push failed") && l.contains("10 s"))
+            .count(),
+        3,
+        "one line per timed-out push: {err}"
+    );
+    // the ssh of the tests and the process each started are gone, killed by group
+    let mut all: Vec<u32> = Vec::new();
+    let mut guards: Vec<Group> = Vec::new();
+    for host in ["p1", "p2", "p3"] {
+        let pids: Vec<u32> = std::fs::read_to_string(rig.ssh.join(format!("group/u@{host}")))
+            .unwrap_or_else(|e| panic!("{host}'s group file could not be read: {e}"))
+            .split(' ')
+            .map(|p| p.trim().parse().expect("a pid the ssh of the tests wrote"))
+            .collect();
+        guards.push(Group(pids[0]));
+        all.extend(pids);
+    }
+    // gone means `kill(pid, 0)` says ESRCH (`pid_gone`), waited for generously: a
+    // `/proc/{pid}` look would say "gone" on macOS whether they were or not
+    assert!(
+        wait_gone(&all, 20),
+        "left running after the limit: {all:?} still there by kill(pid, 0)"
+    );
+    // gone: these ids may be another group's from here on, and are not to be killed
+    guards.into_iter().for_each(std::mem::forget);
 }
 
 #[test]
@@ -9397,9 +9721,10 @@ fn this_machine_s_own_rows_are_ensured_here_and_never_over_ssh() {
     let o = rig.run(&["fleet", "patrol"]);
     // the tmux of the rig refuses everything, so where ensure acts it ends with 1: an error, and
     // reported (`ENSURE_HERE` for what a Mac answers)
-    let calls = rig.ssh_calls();
+    let calls = rig.ensure_calls();
     assert_eq!(calls.len(), 1, "{}{}", text(&o.stdout), text(&o.stderr));
     assert!(calls[0].contains(&"u@nuc".to_owned()) && !calls[0].contains(&"u@me".to_owned()));
+    assert_eq!(dests_of(&rig.push_calls()), ["u@gpu"]);
     let v = rig.result();
     assert_eq!(said_of(&v, "nuc").unwrap().0, json!("ok"));
     let mine = said_of(&v, &me).unwrap();
@@ -9482,7 +9807,7 @@ fn each_exit_code_means_what_the_design_says_and_an_invalid_row_is_never_run() {
     assert!(said_of(&v, "bad").unwrap().1.contains("invalid ssh row"));
     // five hosts over ssh, each with `--` before its destination and the fixed command; the row
     // that cannot be used and the Mac are not run
-    let calls = rig.ssh_calls();
+    let calls = rig.ensure_calls();
     assert_eq!(calls.len(), 5, "{calls:?}");
     for call in &calls {
         let dashdash = call.iter().position(|a| a == "--").unwrap();
@@ -9490,6 +9815,17 @@ fn each_exit_code_means_what_the_design_says_and_an_invalid_row_is_never_run() {
         assert!(call[dashdash + 1].starts_with("u@") && !call[dashdash + 1].contains("bad"));
         assert_eq!(call[dashdash + 2], ENSURE_THERE);
     }
+    // at the round's end only gpu was asked to push (no enabled row of its own): the
+    // five ensured were reached, the unusable row is logged and never run, and the Mac
+    // has no row here to be asked by
+    assert_eq!(dests_of(&rig.push_calls()), ["u@gpu"]);
+    assert!(
+        text(&o.stderr)
+            .lines()
+            .any(|l| l.contains("bad") && l.contains("not asked to push")),
+        "{}",
+        text(&o.stderr)
+    );
     assert!(
         out_lines(&o)
             .iter()
@@ -9527,6 +9863,11 @@ fn a_host_past_its_timeout_is_killed_with_its_process_group_and_reported() {
     );
     let v = rig.result();
     assert_eq!(v["hosts"][0]["result"].clone(), json!("timeout"));
+    assert_eq!(
+        dests_of(&rig.ssh_calls()),
+        ["u@gpu", "u@nuc"],
+        "nuc, whose ssh timed out this round, was not asked to push again; gpu was"
+    );
     assert!(
         rig.age("primary", "effective_at") > 800_000_000,
         "a host past its timeout was not reached: effective_at was old before the round and must stay so"
@@ -9542,20 +9883,12 @@ fn a_host_past_its_timeout_is_killed_with_its_process_group_and_reported() {
         .map(|p| p.trim().parse().unwrap())
         .collect();
     let _guard = Group(pids[0]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while std::time::Instant::now() < deadline
-        && pids
-            .iter()
-            .any(|&p| std::path::Path::new(&format!("/proc/{p}")).exists())
-    {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    for &p in &pids {
-        assert!(
-            !std::path::Path::new(&format!("/proc/{p}")).exists(),
-            "{p} was left running"
-        );
-    }
+    // gone by `kill(pid, 0)` (ESRCH), waited for generously, as in the push test above:
+    // a `/proc/{pid}` look proves nothing on macOS
+    assert!(
+        wait_gone(&pids, 20),
+        "left running after the limit: {pids:?} still there by kill(pid, 0)"
+    );
 }
 
 #[test]
@@ -9579,7 +9912,8 @@ fn a_round_reaches_a_host_that_takes_3_s_to_answer() {
         began.elapsed()
     );
     assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
-    assert_eq!(rig.ssh_calls().len(), 1);
+    assert_eq!(dests_of(&rig.ensure_calls()), ["u@nuc"]);
+    assert_eq!(dests_of(&rig.push_calls()), ["u@gpu"]);
     assert_eq!(
         said_of(&rig.result(), "nuc"),
         Some((json!("ok"), "ensure answered exit 0".to_owned()))
@@ -9714,8 +10048,9 @@ fn the_ssh_program_is_given_an_option_first_and_the_destination_once() {
     let o = rig.assign(".", "gpu");
     assert_eq!(code(&o), 0, "{}", text(&o.stderr));
     let o = rig.run(&["fleet", "patrol"]);
-    let calls = rig.ssh_calls();
+    let calls = rig.ensure_calls();
     assert_eq!(calls.len(), 1, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert_eq!(dests_of(&rig.push_calls()), ["u@gpu"]);
     // OpenSSH reads the first word that is no option as the destination: the program's own
     // name, or anything else, must not come before the options
     assert_eq!(calls[0][0], "-o", "the first argument: {calls:?}");
@@ -9774,6 +10109,11 @@ fn ensure_run_on_this_machine_does_not_make_a_round_effective() {
     assert!(
         rig.age("primary", "effective_at") > 800_000_000,
         "a run on this machine is no remote that answered: effective_at must not move"
+    );
+    assert_eq!(
+        dests_of(&rig.push_calls()),
+        ["u@gpu"],
+        "gpu answered a push and nuc, just failed, was not asked: neither moves effective_at"
     );
 }
 
@@ -9993,7 +10333,7 @@ fn a_round_runs_alone_on_this_machine_and_a_second_does_nothing() {
     std::fs::remove_file(rig.ssh.join("sleep/u@nuc")).unwrap();
     let o = rig.run(&["fleet", "patrol"]);
     assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
-    assert_eq!(rig.ssh_calls().len(), 2);
+    assert_eq!(rig.ensure_calls().len(), 2);
 }
 
 #[test]
@@ -10121,7 +10461,7 @@ fn a_role_table_made_by_an_earlier_build_is_migrated_by_show_assign_and_a_round(
     // is refreshed under the generation the round read
     let o = rig.run(&["fleet", "patrol"]);
     assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
-    assert_eq!(rig.ssh_calls().len(), 1, "nuc's row ran over ssh");
+    assert_eq!(rig.ensure_calls().len(), 1, "nuc's row ran over ssh");
     assert!(
         rig.age("primary", "heartbeat_at") <= 5 && rig.age("primary", "effective_at") <= 5,
         "the round's heartbeat was written"
@@ -10164,7 +10504,7 @@ fn the_first_round_on_a_machine_without_a_data_dir_runs() {
         .output()
         .unwrap();
     assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
-    assert_eq!(rig.ssh_calls().len(), 1, "the round ran nuc's row");
+    assert_eq!(rig.ensure_calls().len(), 1, "the round ran nuc's row");
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     for dir in ["fresh", "fresh/machine", "fresh/machine/data"] {
         assert_eq!(mode(&rig.path_of(dir)), 0o700, "{dir}");
@@ -10180,7 +10520,7 @@ fn the_first_round_on_a_machine_without_a_data_dir_runs() {
         .output()
         .unwrap();
     assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
-    assert_eq!(rig.ssh_calls().len(), 2);
+    assert_eq!(rig.ensure_calls().len(), 2);
 }
 
 #[test]
@@ -10227,6 +10567,16 @@ fn a_round_stops_starting_hosts_once_its_budget_is_spent_and_the_rest_are_skippe
     );
     assert_eq!(rig.ssh_calls().len(), 2, "nothing was started for c or d");
     assert!(
+        rig.push_calls().is_empty(),
+        "a round that ran out of budget asks no host to push: {:?}",
+        rig.push_calls()
+    );
+    assert!(
+        text(&o.stderr).contains("the round budget is spent: no host is asked to push"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert!(
         out_lines(&o)
             .iter()
             .any(|l| l == "c: skipped — round budget"),
@@ -10242,7 +10592,12 @@ fn a_round_stops_starting_hosts_once_its_budget_is_spent_and_the_rest_are_skippe
     std::fs::remove_file(rig.ssh.join("sleep/u@b")).unwrap();
     let o = round("60000");
     assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
-    assert_eq!(rig.ssh_calls().len(), 6);
+    assert_eq!(rig.ensure_calls().len(), 6);
+    assert_eq!(
+        dests_of(&rig.push_calls()),
+        ["u@gpu"],
+        "with the budget back, the unreached gpu is asked to push (the first round asked nobody)"
+    );
     let v = rig.result();
     assert_eq!(
         (
