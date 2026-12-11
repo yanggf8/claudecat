@@ -1264,11 +1264,14 @@ fn sync_sleep_told_bounded<H: Http>(
 ///
 /// It does not use the readings and the list read before the round (a round can take
 /// hours; another patrol host may have told newer states meanwhile): it reads both again
-/// with `always_on_and_sleep()` (one request), then the watcher, then the told rows (in
-/// `sync_sleep_told`). A list that does not parse or a read that fails posts, records and
-/// forgets nothing, and says one line on stderr. While no watcher is set it likewise
-/// posts, records and forgets nothing. Once `bound` of the step is used no further post
-/// is started; what is left is told by the next round, said in one line.
+/// with `always_on_sleep_wake()` (one request), then the watcher, then the told rows (in
+/// `sync_sleep_told`). Each table of that request is judged on its own result: the
+/// scheduled-wake tables are not read here at all, so their failure costs one line on
+/// stderr and takes nothing from the sleep posting, while a sleep table (or the list)
+/// that cannot be read posts, records and forgets nothing, as before, and says one line
+/// on stderr. While no watcher is set it likewise posts, records and forgets nothing.
+/// Once `bound` of the step is used no further post is started; what is left is told by
+/// the next round, said in one line.
 fn post_sleep_changes<H: Http>(
     store: &Store<'_, H>,
     board: &dyn crate::fleet_wake::Board,
@@ -1282,8 +1285,39 @@ fn post_sleep_changes<H: Http>(
             bound.as_secs()
         )
     };
-    let (always_on, readings) = match store.always_on_and_sleep() {
-        Ok((value, readings)) => {
+    let got = match store.always_on_sleep_wake() {
+        Ok(got) => got,
+        Err(e) => {
+            eprintln!(
+                "fleet patrol: the sleep states could not be told: {}",
+                printable(&e)
+            );
+            return;
+        }
+    };
+    let crate::fleet_settings::SleepWake {
+        always_on: always_on_value,
+        sleep,
+        wake_settings,
+        wakes,
+    } = got;
+    // the wake tables ride in the same request but are nothing this step reads: their
+    // failure is one line and the sleep posting goes on exactly as it would have
+    let mut wake_problems: Vec<String> = Vec::new();
+    if let Err(e) = &wake_settings {
+        wake_problems.push(format!("the wake-timer settings: {e}"));
+    }
+    if let Err(e) = &wakes {
+        wake_problems.push(format!("the last scheduled wakes: {e}"));
+    }
+    if !wake_problems.is_empty() {
+        eprintln!(
+            "fleet patrol: the scheduled wakes could not be read: {}",
+            printable(&wake_problems.join("; "))
+        );
+    }
+    let (always_on, readings) = match (always_on_value, sleep) {
+        (Ok(value), Ok(readings)) => {
             let always_on = match value {
                 None => Vec::new(),
                 Some(v) => match crate::fleet_settings::parse_always_on(&v) {
@@ -1299,7 +1333,14 @@ fn post_sleep_changes<H: Http>(
             };
             (always_on, readings)
         }
-        Err(e) => {
+        (Err(e), _) => {
+            eprintln!(
+                "fleet patrol: the sleep states could not be told: {}",
+                printable(&e)
+            );
+            return;
+        }
+        (_, Err(e)) => {
             eprintln!(
                 "fleet patrol: the sleep states could not be told: {}",
                 printable(&e)
@@ -3564,6 +3605,47 @@ mod tests {
         db.stamp(crate::fleet_settings::CREATE_SETTINGS_SQL);
         db.stamp("CREATE TABLE claudecat_fleet_sleep (host TEXT)");
         db.stamp(crate::fleet_store::CREATE_SLEEP_TOLD_SQL);
+        db.stamp("INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[\"nuc\"]', '2026-12-10T00:00:00Z')");
+        db.stamp("INSERT INTO claudecat_fleet_settings VALUES ('patrol_notify', 'aib:fleet:watch', '2026-12-10T00:00:00Z')");
+        db.stamp("INSERT INTO claudecat_fleet_sleep_told VALUES ('nuc', 'sleep', '2026-12-10T00:00:00Z')");
+        let board = FakeBoard::new();
+        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        assert!(board.posts.borrow().is_empty(), "no post without readings");
+        assert_eq!(
+            told_states(&db),
+            vec![("nuc".to_owned(), "sleep".to_owned())]
+        );
+    }
+
+    #[test]
+    fn a_wake_table_that_cannot_be_read_takes_no_sleep_message_from_the_last_step() {
+        // the wake table is another writer's shape, so its SELECT in the one request
+        // fails -- but the step reads no wake table: `nuc` changed from sleeping to
+        // never, so that change is still posted and its told row still forgotten,
+        // exactly as with a readable wake table
+        let db = sleep_step_db(Some("[\"nuc\"]"), true, Some((0, 0)), &[("nuc", "sleep")]);
+        db.stamp("CREATE TABLE claudecat_fleet_wake (host TEXT)");
+        let board = FakeBoard::new();
+        let clock = FakeClock::default();
+        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "the sleep change was still told"
+        );
+        assert_eq!(
+            told_states(&db),
+            vec![("nuc".to_owned(), "never".to_owned())],
+            "and recorded as told: {:?}",
+            told_states(&db)
+        );
+        // the other direction stands as it did (see the test above): the sleep table
+        // unreadable, nothing is posted -- here with the wake table readable and made
+        let db = Sqlite::new();
+        db.stamp(crate::fleet_settings::CREATE_SETTINGS_SQL);
+        db.stamp("CREATE TABLE claudecat_fleet_sleep (host TEXT)");
+        db.stamp(crate::fleet_store::CREATE_SLEEP_TOLD_SQL);
+        db.stamp(crate::fleet_store::CREATE_WAKE_SQL);
         db.stamp("INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[\"nuc\"]', '2026-12-10T00:00:00Z')");
         db.stamp("INSERT INTO claudecat_fleet_settings VALUES ('patrol_notify', 'aib:fleet:watch', '2026-12-10T00:00:00Z')");
         db.stamp("INSERT INTO claudecat_fleet_sleep_told VALUES ('nuc', 'sleep', '2026-12-10T00:00:00Z')");

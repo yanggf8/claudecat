@@ -313,7 +313,7 @@ fn push_run_inner(
 /// resolution, which ureq runs before applying any deadline and cannot interrupt (see
 /// `fleet_store`).
 /// `total` is the whole run's budget, the one the error states; the phase is named, always.
-fn run_phase<T: Send + 'static>(
+pub(crate) fn run_phase<T: Send + 'static>(
     phase: &'static str,
     total: Duration,
     budget: Duration,
@@ -431,35 +431,123 @@ fn fleet_json(rows: &[Summary], supervisor: &crate::fleet_afk::Supervisor, now: 
     serde_json::to_string_pretty(&value).unwrap_or_else(|_| "[]".into())
 }
 
+/// What the one added request of `fleet` was parsed into: the always-on hosts and
+/// their sleep readings, and the wake-timer settings with the last wake records.
+struct SleepWakeContext {
+    hosts: Vec<String>,
+    readings: Vec<crate::fleet_store::SleepReading>,
+    wake_settings: Vec<(String, crate::fleet_wake_timer::WakeTimerSetting)>,
+    wakes: Vec<crate::fleet_store::WakeRecord>,
+}
+
 /// The always-on list and the last sleep readings for `fleet`'s sleep line and `sleep`
-/// fields: one added Turso request (both queries in one pipeline call, `always_on_and_sleep`).
-/// `None` where the list is not set (nothing claimed), and where a table or the setting value
-/// cannot be read: then one line on stderr at most, and nothing else of `fleet` changes. An
-/// empty list is set and claims nothing.
-fn fleet_sleep_context() -> Option<(Vec<String>, Vec<crate::fleet_store::SleepReading>)> {
-    match open_store().and_then(|s| s.always_on_and_sleep()) {
-        Ok((Some(value), readings)) => match crate::fleet_settings::parse_always_on(&value) {
-            Ok(hosts) => Some((hosts, readings)),
-            Err(e) => {
-                // `printable`: the error text stays within this one line
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "fleet: the always-on hosts' sleep settings cannot be read: {}",
-                    printable(&e)
-                );
-                None
-            }
-        },
-        Ok((None, _)) => None,
+/// fields, and the wake-timer settings with the last wake records for its scheduled-wake
+/// line and `wake_timer` fields: one added Turso request (every query in one pipeline
+/// call, `always_on_sleep_wake`), each table judged on its own result. A table that
+/// cannot be read costs one line on stderr at most -- every problem named in that same
+/// line -- and nothing else of `fleet` changes: either half stands without the other (a
+/// wake table that cannot be read takes away no sleep line; a sleep table that cannot be
+/// read takes away no wake line), and within a half both of its tables must have been
+/// read, so what could not be told is claimed neither way, as before. A setting value
+/// that cannot be read is named in that same one line and counts as not set. An unset or
+/// empty always-on list claims nothing for the sleep line, and no wake-timer setting
+/// means no wake line at all.
+fn fleet_sleep_context() -> Option<SleepWakeContext> {
+    let store = match open_store() {
+        Ok(s) => s,
         Err(e) => {
             let _ = writeln!(
                 std::io::stderr(),
                 "fleet: the always-on hosts' sleep settings cannot be read: {}",
                 printable(&e)
             );
-            None
+            return None;
         }
+    };
+    let got = match store.always_on_sleep_wake() {
+        Ok(got) => got,
+        Err(e) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "fleet: the always-on hosts' sleep settings cannot be read: {}",
+                printable(&e)
+            );
+            return None;
+        }
+    };
+    let crate::fleet_settings::SleepWake {
+        always_on,
+        sleep,
+        wake_settings,
+        wakes,
+    } = got;
+    let mut problems: Vec<String> = Vec::new();
+    // the sleep half stands only where both its tables were read, as on main where the
+    // whole request failed: no list or no readings, no sleep line and no `sleep` field
+    let (hosts, readings) = match (always_on, sleep) {
+        (Ok(Some(value)), Ok(readings)) => {
+            let hosts = match crate::fleet_settings::parse_always_on(&value) {
+                Ok(hosts) => hosts,
+                Err(e) => {
+                    problems.push(format!("the always-on hosts' sleep settings: {e}"));
+                    Vec::new()
+                }
+            };
+            (hosts, readings)
+        }
+        (Ok(None), Ok(readings)) => (Vec::new(), readings),
+        (always_on, sleep) => {
+            if let Err(e) = always_on {
+                problems.push(format!("the always-on hosts' sleep settings: {e}"));
+            }
+            if let Err(e) = sleep {
+                problems.push(format!("the hosts' sleep readings: {e}"));
+            }
+            (Vec::new(), Vec::new())
+        }
+    };
+    // the wake half likewise: a settings table or a wake table unread, no wake line and
+    // no `wake_timer` field, while the sleep half above stands on its own
+    let (wake_settings_out, wakes_out) = match (wake_settings, wakes) {
+        (Ok(stored), Ok(records)) => {
+            let mut parsed = Vec::new();
+            for (key, value) in &stored {
+                let Some(host) = key.strip_prefix("wake_timer:") else {
+                    continue;
+                };
+                match crate::fleet_wake_timer::WakeTimerSetting::from_value(value) {
+                    Ok(setting) => parsed.push((host.to_owned(), setting)),
+                    Err(e) => problems.push(format!(
+                        "the wake-timer setting of {}: {e}",
+                        printable(host)
+                    )),
+                }
+            }
+            (parsed, records)
+        }
+        (wake_settings, wakes) => {
+            if let Err(e) = wake_settings {
+                problems.push(format!("the wake-timer settings: {e}"));
+            }
+            if let Err(e) = wakes {
+                problems.push(format!("the last scheduled wakes: {e}"));
+            }
+            (Vec::new(), Vec::new())
+        }
+    };
+    if !problems.is_empty() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet: the sleep settings cannot be read: {}",
+            printable(&problems.join("; "))
+        );
     }
+    Some(SleepWakeContext {
+        hosts,
+        readings,
+        wake_settings: wake_settings_out,
+        wakes: wakes_out,
+    })
 }
 
 /// Every machine's latest snapshot: a table, or JSON. The JSON is the array of hosts it always
@@ -479,8 +567,13 @@ pub fn show(json: bool) -> i32 {
     } else {
         fleet_sleep_context()
     };
-    if let Some((hosts, readings)) = &sleep_context {
-        attach_sleep(&mut rows, hosts, readings);
+    if let Some(context) = &sleep_context {
+        attach_sleep(&mut rows, &context.hosts, &context.readings);
+        crate::fleet_wake_timer::attach_wake_timers(
+            &mut rows,
+            &context.wake_settings,
+            &context.wakes,
+        );
     }
     if json {
         let now = crate::gate::unix_now();
@@ -516,8 +609,17 @@ pub fn show(json: bool) -> i32 {
         }
         // the always-on hosts that will sleep or cannot be told, just above the table;
         // nothing where no host qualifies, the list is not set, or it could not be read
-        if let Some((hosts, readings)) = &sleep_context {
-            if let Some(line) = sleep_line(hosts, readings) {
+        if let Some(context) = &sleep_context {
+            if let Some(line) = sleep_line(&context.hosts, &context.readings) {
+                println!("{line}");
+            }
+            // the scheduled-wake line beside it, just above the table; nothing where no
+            // host has a setting
+            if let Some(line) = crate::fleet_wake_timer::wake_timer_line(
+                &context.wake_settings,
+                &context.wakes,
+                now,
+            ) {
                 println!("{line}");
             }
         }

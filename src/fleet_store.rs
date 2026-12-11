@@ -36,6 +36,23 @@ pub const SELECT_SLEEP_TOLD_SQL: &str =
     "SELECT host, state, updated_at FROM claudecat_fleet_sleep_told ORDER BY host";
 pub const UPSERT_SLEEP_TOLD_SQL: &str = "INSERT INTO claudecat_fleet_sleep_told (host, state, updated_at) VALUES (?, ?, ?) ON CONFLICT(host) DO UPDATE SET state = excluded.state, updated_at = excluded.updated_at";
 pub const DELETE_SLEEP_TOLD_SQL: &str = "DELETE FROM claudecat_fleet_sleep_told WHERE host = ?";
+/// One host's last scheduled wake (`fleet_wake_timer`): when it woke and went to sleep, what
+/// woke it and from which state, the task's next start then, and when the round recorded it
+/// (RFC 3339 UTC; `NULL` where a thing cannot be told -- never an empty string for that). Its
+/// own table, one row per host replaced each round: the snapshot payload is rewritten by every
+/// push, so a wake kept there would be erased by the next push that did not take one.
+/// `recorded_at` is the time the record's reading was taken, not of the write: a write delayed
+/// by retries or by a slow network carries the reading's time, so an older reading arriving
+/// late must not replace a newer record. Both sides of the comparison in `UPSERT_WAKE_SQL`
+/// are RFC 3339 UTC of one fixed width (`fleet::rfc3339_utc`: `YYYY-MM-DDTHH:MM:SSZ`, always
+/// 20 characters), so comparing them as text is comparing them as times.
+pub const CREATE_WAKE_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_wake (host TEXT PRIMARY KEY, woke_at TEXT, slept_at TEXT, source TEXT, from_state TEXT, next_at TEXT, recorded_at TEXT NOT NULL)";
+/// Replace the stored wake only where the new `recorded_at` is not older than the stored
+/// one: a delayed older record (`excluded.recorded_at` below the stored reading time) leaves
+/// the newer record standing.
+pub const UPSERT_WAKE_SQL: &str = "INSERT INTO claudecat_fleet_wake (host, woke_at, slept_at, source, from_state, next_at, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host) DO UPDATE SET woke_at = excluded.woke_at, slept_at = excluded.slept_at, source = excluded.source, from_state = excluded.from_state, next_at = excluded.next_at, recorded_at = excluded.recorded_at WHERE excluded.recorded_at >= claudecat_fleet_wake.recorded_at";
+pub const SELECT_WAKE_SQL: &str =
+    "SELECT host, woke_at, slept_at, source, from_state, next_at, recorded_at FROM claudecat_fleet_wake ORDER BY host";
 /// How the error of a statement Turso refused begins (`Store::pipeline`), as told apart from a
 /// database that was not reached at all.
 pub(crate) const STATEMENT_FAILED: &str = "Turso statement failed";
@@ -269,12 +286,72 @@ pub fn idle_text(secs: u64) -> String {
     }
 }
 
+/// One host's last scheduled wake, as `claudecat_fleet_wake` keeps it. `source` and
+/// `from_state` are the display words the round read of the Windows event (see
+/// `fleet_wake_timer`); every field but `host` and `recorded_at` is `None` where it cannot
+/// be told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WakeRecord {
+    pub host: String,
+    pub woke_at: Option<String>,
+    pub slept_at: Option<String>,
+    pub source: Option<String>,
+    pub from_state: Option<String>,
+    pub next_at: Option<String>,
+    pub recorded_at: String,
+}
+
 /// What the patrol watcher was last told of one host's sleep state (`claudecat_fleet_sleep_told`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SleepTold {
     pub host: String,
     pub state: String,
     pub updated_at: String,
+}
+
+/// An `Option<String>` as a pipeline argument: its text, or SQL NULL where it is not known.
+fn opt_text_arg(v: &Option<String>) -> Value {
+    match v {
+        Some(text) => text_arg(text),
+        None => json!({"type": "null"}),
+    }
+}
+
+/// The upsert of one wake record: every value bound, none interpolated.
+pub fn upsert_wake_request(record: &WakeRecord) -> Value {
+    json!({"type": "execute", "stmt": {
+        "sql": UPSERT_WAKE_SQL,
+        "args": [
+            text_arg(&record.host),
+            opt_text_arg(&record.woke_at),
+            opt_text_arg(&record.slept_at),
+            opt_text_arg(&record.source),
+            opt_text_arg(&record.from_state),
+            opt_text_arg(&record.next_at),
+            text_arg(&record.recorded_at),
+        ],
+    }})
+}
+
+/// One stored wake record from its cells, or `None` where they are not what the table holds
+/// (a row another writer left wrong is skipped, never read as a value).
+pub(crate) fn wake_reading(row: &Value) -> Option<WakeRecord> {
+    let opt = |i: usize| -> Option<Option<String>> {
+        match crate::fleet_sessions::cell(row, i) {
+            crate::fleet_sessions::Cell::Null => Some(None),
+            crate::fleet_sessions::Cell::Text(text) => Some(Some(text)),
+            _ => None,
+        }
+    };
+    Some(WakeRecord {
+        host: crate::fleet_sessions::cell(row, 0).text()?.to_owned(),
+        woke_at: opt(1)?,
+        slept_at: opt(2)?,
+        source: opt(3)?,
+        from_state: opt(4)?,
+        next_at: opt(5)?,
+        recorded_at: crate::fleet_sessions::cell(row, 6).text()?.to_owned(),
+    })
 }
 
 /// An `Option<u64>` as a pipeline argument: its integer, or SQL NULL where it is not known.
@@ -325,6 +402,23 @@ pub struct Store<'a, H: Http> {
 impl<H: Http> Store<'_, H> {
     /// Send `statements` (plus a close) in one pipeline call; returns one result per statement.
     pub(crate) fn pipeline(&self, statements: Vec<Value>) -> Result<Vec<Value>, String> {
+        let mut out = Vec::new();
+        for result in self.pipeline_results(statements)? {
+            out.push(result?);
+        }
+        Ok(out)
+    }
+
+    /// Like `pipeline`, but the results are kept apart: one `Err` per statement Turso
+    /// refused (or the reply did not carry), in the statement's own place, so a caller
+    /// reading several tables in one request can judge each table on its own result
+    /// instead of losing every table to the first failure. Only a call that could not be
+    /// made at all -- the database not reached, or a reply that is not JSON -- is an
+    /// `Err` of the whole call, since then no statement has a result to judge.
+    pub(crate) fn pipeline_results(
+        &self,
+        statements: Vec<Value>,
+    ) -> Result<Vec<Result<Value, String>>, String> {
         let n = statements.len();
         let mut requests = statements;
         requests.push(json!({"type": "close"}));
@@ -339,12 +433,17 @@ impl<H: Http> Store<'_, H> {
             .map_err(|_| "Turso sent a reply that is not JSON".to_owned())?;
         let results = reply["results"].as_array().cloned().unwrap_or_default();
         let mut out = Vec::with_capacity(n);
-        for result in results.into_iter().take(n) {
+        for i in 0..n {
+            let Some(result) = results.get(i) else {
+                out.push(Err("Turso reply is missing statement results".to_owned()));
+                continue;
+            };
             if result["type"] == "error" {
                 let msg = result["error"]["message"]
                     .as_str()
                     .unwrap_or("unknown error");
-                return Err(format!("{STATEMENT_FAILED}: {msg}"));
+                out.push(Err(format!("{STATEMENT_FAILED}: {msg}")));
+                continue;
             }
             // A batch is `ok` whatever its steps came to: a step that failed says so in
             // `step_errors` only, and is as much a failure as a statement that failed.
@@ -353,12 +452,10 @@ impl<H: Http> Store<'_, H> {
                 .and_then(|errors| errors.iter().find(|e| !e.is_null()))
             {
                 let msg = failed["message"].as_str().unwrap_or("unknown error");
-                return Err(format!("{STATEMENT_FAILED}: {msg}"));
+                out.push(Err(format!("{STATEMENT_FAILED}: {msg}")));
+                continue;
             }
-            out.push(result);
-        }
-        if out.len() < n {
-            return Err("Turso reply is missing statement results".into());
+            out.push(Ok(result.clone()));
         }
         Ok(out)
     }
@@ -462,6 +559,23 @@ impl<H: Http> Store<'_, H> {
         }});
         self.pipeline(vec![execute(CREATE_SLEEP_TOLD_SQL), upsert])
             .map(|_| ())
+    }
+
+    /// Record one host's last scheduled wake, replacing the one it kept.
+    pub fn upsert_wake_record(&self, record: &WakeRecord) -> Result<(), String> {
+        self.pipeline(vec![execute(CREATE_WAKE_SQL), upsert_wake_request(record)])
+            .map(|_| ())
+    }
+
+    /// Every host's last scheduled wake. A row whose cells are not what the table holds is
+    /// skipped, as `list_sleep_readings` skips its rows.
+    pub fn list_wake_records(&self) -> Result<Vec<WakeRecord>, String> {
+        let results = self.pipeline(vec![execute(CREATE_WAKE_SQL), execute(SELECT_WAKE_SQL)])?;
+        let rows = results[1]["response"]["result"]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        Ok(rows.iter().filter_map(wake_reading).collect())
     }
 
     /// Forget what the patrol watcher was last told of `host`: it is off the always-on list,
@@ -607,6 +721,146 @@ mod tests {
         // no step failed: the batch's result is the pipeline's
         let m = batch(json!([null, null]));
         assert_eq!(store(&m).pipeline(vec![step]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pipeline_results_keep_each_statements_result_apart() {
+        // the middle statement was refused: its place holds that error, the statements
+        // before and after it keep their own results -- as `pipeline` (above) would lose
+        let ok = json!({"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}});
+        let m = mock(json!({"results": [
+            ok.clone(),
+            {"type":"error","error":{"message":"no such column: woke_at"}},
+            ok.clone(),
+            {"type":"ok","response":{"type":"close"}}
+        ]}));
+        let results = store(&m)
+            .pipeline_results(vec![
+                execute(CREATE_SQL),
+                execute(SELECT_WAKE_SQL),
+                execute(SELECT_SQL),
+            ])
+            .unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(results[0].is_ok(), "{:?}", results[0]);
+        let err = results[1].as_ref().unwrap_err();
+        assert!(err.starts_with(STATEMENT_FAILED), "{err}");
+        assert!(err.contains("no such column: woke_at"), "{err}");
+        assert!(results[2].is_ok(), "{:?}", results[2]);
+        // and `pipeline` over the same reply still fails whole, on that statement
+        let m2 = mock(json!({"results": [
+            ok.clone(),
+            {"type":"error","error":{"message":"no such column: woke_at"}},
+            ok,
+            {"type":"ok","response":{"type":"close"}}
+        ]}));
+        let err = store(&m2)
+            .pipeline(vec![
+                execute(CREATE_SQL),
+                execute(SELECT_WAKE_SQL),
+                execute(SELECT_SQL),
+            ])
+            .unwrap_err();
+        assert!(err.contains("no such column: woke_at"), "{err}");
+        // a reply carrying fewer results than statements: the missing places are errors
+        // of their own, the carried ones stand
+        let m3 = mock(json!({"results": [
+            {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}}
+        ]}));
+        let results = store(&m3)
+            .pipeline_results(vec![execute(CREATE_SQL), execute(SELECT_SQL)])
+            .unwrap();
+        assert!(results[0].is_ok(), "{:?}", results[0]);
+        assert!(
+            results[1]
+                .as_ref()
+                .unwrap_err()
+                .contains("missing statement results"),
+            "{:?}",
+            results[1]
+        );
+    }
+
+    #[test]
+    fn a_delayed_older_wake_record_does_not_replace_the_newer_one() {
+        // both `recorded_at` sides are RFC 3339 UTC of one fixed width, so the text
+        // comparison in `UPSERT_WAKE_SQL` is a time comparison
+        for secs in [0u64, 1_796_900_000, 4_102_444_800] {
+            let text = crate::fleet::rfc3339_utc(secs);
+            assert_eq!(text.len(), 20, "{text}");
+            assert!(text.ends_with('Z'), "{text}");
+        }
+        assert!(
+            crate::fleet::rfc3339_utc(1_796_900_000) < crate::fleet::rfc3339_utc(1_796_900_060),
+            "the fixed-width texts order as the times do"
+        );
+        assert!(
+            UPSERT_WAKE_SQL
+                .contains("WHERE excluded.recorded_at >= claudecat_fleet_wake.recorded_at"),
+            "{UPSERT_WAKE_SQL}"
+        );
+        // really executed, not compared with itself: newer first, then an older record
+        // written late, then one of the same time, then a newer one
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(CREATE_WAKE_SQL).unwrap();
+        let upsert = |woke: &str, recorded: &str| {
+            conn.execute(
+                UPSERT_WAKE_SQL,
+                rusqlite::params![
+                    "alpha",
+                    woke,
+                    rusqlite::types::Value::Null,
+                    "計時器",
+                    "睡眠",
+                    rusqlite::types::Value::Null,
+                    recorded,
+                ],
+            )
+            .unwrap();
+        };
+        let stored = |conn: &rusqlite::Connection| {
+            conn.query_row(
+                "SELECT woke_at, recorded_at FROM claudecat_fleet_wake WHERE host = 'alpha'",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .unwrap()
+        };
+        upsert("2026-12-11T02:30:00Z", "2026-12-11T02:31:00Z");
+        assert_eq!(
+            stored(&conn),
+            (
+                "2026-12-11T02:30:00Z".to_owned(),
+                "2026-12-11T02:31:00Z".to_owned()
+            )
+        );
+        // older reading, written late: the newer record stands
+        upsert("2026-12-11T01:30:00Z", "2026-12-11T01:31:00Z");
+        assert_eq!(
+            stored(&conn),
+            (
+                "2026-12-11T02:30:00Z".to_owned(),
+                "2026-12-11T02:31:00Z".to_owned()
+            ),
+            "the delayed older record replaced nothing"
+        );
+        // not older: the same reading time replaces, as does a newer one
+        upsert("2026-12-11T02:45:00Z", "2026-12-11T02:31:00Z");
+        assert_eq!(
+            stored(&conn),
+            (
+                "2026-12-11T02:45:00Z".to_owned(),
+                "2026-12-11T02:31:00Z".to_owned()
+            )
+        );
+        upsert("2026-12-11T03:30:00Z", "2026-12-11T03:31:00Z");
+        assert_eq!(
+            stored(&conn),
+            (
+                "2026-12-11T03:30:00Z".to_owned(),
+                "2026-12-11T03:31:00Z".to_owned()
+            )
+        );
     }
 
     #[test]
@@ -786,6 +1040,47 @@ mod tests {
         assert_eq!(idle_text(45), "45 秒");
         assert_eq!(idle_text(900), "15 分鐘");
         assert_eq!(idle_text(90), "1.5 分鐘");
+    }
+
+    #[test]
+    fn a_wake_record_binds_its_values_and_null_for_what_cannot_be_told() {
+        let record = WakeRecord {
+            host: "alpha".into(),
+            woke_at: Some("2026-12-11T02:30:00Z".into()),
+            slept_at: None,
+            source: Some("計時器".into()),
+            from_state: Some("睡眠".into()),
+            next_at: Some("2026-12-11T03:00:00Z".into()),
+            recorded_at: "2026-12-11T02:31:00Z".into(),
+        };
+        let req = upsert_wake_request(&record);
+        assert_eq!(req["stmt"]["sql"], UPSERT_WAKE_SQL);
+        assert_eq!(
+            req["stmt"]["args"],
+            json!([
+                {"type":"text","value":"alpha"},
+                {"type":"text","value":"2026-12-11T02:30:00Z"},
+                {"type":"null"},
+                {"type":"text","value":"計時器"},
+                {"type":"text","value":"睡眠"},
+                {"type":"text","value":"2026-12-11T03:00:00Z"},
+                {"type":"text","value":"2026-12-11T02:31:00Z"}
+            ])
+        );
+        // a bad row (an integer slept_at) is skipped, a null-heavy one is read
+        let m = mock(json!({"results":[
+            {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+            {"type":"ok","response":{"type":"execute","result":{
+                "cols":[],"rows":[
+                    [{"type":"text","value":"alpha"},{"type":"null"},{"type":"null"},{"type":"null"},{"type":"null"},{"type":"null"},{"type":"text","value":"2026-12-11T02:31:00Z"}],
+                    [{"type":"text","value":"beta"},{"type":"null"},{"type":"integer","value":"3"},{"type":"null"},{"type":"null"},{"type":"null"},{"type":"text","value":"2026-12-11T02:31:00Z"}]
+                ]}}},
+            {"type":"ok","response":{"type":"close"}}
+        ]}));
+        let records = store(&m).list_wake_records().unwrap();
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].host, "alpha");
+        assert_eq!(records[0].woke_at, None);
     }
 
     #[test]

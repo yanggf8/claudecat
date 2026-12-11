@@ -89,6 +89,11 @@ pub struct Summary {
     /// otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sleep: Option<SleepInfo>,
+    /// The host's scheduled wake (`wake-timer`), set only where the host has a setting and
+    /// that could be read: the setting and its last recorded wake. Not written otherwise,
+    /// so a host with no setting -- and every row of `fleet pick` -- is unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_timer: Option<crate::fleet_wake_timer::WakeTimerInfo>,
 }
 
 /// One always-on host's sleep state, as `fleet --json` writes it in that host's row under
@@ -524,6 +529,7 @@ pub fn summarize_with_report_stale(row: &Row, now: u64, report_stale_secs: u64) 
         tools: snap.tools.clone(),
         nick: None,
         sleep: None,
+        wake_timer: None,
     }
 }
 

@@ -8,13 +8,31 @@ use serde_json::{json, Value};
 
 use crate::fleet_sessions::cell;
 use crate::fleet_store::{
-    execute, sleep_reading, text_arg, Http, SleepReading, Store, CREATE_SLEEP_SQL, SELECT_SLEEP_SQL,
+    execute, sleep_reading, text_arg, wake_reading, Http, SleepReading, Store, WakeRecord,
+    CREATE_SLEEP_SQL, CREATE_WAKE_SQL, SELECT_SLEEP_SQL, SELECT_WAKE_SQL,
 };
 
 pub const CREATE_SETTINGS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)";
 const UPSERT_SETTING_SQL: &str = "INSERT INTO claudecat_fleet_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at";
 const SELECT_SETTING_SQL: &str = "SELECT value FROM claudecat_fleet_settings WHERE key = ?";
 const DELETE_SETTING_SQL: &str = "DELETE FROM claudecat_fleet_settings WHERE key = ?";
+/// Every scheduled-wake setting: one key per host, `wake_timer:<host>`.
+pub const SELECT_WAKE_TIMER_SETTINGS_SQL: &str =
+    "SELECT key, value FROM claudecat_fleet_settings WHERE key LIKE 'wake_timer:%' ORDER BY key";
+
+/// What the one added pipeline request of `claudecat fleet` reads, each table judged on
+/// its own result (`Store::pipeline_results`): the `always_on` value as stored (`None`
+/// where unset), the last sleep readings, the wake-timer settings as stored and the last
+/// wake records. A table whose statement Turso refused -- or whose reply carries no rows
+/// -- is an `Err` in its own field only: a wake table that cannot be read takes away
+/// neither the sleep readings nor the always-on list, and a sleep table that cannot be
+/// read takes away neither the wake settings nor the wake records.
+pub struct SleepWake {
+    pub always_on: Result<Option<String>, String>,
+    pub sleep: Result<Vec<SleepReading>, String>,
+    pub wake_settings: Result<Vec<(String, String)>, String>,
+    pub wakes: Result<Vec<WakeRecord>, String>,
+}
 
 /// The fleet's patrol watcher, as a row's notify is written: `aib:<board>:<to>`.
 pub const PATROL_NOTIFY: &str = "patrol_notify";
@@ -86,38 +104,91 @@ impl<H: Http> Store<'_, H> {
             .ok_or_else(|| format!("the value of `{key}` is not text"))
     }
 
-    /// The `always_on` value (`None` where it is not set) and every host's last sleep reading,
-    /// in one pipeline call: the one request `claudecat fleet` may add for its sleep line. A
-    /// reply without the rows, or a value that is not text, is an error, as `setting` holds it.
-    pub fn always_on_and_sleep(&self) -> Result<(Option<String>, Vec<SleepReading>), String> {
+    /// The `always_on` value (`None` where it is not set), every host's last sleep reading,
+    /// every `wake_timer:<host>` setting as stored, and every host's last wake record, in
+    /// one pipeline call: the one request `claudecat fleet` may add for its sleep line and
+    /// its scheduled-wake line together. Each table is judged on its own result, its
+    /// `CREATE` included (`pipeline_results`): a statement Turso refused is that table's
+    /// `Err`, and a reply without the rows, or the `always_on` value not text, is that
+    /// table's error too, as `setting` holds it -- never another table's failure. A wake
+    /// setting row whose cells are not text is skipped, as a wake record row that cannot
+    /// be read is. Only a call that could not be made at all fails the whole request.
+    pub fn always_on_sleep_wake(&self) -> Result<SleepWake, String> {
         let select = json!({"type": "execute", "stmt": {
             "sql": SELECT_SETTING_SQL, "args": [text_arg(ALWAYS_ON)],
         }});
-        let results = self.pipeline(vec![
+        let wake_settings = json!({"type": "execute", "stmt": {
+            "sql": SELECT_WAKE_TIMER_SETTINGS_SQL,
+        }});
+        let results = self.pipeline_results(vec![
             execute(CREATE_SETTINGS_SQL),
             execute(CREATE_SLEEP_SQL),
+            execute(CREATE_WAKE_SQL),
             select,
             execute(SELECT_SLEEP_SQL),
+            wake_settings,
+            execute(SELECT_WAKE_SQL),
         ])?;
-        let rows = results[2]["response"]["result"]["rows"]
+        // One table's result: its CREATE (index `created`) and its SELECT (`select`),
+        // each judged on its own. A reply without the rows is that table's error, not
+        // an empty table.
+        let table = |created: usize, select: usize, name: &str| {
+            if let Err(e) = &results[created] {
+                return Err(format!("the {name} table: {e}"));
+            }
+            match &results[select] {
+                Err(e) => Err(format!("the {name} table: {e}")),
+                Ok(result) => result["response"]["result"]["rows"]
+                    .as_array()
+                    .cloned()
+                    .ok_or_else(|| format!("Turso reply is missing the rows of the {name} table")),
+            }
+        };
+        let always_on = table(0, 3, "settings").and_then(|rows| match rows.first() {
+            None => Ok(None),
+            Some(row) => cell(row, 0)
+                .text()
+                .map(|v: &str| Some(v.to_owned()))
+                .ok_or_else(|| format!("the value of `{ALWAYS_ON}` is not text")),
+        });
+        let sleep = table(1, 4, "sleep")
+            .map(|rows| rows.iter().filter_map(sleep_reading).collect::<Vec<_>>());
+        let wake_settings = table(0, 5, "settings").map(|rows| {
+            rows.iter()
+                .filter_map(|row| {
+                    let key = cell(row, 0).text()?.to_owned();
+                    let value = cell(row, 1).text()?.to_owned();
+                    Some((key, value))
+                })
+                .collect::<Vec<_>>()
+        });
+        let wakes = table(2, 6, "wake")
+            .map(|rows| rows.iter().filter_map(wake_reading).collect::<Vec<_>>());
+        Ok(SleepWake {
+            always_on,
+            sleep,
+            wake_settings,
+            wakes,
+        })
+    }
+
+    /// Every `wake_timer:<host>` setting as stored, for `fleet wake-timer show`.
+    pub fn wake_timer_settings(&self) -> Result<Vec<(String, String)>, String> {
+        let results = self.pipeline(vec![
+            execute(CREATE_SETTINGS_SQL),
+            execute(SELECT_WAKE_TIMER_SETTINGS_SQL),
+        ])?;
+        let rows = results[1]["response"]["result"]["rows"]
             .as_array()
             .ok_or_else(|| "Turso reply is missing the rows of the settings table".to_owned())?;
-        let value = match rows.first() {
-            None => None,
-            Some(row) => Some(
-                cell(row, 0)
-                    .text()
-                    .map(str::to_owned)
-                    .ok_or_else(|| format!("the value of `{ALWAYS_ON}` is not text"))?,
-            ),
-        };
-        // The readings half is held to the same rule as the setting half above: a reply
-        // without the rows is an error, not an empty table.
-        let reading_rows = results[3]["response"]["result"]["rows"]
-            .as_array()
-            .ok_or_else(|| "Turso reply is missing the rows of the sleep table".to_owned())?;
-        let readings = reading_rows.iter().filter_map(sleep_reading).collect();
-        Ok((value, readings))
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let key = cell(row, 0).text()?.to_owned();
+                let value = cell(row, 1).text()?.to_owned();
+                Some((key, value))
+            })
+            .collect())
     }
 
     pub fn set_setting(&self, key: &str, value: &str, updated_at: &str) -> Result<(), String> {
@@ -173,12 +244,26 @@ mod tests {
             reply: json!({"results": [
                 ok(json!([])),
                 ok(json!([])),
+                ok(json!([])),
                 ok(json!([[{"type":"text","value":"[\"mgpu\"]"}]])),
                 ok(json!([[
                     {"type":"text","value":"mgpu"},
                     {"type":"integer","value":"900"},
                     {"type":"integer","value":"0"},
                     {"type":"text","value":"2026-12-11T00:00:00Z"}
+                ]])),
+                ok(json!([[
+                    {"type":"text","value":"wake_timer:mgpu"},
+                    {"type":"text","value":"{\"days\":[\"mon\"],\"from\":\"09:00\",\"to\":\"18:00\",\"every\":30}"}
+                ]])),
+                ok(json!([[
+                    {"type":"text","value":"mgpu"},
+                    {"type":"text","value":"2026-12-11T01:00:00Z"},
+                    {"type":"null"},
+                    {"type":"text","value":"計時器"},
+                    {"type":"text","value":"睡眠"},
+                    {"type":"text","value":"2026-12-11T01:30:00Z"},
+                    {"type":"text","value":"2026-12-11T01:01:00Z"}
                 ]])),
                 {"type":"ok","response":{"type":"close"}}
             ]})
@@ -192,12 +277,19 @@ mod tests {
             http: &m,
             timeout: Duration::from_secs(2),
         };
-        let (value, readings) = store.always_on_and_sleep().unwrap();
-        assert_eq!(value.as_deref(), Some("[\"mgpu\"]"));
-        assert_eq!(readings.len(), 1);
-        assert_eq!(readings[0].sleep_secs, Some(900));
+        let got = store.always_on_sleep_wake().unwrap();
+        assert_eq!(got.always_on.unwrap().as_deref(), Some("[\"mgpu\"]"));
+        let sleep = got.sleep.unwrap();
+        assert_eq!(sleep.len(), 1);
+        assert_eq!(sleep[0].sleep_secs, Some(900));
+        let wake_settings = got.wake_settings.unwrap();
+        assert_eq!(wake_settings.len(), 1);
+        assert_eq!(wake_settings[0].0, "wake_timer:mgpu");
+        let wakes = got.wakes.unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].source.as_deref(), Some("計時器"));
         let calls = m.calls.borrow();
-        assert_eq!(calls.len(), 1, "both queries in one pipeline call");
+        assert_eq!(calls.len(), 1, "every query in one pipeline call");
         let sqls: Vec<&str> = calls[0]["requests"]
             .as_array()
             .unwrap()
@@ -209,27 +301,98 @@ mod tests {
             [
                 CREATE_SETTINGS_SQL,
                 crate::fleet_store::CREATE_SLEEP_SQL,
+                crate::fleet_store::CREATE_WAKE_SQL,
                 SELECT_SETTING_SQL,
-                crate::fleet_store::SELECT_SLEEP_SQL
+                crate::fleet_store::SELECT_SLEEP_SQL,
+                SELECT_WAKE_TIMER_SETTINGS_SQL,
+                crate::fleet_store::SELECT_WAKE_SQL
             ]
         );
     }
 
     #[test]
-    fn a_reply_without_rows_is_not_an_empty_sleep_table_in_the_one_call() {
-        // the settings half has its rows, the readings half has none: an error, as the
-        // settings half is held to
+    fn a_reply_without_rows_is_not_an_empty_table_in_the_one_call() {
+        // the `always_on` half has its rows, one of the three others has none: that
+        // table's field is the error naming it, the other tables stand
         let ok = |rows: Value| json!({"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":rows}}});
+        for (missing, name) in [(4, "sleep"), (5, "settings"), (6, "wake")] {
+            let mut results = vec![ok(json!([])); 7];
+            results[3] = ok(json!([[{"type":"text","value":"[\"mgpu\"]"}]]));
+            results[missing] =
+                json!({"type":"ok","response":{"type":"execute","result":{"cols":[]}}});
+            results.push(json!({"type":"ok","response":{"type":"close"}}));
+            let m = Mock {
+                calls: RefCell::new(Vec::new()),
+                reply: json!({ "results": results }).to_string(),
+            };
+            let store = Store {
+                config: crate::fleet_store::Config {
+                    url: "turso://db.example.io".into(),
+                    token: "T".into(),
+                },
+                http: &m,
+                timeout: Duration::from_secs(2),
+            };
+            let got = store.always_on_sleep_wake().unwrap();
+            match missing {
+                4 => {
+                    let err = got.sleep.unwrap_err();
+                    assert!(
+                        err.contains(&format!("missing the rows of the {name} table")),
+                        "{err}"
+                    );
+                    assert_eq!(got.always_on.unwrap().as_deref(), Some("[\"mgpu\"]"));
+                    assert!(got.wake_settings.is_ok());
+                    assert!(got.wakes.is_ok());
+                }
+                5 => {
+                    let err = got.wake_settings.unwrap_err();
+                    assert!(
+                        err.contains(&format!("missing the rows of the {name} table")),
+                        "{err}"
+                    );
+                    assert_eq!(got.always_on.unwrap().as_deref(), Some("[\"mgpu\"]"));
+                    assert!(got.sleep.is_ok());
+                    assert!(got.wakes.is_ok());
+                }
+                _ => {
+                    let err = got.wakes.unwrap_err();
+                    assert!(
+                        err.contains(&format!("missing the rows of the {name} table")),
+                        "{err}"
+                    );
+                    assert_eq!(got.always_on.unwrap().as_deref(), Some("[\"mgpu\"]"));
+                    assert!(got.sleep.is_ok());
+                    assert!(got.wake_settings.is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_statement_is_only_its_own_tables_error() {
+        // the wake CREATE and the wake SELECT are refused, everything else answered:
+        // only the wake fields carry the error, settings and sleep stand whole
+        let ok = |rows: Value| json!({"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":rows}}});
+        let refused = json!({"type":"error","error":{"message":"no such column: woke_at"}});
+        let mut results = vec![ok(json!([])); 7];
+        results[3] = ok(json!([[{"type":"text","value":"[\"mgpu\"]"}]]));
+        results[4] = ok(json!([[
+            {"type":"text","value":"mgpu"},
+            {"type":"integer","value":"900"},
+            {"type":"integer","value":"0"},
+            {"type":"text","value":"2026-12-11T00:00:00Z"}
+        ]]));
+        results[5] = ok(json!([[
+            {"type":"text","value":"wake_timer:mgpu"},
+            {"type":"text","value":"{\"days\":[\"mon\"],\"from\":\"09:00\",\"to\":\"18:00\",\"every\":30}"}
+        ]]));
+        results[2] = refused.clone();
+        results[6] = refused;
+        results.push(json!({"type":"ok","response":{"type":"close"}}));
         let m = Mock {
             calls: RefCell::new(Vec::new()),
-            reply: json!({"results": [
-                ok(json!([])),
-                ok(json!([])),
-                ok(json!([[{"type":"text","value":"[\"mgpu\"]"}]])),
-                {"type":"ok","response":{"type":"execute","result":{"cols":[]}}},
-                {"type":"ok","response":{"type":"close"}}
-            ]})
-            .to_string(),
+            reply: json!({ "results": results }).to_string(),
         };
         let store = Store {
             config: crate::fleet_store::Config {
@@ -239,8 +402,14 @@ mod tests {
             http: &m,
             timeout: Duration::from_secs(2),
         };
-        let err = store.always_on_and_sleep().unwrap_err();
-        assert!(err.contains("missing the rows of the sleep table"), "{err}");
+        let got = store.always_on_sleep_wake().unwrap();
+        let err = got.wakes.unwrap_err();
+        assert!(err.contains("the wake table"), "{err}");
+        assert!(err.contains("no such column: woke_at"), "{err}");
+        assert_eq!(got.always_on.unwrap().as_deref(), Some("[\"mgpu\"]"));
+        assert_eq!(got.sleep.unwrap()[0].sleep_secs, Some(900));
+        assert_eq!(got.wake_settings.unwrap()[0].0, "wake_timer:mgpu");
+        assert_eq!(m.calls.borrow().len(), 1, "still one pipeline call");
     }
 
     #[test]

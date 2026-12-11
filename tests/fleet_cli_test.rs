@@ -1213,6 +1213,376 @@ fn an_always_on_value_that_does_not_parse_leaves_fleet_whole_with_one_stderr_lin
     );
 }
 
+#[test]
+fn wake_timer_setting_is_set_shown_and_removed_in_a_table_made_when_it_is_missing() {
+    let db = sqlited();
+    let wake = |args: &[&str]| {
+        let mut all = vec!["fleet", "wake-timer"];
+        all.extend(args);
+        let o = run(&db.stub, &all);
+        (
+            o.status.code().unwrap_or(-1),
+            text(&o.stdout).trim_end().to_owned(),
+            text(&o.stderr),
+        )
+    };
+    let set = |host: &str, days: &str, from: &str, to: &str, every: &str| {
+        wake(&[
+            "set", host, "--days", days, "--from", from, "--to", to, "--every", every,
+        ])
+    };
+    // no table yet: made, and nothing set
+    assert_eq!(wake(&["show"]).0, 0);
+    assert_eq!(wake(&["show"]).1, "-");
+    assert_eq!(
+        json_of(&db.stub, &["fleet", "wake-timer", "show", "--json"]),
+        json!({})
+    );
+    // each bad form is refused and nothing is written; a missing option is clap's exit 2
+    for (days, from, to, every) in [
+        ("monday", "09:00", "18:00", "30"),
+        ("fri-mon", "09:00", "18:00", "30"),
+        ("mon,,tue", "09:00", "18:00", "30"),
+        ("mon", "9:00", "18:00", "30"),
+        ("mon", "24:00", "18:00", "30"),
+        ("mon", "18:00", "09:00", "30"),
+        ("mon", "09:00", "09:00", "5"),
+        ("mon", "09:00", "18:00", "4"),
+        ("mon", "09:00", "10:00", "61"),
+        ("mon", "09:00", "18:00", "abc"),
+    ] {
+        let (code, out, _err) = set("alpha", days, from, to, every);
+        assert_eq!(code, 1, "{days} {from} {to} {every}");
+        assert_eq!(out, "", "{days} {from} {to} {every}");
+    }
+    let (code, _, _) = wake(&[
+        "set", "alpha", "--days", "mon", "--from", "09:00", "--to", "18:00",
+    ]);
+    assert_eq!(code, 2, "every is required: no default anywhere");
+    assert_eq!(
+        wake(&["show"]).1,
+        "-",
+        "nothing of a refused value is written"
+    );
+    // a good setting, stored as one key per host
+    let (code, out, err) = set("alpha", "mon-fri", "09:00", "18:00", "30");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("saved: alpha"), "{out}");
+    let (key, value): (String, String) = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT key, value FROM claudecat_fleet_settings WHERE key = 'wake_timer:alpha'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(key, "wake_timer:alpha");
+    let stored: Value = serde_json::from_str(&value).unwrap();
+    assert_eq!(stored["days"], json!(["mon", "tue", "wed", "thu", "fri"]));
+    assert_eq!(stored["from"], "09:00");
+    assert_eq!(stored["to"], "18:00");
+    assert_eq!(stored["every"], 30);
+    // shown one host's and every host's, in text and JSON
+    assert_eq!(
+        wake(&["show", "alpha"]).1,
+        "alpha days=mon-fri from=09:00 to=18:00 every=30"
+    );
+    assert_eq!(
+        wake(&["show"]).1,
+        "alpha days=mon-fri from=09:00 to=18:00 every=30"
+    );
+    assert_eq!(
+        json_of(
+            &db.stub,
+            &["fleet", "wake-timer", "show", "alpha", "--json"]
+        ),
+        json!({"alpha": {"days": ["mon","tue","wed","thu","fri"], "from": "09:00", "to": "18:00", "every": 30}})
+    );
+    assert_eq!(set("beta", "mon,wed", "10:00", "12:00", "15").0, 0);
+    let shown = wake(&["show"]).1;
+    assert!(
+        shown.contains("beta days=mon,wed from=10:00 to=12:00 every=15"),
+        "{shown}"
+    );
+    // a stored value that does not parse: named on stderr, counts as not set
+    exec(
+        &db,
+        "UPDATE claudecat_fleet_settings SET value = 'garbage' WHERE key = 'wake_timer:beta'",
+    );
+    let (code, _out, err) = wake(&["show", "beta"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("beta") && err.contains("cannot be read"),
+        "{err}"
+    );
+    let (code, out, err) = wake(&["show"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("beta"), "{out}");
+    assert!(err.contains("beta"), "{err}");
+    // rm takes the key away (naming the unreadable value); a second rm is exit 1
+    let (code, _out, err) = wake(&["rm", "beta"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("beta") && err.contains("cannot be read"),
+        "{err}"
+    );
+    let (code, _, err) = wake(&["rm", "beta"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("has no wake-timer setting"), "{err}");
+    assert_eq!(wake(&["rm", "alpha"]).0, 0);
+    let (code, _, err) = wake(&["show", "alpha"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("has no wake-timer setting"), "{err}");
+    assert_eq!(wake(&["rm", "alpha"]).0, 1);
+}
+
+#[test]
+fn fleet_shows_the_scheduled_wake_line_and_field_only_for_hosts_with_a_setting() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    exec(&db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(&db, claudecat::fleet_store::CREATE_SLEEP_SQL);
+    exec(&db, claudecat::fleet_store::CREATE_WAKE_SQL);
+    for host in ["alpha", "beta", "gamma"] {
+        put_row(&db, host, 10, Ok(status(5000, 0.5, 0)));
+    }
+    let t = now();
+    let at = |secs: u64| claudecat::fleet::rfc3339_utc(secs);
+    let hm = claudecat::fleet_wake_timer::taipei_md_hm;
+    exec(
+        &db,
+        "INSERT INTO claudecat_fleet_settings VALUES \
+         ('wake_timer:alpha', '{\"days\":[\"mon\",\"tue\",\"wed\",\"thu\",\"fri\"],\"from\":\"09:00\",\"to\":\"18:00\",\"every\":30}', '2026-12-10T00:00:00Z'), \
+         ('wake_timer:beta', '{\"days\":[\"mon\",\"wed\"],\"from\":\"10:00\",\"to\":\"12:00\",\"every\":15}', '2026-12-10T00:00:00Z')",
+    );
+    exec(
+        &db,
+        &format!(
+            "INSERT INTO claudecat_fleet_wake VALUES \
+             ('alpha', '{}', '{}', '計時器', '睡眠', '{}', '{}'), \
+             ('beta', '{}', '{}', '其他（代碼 7）', '睡眠', '{}', '{}')",
+            at(t - 3600),
+            at(t - 7200),
+            at(t + 3600),
+            at(t - 3500),
+            at(t - 7200),
+            at(t - 9000),
+            at(t - 60),
+            at(t - 7100)
+        ),
+    );
+    let before = db.stub.requests.lock().unwrap().len();
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stderr),
+        "",
+        "the wake line reads fine: nothing to say"
+    );
+    let stdout = text(&o.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let want = format!(
+        "定時喚醒：alpha 上次 {}（計時器）、下次 {}、beta 上次 {}（其他（代碼 7））、下次時間已過，沒有回報",
+        hm(t - 3600),
+        hm(t + 3600),
+        hm(t - 7200)
+    );
+    let at_line = lines
+        .iter()
+        .position(|l| *l == want)
+        .unwrap_or_else(|| panic!("no wake line above the table:\n{stdout}"));
+    assert!(
+        lines[at_line + 1].starts_with("HOST"),
+        "the wake line is the line above the table: {:?}",
+        &lines[at_line..at_line + 2]
+    );
+    // the wake queries rode in the same added request as the sleep line's: one request
+    let fresh = db.stub.requests.lock().unwrap();
+    let wake_calls: Vec<_> = fresh[before..]
+        .iter()
+        .filter(|(_, body)| {
+            body.to_string()
+                .contains(claudecat::fleet_store::SELECT_WAKE_SQL)
+        })
+        .collect();
+    assert_eq!(wake_calls.len(), 1, "one added request for the wake line");
+    assert!(
+        wake_calls[0]
+            .1
+            .to_string()
+            .contains(claudecat::fleet_store::SELECT_SLEEP_SQL),
+        "the sleep and wake queries rode in the same call: {}",
+        wake_calls[0].1
+    );
+    drop(fresh);
+    // --json: a `wake_timer` field on each such host's own row, and no other
+    let v = json_of(&db.stub, &["fleet", "--json"]);
+    let row = |host: &str| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["host"] == host)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row("alpha")["wake_timer"]["last_wake_at"], at(t - 3600));
+    assert_eq!(row("alpha")["wake_timer"]["last_source"], "計時器");
+    assert_eq!(row("alpha")["wake_timer"]["next_at"], at(t + 3600));
+    assert_eq!(row("alpha")["wake_timer"]["from"], "09:00");
+    assert_eq!(row("beta")["wake_timer"]["last_source"], "其他（代碼 7）");
+    assert!(row("gamma").get("wake_timer").is_none());
+    // no setting: no line, no field, nothing changes
+    exec(
+        &db,
+        "DELETE FROM claudecat_fleet_settings WHERE key LIKE 'wake_timer:%'",
+    );
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(!text(&o.stdout).contains("定時喚醒"), "{}", text(&o.stdout));
+    let v = json_of(&db.stub, &["fleet", "--json"]);
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r.get("wake_timer").is_none()),
+        "{v}"
+    );
+    // one unreadable setting among readable ones: named in one stderr line, the rest stands
+    exec(
+        &db,
+        "INSERT INTO claudecat_fleet_settings VALUES \
+         ('wake_timer:alpha', 'garbage', '2026-12-10T00:00:00Z'), \
+         ('wake_timer:beta', '{\"days\":[\"mon\",\"wed\"],\"from\":\"10:00\",\"to\":\"12:00\",\"every\":15}', '2026-12-10T00:00:00Z')",
+    );
+    exec(&db, "DELETE FROM claudecat_fleet_wake WHERE host = 'beta'");
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let stdout = text(&o.stdout);
+    assert!(
+        stdout.contains("定時喚醒：beta 尚無紀錄"),
+        "the readable host without a record still gets its line:\n{stdout}"
+    );
+    let stderr = text(&o.stderr);
+    let err: Vec<&str> = stderr.lines().collect();
+    assert_eq!(err.len(), 1, "one line on stderr at most: {err:?}");
+    assert!(
+        err[0].contains("alpha") && err[0].contains("wake-timer"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn fleet_still_lists_every_host_when_the_wake_table_cannot_be_read() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    exec(&db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    // a wake table another writer left wrong: the wake select fails on it
+    exec(&db, "CREATE TABLE claudecat_fleet_wake (host TEXT)");
+    put_row(&db, "alpha", 10, Ok(status(5000, 0.5, 0)));
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).contains("alpha"), "{}", text(&o.stdout));
+    assert!(
+        !text(&o.stdout).contains("定時喚醒"),
+        "nothing claimed: {}",
+        text(&o.stdout)
+    );
+    let stderr = text(&o.stderr);
+    let err: Vec<&str> = stderr.lines().collect();
+    assert_eq!(err.len(), 1, "one line on stderr at most: {err:?}");
+}
+
+#[test]
+fn a_table_that_cannot_be_read_takes_only_its_own_line() {
+    // each table of the one added request is judged on its own result: the wake table
+    // unreadable (another writer's shape) costs the wake line only, the sleep line
+    // stands; and the other way round
+    let seed_settings_and_sleep = |db: &Sqlited| {
+        put_row(db, "alpha", 10, Ok(status(5000, 0.5, 0)));
+        let at = claudecat::fleet::rfc3339_utc(now() - 60);
+        exec(
+            db,
+            "INSERT INTO claudecat_fleet_settings VALUES \
+             ('always_on', '[\"alpha\"]', '2026-12-10T00:00:00Z'), \
+             ('wake_timer:alpha', '{\"days\":[\"mon\",\"tue\",\"wed\",\"thu\",\"fri\"],\"from\":\"09:00\",\"to\":\"18:00\",\"every\":30}', '2026-12-10T00:00:00Z')",
+        );
+        exec(
+            db,
+            &format!("INSERT INTO claudecat_fleet_sleep VALUES ('alpha', 900, 0, '{at}')"),
+        );
+    };
+    // wake table unreadable: the sleep line stands, no wake line, one stderr line
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    exec(&db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(&db, claudecat::fleet_store::CREATE_SLEEP_SQL);
+    exec(&db, "CREATE TABLE claudecat_fleet_wake (host TEXT)");
+    seed_settings_and_sleep(&db);
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let stdout = text(&o.stdout);
+    assert!(
+        stdout.contains("常開主機睡眠：alpha 閒置 15 分鐘會睡（sleep）"),
+        "the sleep line stands without the wake table:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("定時喚醒"),
+        "no wake line is claimed: {stdout}"
+    );
+    let stderr = text(&o.stderr);
+    let err: Vec<&str> = stderr.lines().collect();
+    assert_eq!(err.len(), 1, "one line on stderr: {err:?}");
+    assert!(err[0].contains("wake"), "{err:?}");
+    // no `wake_timer` field either, while the row's `sleep` field stands
+    let v = json_of_loose(&db.stub, &["fleet", "--json"]);
+    let row = &v.as_array().unwrap()[0];
+    assert!(row.get("wake_timer").is_none(), "{v}");
+    assert!(row["sleep"].is_object(), "{v}");
+
+    // sleep table unreadable: the wake line stands, no sleep line, one stderr line
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    exec(&db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(&db, "CREATE TABLE claudecat_fleet_sleep (host TEXT)");
+    exec(&db, claudecat::fleet_store::CREATE_WAKE_SQL);
+    put_row(&db, "alpha", 10, Ok(status(5000, 0.5, 0)));
+    let t = now();
+    let at = |secs: u64| claudecat::fleet::rfc3339_utc(secs);
+    exec(
+        &db,
+        "INSERT INTO claudecat_fleet_settings VALUES \
+         ('always_on', '[\"alpha\"]', '2026-12-10T00:00:00Z'), \
+         ('wake_timer:alpha', '{\"days\":[\"mon\",\"tue\",\"wed\",\"thu\",\"fri\"],\"from\":\"09:00\",\"to\":\"18:00\",\"every\":30}', '2026-12-10T00:00:00Z')",
+    );
+    exec(
+        &db,
+        &format!(
+            "INSERT INTO claudecat_fleet_wake VALUES ('alpha', '{}', '{}', '計時器', '睡眠', '{}', '{}')",
+            at(t - 3600),
+            at(t - 7200),
+            at(t + 3600),
+            at(t - 3500)
+        ),
+    );
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let stdout = text(&o.stdout);
+    assert!(
+        stdout.contains("定時喚醒：alpha 上次"),
+        "the wake line stands without the sleep table:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("常開主機睡眠"),
+        "no sleep line is claimed: {stdout}"
+    );
+    let stderr = text(&o.stderr);
+    let err: Vec<&str> = stderr.lines().collect();
+    assert_eq!(err.len(), 1, "one line on stderr: {err:?}");
+    assert!(err[0].contains("sleep"), "{err:?}");
+}
+
 /// One token of a Rust source: a string literal's content, or a word or punctuation mark of
 /// the code. Comments and layout are gone, so no rule below depends on how a line is broken.
 struct Token {

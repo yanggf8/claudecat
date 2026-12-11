@@ -168,6 +168,12 @@ enum FleetAction {
         #[command(subcommand)]
         action: WslKeepaliveAction,
     },
+    /// A machine allowed to sleep wakes itself on a schedule and does one ensure round
+    /// (the setting from any machine; install/status/uninstall/round on the machine itself, WSL only)
+    WakeTimer {
+        #[command(subcommand)]
+        action: WakeTimerAction,
+    },
     /// The codex, turso, wrangler and agy versions each machine reports, and whether codex,
     /// turso and wrangler are logged in
     Tools {
@@ -285,6 +291,54 @@ enum WslKeepaliveAction {
         #[arg(long)]
         print: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum WakeTimerAction {
+    /// Show the setting (every host's, or one host's with HOST; `.` is this machine)
+    Show {
+        host: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set one host's wake schedule (all four options required; times are Asia/Taipei)
+    Set {
+        /// Host the schedule is for (`.` is this machine)
+        host: String,
+        /// Days: `mon-fri` or `mon,wed,...`
+        #[arg(long)]
+        days: String,
+        /// First wake of the day, HH:MM
+        #[arg(long)]
+        from: String,
+        /// Last wake of the day, HH:MM
+        #[arg(long)]
+        to: String,
+        /// Minutes between wakes (at least 5, at most the from-to window)
+        #[arg(long)]
+        every: String,
+    },
+    /// Take a host's wake schedule away
+    Rm {
+        /// Host whose schedule goes (`.` is this machine)
+        host: String,
+    },
+    /// Register the Windows task on this machine (no elevation is ever asked):
+    /// wakes at --from on the days and repeats to --to, then sleeps again by its own settings
+    Install {
+        /// Print the whole script; register nothing
+        #[arg(long)]
+        print: bool,
+    },
+    /// Unregister the Windows task on this machine
+    Uninstall,
+    /// What Windows has of it now, without elevation
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// What the task runs: record the last wake, then one ensure round
+    Round,
 }
 
 #[derive(Subcommand)]
@@ -657,6 +711,25 @@ fn main() {
                 }
                 WslKeepaliveAction::Status { json } => claudecat::fleet_wsl::cmd_status(json),
                 WslKeepaliveAction::Rm { print } => claudecat::fleet_wsl::cmd_rm(print),
+            },
+            Some(FleetAction::WakeTimer { action }) => match action {
+                WakeTimerAction::Show { host, json } => {
+                    claudecat::fleet_wake_timer::cmd_show(host, json)
+                }
+                WakeTimerAction::Set {
+                    host,
+                    days,
+                    from,
+                    to,
+                    every,
+                } => claudecat::fleet_wake_timer::cmd_set(&host, &days, &from, &to, &every),
+                WakeTimerAction::Rm { host } => claudecat::fleet_wake_timer::cmd_rm(&host),
+                WakeTimerAction::Install { print } => {
+                    claudecat::fleet_wake_timer::cmd_install(print)
+                }
+                WakeTimerAction::Uninstall => claudecat::fleet_wake_timer::cmd_uninstall(),
+                WakeTimerAction::Status { json } => claudecat::fleet_wake_timer::cmd_status(json),
+                WakeTimerAction::Round => claudecat::fleet_wake_timer::cmd_round(),
             },
             Some(FleetAction::Tools { host, json }) => claudecat::fleet_cmd::tools_cmd(host, json),
         }),

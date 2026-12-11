@@ -184,7 +184,9 @@ $result = '@RESULT_PATH@'
 $removed = @()
 try {
     foreach ($name in @('@TASK@', '@PROBE@')) {
-        if (Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue) {
+        $existing = $null
+        try { $existing = Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction Stop } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { $existing = $null } else { throw } }
+        if ($existing) {
             Stop-ScheduledTask -TaskName $name -TaskPath '\'
             Unregister-ScheduledTask -TaskName $name -TaskPath '\' -Confirm:$false
             $removed += $name
@@ -246,9 +248,12 @@ $answer = @{ sleep_secs = $sleep; hibernate_secs = $hibernate }
 ";
 
 /// The whole state, read without elevation. No double quote in it: it goes as one argument of
-/// `-Command`. A command line that Windows does not show this user is `null`.
+/// `-Command`. A command line that Windows does not show this user is `null`. The task
+/// lookup is not silenced: only the confirmed not-found (`ObjectNotFound`) reads as "the
+/// task is not there"; any other error fails the query rather than claiming absence.
 const QUERY_MACHINE: &str = r"$task = $null
-$t = Get-ScheduledTask -TaskName '@TASK@' -TaskPath '\' -ErrorAction SilentlyContinue
+$t = $null
+try { $t = Get-ScheduledTask -TaskName '@TASK@' -TaskPath '\' -ErrorAction Stop } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { $t = $null } else { throw } }
 if ($t) {
     $i = Get-ScheduledTaskInfo -TaskName '@TASK@' -TaskPath '\'
     $ran = $null
@@ -342,7 +347,7 @@ struct Elevated {
     removed: Vec<String>,
 }
 
-fn query<T: serde::de::DeserializeOwned>(
+pub(crate) fn query<T: serde::de::DeserializeOwned>(
     win: &dyn Windows,
     body: &str,
     budget: Duration,
@@ -365,7 +370,7 @@ fn machine(win: &dyn Windows) -> Result<Machine, String> {
 
 /// A distro or user name that may be written into a script: `[A-Za-z0-9._-]+`, and no leading
 /// `-`, which `wsl.exe` would read as an option.
-fn check_word(what: &str, word: &str) -> Result<(), String> {
+pub(crate) fn check_word(what: &str, word: &str) -> Result<(), String> {
     let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
     if word.is_empty() || word.starts_with('-') || !word.bytes().all(plain) {
         return Err(format!(
@@ -979,7 +984,7 @@ fn user_name_part(id: &str) -> &str {
 
 /// The reading user (`me`) where it can be told: a `\` form with an empty side (`\name`,
 /// `DOMAIN\`, `\` -- an empty `USERDOMAIN` or `USERNAME`) is unknown, like a missing `me`.
-fn known_reading_user(me: &str) -> Option<&str> {
+pub(crate) fn known_reading_user(me: &str) -> Option<&str> {
     let me = me.trim();
     if me.is_empty() {
         return None;
@@ -1008,7 +1013,7 @@ fn is_sid(id: &str) -> bool {
 /// compares as a bare name: `name@domain` is another user than `PC\name` -- acceptable, no
 /// such form has been seen in the fleet. An empty side is no match -- the caller says it
 /// cannot tell.
-fn same_user(task_user: &str, me: &str) -> bool {
+pub(crate) fn same_user(task_user: &str, me: &str) -> bool {
     let (task_user, me) = (task_user.trim(), me.trim());
     if task_user.is_empty() || me.is_empty() {
         return false;
@@ -1411,7 +1416,7 @@ fn distro_started_at() -> Option<u64> {
     )
 }
 
-fn user_name() -> Option<String> {
+pub(crate) fn user_name() -> Option<String> {
     // SAFETY: `geteuid` has no preconditions; `getpwuid` returns null or a record that stays
     // valid until the next such call, and this program makes no other.
     let record = unsafe { libc::getpwuid(libc::geteuid()) };
@@ -1934,6 +1939,28 @@ mod tests {
                 "{query}"
             );
             assert!(query.contains("windows_booted_at = $booted"), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_task_lookup_error_other_than_not_found_is_not_silenced_into_absence() {
+        // only a confirmed not-found (`CategoryInfo.Category` `ObjectNotFound`) may read
+        // as "not there": every other error of the lookup fails the query/script instead
+        // of being swallowed by `SilentlyContinue`
+        for body in [QUERY_MACHINE, UNREGISTER_SCRIPT] {
+            assert!(
+                body.contains("$_.CategoryInfo.Category -eq 'ObjectNotFound'"),
+                "{body}"
+            );
+            assert!(
+                !body.contains("Get-ScheduledTask -TaskName $name -TaskPath '\\' -ErrorAction SilentlyContinue")
+                    && !body.contains("Get-ScheduledTask -TaskName '@TASK@' -TaskPath '\\' -ErrorAction SilentlyContinue"),
+                "{body}"
+            );
+            assert!(
+                body.contains("-ErrorAction Stop } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound')"),
+                "{body}"
+            );
         }
     }
 

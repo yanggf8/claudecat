@@ -687,6 +687,29 @@ WSL 只有在 **Windows 那邊**有 `wsl.exe` 在跑時才保住它的 VM；WSL 
 
 **注意**：「Windows 比 WSL 早開機」比的是兩個啟動時間，所以開機很久之後才 `wsl --shutdown` 或更新 WSL 套件重啟，`status` 會一直回 `3`，直到 Windows 下次重開機。
 
+## Fleet wake-timer：會睡的機器自己定時醒來做一輪
+
+允許睡眠的機器整天不在艦隊裡。Windows 工作排程器可以在設定的時間把機器喚醒（用它自己的時鐘，不需要網路；但工作是以 `Interactive` 身分執行的，使用者必須先登入過——鎖定畫面即可，Windows 重新開機之後要等有人登入才會跑）；醒來後在 WSL 裡做它原本就會做的事——一輪 `claudecat fleet wake-timer round`：先記下上次喚醒（Windows 事件的時間、來源與睡前狀態、排程的下次啟動）到 Turso 的 `claudecat_fleet_wake`（一台一列，每輪取代），再以 `systemd-run --user --wait` 在一個臨時 unit 裡跑 `claudecat fleet ensure`（巡檢跑的同一個，不是開機用的 `--boot`：睡醒不是重開機，不發開機回報、也不打「機器剛重開」）並等它做完。一輪分三段、各有一個期限：ensure 之前，兩次 Windows 讀取、記錄與其重試共用 60 秒（每次呼叫只拿到剩下的時間，期限用完就不開始；寫入在自己的執行緒上跑，DNS 卡住也只會被放棄成一筆失敗的記錄，絕不擋下 ensure）；ensure 拿到 15 分鐘預算中剩下的部分；ensure 之後，第二次讀取與它可能的寫入共用另一個 2 分鐘期限。三段合計最多 17 分鐘，小於工作排程的 20 分鐘執行上限、還留有餘裕。它不會讓機器醒著不睡，也不會改任何電源設定；做完就照機器自己的電源設定再睡回去。只有 WSL 機器能註冊與執行排程（macOS 與一般 Linux 說明後結束碼 `2`），`set`／`show`／`rm` 任何機器都能跑。
+
+| 指令 | 做什麼 |
+|---|---|
+| `claudecat fleet wake-timer set <host> --days <mon-fri \| mon,wed,…> --from HH:MM --to HH:MM --every <minutes>` | 把一台主機的喚醒設定寫進 `claudecat_fleet_settings` 的 `wake_timer:<host>`（JSON 值）。`.` 是這台。四個選項都必要、沒有任何預設：`from` 必須早於 `to`（嚴格 `HH:MM`，一律 Asia/Taipei），`every` 至少 5、至多 `to-from` 的分鐘數，且必須整除窗長（例如 09:00-10:00 只能用能整除 60 的值，`every 40` 會被拒絕並點名最後一次啟動本會落在 09:40），這樣最後一次啟動正好在 `to`。 |
+| `claudecat fleet wake-timer show [host] [--json]` | 列出全部主機的設定，或只看一台。讀不到的舊值會在 stderr 點名並視同未設定。 |
+| `claudecat fleet wake-timer rm <host>` | 拿掉一台的設定；沒設定過是結束碼 `1`（和 `patrol notify rm` 一樣）。 |
+| `claudecat fleet wake-timer install [--print]` | 在這台（WSL）上註冊一個 Windows 工作 `claudecat-wake-timer`：每週在選定的日子、`from` 時刻觸發，每 `every` 分鐘重複一次，持續到 `to` 再多一分鐘（所以最後一次正好在 `to`；持續到剛好 `to` 會漏掉那一次）；`WakeToRun` 開、電池上也允許啟動與不中斷、不重疊執行（`IgnoreNew`）、執行上限 20 分鐘、錯過不補跑（`StartWhenAvailable` 關）。以目前使用者、`Interactive`、`Limited` 執行，不提權——本機沒有管理員權限會拒絕註冊時，講明需要管理員、印出完整腳本並以結束碼 `3` 停手，claudecat 絕不自己要求提權。註冊前還會拒絕：Windows 時區不是 UTC+8 且無日光節約。動作是 `conhost.exe --headless wsl.exe -d <distro> -u <user> -e <claudecat 絕對路徑> fleet wake-timer round`；distro 與 user 只收純詞、路徑只收 `[A-Za-z0-9._/-]`。註冊後會把工作讀回來逐項比對（恰好一個觸發器與一個動作、觸發器啟用、每週一次、無結束時間、觸發時刻與日子、重複間隔與持續、喚醒旗標、電池旗標、防重疊、執行上限、principal 與動作），有差異就是錯誤並點名；讀不到的值也算差異，不會當成相符。接著說下次啟動時間；若作用中電源計畫的「允許喚醒計時器」不是 `1`，警告說明（`0` 不會被喚醒、`2` 多半不會）與手動更改的位置，claudecat 從不改電源設定；並說明從休眠喚醒取決於主機板韌體、本指令不驗證。`--print` 只印腳本全文，什麼都不做。重跑 `install` 會取代既有工作。 |
+| `claudecat fleet wake-timer uninstall` | 移除該工作並讀回確認已消失；本來就不在就說一聲以 `0` 結束。權限不足時同 install 的處理。 |
+| `claudecat fleet wake-timer status [--json]` | 只讀：工作在不在、啟用與否、下次與上次啟動及上次結果；與設定的差異（有差異就叫你跑 `install`）；上次喚醒（時間、什麼喚醒的、從睡眠還是休眠、睡自何時，依 Windows 事件的 `Data` 名稱讀，不看翻譯過的文字；沒有事件表示「系統紀錄開始以來沒有睡過」）；以及主要電源的睡眠逾時、休眠逾時、混合睡眠、允許喚醒計時器、無人看管睡眠逾時。讀不到的一律寫「讀不到」（`--json` 是 `null`），絕不寫成 `0` 或關。結束碼：相符、或沒有設定也沒有工作 `0`；不符、有設定而沒安裝、或有工作而沒有設定 `3`；讀不到 `1`。 |
+| `claudecat fleet wake-timer round` | 排程實際跑的指令，分三段、各一個期限：ensure 之前，讀上次喚醒與下次啟動並記錄——兩次讀取、記錄與重試（網路還沒好時）共用 60 秒，每次呼叫只拿到剩下的時間，期限用完就不再開始，記錄也不會被自己的重試拖過期限；每一次寫入都在自己的執行緒上以剩餘時間為界（DNS 沒有期限可中斷，所以卡住的寫入到期限就放棄，當成一筆失敗的記錄），記錄失敗只在 stderr 一行、絕不擋下 ensure。接著以 `systemd-run --user --wait --collect` 跑 `claudecat fleet ensure` 並等它（`3`／`4`／`5` 是要人看、不算失敗），用 15 分鐘預算中剩下的部分；逾時只殺掉自己的 `systemd-run` 客戶端、不殺 unit，unit 自己最多跑 15 分鐘（`RuntimeMaxSec`），說一聲以 `1` 結束碼。ensure 之後（成功、失敗或逾時都一樣）再讀一次，並在有差異、第一次記錄失敗、或這期間系統時鐘被校正過（剛喚醒的 WSL 時鐘可能落後數小時，那筆會被當成舊的而不寫入）時補記一次，第二次讀取與這次寫入共用另一個 2 分鐘期限；三段合計最多 17 分鐘，小於工作排程的 20 分鐘執行上限。它自己不貼任何留言板；排程跑的沒有視窗，所以它說的每一行與怎麼結束也寫進 journal：`journalctl -t claudecat-wake-timer`（工作排程的「上次結果」不代表這一輪的結果）。`wsl.exe -e` 沒有登入環境，沒有 `XDG_RUNTIME_DIR` 時以目前 uid 補上 `/run/user/<uid>` 給這次呼叫；`systemd-run` 依服務的 `PATH` 找。 |
+
+**看上次與下次喚醒**：`claudecat fleet` 的表格上方、睡眠行旁邊會有一行，例如 `定時喚醒：<host> 上次 12/11 10:30（計時器）、下次 12/11 11:00`（時間以 Asia/Taipei 的月/日與時刻顯示）。還沒有紀錄就寫「尚無紀錄」；`next_at` 已過了就寫「下次時間已過，沒有回報」，不會把舊時間當下次。`--json` 時該主機列上多一個 `wake_timer` 欄位。沒有任何主機有設定時，這一行、欄位都不出現，`fleet` 與以前完全一樣；這次讀取併入睡眠行既有的一次管線請求（沒有第二次請求），每張表各自看自己的結果：喚醒表讀不到時睡眠行照常顯示、只少喚醒行，睡眠表讀不到時喚醒行照常顯示、只少睡眠行，兩種情況都只在 stderr 寫一行點名讀不到的表，其餘照舊。`fleet pick`、STATE 與 stale 門檻都不變。
+
+**它不做的事**：
+
+- 工作做到一半機器又睡回去時，進行中的工作會被切斷；Windows 對無人看管的喚醒至少給 2 分鐘，長工作不是在這裡保證的。
+- 從休眠（S4 而非睡眠 S3）喚醒取決於主機板韌體，本指令不驗證；若不會醒，把主要電源的休眠逾時拿掉、改只睡眠是一種方式，由人決定。
+- 機器是關機（不是睡眠）時不會被喚醒。
+- 不留機器醒著、不改電源設定、不自己要求提權、不貼留言板。
+
 ## Fleet keys：艦隊 ssh public key 分發
 
 機器之間的 ssh 直連自己補齊：每台把自己的 public key 登記到 Turso，其他機器**在本機明確信任**之後才裝進自己的 `~/.ssh/authorized_keys`。新機器或離線過的機器上線後，不必再由人經 NUC 一台台 scp key。
