@@ -5,7 +5,7 @@
 //! Everything that starts a process is behind `Runner`; nothing here calls a notifier.
 use crate::fleet_cmd::{fail, home, host_arg, open_store, with_store};
 use crate::fleet_sessions::{check_key, check_ssh, printable, split_ssh, ListedHost};
-use crate::fleet_store::{execute, int_arg, text_arg, Http, Row, Store};
+use crate::fleet_store::{execute, int_arg, text_arg, Http, Row, SleepReading, Store};
 use crate::fleet_view::{align, parse_rfc3339_utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -890,6 +890,94 @@ pub fn run_round(env: &RoundEnv) -> Round {
     round
 }
 
+/// The shorter of a reading's two timeouts that is not `never`, with which of the two it is:
+/// the sleep one wins a tie. `None` where both are `never` or neither could be read: a
+/// timeout that cannot be told is never read as 0, so it cannot make a host look safe.
+fn idle_soon(reading: &SleepReading) -> Option<(u64, &'static str)> {
+    let mut best: Option<(u64, &'static str)> = None;
+    for (secs, which) in [
+        (reading.sleep_secs, "sleep"),
+        (reading.hibernate_secs, "hibernate"),
+    ] {
+        if let Some(secs) = secs.filter(|s| *s > 0) {
+            if best.is_none_or(|(b, _)| secs < b) {
+                best = Some((secs, which));
+            }
+        }
+    }
+    best
+}
+
+/// An idle time as the report says it: whole minutes where it is whole, one decimal where it
+/// is not, seconds under a minute.
+fn idle_text(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else if secs.is_multiple_of(60) {
+        format!("{} 分鐘", secs / 60)
+    } else {
+        let mins = secs as f64 / 60.0;
+        let text = format!("{mins:.1}");
+        format!("{} 分鐘", text.trim_end_matches(".0"))
+    }
+}
+
+/// The date of a reading's `read_at` (RFC 3339 UTC) as the report says it. What is not a
+/// date in that shape -- a value another writer left wrong, hostile text included -- is
+/// said as 「日期不明」 and never passed through: the report reaching a person must not carry
+/// stored text it cannot vouch for.
+fn reading_date(read_at: &str) -> String {
+    if crate::fleet_view::parse_rfc3339_utc(read_at).is_some() {
+        read_at.chars().take(10).collect()
+    } else {
+        "日期不明".to_owned()
+    }
+}
+
+/// What a host's last sleep reading adds to its result in this round, beside the result
+/// itself -- never in place of it, so exit codes, history and consecutive counts are as
+/// they were without it:
+/// - an always-on host whose sleep or hibernate is not `never` is told how long it may idle
+///   before it sleeps (the shorter of the two, and which);
+/// - a host that could not be reached whose last reading was not `never` may have fallen
+///   asleep: said with that reading's date, whether or not it is on the always-on list.
+///
+/// A host with no reading, or one of `never`/`never`, or unset values only, gets nothing.
+fn sleep_suffix(result: &str, reading: Option<&SleepReading>, always_on: bool) -> String {
+    let Some(reading) = reading else {
+        return String::new();
+    };
+    let Some((secs, which)) = idle_soon(reading) else {
+        return String::new();
+    };
+    let mut suffix = String::new();
+    if always_on {
+        suffix.push_str(&format!("; 這台閒置 {}會睡（{which}）", idle_text(secs)));
+    }
+    if result == UNREACHABLE {
+        suffix.push_str(&format!(
+            "; 可能睡著了（上次讀數日期 {}）",
+            reading_date(&reading.read_at)
+        ));
+    }
+    suffix
+}
+
+/// Append what each host's last sleep reading says to its reason, in place: `result` and
+/// `consecutive` are untouched. A reading or a list that could not be read has already
+/// become empty before this is called, so nothing is claimed then.
+pub fn annotate_sleep(hosts: &mut [HostResult], readings: &[SleepReading], always_on: &[String]) {
+    for host in hosts {
+        let reading = readings.iter().find(|r| r.host == host.host);
+        let suffix = sleep_suffix(
+            &host.result,
+            reading,
+            always_on.iter().any(|h| h == &host.host),
+        );
+        host.reason.push_str(&suffix);
+    }
+}
+
 /// 5.2 step 4: `0` when nothing is an error (attention is not one), `1` when something is or the
 /// round has a reason of its own (a takeover is told of).
 pub fn exit_code(reason: Option<&str>, hosts: &[HostResult]) -> i32 {
@@ -1428,6 +1516,35 @@ pub fn cmd_run() -> i32 {
             )
         }
     };
+    // What the hosts' last sleep readings and the always-on list say: read here, by the
+    // patrol alone (no gate, no push reads them), and best effort -- a table or a value that
+    // cannot be read claims nothing and stops nothing, so a binary too old to have written
+    // either still patrols exactly as it did.
+    let (sleep_readings, always_on) = match store.list_sleep_readings().and_then(|readings| {
+        store
+            .setting(crate::fleet_settings::ALWAYS_ON)
+            .map(|value| (readings, value))
+    }) {
+        Ok((readings, value)) => {
+            let hosts = match &value {
+                None => Vec::new(),
+                Some(v) => match crate::fleet_settings::parse_always_on(v) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!(
+                            "fleet patrol: the always-on list cannot be read and claims nothing: {e}"
+                        );
+                        Vec::new()
+                    }
+                },
+            };
+            (readings, hosts)
+        }
+        Err(e) => {
+            eprintln!("fleet patrol: the sleep readings cannot be read and say nothing: {e}");
+            (Vec::new(), Vec::new())
+        }
+    };
     let path = result_path();
     // the counts of a host come from the history, not from the result file: a round that could
     // not begin replaced that with one holding no hosts
@@ -1453,14 +1570,16 @@ pub fn cmd_run() -> i32 {
         clock: &clock,
         budget: seams.round_budget.unwrap_or(ROUND_BUDGET),
     });
-    for h in &round.hosts {
+    let mut hosts = round.hosts;
+    annotate_sleep(&mut hosts, &sleep_readings, &always_on);
+    for h in &hosts {
         println!("{}: {} — {}", h.host, h.result, h.reason);
     }
     let result = PatrolResult {
         host: me.clone(),
         role: Some(role.as_str().to_owned()),
         reason: why.map(str::to_owned),
-        hosts: round.hosts,
+        hosts,
     };
     if let Err(e) = result.save(&path) {
         return fail(&format!(
@@ -2413,6 +2532,167 @@ mod tests {
         assert!(ssh_argv("local", "true").is_err());
         assert!(ssh_argv("-oProxyCommand=touch x@y", "true").is_err());
         assert!(ssh_argv("a@b:xyz", "true").is_err());
+    }
+
+    fn reading(host: &str, sleep: Option<u64>, hibernate: Option<u64>) -> SleepReading {
+        SleepReading {
+            host: host.to_owned(),
+            sleep_secs: sleep,
+            hibernate_secs: hibernate,
+            read_at: "2026-12-10T01:02:03Z".to_owned(),
+        }
+    }
+
+    fn said(host: &str, result: &str, consecutive: u32) -> HostResult {
+        HostResult {
+            host: host.to_owned(),
+            result: result.to_owned(),
+            reason: "ssh could not reach it (exit 255)".to_owned(),
+            consecutive,
+        }
+    }
+
+    #[test]
+    fn an_always_on_host_is_told_when_it_will_sleep_and_the_shorter_wins() {
+        let mut hosts = vec![said("red", OK, 1)];
+        annotate_sleep(
+            &mut hosts,
+            &[reading("red", Some(1800), Some(900))],
+            &["red".into()],
+        );
+        assert!(
+            hosts[0]
+                .reason
+                .contains("這台閒置 15 分鐘會睡（hibernate）"),
+            "{}",
+            hosts[0].reason
+        );
+        assert_eq!((hosts[0].result.as_str(), hosts[0].consecutive), (OK, 1));
+        assert_eq!(exit_code(None, &hosts), 0);
+    }
+
+    #[test]
+    fn only_hibernate_set_still_warns_an_always_on_host() {
+        let mut hosts = vec![said("red", OK, 1)];
+        annotate_sleep(
+            &mut hosts,
+            &[reading("red", None, Some(1800))],
+            &["red".into()],
+        );
+        assert!(
+            hosts[0]
+                .reason
+                .contains("這台閒置 30 分鐘會睡（hibernate）"),
+            "{}",
+            hosts[0].reason
+        );
+    }
+
+    #[test]
+    fn a_host_off_the_list_gets_no_sleep_warning_but_may_have_fallen_asleep() {
+        // reachable and off the list: nothing said about its setting
+        let mut hosts = vec![said("red", OK, 1)];
+        annotate_sleep(&mut hosts, &[reading("red", Some(900), Some(0))], &[]);
+        assert_eq!(hosts[0].reason, "ssh could not reach it (exit 255)");
+        // unreachable and off the list: 可能睡著了 with the reading's date, beside the
+        // unreachable result -- result and consecutive counts unchanged
+        let mut hosts = vec![said("red", UNREACHABLE, 2)];
+        annotate_sleep(&mut hosts, &[reading("red", Some(900), Some(0))], &[]);
+        assert!(
+            hosts[0]
+                .reason
+                .contains("可能睡著了（上次讀數日期 2026-12-10）"),
+            "{}",
+            hosts[0].reason
+        );
+        assert!(hosts[0]
+            .reason
+            .starts_with("ssh could not reach it (exit 255)"));
+        assert_eq!(
+            (hosts[0].result.as_str(), hosts[0].consecutive),
+            (UNREACHABLE, 2)
+        );
+        assert_eq!(
+            exit_code(None, &hosts),
+            0,
+            "second round: still not an error"
+        );
+    }
+
+    #[test]
+    fn unreachable_with_never_or_no_reading_is_as_today() {
+        for readings in [
+            vec![reading("red", Some(0), Some(0))],
+            vec![reading("red", None, None)],
+            vec![],
+        ] {
+            let mut hosts = vec![said("red", UNREACHABLE, 1)];
+            annotate_sleep(&mut hosts, &readings, &["red".into()]);
+            assert_eq!(
+                hosts[0].reason, "ssh could not reach it (exit 255)",
+                "{readings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_always_on_unreachable_host_gets_both_notes_and_its_exit_code() {
+        let mut hosts = vec![said("red", UNREACHABLE, 3)];
+        annotate_sleep(
+            &mut hosts,
+            &[reading("red", Some(900), Some(0))],
+            &["red".into()],
+        );
+        assert!(
+            hosts[0].reason.contains("這台閒置 15 分鐘會睡（sleep）"),
+            "{}",
+            hosts[0].reason
+        );
+        assert!(
+            hosts[0].reason.contains("可能睡著了"),
+            "{}",
+            hosts[0].reason
+        );
+        assert_eq!(
+            exit_code(None, &hosts),
+            1,
+            "third unreachable round: an error, as today"
+        );
+        // an always-on host that never sleeps gets neither note
+        let mut hosts = vec![said("red", OK, 1)];
+        annotate_sleep(
+            &mut hosts,
+            &[reading("red", Some(0), Some(0))],
+            &["red".into()],
+        );
+        assert_eq!(hosts[0].reason, "ssh could not reach it (exit 255)");
+    }
+
+    #[test]
+    fn a_read_at_that_is_no_date_is_said_unknown_and_never_passed_through() {
+        assert_eq!(reading_date("2026-12-10T01:02:03Z"), "2026-12-10");
+        // hostile text another writer left in the column: control text, and a date-shaped
+        // lie (no such month or day) alike -- neither reaches the report as it stands
+        for hostile in [
+            "x\u{1b}[2J; DROP TABLE claudecat_fleet_sleep",
+            "2026-99-99T01:02:03Z",
+            "2026-12-10",
+            "",
+        ] {
+            assert_eq!(reading_date(hostile), "日期不明", "{hostile:?}");
+        }
+        let mut bad = reading("red", Some(900), Some(0));
+        bad.read_at = "x\u{1b}[2J".to_owned();
+        let mut hosts = vec![said("red", UNREACHABLE, 1)];
+        annotate_sleep(&mut hosts, &[bad], &[]);
+        assert!(
+            hosts[0]
+                .reason
+                .contains("可能睡著了（上次讀數日期 日期不明）"),
+            "{}",
+            hosts[0].reason
+        );
+        assert!(!hosts[0].reason.contains('\u{1b}'), "{}", hosts[0].reason);
     }
 
     #[test]

@@ -316,12 +316,28 @@ enum PatrolNotifyAction {
 }
 
 #[derive(Subcommand)]
+enum PatrolAlwaysOnAction {
+    /// Name the hosts expected to stay up, replacing the list there was (`.` is this machine)
+    Set { hosts: Vec<String> },
+    /// Claim nothing again
+    Rm,
+}
+
+#[derive(Subcommand)]
 enum PatrolAction {
     /// Who is told how every `fleet ensure --boot` of the fleet went: shown (`-`: nobody), set or
     /// removed
     Notify {
         #[command(subcommand)]
         action: Option<PatrolNotifyAction>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// The hosts expected to stay up: shown (`-`: no list, nothing claimed), set as a whole
+    /// list, or removed. The patrol warns of those whose Windows sleep timeout is not `never`
+    AlwaysOn {
+        #[command(subcommand)]
+        action: Option<PatrolAlwaysOnAction>,
         #[arg(long)]
         json: bool,
     },
@@ -464,7 +480,11 @@ fn main() {
         Commands::Status { json } => std::process::exit(gate::status(json)),
         Commands::Fleet { action, json } => std::process::exit(match action {
             None => claudecat::fleet_cmd::show(json),
-            Some(FleetAction::Push { timeout_secs }) => claudecat::fleet_cmd::push(timeout_secs),
+            // a plain push never retakes the Windows sleep reading: only `fleet ensure`'s
+            // own push does (`fleet_cmd::push`), at most once an hour
+            Some(FleetAction::Push { timeout_secs }) => {
+                claudecat::fleet_cmd::push_with(timeout_secs, false)
+            }
             Some(FleetAction::Pick {
                 kind,
                 need_mb,
@@ -573,6 +593,13 @@ fn main() {
                         claudecat::fleet_cmd::patrol_notify_set(&target)
                     }
                     Some(PatrolNotifyAction::Rm) => claudecat::fleet_cmd::patrol_notify_rm(),
+                },
+                Some(PatrolAction::AlwaysOn { action, json }) => match action {
+                    None => claudecat::fleet_cmd::patrol_always_on_show(json),
+                    Some(PatrolAlwaysOnAction::Set { hosts }) => {
+                        claudecat::fleet_cmd::patrol_always_on_set(&hosts)
+                    }
+                    Some(PatrolAlwaysOnAction::Rm) => claudecat::fleet_cmd::patrol_always_on_rm(),
                 },
             },
             Some(FleetAction::Keys { action, json }) => match action {

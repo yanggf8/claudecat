@@ -67,14 +67,164 @@ pub(crate) fn fail(msg: &str) -> i32 {
 /// killed and reaped — before this run's thread deadline, which is only the backstop for
 /// whatever no cap reached.
 pub fn push(timeout_secs: u64) -> i32 {
+    push_with(timeout_secs, true)
+}
+
+/// `push`, with the Windows sleep refresh (`refresh_sleep_reading`) on or off. Only the
+/// patrol/ensure path turns it on: `fleet ensure`'s own push at the end of a run, which the
+/// patrol runs on every host with sessions every round. A PowerShell start costs seconds,
+/// so the gate's automatic push (every minute) and a plain `fleet push` never take a
+/// reading; and at most once an hour even there (`refresh_sleep_reading`'s stamp).
+pub fn push_with(timeout_secs: u64, refresh_sleep: bool) -> i32 {
     let config = match config() {
         Ok(c) => c,
         Err(e) => return fail(&e),
     };
-    match push_run(timeout_secs, config, crate::fleet::collect_within) {
+    match push_run(
+        timeout_secs,
+        config,
+        crate::fleet::collect_within,
+        refresh_sleep,
+    ) {
         Ok(()) => 0,
         Err(e) => fail(&format!("fleet push: {e}")),
     }
+}
+
+/// How often `push` retakes this machine's Windows sleep reading (seconds): the stamp file
+/// `fleet-sleep-read` holds when the last attempt started, and only an older (or no) stamp
+/// starts PowerShell again.
+pub const SLEEP_REFRESH_INTERVAL_SECS: u64 = 60 * 60;
+/// The least time a PowerShell reading may still take of a push's budget: below this a push
+/// starts nothing at all. A reading normally answers in under a second
+/// (`fleet_wsl::SLEEP_READ_TIMEOUT` is only the bound that ends a hang), so five seconds is
+/// already generous -- and a push's ordinary 10 s deadline (`DEFAULT_TIMEOUT_SECS`) leaves
+/// it after collecting and requesting, which measured whole pushes do in 0.6--1.5 s (see
+/// `COLLECT_MARGIN`).
+const SLEEP_PS_MINIMUM: Duration = Duration::from_secs(5);
+/// What registering a reading may still take of a push's budget after PowerShell: the store
+/// request is given only what is left. PowerShell is started only where this reserve and
+/// `SLEEP_PS_MINIMUM` both still fit; with less left, nothing is started and nothing is
+/// stamped, so the next push retries (and says so on stderr).
+const SLEEP_STORE_RESERVE: Duration = Duration::from_secs(2);
+
+/// Whether a sleep reading is due: never taken, taken over the interval ago, or stamped in
+/// the future (clock change) -- which counts as due, so it can never block reading forever.
+fn sleep_due(last: Option<u64>, now: u64) -> bool {
+    last.is_none_or(|t| t > now || now - t >= SLEEP_REFRESH_INTERVAL_SECS)
+}
+
+/// The stamp file recording when this machine last started a sleep reading.
+fn sleep_stamp_path() -> PathBuf {
+    crate::data_dir::data_dir().join("fleet-sleep-read")
+}
+
+/// Retake this machine's Windows sleep reading and record it in `claudecat_fleet_sleep`, when
+/// one is due and this push still has time for it. The hourly stamp is written *before*
+/// PowerShell is started, so no failure after that point -- PowerShell failing or running
+/// out of time, no host name, the store write, a kill -- can start PowerShell again within
+/// the interval; a stamp that cannot be written starts nothing. Too little time left starts
+/// nothing and stamps nothing, so the next push retries. Every failure after the stamp is an
+/// `Err` the caller says on one stderr line; the push itself has already succeeded either
+/// way -- the snapshot row is written before this runs. No WSL, no reading: nothing is
+/// started. Behind the seams `refresh_sleep_reading_with`, so a test needs no Windows and
+/// no Turso to drive it.
+fn refresh_sleep_reading(config: &Config, began: Instant, budget: Duration) -> Result<(), String> {
+    // A fake /proc means a test fixture: the snapshot would describe the fixture, not the
+    // machine, and its sleep row would too (as `maybe_push_background` refuses likewise).
+    if std::env::var_os("CLAUDECAT_PROC_ROOT").is_some() {
+        return Ok(());
+    }
+    // Behind the gate of the tests' seams no program of Windows runs, as at boot.
+    if !crate::fleet_wsl::reads_windows_at_boot(&|k| std::env::var(k).ok()) {
+        return Ok(());
+    }
+    static HTTP: UreqHttp = UreqHttp;
+    let record = |reading: &crate::fleet_store::SleepReading, timeout: Duration| {
+        Store {
+            config: config.clone(),
+            http: &HTTP,
+            timeout,
+        }
+        .upsert_sleep_reading(reading)
+    };
+    refresh_sleep_reading_with(
+        crate::fleet_wsl::is_wsl_this_machine(),
+        &crate::fleet_wsl::Interop,
+        &sleep_stamp_path(),
+        crate::gate::unix_now(),
+        began,
+        budget,
+        &|| crate::host::resolve_host(),
+        &record,
+    )
+}
+
+/// `refresh_sleep_reading` with everything it touches named: whether this machine is a WSL,
+/// the Windows side, the stamp path, the clock's now, this machine's host name, and how a
+/// reading is recorded (the store, given what time is left for it). The rules are the
+/// wrapper's: the stamp before PowerShell, no start on too little time or an unwritable
+/// stamp, and a PowerShell that fails or runs out of time is an `Err` (one stderr line at
+/// the caller), never a silent `Ok`. A reading in which neither value could be told
+/// records nothing -- the last reading stands -- and is no failure: PowerShell answered.
+/// A partial reading records what it read; the value it could not tell does not overwrite
+/// the stored one (`fleet_store::UPSERT_SLEEP_SQL`), and `read_at` dates this attempt.
+#[allow(clippy::too_many_arguments)]
+fn refresh_sleep_reading_with(
+    wsl: bool,
+    win: &dyn crate::fleet_wsl::Windows,
+    stamp: &std::path::Path,
+    now: u64,
+    began: Instant,
+    budget: Duration,
+    host_name: &dyn Fn() -> Option<String>,
+    record: &dyn Fn(&crate::fleet_store::SleepReading, Duration) -> Result<(), String>,
+) -> Result<(), String> {
+    if !wsl {
+        return Ok(());
+    }
+    let last = std::fs::read_to_string(stamp)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if !sleep_due(last, now) {
+        return Ok(());
+    }
+    let left = budget.saturating_sub(began.elapsed());
+    if left < SLEEP_PS_MINIMUM + SLEEP_STORE_RESERVE {
+        return Err(format!(
+            "only {left:?} is left in this push, too little to read the Windows sleep \
+             timeouts: nothing was read and nothing was stamped"
+        ));
+    }
+    // Stamp first: whatever fails from here on, PowerShell is not started again within
+    // the interval. A stamp that cannot be written starts nothing -- every push would
+    // otherwise read.
+    crate::data_dir::write_atomic(stamp, &format!("{now}\n")).map_err(|e| {
+        format!("the sleep-reading stamp cannot be written, so nothing was read: {e}")
+    })?;
+    let ps_budget = (left - SLEEP_STORE_RESERVE).min(crate::fleet_wsl::SLEEP_READ_TIMEOUT);
+    let Some(t) = crate::fleet_wsl::read_sleep_within(win, ps_budget) else {
+        return Err("the Windows sleep timeouts could not be read".into());
+    };
+    if t.sleep_secs.is_none() && t.hibernate_secs.is_none() {
+        // PowerShell answered and told neither value: record nothing, as before -- the
+        // last reading stands. The stamp above already bars a retry within the interval.
+        return Ok(());
+    }
+    let host = host_name().ok_or_else(|| "this machine's host name cannot be told".to_owned())?;
+    let left = budget.saturating_sub(began.elapsed());
+    if left.is_zero() {
+        return Err("no time left in this push to record the sleep timeouts".into());
+    }
+    record(
+        &crate::fleet_store::SleepReading {
+            host,
+            sleep_secs: t.sleep_secs,
+            hibernate_secs: t.hibernate_secs,
+            read_at: crate::fleet::rfc3339_utc(now),
+        },
+        left,
+    )
 }
 
 /// `push` with its collector named, so a test can make collecting hang. The collector is
@@ -87,6 +237,43 @@ fn push_run(
     timeout_secs: u64,
     config: Config,
     collect: impl FnOnce(Duration) -> Result<crate::fleet::FleetSnapshot, String> + Send + 'static,
+    refresh_sleep: bool,
+) -> Result<(), String> {
+    let snapshot_config = config.clone();
+    let refresh_config = config;
+    push_run_inner(
+        timeout_secs,
+        collect,
+        move |began, budget| {
+            if refresh_sleep {
+                refresh_sleep_reading(&refresh_config, began, budget)
+            } else {
+                Ok(())
+            }
+        },
+        move |snap, timeout| {
+            static HTTP: UreqHttp = UreqHttp;
+            Store {
+                config: snapshot_config,
+                http: &HTTP,
+                timeout,
+            }
+            .push(snap)
+        },
+    )
+}
+
+/// `push_run` with the snapshot write and the sleep refresh named, so a test can drive a
+/// whole push -- and a failing refresh forcing nothing but one stderr line -- with neither
+/// Turso nor Windows. A refresh failure is said on stderr and nowhere else: the snapshot
+/// row is already written, so the push succeeded.
+fn push_run_inner(
+    timeout_secs: u64,
+    collect: impl FnOnce(Duration) -> Result<crate::fleet::FleetSnapshot, String> + Send + 'static,
+    refresh: impl FnOnce(Instant, Duration) -> Result<(), String>,
+    write_snapshot: impl FnOnce(&crate::fleet::FleetSnapshot, Duration) -> Result<(), String>
+        + Send
+        + 'static,
 ) -> Result<(), String> {
     let budget = Duration::from_secs(timeout_secs.max(1));
     let began = Instant::now();
@@ -98,15 +285,19 @@ fn push_run(
         move || collect(allowance),
     )??;
     let left = budget.saturating_sub(began.elapsed());
-    static HTTP: UreqHttp = UreqHttp;
     run_phase("request", budget, left, move || {
-        let store = Store {
-            config,
-            http: &HTTP,
-            timeout: left,
-        };
-        store.push(&snap).map_err(|e| format!("request: {e}"))
-    })?
+        write_snapshot(&snap, left).map_err(|e| format!("request: {e}"))
+    })??;
+    // The snapshot row is written; the sleep reading rides what time is left of this push's
+    // own deadline, so it can never outlive it. Its failure is said on stderr and nowhere
+    // else: the push succeeded.
+    if let Err(e) = refresh(began, budget) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet push: the Windows sleep timeouts cannot be recorded: {e}"
+        );
+    }
+    Ok(())
 }
 
 /// Run `work` on a thread of its own, at most `budget` of it — as `fleet_tmux::within_deadline`
@@ -381,6 +572,87 @@ pub fn patrol_notify_rm() -> i32 {
     }) {
         Ok(true) => {
             println!("removed: patrol notify");
+            0
+        }
+        Ok(false) => fail(&format!("fleet {what}: it is not set")),
+        Err(e) => fail(&e),
+    }
+}
+
+/// `fleet patrol always-on`: the hosts expected to stay up, one per line, or `-` where the
+/// list is not set (nothing claimed). A value another writer left unreadable is not shown
+/// at all -- text says `-`, JSON an empty list -- and stderr says it is not used.
+pub fn patrol_always_on_show(json: bool) -> i32 {
+    let what = "patrol always-on";
+    let key = crate::fleet_settings::ALWAYS_ON;
+    let value = match with_store(what, |s| s.setting(key)) {
+        Ok(v) => v,
+        Err(e) => return fail(&e),
+    };
+    let hosts = match &value {
+        None => Vec::new(),
+        Some(v) => match crate::fleet_settings::parse_always_on(v) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "fleet {what}: the value set is not used: {e}"
+                );
+                Vec::new()
+            }
+        },
+    };
+    if json {
+        let shown = if value.is_none() {
+            serde_json::json!({key: serde_json::Value::Null})
+        } else {
+            serde_json::json!({key: hosts})
+        };
+        println!("{}", crate::fleet_sessions::shown_value(&shown));
+    } else if hosts.is_empty() {
+        println!("-");
+    } else {
+        for host in &hosts {
+            println!("{}", printable(host));
+        }
+    }
+    0
+}
+
+/// Set the whole list of always-on hosts, replacing the one there was. `.` is this machine;
+/// a host named twice is kept once.
+pub fn patrol_always_on_set(given: &[String]) -> i32 {
+    let what = "patrol always-on set";
+    let mut hosts: Vec<String> = Vec::new();
+    for host in given {
+        match host_arg(host) {
+            Ok(h) => {
+                if !hosts.contains(&h) {
+                    hosts.push(h);
+                }
+            }
+            Err(e) => return fail(&format!("fleet {what}: {e}")),
+        }
+    }
+    if hosts.is_empty() {
+        return fail(&format!("fleet {what}: no host is given"));
+    }
+    let value = crate::fleet_settings::always_on_value(&hosts);
+    if let Err(e) = with_store(what, |s| {
+        s.set_setting(crate::fleet_settings::ALWAYS_ON, &value, &now())
+    }) {
+        return fail(&e);
+    }
+    println!("saved: patrol always_on={}", hosts.join(","));
+    0
+}
+
+/// Take the list of always-on hosts away: afterwards nothing is claimed.
+pub fn patrol_always_on_rm() -> i32 {
+    let what = "patrol always-on rm";
+    match with_store(what, |s| s.remove_setting(crate::fleet_settings::ALWAYS_ON)) {
+        Ok(true) => {
+            println!("removed: patrol always_on");
             0
         }
         Ok(false) => fail(&format!("fleet {what}: it is not set")),
@@ -1112,11 +1384,398 @@ mod tests {
         assert!(due(Some(200), 100));
     }
 
+    #[test]
+    fn a_sleep_reading_is_due_only_after_the_interval() {
+        // never taken, or stamped in the future: due
+        assert!(sleep_due(None, 100));
+        assert!(sleep_due(Some(200), 100));
+        // exactly one interval ago: due; one second short of it: not -- so the gate's
+        // per-minute pushes do not each start PowerShell
+        assert!(sleep_due(
+            Some(100_000 - SLEEP_REFRESH_INTERVAL_SECS),
+            100_000
+        ));
+        assert!(!sleep_due(
+            Some(100_001 - SLEEP_REFRESH_INTERVAL_SECS),
+            100_000
+        ));
+        assert!(!sleep_due(Some(100_000), 100_000));
+    }
+
     fn dummy_config() -> Config {
         Config {
             url: "http://127.0.0.1:9".into(),
             token: "test-token".into(),
         }
+    }
+
+    // ---- the sleep refresh, through its seam: no Windows, no Turso ----
+
+    const SLEEP_NOW: u64 = 1_800_000_000;
+
+    /// Windows as scripted for the sleep refresh: one reply, and the stamp file's content
+    /// as it stood when PowerShell was (allegedly) started.
+    struct FakeSleepWindows {
+        reply: Result<String, String>,
+        calls: std::cell::Cell<usize>,
+        stamp_at_call: std::cell::RefCell<Option<String>>,
+        stamp: PathBuf,
+    }
+
+    impl crate::fleet_wsl::Windows for FakeSleepWindows {
+        fn powershell(&self, _args: &[&str], _budget: Duration) -> Result<String, String> {
+            self.calls.set(self.calls.get() + 1);
+            *self.stamp_at_call.borrow_mut() = std::fs::read_to_string(&self.stamp).ok();
+            self.reply.clone()
+        }
+
+        fn unix_path(&self, _windows: &str) -> Result<PathBuf, String> {
+            Err("not used".into())
+        }
+
+        fn windows_path(&self, _unix: &std::path::Path) -> Result<String, String> {
+            Err("not used".into())
+        }
+    }
+
+    /// Turso as scripted: the pipeline answered, or it could not be reached.
+    struct FakeSleepHttp {
+        err: Option<String>,
+        calls: std::cell::RefCell<Vec<serde_json::Value>>,
+    }
+
+    impl crate::fleet_store::Http for FakeSleepHttp {
+        fn post(
+            &self,
+            _url: &str,
+            _token: &str,
+            body: &str,
+            _timeout: Duration,
+        ) -> Result<String, String> {
+            self.calls
+                .borrow_mut()
+                .push(serde_json::from_str(body).unwrap());
+            if let Some(e) = &self.err {
+                return Err(e.clone());
+            }
+            Ok(serde_json::json!({"results":[
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+                {"type":"ok","response":{"type":"close"}}
+            ]})
+            .to_string())
+        }
+    }
+
+    struct SleepRig {
+        _dir: tempfile::TempDir,
+        stamp: PathBuf,
+        win: FakeSleepWindows,
+        http: FakeSleepHttp,
+    }
+
+    impl SleepRig {
+        fn new(reply: Result<String, String>) -> SleepRig {
+            let dir = tempfile::tempdir().unwrap();
+            let stamp = dir.path().join("fleet-sleep-read");
+            SleepRig {
+                win: FakeSleepWindows {
+                    reply,
+                    calls: Default::default(),
+                    stamp_at_call: Default::default(),
+                    stamp: stamp.clone(),
+                },
+                http: FakeSleepHttp {
+                    err: None,
+                    calls: Default::default(),
+                },
+                stamp,
+                _dir: dir,
+            }
+        }
+
+        fn run(
+            &self,
+            wsl: bool,
+            began: Instant,
+            now: u64,
+            budget: Duration,
+            host: Option<String>,
+        ) -> Result<(), String> {
+            let record = |reading: &crate::fleet_store::SleepReading, timeout: Duration| {
+                Store {
+                    config: dummy_config(),
+                    http: &self.http,
+                    timeout,
+                }
+                .upsert_sleep_reading(reading)
+            };
+            refresh_sleep_reading_with(
+                wsl,
+                &self.win,
+                &self.stamp,
+                now,
+                began,
+                budget,
+                &move || host.clone(),
+                &record,
+            )
+        }
+
+        fn stamped(&self) -> Option<String> {
+            std::fs::read_to_string(&self.stamp).ok()
+        }
+    }
+
+    fn sleep_reply(sleep: Option<u64>, hibernate: Option<u64>) -> Result<String, String> {
+        Ok(serde_json::json!({"sleep_secs": sleep, "hibernate_secs": hibernate}).to_string())
+    }
+
+    #[test]
+    fn the_sleep_stamp_is_there_before_powershell_starts() {
+        let rig = SleepRig::new(sleep_reply(Some(900), Some(0)));
+        let out = rig.run(
+            true,
+            Instant::now(),
+            SLEEP_NOW,
+            Duration::from_secs(10),
+            Some("mgpu".into()),
+        );
+        assert_eq!(out, Ok(()));
+        assert_eq!(rig.win.calls.get(), 1);
+        // the stamp stood before PowerShell started -- that is what bars a second start
+        // within the hour whatever failed after it
+        assert_eq!(
+            *rig.win.stamp_at_call.borrow(),
+            Some(format!("{SLEEP_NOW}\n"))
+        );
+        assert_eq!(rig.stamped(), Some(format!("{SLEEP_NOW}\n")));
+        let calls = rig.http.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        let stmt = &calls[0]["requests"][1]["stmt"];
+        assert_eq!(stmt["sql"], crate::fleet_store::UPSERT_SLEEP_SQL);
+        assert_eq!(
+            stmt["args"],
+            serde_json::json!([
+                {"type":"text","value":"mgpu"},
+                {"type":"integer","value":"900"},
+                {"type":"integer","value":"0"},
+                {"type":"text","value": crate::fleet::rfc3339_utc(SLEEP_NOW)}
+            ])
+        );
+    }
+
+    #[test]
+    fn a_partial_sleep_reading_records_what_it_read_only() {
+        let rig = SleepRig::new(sleep_reply(Some(900), None));
+        assert_eq!(
+            rig.run(
+                true,
+                Instant::now(),
+                SLEEP_NOW,
+                Duration::from_secs(10),
+                Some("mgpu".into()),
+            ),
+            Ok(())
+        );
+        let calls = rig.http.calls.borrow();
+        let stmt = &calls[0]["requests"][1]["stmt"];
+        assert_eq!(
+            stmt["args"][1],
+            serde_json::json!({"type":"integer","value":"900"})
+        );
+        // hibernate not known is bound NULL -- and the upsert's COALESCE (tested in
+        // `fleet_store`) is what keeps a stored hibernate timeout from being erased by it
+        assert_eq!(stmt["args"][2], serde_json::json!({"type":"null"}));
+        assert!(stmt["sql"]
+            .as_str()
+            .unwrap()
+            .contains("COALESCE(excluded.hibernate_secs, claudecat_fleet_sleep.hibernate_secs)"));
+    }
+
+    #[test]
+    fn no_wsl_starts_nothing_and_stamps_nothing() {
+        let rig = SleepRig::new(sleep_reply(Some(900), Some(0)));
+        assert_eq!(
+            rig.run(
+                false,
+                Instant::now(),
+                SLEEP_NOW,
+                Duration::from_secs(10),
+                Some("mgpu".into()),
+            ),
+            Ok(())
+        );
+        assert_eq!(rig.win.calls.get(), 0);
+        assert_eq!(rig.stamped(), None);
+        assert!(rig.http.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_sleep_stamp_that_cannot_be_written_starts_nothing() {
+        let rig = SleepRig::new(sleep_reply(Some(900), Some(0)));
+        // a directory where the stamp file goes: the atomic rename onto it must fail
+        std::fs::create_dir(&rig.stamp).unwrap();
+        let err = rig
+            .run(
+                true,
+                Instant::now(),
+                SLEEP_NOW,
+                Duration::from_secs(10),
+                Some("mgpu".into()),
+            )
+            .unwrap_err();
+        assert!(err.contains("stamp cannot be written"), "{err}");
+        assert_eq!(rig.win.calls.get(), 0, "no stamp, no PowerShell start");
+        assert!(rig.http.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn too_little_time_left_starts_nothing_and_stamps_nothing() {
+        let rig = SleepRig::new(sleep_reply(Some(900), Some(0)));
+        let budget = SLEEP_PS_MINIMUM + SLEEP_STORE_RESERVE - Duration::from_secs(1);
+        let err = rig
+            .run(true, Instant::now(), SLEEP_NOW, budget, Some("mgpu".into()))
+            .unwrap_err();
+        assert!(err.contains("too little"), "{err}");
+        assert_eq!(rig.win.calls.get(), 0);
+        assert_eq!(rig.stamped(), None, "the next push must retry");
+        assert!(rig.http.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn every_sleep_failure_after_the_stamp_leaves_it_standing() {
+        // (reply, host, store error, the Err's words) -- PowerShell failing, PowerShell
+        // running out of time (the same `None` at `read_sleep_within`), no host name, and
+        // the store write failing. Each is an `Err` for the caller to say on one stderr
+        // line; the stamp written before PowerShell bars a retry within the hour.
+        type SleepFailureCase = (
+            Result<String, String>,
+            Option<String>,
+            Option<String>,
+            &'static str,
+        );
+        let cases: Vec<SleepFailureCase> = vec![
+            (
+                Err("powershell.exe is not found".into()),
+                Some("mgpu".into()),
+                None,
+                "could not be read",
+            ),
+            (
+                Err("powershell.exe did not end within 8 s".into()),
+                Some("mgpu".into()),
+                None,
+                "could not be read",
+            ),
+            (sleep_reply(Some(900), Some(0)), None, None, "host name"),
+            (
+                sleep_reply(Some(900), Some(0)),
+                Some("mgpu".into()),
+                Some("cannot reach Turso".into()),
+                "cannot reach Turso",
+            ),
+        ];
+        for (reply, host, store_err, words) in cases {
+            let mut rig = SleepRig::new(reply);
+            rig.http.err = store_err;
+            let err = rig
+                .run(
+                    true,
+                    Instant::now(),
+                    SLEEP_NOW,
+                    Duration::from_secs(10),
+                    host,
+                )
+                .unwrap_err();
+            assert!(err.contains(words), "{err}");
+            assert_eq!(rig.win.calls.get(), 1, "{words}");
+            assert_eq!(
+                rig.stamped(),
+                Some(format!("{SLEEP_NOW}\n")),
+                "{words}: the stamp stands, so no push starts PowerShell again within the hour"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sleep_reading_that_tells_neither_value_writes_nothing() {
+        let rig = SleepRig::new(sleep_reply(None, None));
+        assert_eq!(
+            rig.run(
+                true,
+                Instant::now(),
+                SLEEP_NOW,
+                Duration::from_secs(10),
+                Some("mgpu".into()),
+            ),
+            Ok(())
+        );
+        assert_eq!(rig.win.calls.get(), 1);
+        assert!(rig.http.calls.borrow().is_empty(), "nothing written");
+        assert_eq!(rig.stamped(), Some(format!("{SLEEP_NOW}\n")));
+    }
+
+    #[test]
+    fn the_second_sleep_refresh_within_the_hour_reads_nothing() {
+        let rig = SleepRig::new(sleep_reply(Some(900), Some(0)));
+        for now in [SLEEP_NOW, SLEEP_NOW + 60] {
+            assert_eq!(
+                rig.run(
+                    true,
+                    Instant::now(),
+                    now,
+                    Duration::from_secs(10),
+                    Some("mgpu".into()),
+                ),
+                Ok(())
+            );
+        }
+        assert_eq!(rig.win.calls.get(), 1, "the second push read nothing");
+        assert_eq!(rig.http.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_failing_sleep_refresh_leaves_the_push_ok() {
+        let rig = SleepRig::new(Err("powershell.exe did not end within 8 s".into()));
+        let out = push_run_inner(
+            10,
+            |_allowance| {
+                Ok(crate::fleet::assemble(
+                    "h",
+                    "linux",
+                    0,
+                    Err("no status".into()),
+                    None,
+                ))
+            },
+            |began, budget| rig.run(true, began, SLEEP_NOW, budget, Some("mgpu".into())),
+            |_snap, _timeout| Ok(()),
+        );
+        assert_eq!(
+            out,
+            Ok(()),
+            "the snapshot push succeeded; the refresh is stderr only"
+        );
+        assert_eq!(rig.stamped(), Some(format!("{SLEEP_NOW}\n")));
+    }
+
+    #[test]
+    fn a_normal_ensure_push_leaves_time_for_a_sleep_reading() {
+        // `fleet ensure`'s push runs under `DEFAULT_TIMEOUT_SECS`; measured whole pushes
+        // take 0.6--1.5 s (`COLLECT_MARGIN`), so even the slowest measured push leaves the
+        // 5 s PowerShell minimum and the store reserve -- a reading is normally taken.
+        assert!(
+            SLEEP_PS_MINIMUM >= Duration::from_secs(5),
+            "{SLEEP_PS_MINIMUM:?}"
+        );
+        let budget = Duration::from_secs(DEFAULT_TIMEOUT_SECS);
+        let spent = Duration::from_millis(1500);
+        assert!(
+            budget - spent >= SLEEP_PS_MINIMUM + SLEEP_STORE_RESERVE,
+            "budget {budget:?} less a measured push's {spent:?} must still cover \
+             {SLEEP_PS_MINIMUM:?} + {SLEEP_STORE_RESERVE:?}"
+        );
     }
 
     #[test]
@@ -1160,16 +1819,21 @@ mod tests {
     #[test]
     fn a_collect_past_the_deadline_ends_the_push_saying_collect() {
         let began = Instant::now();
-        let err = push_run(1, dummy_config(), |_allowance| {
-            std::thread::sleep(Duration::from_secs(5));
-            Ok(crate::fleet::assemble(
-                "h",
-                "linux",
-                0,
-                Err("no status".into()),
-                None,
-            ))
-        })
+        let err = push_run(
+            1,
+            dummy_config(),
+            |_allowance| {
+                std::thread::sleep(Duration::from_secs(5));
+                Ok(crate::fleet::assemble(
+                    "h",
+                    "linux",
+                    0,
+                    Err("no status".into()),
+                    None,
+                ))
+            },
+            false,
+        )
         .unwrap_err();
         assert!(err.contains("timed out during collect"), "{err}");
         assert!(
@@ -1185,9 +1849,12 @@ mod tests {
         // with that line and never reaches the request — had it tried, the error would name
         // the request phase instead, and a row would have been written under the
         // placeholder name the collector refused to invent.
-        let err = push_run(1, dummy_config(), |_allowance| {
-            Err("this machine's host name cannot be told".to_owned())
-        })
+        let err = push_run(
+            1,
+            dummy_config(),
+            |_allowance| Err("this machine's host name cannot be told".to_owned()),
+            false,
+        )
         .unwrap_err();
         assert_eq!(err, "this machine's host name cannot be told");
     }
@@ -1197,15 +1864,20 @@ mod tests {
         // port 9: refused at once, or a connect the OS drops — either way the push ends at its
         // 1 s deadline (never the OS's ~30 s connect timeout) and says it was the request.
         let began = Instant::now();
-        let err = push_run(1, dummy_config(), |_allowance| {
-            Ok(crate::fleet::assemble(
-                "h",
-                "linux",
-                0,
-                Err("no status".into()),
-                None,
-            ))
-        })
+        let err = push_run(
+            1,
+            dummy_config(),
+            |_allowance| {
+                Ok(crate::fleet::assemble(
+                    "h",
+                    "linux",
+                    0,
+                    Err("no status".into()),
+                    None,
+                ))
+            },
+            false,
+        )
         .unwrap_err();
         assert!(err.contains("request"), "{err}");
         assert!(

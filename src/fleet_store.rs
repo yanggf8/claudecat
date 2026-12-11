@@ -10,6 +10,23 @@ pub const NO_CONFIG: &str = "fleet: no Turso config; run `cort memory configure 
 pub const CREATE_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet (host TEXT PRIMARY KEY, updated_at TEXT NOT NULL, payload TEXT NOT NULL)";
 pub const UPSERT_SQL: &str = "INSERT INTO claudecat_fleet (host, updated_at, payload) VALUES (?, ?, ?) ON CONFLICT(host) DO UPDATE SET updated_at = excluded.updated_at, payload = excluded.payload";
 pub const SELECT_SQL: &str = "SELECT host, updated_at, payload FROM claudecat_fleet ORDER BY host";
+/// One host's last Windows sleep reading (`fleet_wsl`): the mains-power timeouts of the active
+/// power scheme in seconds, `NULL` where a value could not be read (never 0 for "cannot tell"),
+/// and when it was last read in a reading that read at least one of the two values. Its own
+/// table, not a field of the snapshot payload: the payload is rewritten by every push -- the
+/// gate's automatic push every minute, and a binary too old to know the field -- so a reading
+/// kept there would be erased by the next push that did not take one, while this table is
+/// written only by the throttled refresh (`fleet_cmd`) and read only by the patrol, and a
+/// binary that has never heard of it neither reads nor writes it.
+pub const CREATE_SLEEP_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sleep (host TEXT PRIMARY KEY, sleep_secs INTEGER, hibernate_secs INTEGER, read_at TEXT NOT NULL)";
+/// A value this reading could not tell (bound `NULL`) never overwrites a stored one:
+/// `COALESCE` keeps the last known number, so what cannot be read does not erase what was
+/// read. `read_at` still moves: it dates the last reading in which at least one value was
+/// read, partial readings included. (Both unknown is never written at all -- see
+/// `fleet_cmd::refresh_sleep_reading_with`.)
+pub const UPSERT_SLEEP_SQL: &str = "INSERT INTO claudecat_fleet_sleep (host, sleep_secs, hibernate_secs, read_at) VALUES (?, ?, ?, ?) ON CONFLICT(host) DO UPDATE SET sleep_secs = COALESCE(excluded.sleep_secs, claudecat_fleet_sleep.sleep_secs), hibernate_secs = COALESCE(excluded.hibernate_secs, claudecat_fleet_sleep.hibernate_secs), read_at = excluded.read_at";
+pub const SELECT_SLEEP_SQL: &str =
+    "SELECT host, sleep_secs, hibernate_secs, read_at FROM claudecat_fleet_sleep ORDER BY host";
 /// How the error of a statement Turso refused begins (`Store::pipeline`), as told apart from a
 /// database that was not reached at all.
 pub(crate) const STATEMENT_FAILED: &str = "Turso statement failed";
@@ -173,6 +190,58 @@ pub struct Row {
     pub snapshot: FleetSnapshot,
 }
 
+/// One host's last Windows sleep reading, as `claudecat_fleet_sleep` keeps it: the mains-power
+/// automatic sleep and hibernate timeouts of the active power scheme in seconds (`0` is
+/// never), `None` where a value could not be told -- never 0 for that -- and `read_at`: when
+/// the last reading that read at least one of the two values was taken (RFC 3339 UTC), so a
+/// partial reading moves it even though the value it could not tell keeps its old number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SleepReading {
+    pub host: String,
+    pub sleep_secs: Option<u64>,
+    pub hibernate_secs: Option<u64>,
+    pub read_at: String,
+}
+
+/// An `Option<u64>` as a pipeline argument: its integer, or SQL NULL where it is not known.
+fn opt_int_arg(v: Option<u64>) -> Value {
+    match v.and_then(|n| i64::try_from(n).ok()) {
+        Some(n) => int_arg(n),
+        None => json!({"type": "null"}),
+    }
+}
+
+/// The upsert of one sleep reading: every value bound, none interpolated.
+pub fn upsert_sleep_request(reading: &SleepReading) -> Value {
+    json!({"type": "execute", "stmt": {
+        "sql": UPSERT_SLEEP_SQL,
+        "args": [
+            text_arg(&reading.host),
+            opt_int_arg(reading.sleep_secs),
+            opt_int_arg(reading.hibernate_secs),
+            text_arg(&reading.read_at),
+        ],
+    }})
+}
+
+/// One stored sleep reading from its cells, or `None` where they are not what the table
+/// holds (a row another writer left wrong is skipped, never read as a value).
+fn sleep_reading(row: &Value) -> Option<SleepReading> {
+    let secs = |i: usize| -> Option<Option<u64>> {
+        match crate::fleet_sessions::cell(row, i) {
+            crate::fleet_sessions::Cell::Null => Some(None),
+            crate::fleet_sessions::Cell::Integer(n) => u64::try_from(n).ok().map(Some),
+            _ => None,
+        }
+    };
+    Some(SleepReading {
+        host: crate::fleet_sessions::cell(row, 0).text()?.to_owned(),
+        sleep_secs: secs(1)?,
+        hibernate_secs: secs(2)?,
+        read_at: crate::fleet_sessions::cell(row, 3).text()?.to_owned(),
+    })
+}
+
 pub struct Store<'a, H: Http> {
     pub config: Config,
     pub http: &'a H,
@@ -253,6 +322,28 @@ impl<H: Http> Store<'_, H> {
             }
         }
         Ok(out)
+    }
+
+    /// Record one host's sleep reading: a value it read replaces the stored one, a value it
+    /// could not tell (`None`, bound `NULL`) leaves the stored one standing (`UPSERT_SLEEP_SQL`).
+    pub fn upsert_sleep_reading(&self, reading: &SleepReading) -> Result<(), String> {
+        self.pipeline(vec![
+            execute(CREATE_SLEEP_SQL),
+            upsert_sleep_request(reading),
+        ])
+        .map(|_| ())
+    }
+
+    /// Every host's last sleep reading. A row whose cells are not what the table holds is
+    /// skipped, as `list` skips a snapshot it cannot read: the patrol then says nothing of
+    /// that host, which is never a failure of the round.
+    pub fn list_sleep_readings(&self) -> Result<Vec<SleepReading>, String> {
+        let results = self.pipeline(vec![execute(CREATE_SLEEP_SQL), execute(SELECT_SLEEP_SQL)])?;
+        let rows = results[1]["response"]["result"]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        Ok(rows.iter().filter_map(sleep_reading).collect())
     }
 }
 
@@ -412,6 +503,113 @@ mod tests {
         let calls = m.calls.borrow();
         assert_eq!(calls[0].2["requests"][0]["stmt"]["sql"], CREATE_SQL);
         assert_eq!(calls[0].2["requests"][1]["stmt"]["sql"], SELECT_SQL);
+    }
+
+    #[test]
+    fn a_sleep_reading_binds_its_values_and_null_for_what_cannot_be_told() {
+        let reading = SleepReading {
+            host: "mgpu".into(),
+            sleep_secs: Some(900),
+            hibernate_secs: None,
+            read_at: "2026-12-11T00:00:00Z".into(),
+        };
+        let req = upsert_sleep_request(&reading);
+        let stmt = &req["stmt"];
+        assert_eq!(stmt["sql"], UPSERT_SLEEP_SQL);
+        assert_eq!(
+            stmt["args"],
+            json!([
+                {"type":"text","value":"mgpu"},
+                {"type":"integer","value":"900"},
+                {"type":"null"},
+                {"type":"text","value":"2026-12-11T00:00:00Z"}
+            ])
+        );
+        // 0 is a value (never), bound as the integer it is -- only `None` is NULL
+        let never = SleepReading {
+            sleep_secs: Some(0),
+            ..reading
+        };
+        assert_eq!(
+            upsert_sleep_request(&never)["stmt"]["args"][1],
+            json!({"type":"integer","value":"0"})
+        );
+        // a partial reading (hibernate bound NULL above) must not erase a stored timeout:
+        // each column keeps its stored value where the new one is NULL, and only `read_at`
+        // always moves -- to this reading, which read at least one value
+        for column in ["sleep_secs", "hibernate_secs"] {
+            assert!(
+                UPSERT_SLEEP_SQL.contains(&format!(
+                    "{column} = COALESCE(excluded.{column}, claudecat_fleet_sleep.{column})"
+                )),
+                "{UPSERT_SLEEP_SQL}"
+            );
+        }
+        assert!(UPSERT_SLEEP_SQL.contains("read_at = excluded.read_at"));
+    }
+
+    #[test]
+    fn sleep_readings_come_back_with_nulls_and_bad_rows_skipped() {
+        let cell = |v: Value| v;
+        let m = mock(json!({"results":[
+            {"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}},
+            {"type":"ok","response":{"type":"execute","result":{
+                "cols":[{"name":"host"},{"name":"sleep_secs"},{"name":"hibernate_secs"},{"name":"read_at"}],
+                "rows":[
+                    [cell(json!({"type":"text","value":"mgpu"})),
+                     cell(json!({"type":"integer","value":"900"})),
+                     cell(json!({"type":"null"})),
+                     cell(json!({"type":"text","value":"2026-12-11T00:00:00Z"}))],
+                    [cell(json!({"type":"text","value":"red"})),
+                     cell(json!({"type":"integer","value":"-5"})),
+                     cell(json!({"type":"integer","value":"0"})),
+                     cell(json!({"type":"text","value":"2026-12-10T00:00:00Z"}))],
+                    [cell(json!({"type":"text","value":"nuc"})),
+                     cell(json!({"type":"integer","value":"0"})),
+                     cell(json!({"type":"integer","value":"0"})),
+                     cell(json!({"type":"text","value":"2026-12-09T00:00:00Z"}))]
+                ]}}},
+            {"type":"ok","response":{"type":"close"}}
+        ]}));
+        let readings = store(&m).list_sleep_readings().unwrap();
+        assert_eq!(
+            readings,
+            vec![
+                SleepReading {
+                    host: "mgpu".into(),
+                    sleep_secs: Some(900),
+                    hibernate_secs: None,
+                    read_at: "2026-12-11T00:00:00Z".into(),
+                },
+                SleepReading {
+                    host: "nuc".into(),
+                    sleep_secs: Some(0),
+                    hibernate_secs: Some(0),
+                    read_at: "2026-12-09T00:00:00Z".into(),
+                },
+            ],
+            "the row with a negative timeout is skipped, not read as a value"
+        );
+        let calls = m.calls.borrow();
+        assert_eq!(calls[0].2["requests"][0]["stmt"]["sql"], CREATE_SLEEP_SQL);
+        assert_eq!(calls[0].2["requests"][1]["stmt"]["sql"], SELECT_SLEEP_SQL);
+    }
+
+    #[test]
+    fn recording_a_sleep_reading_posts_create_then_upsert() {
+        let m = mock(ok_results(2));
+        store(&m)
+            .upsert_sleep_reading(&SleepReading {
+                host: "mgpu".into(),
+                sleep_secs: Some(0),
+                hibernate_secs: Some(0),
+                read_at: "2026-12-11T00:00:00Z".into(),
+            })
+            .unwrap();
+        let calls = m.calls.borrow();
+        let reqs = calls[0].2["requests"].as_array().unwrap();
+        assert_eq!(reqs[0]["stmt"]["sql"], CREATE_SLEEP_SQL);
+        assert_eq!(reqs[1]["stmt"]["sql"], UPSERT_SLEEP_SQL);
     }
 
     #[test]
