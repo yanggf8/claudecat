@@ -6770,7 +6770,9 @@ fn write_claude_that_sleeps(path: &std::path::Path) {
 /// the screen (the cursor in it, so what is typed shows there). A shell script would not do:
 /// `/proc` calls it `claude` but tmux names the foreground program by its `argv[0]`, which is
 /// the interpreter, so the wake's guard would refuse every press. It takes one line (the boot
-/// wake's text, discarded), says `busy`, empties the box and stays there. The wrapper at
+/// wake's text, discarded), says `busy`, empties the box, answers with one line in its transcript
+/// (what the boot wake takes as movement at once; `busy` alone is watched for two real minutes)
+/// and stays there. The wrapper at
 /// `bin/claude` keeps `FAKE_CLAUDE`'s log and `--continue` behaviour and ends as that program,
 /// so the rig's `invocations` still says how the claude was started.
 fn write_claude_at_a_prompt(real: &std::path::Path) -> bool {
@@ -6809,11 +6811,21 @@ def box():
     sys.stdout.buffer.flush()
 
 
+def answers():
+    slug = "".join(c if c.isascii() and c.isalnum() else "-" for c in os.getcwd())
+    where = os.path.join(os.path.expanduser("~"), ".claude", "projects", slug)
+    os.makedirs(where, exist_ok=True)
+    line = {"type": "assistant", "message": {"model": "claude-test", "content": []}}
+    with open(os.path.join(where, "s1.jsonl"), "a") as f:
+        f.write(json.dumps(line) + "\n")
+
+
 box()
 says("idle")
 sys.stdin.readline()
 says("busy")
 box()
+answers()
 # a `sleep` below it, as the rig's other claude has: whole means the process and what it runs
 if os.fork() == 0:
     time.sleep(3600)
