@@ -2289,7 +2289,6 @@ mod tests {
 
     #[test]
     fn a_windows_program_gets_a_null_stdin_so_it_cannot_eat_a_script_fed_on_stdin() {
-        use std::os::unix::fs::PermissionsExt;
         // the fake program copies whatever is on its stdin to a file: with a null
         // stdin that is nothing, and the run answers at once instead of reading on --
         // as it would eat the rest of a script fed to the caller on stdin. This is the
@@ -2297,12 +2296,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("powershell.exe");
         let eaten = dir.path().join("stdin.txt");
-        std::fs::write(
+        // Written by a child process, never by this one: see `fleet_tmux::write_program`
+        // (`Text file busy` when a parallel test forks a writer).
+        crate::fleet_tmux::write_program(
             &program,
-            format!("#!/bin/sh\ncat > {}\necho answered\n", eaten.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ncat > {}\necho answered\n", eaten.display()),
+        );
         let out = output(program.to_str().unwrap(), &[], Duration::from_secs(10)).unwrap();
         assert_eq!(out, "answered\n", "{out:?}");
         assert_eq!(std::fs::read_to_string(&eaten).unwrap(), "");

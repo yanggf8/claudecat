@@ -5717,12 +5717,12 @@ mod tests {
     fn the_ensure_clients_first_stderr_line_is_kept_and_its_stdin_is_null() {
         let dir = tempfile::tempdir().unwrap();
         let noisy = dir.path().join("noisy");
-        std::fs::write(
+        // Written by a child process, never by this one: see `fleet_tmux::write_program`
+        // (`Text file busy` when a parallel test forks a writer).
+        crate::fleet_tmux::write_program(
             &noisy,
             "#!/bin/sh\necho first boom >&2\necho second line >&2\nexit 3\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let err = run_ensure_unit(
             noisy.to_str().unwrap(),
             PROGRAM,
@@ -5737,12 +5737,10 @@ mod tests {
         // the caller on stdin is not eaten by the client this round starts
         let eaten = dir.path().join("stdin.txt");
         let reader = dir.path().join("reader");
-        std::fs::write(
+        crate::fleet_tmux::write_program(
             &reader,
-            format!("#!/bin/sh\ncat > {}\nexit 0\n", eaten.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&reader, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ncat > {}\nexit 0\n", eaten.display()),
+        );
         run_ensure_unit(
             reader.to_str().unwrap(),
             PROGRAM,
