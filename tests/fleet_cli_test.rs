@@ -1750,7 +1750,7 @@ fn fleet_table_lists_the_capacity_of_every_kind_of_row() {
             "-",
             "-",
             "-",
-            "0",
+            "0*",
             "-",
             "-",
             b,
@@ -2542,7 +2542,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
             "wake_on": null, "group": null, "aib_aliases": [], "aib_name": null, "restart_to_apply": null,
             "enabled": false, "squad": null, "flagship": false, "state": "invalid",
             "reason": "launcher `zcode` is not in this machine's allowlist",
-            "actual": null,
+            "actual": null, "run_state": "not_told", "run_reason": "no snapshot for this host", "snapshot_at": null, "last_seen": null,
         }])
     );
 
@@ -2576,7 +2576,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
             "notify": null,
             "wake_on": null, "group": null, "aib_aliases": [], "aib_name": "bsrnuc", "restart_to_apply": null,
             "enabled": true, "squad": null, "flagship": false, "state": "ok",
-            "actual": null,
+            "actual": null, "run_state": "not_told", "run_reason": "no snapshot for this host", "snapshot_at": null, "last_seen": null,
         })
     );
     // set replaces the row whole: enabled again, and no flag or window left over
@@ -2932,7 +2932,7 @@ fn sessions_set_env_round_trips_and_a_repeated_key_is_refused() {
     assert_eq!(
         Value::Array(listed(&db.stub, &["fleet", "sessions", "--json"])),
         json!([{
-            "actual": null,
+            "actual": null, "run_state": "not_told", "run_reason": "no snapshot for this host", "snapshot_at": null, "last_seen": null,
             "host": "gpu", "session": "bsrgpu", "dir": "~/b/x", "name": "Bsr gpu",
             "start": "continue", "launcher": "claude", "args": [],
             "env": {"CLAUDE_CONFIG_DIR": "~/.claude-work", "NO_COLOR": "1"},
@@ -3257,7 +3257,7 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
             "host": "gpu", "session": "attach", "dir": "~/c/u", "name": "n", "launcher": "claude",
             "args": [], "env": {}, "nudge": null, "notify": null, "wake_on": null, "group": null, "aib_aliases": [], "aib_name": null, "restart_to_apply": null, "enabled": true, "squad": null, "flagship": false, "state": "invalid",
             "reason": "cannot be read: start `attach` is unknown",
-            "actual": null,
+            "actual": null, "run_state": "not_told", "run_reason": "no snapshot for this host", "snapshot_at": null, "last_seen": null,
         })
     );
     // the listing is read, never written: no INSERT, UPDATE or DELETE was sent
@@ -3885,6 +3885,243 @@ fn patrol_always_on_is_set_shown_and_removed_in_a_table_made_when_it_is_missing(
     let (code, _, err) = always_on(&["rm"]);
     assert_eq!(code, 1);
     assert!(err.contains("it is not set"), "{err}");
+}
+
+#[test]
+fn report_stale_min_is_set_shown_and_removed_and_bad_values_refused() {
+    let db = sqlited();
+    let stale = |args: &[&str]| {
+        let mut all = vec!["fleet", "report-stale-min"];
+        all.extend(args);
+        let o = run(&db.stub, &all);
+        (
+            o.status.code().unwrap_or(-1),
+            text(&o.stdout).trim_end().to_owned(),
+            text(&o.stderr),
+        )
+    };
+    // not set: the default stands, shown as what is in effect
+    assert_eq!(stale(&[]), (0, "30".to_owned(), String::new()));
+    assert_eq!(
+        json_of(&db.stub, &["fleet", "report-stale-min", "--json"]),
+        json!({"report_stale_min": 30})
+    );
+    // (`-1` never reaches the setter: clap reads it as a flag; the parser test covers it)
+    for bad in ["0", "1.5", "abc", ""] {
+        let (code, out, err) = stale(&["set", bad]);
+        assert_eq!((code, out.as_str()), (1, ""), "{bad:?}");
+        assert!(err.contains("must be a positive integer"), "{err}");
+    }
+    assert_eq!(stale(&[]).1, "30", "nothing of a refused value is written");
+    let (code, out, _) = stale(&["set", "45"]);
+    assert_eq!((code, out.as_str()), (0, "saved: report_stale_min=45"));
+    assert_eq!(stale(&[]).1, "45");
+    assert_eq!(
+        json_of(&db.stub, &["fleet", "report-stale-min", "--json"]),
+        json!({"report_stale_min": 45})
+    );
+    let stored: (String, String) = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row("SELECT key, value FROM claudecat_fleet_settings", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(stored, ("report_stale_min".to_owned(), "45".to_owned()));
+    // another writer's bad value: 30 is used, and one line says why
+    exec(&db, "UPDATE claudecat_fleet_settings SET value = 'abc'");
+    let (code, out, err) = stale(&[]);
+    assert_eq!((code, out.as_str()), (0, "30"));
+    assert!(
+        err.contains("is not a positive integer of minutes"),
+        "{err}"
+    );
+    assert_eq!(stale(&["rm"]).0, 0);
+    assert_eq!(stale(&[]).1, "30");
+    let (code, _, err) = stale(&["rm"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("it is not set"), "{err}");
+}
+
+/// A host silent for hours: `fleet` says STALE, `fleet sessions` says ? (yes 3h ago) with its
+/// old word in `last_seen` and `actual` null — until the fleet's limit is raised past its age,
+/// and again where the stored limit is bad (30 then stands, with one stderr line).
+#[test]
+fn a_silent_hosts_old_report_is_stale_until_the_limit_is_raised() {
+    use claudecat::fleet::rfc3339_utc;
+    use claudecat::fleet_ensure::{DesiredSession, UndesiredSession};
+    let db = sqlited();
+    let at = now();
+    let o = run(
+        &db.stub,
+        &[
+            "fleet", "sessions", "set", "nuc", "bsrnuc", "--dir", "~/c/y", "--name", "Bsr",
+            "--group", "bsr",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    push_snapshot(
+        &db,
+        &pushed_snapshot(
+            at,
+            "nuc",
+            10_800,
+            vec![DesiredSession {
+                session: "bsrnuc".to_owned(),
+                window: None,
+                enabled: true,
+                state: "ok".to_owned(),
+                running: Some(true),
+                pid: Some(4242),
+                pid_start: None,
+                activity_at: Some(rfc3339_utc(at - 10_900)),
+                health: Some("busy".to_owned()),
+                health_unknown: None,
+                wake: None,
+                flag: None,
+            }],
+            vec![UndesiredSession {
+                tmux: "stray".to_owned(),
+                pid: 9,
+                cwd: Some("/srv/stray".to_owned()),
+                running: true,
+                activity_at: None,
+                health: Some("idle".to_owned()),
+                health_unknown: None,
+                flag: "running-not-desired".to_owned(),
+            }],
+        ),
+    );
+    // the fleet table: STALE, with its footnote
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    assert!(
+        out.lines()
+            .any(|l| l.split_whitespace().any(|w| w == "STALE")),
+        "{out}"
+    );
+    assert!(
+        out.contains("STALE = no report for longer than the limit"),
+        "{out}"
+    );
+    // the sessions table and JSON: then, not now
+    let o = run(&db.stub, &["fleet", "sessions"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    assert!(out.contains("? (yes 3h ago)"), "{out}");
+    assert!(out.contains("? = stale report"), "{out}");
+    let o = run(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    let of = |session: &str| v.iter().find(|l| l["session"] == session).unwrap().clone();
+    for session in ["bsrnuc", "stray"] {
+        let line = of(session);
+        assert_eq!(line["run_state"], "stale", "{line:?}");
+        assert_eq!(line["actual"], Value::Null, "{line:?}");
+        assert_eq!(line["last_seen"]["running"], json!(true), "{line:?}");
+        assert_eq!(line["snapshot_at"], rfc3339_utc(at - 10_800), "{line:?}");
+    }
+    // raise the fleet limit past three hours: the same report is fresh again
+    let o = run(&db.stub, &["fleet", "report-stale-min", "set", "720"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let o = run(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    let line = v.iter().find(|l| l["session"] == "bsrnuc").unwrap();
+    assert_eq!(line["run_state"], "running");
+    assert_eq!(line["actual"]["running"], json!(true));
+    assert_eq!(line["last_seen"], Value::Null);
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    assert!(!out.contains("STALE ="), "{out}");
+    // pick takes a STALE row as an IDLE one, so it has no use for the limit and does not ask
+    let before = db.stub.requests.lock().unwrap().len();
+    run(&db.stub, &["fleet", "pick"]);
+    let asked = format!("{:?}", &db.stub.requests.lock().unwrap()[before..]);
+    assert!(asked.contains("FROM claudecat_fleet "), "{asked}");
+    assert!(!asked.contains("claudecat_fleet_settings"), "{asked}");
+    // a bad stored value: one stderr line, and 30 stands again
+    exec(&db, "UPDATE claudecat_fleet_settings SET value = 'abc'");
+    let o = run(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let err = text(&o.stderr);
+    assert_eq!(
+        err.lines()
+            .filter(|l| l.contains("report_stale_min"))
+            .count(),
+        1,
+        "{err}"
+    );
+    assert!(
+        err.contains("is not a positive integer of minutes"),
+        "{err}"
+    );
+    let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v[0]["run_state"], "stale");
+}
+
+/// The settings table unreadable: one stderr line (the Turso error in it escaped, so it stays
+/// one line whatever it carries), the default limit, and the listing goes on.
+#[test]
+fn an_unreadable_stale_limit_falls_back_to_the_default_with_one_line() {
+    use claudecat::fleet_ensure::DesiredSession;
+    let db = faulty(|_, sql| {
+        sql.starts_with("SELECT value FROM claudecat_fleet_settings")
+            .then(|| "cannot reach Turso\n\u{1b}[31mred".to_owned())
+    });
+    let o = run(
+        &db.stub,
+        &[
+            "fleet", "sessions", "set", "nuc", "bsrnuc", "--dir", "~/c/y", "--name", "Bsr",
+            "--group", "bsr",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    push_snapshot(
+        &db,
+        &pushed_snapshot(
+            now(),
+            "nuc",
+            3_600,
+            vec![DesiredSession {
+                session: "bsrnuc".to_owned(),
+                window: None,
+                enabled: true,
+                state: "ok".to_owned(),
+                running: Some(true),
+                pid: Some(4242),
+                pid_start: None,
+                activity_at: None,
+                health: None,
+                health_unknown: None,
+                wake: None,
+                flag: None,
+            }],
+            vec![],
+        ),
+    );
+    let o = run(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let err = text(&o.stderr);
+    assert_eq!(
+        err.lines()
+            .filter(|l| l.contains("report_stale_min"))
+            .count(),
+        1,
+        "{err}"
+    );
+    assert!(err.contains("cannot be read"), "{err}");
+    assert!(
+        err.contains("\\u{a}") && err.contains("\\u{1b}"),
+        "the Turso error is escaped onto the one line: {err:?}"
+    );
+    assert!(!err.contains('\u{1b}'), "{err:?}");
+    let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v[0]["run_state"], "stale", "{v:?}");
+    assert_eq!(v[0]["actual"], Value::Null);
 }
 
 /// No raw control, C1 or bidi/zero-width character may reach the terminal.
@@ -10376,7 +10613,8 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
             .collect()
     };
     let calls = db.stub.requests.lock().unwrap().len() - first;
-    assert_eq!(calls, 12);
+    // eleven for the migration and the reads, one more for the report stale limit
+    assert_eq!(calls, 13);
     assert_eq!(
         sqls(first),
         [
@@ -10429,6 +10667,14 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
         [
             claudecat::fleet_store::CREATE_SQL,
             "SELECT host, updated_at, payload FROM claudecat_fleet ORDER BY host"
+        ]
+    );
+    // then the report stale limit, read for the stale/not_told call on each line
+    assert_eq!(
+        sqls(first + 12),
+        [
+            claudecat::fleet_settings::CREATE_SETTINGS_SQL,
+            "SELECT value FROM claudecat_fleet_settings WHERE key = ?"
         ]
     );
     // the old row: in no squad, not a flagship, and its env the column's default: {}

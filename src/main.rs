@@ -99,6 +99,14 @@ enum FleetAction {
         #[arg(long)]
         json: bool,
     },
+    /// How old a host's report may be before `fleet` and `fleet sessions` stop showing what it
+    /// said as now: shown (the minutes in effect), set or removed
+    ReportStaleMin {
+        #[command(subcommand)]
+        action: Option<ReportStaleMinAction>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Start the desired sessions this machine is missing and leave the rest alone; says what each row came to
     Ensure {
         /// Run by the boot unit: waits for the network and for tmux, and marks the boot done
@@ -306,6 +314,14 @@ enum HostsAction {
     },
     /// Forget how a host is reached
     Rm { host: String },
+}
+
+#[derive(Subcommand)]
+enum ReportStaleMinAction {
+    /// Set the limit, in minutes (a positive integer)
+    Set { minutes: String },
+    /// Take the limit away; the default stands again
+    Rm,
 }
 
 #[derive(Subcommand)]
@@ -575,6 +591,13 @@ fn main() {
                 now,
                 tmux_wait: tmux_wait_secs.map(std::time::Duration::from_secs),
             }),
+            Some(FleetAction::ReportStaleMin { action, json }) => match action {
+                None => claudecat::fleet_cmd::report_stale_show(json),
+                Some(ReportStaleMinAction::Set { minutes }) => {
+                    claudecat::fleet_cmd::report_stale_set(&minutes)
+                }
+                Some(ReportStaleMinAction::Rm) => claudecat::fleet_cmd::report_stale_rm(),
+            },
             Some(FleetAction::Patrol { action }) => match action {
                 None => claudecat::fleet_patrol::cmd_run(),
                 Some(PatrolAction::Show { json }) => claudecat::fleet_patrol::cmd_show(json),

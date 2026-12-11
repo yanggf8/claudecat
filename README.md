@@ -212,7 +212,7 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 | 指令 | 用途 |
 |---|---|
 | `claudecat fleet push` | 收集本機快照並 upsert 自己那一列（整段共用一個期限，預設 10 秒、`--timeout-secs N`、N 至少 1；收集先拿到期限減 1 秒，小期限則減半，裡面每個子程序——工具探測、desired 回報、tmux pane 清單、主機名指令——至多跑「自己上限與剩下時間」較小者，逾時被殺並收割，回報的是「說不上來」而不是「不存在」（session CPU 取樣例外：永遠取滿 0.3 秒，縮短了讀到的是胡亂百分比）；主機名說不上來時什麼都不寫，只印一行 `fleet push: this machine's host name cannot be told`、exit 1，不會在佔位名下建一列；逾時錯誤會指出是收集還是請求那一段；其他失敗也是一行錯誤、exit 1）。一般 `fleet push`（含 gate 的自動背景 push）不重讀 Windows 睡眠逾時：只有 `fleet ensure` 結束時的那次 push 會，在期限內、距上次嘗試超過一小時、本機是 WSL 時才重讀並寫進 `claudecat_fleet_sleep`——剩下的時間不足以同時留 5 秒給 PowerShell 及 2 秒給寫入時不讀、也不蓋戳記，下次 push 再試並印一行 stderr；要讀之前先蓋時間戳，蓋不成就什麼都不讀，所以 PowerShell 失敗或逾時、主機名說不上來、寫入 Turso 失敗都只印一行 stderr、不改那次 push 的結果，且一小時內不會再起一次 PowerShell；只讀到一個值時另一個值讀不到就保留上次存的數（不覆寫成 NULL），`read_at` 是「至少讀到一個值的那次讀取」的日期，兩個值都讀不到時什麼都不寫|
-| `claudecat fleet [--json]` | 全部機器一張表，每台一列（欄位見下）。超過 180 秒沒更新標 `IDLE`；讀不到資源的機器標 `UNKNOWN`。表格上方另有一行常開主機的睡眠讀數（見「會不會睡著」；`--json` 是每台自己那列的 `sleep` 欄位） |
+| `claudecat fleet [--json]` | 全部機器一張表，每台一列（欄位見下）。超過 180 秒沒更新標 `IDLE`，超過報告過舊上限（全 fleet 設定 `report_stale_min`，預設 30 分鐘，見下）標 `STALE`；讀不到資源的機器標 `UNKNOWN`。表格上方另有一行常開主機的睡眠讀數（見「會不會睡著」；`--json` 是每台自己那列的 `sleep` 欄位） |
 | `claudecat fleet pick [--need-mb N] [--need-load X] [--routable] [--fresh] [--checkout DIR]... [--cap NAME]... [--json]` | 依適合度列出放得下的機器：非 UNKNOWN、沒被擋（`blocked` 為空）、記憶體餘裕 ≥ N MB、負載餘裕 ≥ X 核（兩個旗標預設 0，也就是不要求）。組內負載餘裕最大者優先，同值看記憶體餘裕，再同值照主機名；組的順序是「連得到且報告新鮮 → 連得到但報告過舊 → 連不到（新鮮的在過舊前面）」，預設不丟掉任何主機。連得到指本機或在 `claudecat_fleet_hosts` 有可用列，其餘是 `no-route`；報告超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘（正整數，預設 120，其他值一行錯誤、exit 2）是 `stale`。hosts 表讀不到時每台的 route 都是 unknown（JSON `null`），stderr 印一行警告；`--routable` 去掉 no-route 的主機（表讀不到時無法奉行，exit 1），`--fresh` 去掉 stale 的。沒有任何機器合適時 exit 1 |
 | `claudecat fleet pick --checkout DIR --cap NAME` | 可重複指定，每個 checkout 與 capability 都必須符合；checkout 使用 `~/…` 或本機 HOME 下的絕對路徑。未回報 checkout 或沒有可用 hosts 列的主機不符合；要求 capability 時 hosts 表讀不到則 exit 1。路徑不合法則 exit 2 |
 | `claudecat fleet pick --kind gradle\|other` | **已棄用，保留一個版本。** 等於 `--need-mb 3072 --need-load 1`（gradle）或 `--need-mb 1024 --need-load 0`（other）；明寫的 `--need-mb`／`--need-load` 蓋過對應的預設，並在 stderr 印一行提示改用哪兩個旗標。提示裡的是這次實際的需求值：被蓋過的那一個照旗標的值印，照著提示改寫不會改變需求 |
@@ -222,7 +222,7 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 
 | 欄位 | 意義 |
 |---|---|
-| HOST、NICK、STATE、AGE | 主機、小名（`fleet nick` 設的，沒設是 `-`；中日韓字以兩格寬對齊）、狀態（`ok`／`IDLE`／`UNKNOWN`）、資料年齡 |
+| HOST、NICK、STATE、AGE | 主機、小名（`fleet nick` 設的，沒設是 `-`；中日韓字以兩格寬對齊）、狀態（`ok`／`IDLE`／`STALE`／`UNKNOWN`）、資料年齡 |
 | CPUS、MEM_GB | CPU 數、記憶體總量（GB） |
 | LOAD | `load_1m/max_load` |
 | HEADROOM | 負載餘裕（核，不小於 0）。近似值：Linux 的 load 含 D 狀態，WSL2 看不到 Windows 主機的負載；macOS 的 `load_1m` 是忙碌核心數的一分鐘平均（見「管理」的門檻） |
@@ -232,21 +232,21 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 | RUN | `gate run` 的工作數（登記的持有者，JSON 的 `holders`）。一件工作底下有幾個編譯程序在跑，都只算一件 |
 | COMP | 編譯程序數（rustc、吃 CPU 的 Gradle worker，即 `status` 的 `compiling`；JSON 的 `compiling`）。純供參考，不參與判斷 |
 | SESS | 執行中的 Claude session 數 |
-| MISS | 期望清單（`fleet sessions`）裡缺 Claude 的列數（missing、failed、attended、running-elsewhere、indeterminate）；`-` 表示那台沒回報 |
-| NORC | 期望清單裡 Claude 在跑、但列上要求的 `--remote-control` 沒開的列數（`no-rc`，例如 Claude 新版自己重啟後 RC 會掉）；`-` 表示那台沒回報 |
+| MISS | 期望清單（`fleet sessions`）裡缺 Claude 的列數（missing、failed、attended、running-elsewhere、indeterminate）；`-` 表示那台沒回報；`IDLE`／`STALE` 列的值是最後回報值，帶 `*` |
+| NORC | 期望清單裡 Claude 在跑、但列上要求的 `--remote-control` 沒開的列數（`no-rc`，例如 Claude 新版自己重啟後 RC 會掉）；`-` 表示那台沒回報；`IDLE`／`STALE` 列的值是最後回報值，帶 `*` |
 | BUILD | 那台 claudecat 是從哪個 commit build 的（前 7 碼；build 時 `src/`、`Cargo.toml`、`Cargo.lock`、`build.rs` 與 HEAD 不同就加 `-dirty`，沒有 git 時是 `unknown`）。取自那台最後一次回報；`-` 表示那台的版本還不回報這一項，`?` 表示回報的值看不懂。`claudecat --version` 也印同一個 commit（完整 40 碼） |
 
-RUN 與 COMP 是兩個數字，不相加。`-` 表示這一列說不上來，不是 0：`IDLE` 的列兩欄都是 `-`（機器沒在回報，現在跑著什麼不得而知）；
+RUN 與 COMP 是兩個數字，不相加。`-` 表示這一列說不上來，不是 0：`IDLE` 與 `STALE` 的列兩欄都是 `-`（機器沒在回報，現在跑著什麼不得而知）；表下另有一行說明 `STALE`：超過上限沒有報告，現在的情況一無所知（`STALE` 列的 LOAD、HEADROOM、FREE_GB、SESS、MISS、NORC 都是最後回報值，帶 `*`；`IDLE` 列的這幾欄同樣是最後回報值，同樣帶 `*`）；
 WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列的 COMP 照它的 `compiling` 顯示）。
 
-名額不再是任何地方的判斷依據，表裡也沒有這一欄。`fleet --json` 每台一個物件，欄位是 `host`、`os`、`state`、
+名額不再是任何地方的判斷依據，表裡也沒有這一欄。`fleet --json` 每台一個物件，欄位是 `host`、`os`、`state`（`ok`／`idle`／`stale`／`unknown`）、
 `updated_at`、`age_secs`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、`load_headroom`、`mem_available_mb`、
 `mem_headroom_mb`、`blocked`、`warming`、`holders`、`compiling`、`sessions_busy`、`sessions_total`、`sessions_unsupported`，
 有小名時另有 `nick`；有回報期望清單時另有 `desired_missing`、`desired_no_rc`（MISS、NORC）；`build` 是 BUILD 的完整值，舊版的列是 `null`。
 有回報工具時另有 `tools`，裡面是 `codex`、`turso`、`wrangler`、`agy` 四項，各有 `version`（原始第一行）、`logged_in`、`login_expires_at`，回報不到的欄位省略、找不到該工具的機器是 `null`；agy 只有 `version`，不回報登入（探測不到、也不探測）。agy 另分三態：舊版（還沒回報 agy 的 build）寫的列沒有 `agy` 這個鍵（表格是 `-`，`fleet --json`/`fleet tools --json` 也不寫出這個鍵）、本機沒裝是 `null`（表格 `absent`）、有裝但探測失敗或逾時是 `{}`（表格 `?`）；`fleet tools` 表格裡 `-` 表示那台那個工具沒回報：整列沒有 `tools` 時四欄都是 `-`；有回報三個舊工具、但還沒回報 agy 的那版 build 的列只有 agy 欄是 `-`；本版 build 的列 agy 欄永遠不會是 `-`（沒裝是 `absent`、探測失敗是 `?`）。`fleet tools --json` 的陣列與 `fleet --json` 相同，只是這一欄的用法一樣。每台另有 `supervisor`（監督的 AFK 狀態，讀 cort 的那一份，欄位見下面「監督在不在」一節；同一個值抄進每一列，不包在頂層，以免破壞照陣列解析的讀者）；`fleet sessions --json` 每列同理。`sleep` 只出現在常開名單讀得到、且該台在名單上時：會睡是 `{"state":"will_sleep","idle_secs":<秒>,"which":"sleep"|"hibernate"}`（取兩個逾時裡短的那個，平手是 `sleep`），兩個逾時都是從不（`0`／`0`）是 `{"state":"never"}`，設定讀不到（沒有讀數、或有逾時不知道）是 `{"state":"unknown"}`，絕不當成 `never`；名單沒設或讀不到時整欄省略。
-`holders`、`compiling` 是上面 RUN、COMP 的兩個數；說不上來時是 `null`（`IDLE` 的列、沒有該欄位的舊版列），不是 0。
+`holders`、`compiling` 是上面 RUN、COMP 的兩個數；說不上來時是 `null`（`IDLE`、`STALE` 的列、沒有該欄位的舊版列），不是 0。
 `fleet pick --json` 每筆有 `host`、`load_headroom`、`mem_headroom_mb`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、
-`blocked`（列得出來的主機一律是 `[]`）、`idle`、`age_secs`（報告年齡，秒）、`stale`（是否超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘）
+`blocked`（列得出來的主機一律是 `[]`）、`idle`（`STALE` 主機同 `IDLE`：數字是最後回報值）、`age_secs`（報告年齡，秒）、`stale`（是否超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘）。注意這兩個上限不同：`CLAUDECAT_FLEET_STALE_MIN`（環境變數，預設 120 分鐘）只給 `fleet pick` 用，超過就排在新鮮主機之後；`report_stale_min`（全 fleet 設定，預設 30 分鐘，`fleet report-stale-min` 設）是報告還能不能當「現在」看的上限，決定 `fleet` 的 `STALE` 與 `fleet sessions` 的過舊顯示，`fleet pick` 不讀它判斷新鮮（`STALE` 主機在 pick 裡照 `IDLE` 一樣列入、數字照舊，只是名字在 fleet 表上不同）
 、`caps`（可用 hosts 列的 capability，沒有列或表讀不到時為 `null`）、`checkouts_known`（是否回報 checkout）與 `route`（`true` 連得到：本機或有可用列；`false` 連不到；`null` hosts 表讀不得而知）；`idle: true` 表示記憶體與 load 是舊值。
 文字版每台一行：`<host> load_headroom=<核> mem_headroom_mb=<MB> load=<load_1m>/<max_load> age=<年齡>`，
 之後視情況接 ` stale` 與 ` no-route`。
@@ -282,8 +282,8 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
   `reserved_load`／`reserved_mb`：顯示與挑選用的餘裕是 `max(0, max_load − load_1m)` 與 `mem_available_mb`，WARM 當 0；
   `blocked` 裡只因預留而起的 `load`（`load_1m ≤ max_load`）一併去掉，其他原因照舊。暖機窗內的列照機器回報的數字（已扣預留），
   所以一台暖機窗設成 600 秒的機器，它的列到 600 秒前都還是扣過預留的。
-  `held_load` 不受暖機窗限制：列不是 `IDLE`（180 秒內有回報）就從負載餘裕扣掉，它造成的 `load` 也留在 `blocked`；
-  `IDLE` 的列不扣（機器沒在回報，持有者可能已結束）：負載餘裕重算為 `max(0, max_load − load_1m − 暖機預留)`
+  `held_load` 不受暖機窗限制：列不是 `IDLE`／`STALE`（180 秒內有回報、且未超過報告過舊上限；上限設不到 3 分鐘時，「不是 `IDLE`／`STALE`」比 180 秒更嚴，以上限為準）就從負載餘裕扣掉，它造成的 `load` 也留在 `blocked`；
+  `IDLE`、`STALE` 的列不扣（機器沒在回報，持有者可能已結束）：負載餘裕重算為 `max(0, max_load − load_1m − 暖機預留)`
   （暖機窗 > 180 秒的機器可能 `IDLE` 了還在暖機窗內，預留照扣；過了暖機窗就是 0），只由保留造成的 `load` 也從 `blocked` 去掉。
   沒有這個欄位的舊列當 0。
 - **儲存：**Turso HTTP pipeline API，表 `claudecat_fleet (host PRIMARY KEY, updated_at, payload)`，一台一列；值一律以參數帶入。
@@ -294,9 +294,10 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
   逾時後還可能活著的，只有被後援期限放棄的那條 thread 還在跑的那一段：正常路徑由收集的上限先把子程序殺掉並收割，不留遺留；顯式 `fleet push` 的行程隨即結束、thread 跟著結束（已在自己 process group 起的子程序不會被行程結束波及）；
   行程內呼叫的 `fleet ensure` 則不結束，那條 thread 會跑到各段自己的上限或逾時為止——沒有上限的段落（讀檔）可能超過這次 push 的期限，DNS 解析是其中之一：ureq 在套用任何期限之前先解析名字、而且無法打斷（ureq 2.12.1 文件明說慢 DNS 可能超過逾時；解析一結束，期限已過的檢查就會失敗），所以請求最多在那一次解析裡超過整段逾時。
 - **閒置機器：**機器只在跑閘門時回報，所以超過 180 秒沒回報（`IDLE`）就是沒工作量，視為可接工作，`fleet pick` 照常列入。
-  但報告超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘（預設 120）就標 `stale`（文字行尾 ` stale`、JSON `stale: true`），
+  超過報告過舊上限（`report_stale_min`，預設 30 分鐘）時同一列改標 `STALE`（JSON `state: "stale"`）：讀法與 `IDLE` 完全相同（數字是最後回報值、RUN/COMP 是 `-`、`fleet pick` 照常列入且 `idle: true`），只是明說這已經不是「現在」。`updated_at` 讀不出來時也當 `STALE`（年齡說不上來，就不能當新鮮）。
+  報告超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘（預設 120，pick 專用，與上一行是兩個不同的上限）就標 `stale`（文字行尾 ` stale`、JSON `stale: true`），
   排在新鮮的主機之後，`--fresh` 直接去掉——不把舊負載當新鮮的挑；組內排序同正常機器。
-  `IDLE` 列的 RUN、COMP 顯示 `-`（JSON 為 `null`）：機器沒在回報，現在跑著什麼不得而知，不當 0。忙碌 session 當 0；
+  `IDLE`、`STALE` 列的 RUN、COMP 顯示 `-`（JSON 為 `null`）：機器沒在回報，現在跑著什麼不得而知，不當 0。忙碌 session 當 0；
   暖機中的工作（WARM）在暖機窗過後當 0。CPU 與記憶體總量照最後一次回報；負載、負載餘裕與記憶體餘裕是最後一次回報的值，
   表格以 `*` 標示（AGE 為資料年齡），pick JSON 的 `idle: true` 同義。
   因此不需要 crontab 或常駐程式定時回報；讀不到資源的機器（`UNKNOWN`）不論新舊都不選。
@@ -348,6 +349,7 @@ wsl-keepalive install: 不知道監督在不在：<reason>，需要人按 UAC �
 | `claudecat fleet patrol check [--host H]` | 對 hosts 表每台（或只對 `--host` 那台）以 BatchMode ssh 執行一個固定常數指令，只看結束碼（`0` 通了且能通知、`10` 那台沒有通知 unit、`11` 那台沒有 `AI_BOARD_KEY`、`255` ssh 不到）。查的是**那一台**上的 `~/.config/systemd/user/claudecat-fleet-patrol-notify.service` 與 `~/.secrets` 裡的 `AI_BOARD_KEY`；本機不 ssh，改在 Rust 裡查同樣兩樣。值不會印出、遠端的輸出一律丟棄，只回報在不在 |
 | `claudecat fleet patrol notify [set aib:<board>:<to> \| rm] [--json]` | 全 fleet 的巡檢看守人（Turso 表 `claudecat_fleet_settings` 的 `patrol_notify`）：每台每次 `fleet ensure --boot` 結束都發一則回報給他（見「開機的 ensure 與補完後的檢查」）。不帶參數印目前的值，沒設印 `-`（`--json`：`{"patrol_notify": …}`，沒設是 `null`）；`set` 只收 `aib:<board>:<to>`（規則同列的 `--notify`）；`rm` 沒設時結束碼 `1` |
 | `claudecat fleet patrol always-on [set <host>… \| rm] [--json]` | 哪些主機是常開的（Turso 表 `claudecat_fleet_settings` 的 `always_on`，值是一串主機名的 JSON 陣列）：巡檢回報時，這些主機的 Windows 睡眠／休眠逾時不是「從不」就加一句「這台閒置 N 分鐘會睡」，`claudecat fleet` 的表格上方也有一行點名會睡或讀不到的常開主機（見「會不會睡著」），狀態變化時巡檢還會發一則給看守人。不帶參數每台印一行，沒設印 `-`（`--json`：`{"always_on": …}`，沒設是 `null`）；`set` 整份取代（`.` 是本機，同一台寫兩次只留一次）；`rm` 沒設時結束碼 `1`。沒設就什麼都不宣稱；這份名單由人決定，程式裡沒有預設清單 |
+| `claudecat fleet report-stale-min [set <minutes> \| rm] [--json]` | 報告過舊上限（Turso 表 `claudecat_fleet_settings` 的 `report_stale_min`，正整數分鐘）：主機報告超過這個年齡，`fleet` 標 `STALE`、`fleet sessions` 不再把快照說的當現在（見「閒置機器」與「實際狀態」）。不帶參數印目前**生效**的分鐘數（沒設或存的值不合規就是預設 30，後者另印一行 stderr 說明；`--json`：`{"report_stale_min": <分鐘>}`）；`set` 只收正整數；`rm` 拿掉後預設 30 生效，沒設時結束碼 `1`。設定的表讀不到時 `fleet`／`fleet sessions` 印一行 stderr、照用 30，不中斷。這個上限與 `CLAUDECAT_FLEET_STALE_MIN`（只給 `fleet pick` 排新鮮／過舊，預設 120，環境變數）是兩個不同的上限，互不影響 |
 
 ### 啟動環境變數（`--env` 與 `[env]` 白名單）
 
@@ -414,7 +416,7 @@ aib 的讀取紀錄用 `AIB_NAME` 的**第一個**名字當讀者，所以 sessi
 - `wake`：叫醒的結果（`woken`／`not-submitted`／`cannot-wake`／`dialog-stuck`），來自 `fleet ensure` 寫在狀態檔的紀錄；沒有進行中的卡住或對話框就是 None。見「叫醒卡住的 session」。
 - `flag`：`desired-not-running`（列啟用、有效、卻沒有 claude）或 `running-not-desired`（列停用、claude 卻在那裡跑）；其餘 None。
 
-另有快照欄位 `undesired_sessions`：本機每個**在 tmux session 裡**、但沒有任何列以該 session 名的 claude（在純終端機裡跑的不算 fleet session；pane 說不出來的不列）。每項帶 tmux session 名、pid、cwd、activity_at、health（不認得的 status 時改帶 `health_unknown`，同上一點）與 `flag: running-not-desired`。這些計算都在 `fleet push` 既有的 2 秒時限內完成（超過就整個不回報，不給半套猜測），不多連任何網路。
+另有快照欄位 `undesired_sessions`：本機每個**在 tmux session 裡**、但沒有任何列以該 session 名的 claude（在純終端機裡跑的不算 fleet session；pane 說不出來的不列）。每項帶 tmux session 名、pid、cwd、activity_at、health（不認得的 status 時改帶 `health_unknown`，同上一點）與 `flag: running-not-desired`。這些計算都在 `fleet push` 既有的 2 秒時限內完成（超過就整個不回報，不給半套猜測），不多連任何網路。**在 tmux 之外的 claude 不是 fleet 完全看不到**：`RUN` 與 `run_state` 只說該列 tmux session 的 pane，所以該份工作的一個 tmux 外 claude（例如 `claude --bg` 的背景工作，不在任何 pane 底下）不會出現在該列的 actual 或 `undesired_sessions` 裡，該列顯示 `RUN no`／`not_running`——那只說 pane 裡沒有 claude，不證明沒有人在做那份工作。只是 `fleet` 表的 `SESS`／`sessions_busy` 數的是那台機器上該使用者每個 claude 程序（tmux 內外都算；`IDLE`、`STALE` 列的 `sessions_busy` 當 0，`SESS` 仍是最後回報的總數），而本機 `fleet ensure` 對到同一 `dir` 的 tmux 外 claude 會報 `running-elsewhere`（目錄讀不到時 `indeterminate`）、計入 MISS，也不會再起第二份。
 
 **health 的來源**（都是 Claude Code 的內部檔案，讀不到或不認得的格式一律「不說」，絕不猜）：
 
@@ -427,15 +429,15 @@ aib 的讀取紀錄用 `AIB_NAME` 的**第一個**名字當讀者，所以 sessi
 
 | 欄 | 意義 |
 |---|---|
-| RUN | 該 session 有沒有 claude 在跑（`yes`／`no`；`-`＝說不上來） |
+| RUN | 該 session 有沒有 claude 在跑。新鮮報告說的照舊是 `yes`／`no`；報告過舊（`report_stale_min`，含 `updated_at` 讀不出來的）是 `? (yes 3h ago)`／`? (no 3h ago)`（那時它說的；沒說 running 就只有 `?`），PID、ACTIVE、HEALTH、WAKE、FLAG 那時全是 `-`；平台根本不回報 session（macOS 的 desired 回報讀不到程序樹）是 `n/a`，表下另有一行「this platform does not report sessions」；其餘說不上來是 `-` |
 | PID | claude 的 pid（多個取最低）；`-`＝沒有或說不上來 |
 | ACTIVE | `activity_at` 的年齡（`format_age`：`12s`/`5m`/`3h`/`2d`）；`-`＝說不上來 |
 | HEALTH | busy／dialog／idle／idle-shells（在提示字元、背景還有 shell：可叫醒，但重啟會殺掉背景工作）／compact-stuck／api-error；`?<status>`＝health 說不上來、但那台回報的 claude 的 pid 檔 status 是該版不認得的值（原文，封頂 32 字、已跳脫）；`-`＝說不上來 |
 | WAKE | 叫醒的結果，卡住那一段（episode）持續期間才有：`woken`（已打過叫醒字句）／`not-submitted`（最後一次打了字句、沒被收下，框裡還留著一份）／`cannot-wake`／`dialog-stuck`；`-`＝沒有（或那台的 binary 還沒有這個欄位） |
 | FLAG | `desired-not-running`／`running-not-desired`（快照的），後面可再接 `restart-to-apply`（在跑的 claude 的 `AIB_NAME` 不是這列會匯出的值，見「每個 session 自己的 aib 名稱」一節）；`-`＝無 |
-| SNAP | 那台主機快照（`claudecat_fleet`，與 `fleet` 同一次讀取）的年齡 |
+| SNAP | 那台主機快照（`claudecat_fleet`，與 `fleet` 同一次讀取）的年齡；該台有快照就填（即使快照沒有這個 session 的字），沒有快照才是 `-` |
 
-連線方式：每列以（session, window）對到該主機**最新快照**裡的對應列；對不上（該台沒推過、快照沒回報期望清單、或沒有這個 (session, window)）就整個 actual 說不上來。`--json` 每列多 `actual` 物件 `{running, pid, activity_at, health, health_unknown, wake, flag, snapshot_at}`（沒說的欄位省略；`health_unknown` 只在 health 說不上來且原因是該版不認得的 status 時出現，同欄位清單上兩點），說不上來是 `null`。undesired 的 claude 以**額外的行**附在表尾（期望清單的欄位 `-`、ROW `-`、FLAG `running-not-desired`、SESSION 是它的 tmux session 名、DIR 是它的 cwd），遵守 `--host`，`--squad` 時不列出。快照表讀不到時：表格照印、actual 那七欄全 `-`、stderr 說一行、結束碼不變。
+連線方式：每列以（session, window）對到該主機**最新快照**裡的對應列；對不上（該台沒推過、快照沒回報期望清單、或沒有這個 (session, window)）就整個 actual 說不上來。表下有過舊的列（`?`）時另有一行圖例說明 `?` 是過舊報告的話、不是現在；有 `n/a` 的列時另有一行說 this platform does not report sessions。`--json` 每列多 `actual` 物件 `{running, pid, activity_at, health, health_unknown, wake, flag, snapshot_at}`（沒說的欄位省略；`health_unknown` 只在 health 說不上來且原因是該版不認得的 status 時出現，同欄位清單上兩點），說不上來是 `null`；並多四個欄位：`run_state`（每列都有：`running`／`not_running`＝新鮮報告說在跑／不在跑、`stale`＝報告過舊、`platform_not_reported`＝平台從不回報（macOS，多舊都一樣）、`not_told`＝其餘說不上來）、`run_reason`（只有 `not_told` 有值：該台快照的 `desired_sessions_error` 原文、或「no snapshot for this host」／「no such session in the snapshot」／「snapshots unreadable」等，其餘是 `null`）、`snapshot_at`（該台有快照就有它的 `updated_at`，沒有是 `null`）與 `last_seen`。`stale` 時 `actual` 是 `null`、快照那時說的全部在 `last_seen`（形狀同 `actual`），所以舊的 `running: true` 不會被當成現在；其餘狀態 `last_seen` 是 `null`。undesired 的 claude 以**額外的行**附在表尾（期望清單的欄位 `-`、ROW `-`、FLAG `running-not-desired`、SESSION 是它的 tmux session 名、DIR 是它的 cwd），遵守 `--host`，`--squad` 時不列出；它那台的報告過舊時同樣是 `stale`／`? (yes … ago)`。快照表讀不到時：表格照印、actual 那七欄全 `-`、stderr 說一行、結束碼不變（`--json` 的 `run_state` 全部 `not_told`、`run_reason` 是 `snapshots unreadable`）。
 
 這一切都只描述**程序層**：在不在跑、最後什麼時候動、卡在哪。不評斷帳號或模型。
 

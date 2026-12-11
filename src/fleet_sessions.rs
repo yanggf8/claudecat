@@ -1919,6 +1919,21 @@ pub struct ActualState {
     pub snapshot_at: String,
 }
 
+/// What a line's host report says of whether its claude runs now. `running` and `not_running`
+/// are a fresh report's word; `stale` is an old report's, kept in `SessionsLine::last_seen`
+/// where no reader can take it for now; `platform_not_reported` is a platform that never tells
+/// (`fleet::desired` on macOS), however old its report; `not_told` is everything else that
+/// cannot be said, with `run_reason` saying why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    Running,
+    NotRunning,
+    Stale,
+    PlatformNotReported,
+    NotTold,
+}
+
 /// One line of the `fleet sessions` listing: a desired row and what its host's last snapshot
 /// said of the session that runs it — or, for a claude beyond the desired list, the snapshot's
 /// word of it alone (there is no row: `row` is `None`, and `session` is the claude's own tmux
@@ -1932,10 +1947,23 @@ pub struct SessionsLine {
     pub session: String,
     /// The directory: the row's `dir` as written, or the claude's cwd.
     pub dir: Option<String>,
-    /// What the host's last snapshot said; `None` where it says nothing of this line — no
-    /// snapshot for the host, none told of its desired sessions, no word of this (session,
-    /// window), or the snapshot table could not be read at all.
+    /// What the host's last snapshot said, where it is fresh enough to stand for now; `None`
+    /// where it says nothing of this line — no snapshot for the host, none told of its desired
+    /// sessions, no word of this (session, window), the snapshot table could not be read at
+    /// all, the platform never tells, or the snapshot is stale (then `last_seen` holds it).
     pub actual: Option<ActualState>,
+    /// What the host's last read of this line was, where that read is stale: what `actual`
+    /// would have held then. `None` in every other state.
+    pub last_seen: Option<ActualState>,
+    /// Whether the claude runs now, as this line can tell it (`RunState`).
+    pub run_state: RunState,
+    /// Why a `not_told` line was not told: the host's `desired_sessions_error` where it has
+    /// one, else no snapshot for the host, no such session in the snapshot, or the snapshots
+    /// could not be read. `None` in every other state.
+    pub run_reason: Option<String>,
+    /// The host snapshot's `updated_at`, wherever the host has a snapshot at all, said of this
+    /// line or not.
+    pub snapshot_at: Option<String>,
     /// The `AIB_NAME` the row's claude would be started with (`note_aib`); `None` for none, for
     /// a line with no row, for a row that is not `ok` and for a row that cannot be read.
     pub aib_name: Option<String>,
@@ -1945,17 +1973,43 @@ pub struct SessionsLine {
 }
 
 impl SessionsLine {
-    fn from_row(row: Listed, actual: Option<ActualState>) -> SessionsLine {
+    fn from_row(
+        row: Listed,
+        actual: Option<ActualState>,
+        last_seen: Option<ActualState>,
+        run_state: RunState,
+        run_reason: Option<String>,
+        snapshot_at: Option<String>,
+    ) -> SessionsLine {
         SessionsLine {
             host: row.host.clone(),
             session: row.session.clone(),
             dir: row.dir.clone(),
             row: Some(row),
             actual,
+            last_seen,
+            run_state,
+            run_reason,
+            snapshot_at,
             aib_name: None,
             restart_to_apply: None,
         }
     }
+}
+
+/// Whether a snapshot at `updated_at` is stale at `now`: older than `stale_secs`, or its moment
+/// cannot be read — an age that cannot be told is never fresh. Exactly at the limit is not stale.
+/// Further in the future than the limit is stale too: a clock that is ahead must not make an old
+/// report look fresh for long; within the limit in the future counts as fresh.
+fn report_is_stale(updated_at: &str, now: u64, stale_secs: u64) -> bool {
+    parse_rfc3339_utc(updated_at).is_none_or(|t| now.abs_diff(t) > stale_secs)
+}
+
+/// Whether this snapshot's platform never tells its desired sessions: macOS, where `desired`
+/// reads no process tree and tells `desired_sessions: None` with that error. A snapshot that
+/// does tell them (a later build) is read as any other host's.
+fn platform_never_tells(snapshot: &crate::fleet::FleetSnapshot) -> bool {
+    snapshot.os == "macos" && snapshot.desired_sessions.is_none()
 }
 
 /// Join each desired row with its host's latest snapshot (`claudecat_fleet`, the same read
@@ -1963,61 +2017,132 @@ impl SessionsLine {
 /// desired list. `snapshots` `None`: the snapshot table could not be read (the caller says so
 /// on stderr); nothing actual is then told. An undesired claude is a line of the host whose
 /// snapshot said it, in the snapshots' order (by host, then as that host told them).
+///
+/// A snapshot older than `stale_secs` at `now` (or with an `updated_at` that cannot be read) is
+/// stale: its word goes to `last_seen`, `actual` is `None`, and `run_state` is `Stale` — except
+/// on a platform that never tells, which is `PlatformNotReported` however old it is. A fresh
+/// snapshot that says whether the claude runs is `Running`/`NotRunning`; everything else that
+/// cannot be said is `NotTold`, with the reason in `run_reason`.
 pub fn sessions_lines(
     rows: &[Listed],
     snapshots: Option<&[Row]>,
+    now: u64,
+    stale_secs: u64,
 ) -> (Vec<SessionsLine>, Vec<SessionsLine>) {
-    // each host's snapshot: its moment, and its desired sessions by (session, window)
-    let mut told_at: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut told: BTreeMap<&str, BTreeMap<(&str, Option<&str>), &DesiredSession>> = BTreeMap::new();
-    if let Some(snapshots) = snapshots {
-        for row in snapshots {
-            let mut desired = BTreeMap::new();
-            for d in row.snapshot.desired_sessions.iter().flatten() {
-                desired.insert((d.session.as_str(), d.window.as_deref()), d);
-            }
-            told_at.insert(row.host.as_str(), row.updated_at.as_str());
-            told.insert(row.host.as_str(), desired);
-        }
-    }
+    // each host's snapshot, by host name
+    let by_host: BTreeMap<&str, &Row> = snapshots
+        .into_iter()
+        .flatten()
+        .map(|row| (row.host.as_str(), row))
+        .collect();
     let lines = rows
         .iter()
         .map(|r| {
-            let actual = told.get(r.host.as_str()).and_then(|desired| {
-                desired
-                    .get(&(r.session.as_str(), r.window.as_deref()))
-                    .map(|d| ActualState {
-                        running: d.running,
-                        pid: d.pid,
-                        pid_start: d.pid_start,
-                        activity_at: d.activity_at.clone(),
-                        health: d.health.clone(),
-                        health_unknown: d
-                            .health_unknown
-                            .as_deref()
-                            .map(crate::fleet_actual::cap_unknown_status),
-                        wake: d.wake.clone(),
-                        flag: d.flag.clone(),
-                        snapshot_at: told_at[r.host.as_str()].to_owned(),
-                    })
-            });
-            SessionsLine::from_row(r.clone(), actual)
+            let told = |d: &DesiredSession, at: &str| ActualState {
+                running: d.running,
+                pid: d.pid,
+                pid_start: d.pid_start,
+                activity_at: d.activity_at.clone(),
+                health: d.health.clone(),
+                health_unknown: d
+                    .health_unknown
+                    .as_deref()
+                    .map(crate::fleet_actual::cap_unknown_status),
+                wake: d.wake.clone(),
+                flag: d.flag.clone(),
+                snapshot_at: at.to_owned(),
+            };
+            let Some(row) = by_host.get(r.host.as_str()) else {
+                let reason = if snapshots.is_none() {
+                    "snapshots unreadable"
+                } else {
+                    "no snapshot for this host"
+                };
+                return SessionsLine::from_row(
+                    r.clone(),
+                    None,
+                    None,
+                    RunState::NotTold,
+                    Some(reason.to_owned()),
+                    None,
+                );
+            };
+            let at = row.updated_at.clone();
+            let entry = row
+                .snapshot
+                .desired_sessions
+                .iter()
+                .flatten()
+                .find(|d| d.session == r.session && d.window.as_deref() == r.window.as_deref())
+                .map(|d| told(d, &at));
+            if platform_never_tells(&row.snapshot) {
+                return SessionsLine::from_row(
+                    r.clone(),
+                    None,
+                    None,
+                    RunState::PlatformNotReported,
+                    None,
+                    Some(at),
+                );
+            }
+            if report_is_stale(&at, now, stale_secs) {
+                return SessionsLine::from_row(
+                    r.clone(),
+                    None,
+                    entry,
+                    RunState::Stale,
+                    None,
+                    Some(at),
+                );
+            }
+            let Some(actual) = entry else {
+                let reason = match (
+                    &row.snapshot.desired_sessions,
+                    &row.snapshot.desired_sessions_error,
+                ) {
+                    (None, Some(error)) => error.clone(),
+                    (None, None) => "the snapshot told nothing of its desired sessions".to_owned(),
+                    _ => "no such session in the snapshot".to_owned(),
+                };
+                return SessionsLine::from_row(
+                    r.clone(),
+                    None,
+                    None,
+                    RunState::NotTold,
+                    Some(reason),
+                    Some(at),
+                );
+            };
+            let (run_state, run_reason) = match actual.running {
+                Some(true) => (RunState::Running, None),
+                Some(false) => (RunState::NotRunning, None),
+                None => (
+                    RunState::NotTold,
+                    Some("the snapshot does not say whether it runs".to_owned()),
+                ),
+            };
+            SessionsLine::from_row(
+                r.clone(),
+                Some(actual),
+                None,
+                run_state,
+                run_reason,
+                Some(at),
+            )
         })
         .collect();
     let undesired = snapshots
         .into_iter()
         .flatten()
         .flat_map(|row| {
+            let platform = platform_never_tells(&row.snapshot);
+            let stale = !platform && report_is_stale(&row.updated_at, now, stale_secs);
             row.snapshot
                 .undesired_sessions
                 .iter()
                 .flatten()
-                .map(|u| SessionsLine {
-                    row: None,
-                    host: row.host.clone(),
-                    session: u.tmux.clone(),
-                    dir: u.cwd.clone(),
-                    actual: Some(ActualState {
+                .map(move |u| {
+                    let told = ActualState {
                         running: Some(u.running),
                         pid: Some(u.pid),
                         pid_start: None,
@@ -2030,9 +2155,29 @@ pub fn sessions_lines(
                         wake: None,
                         flag: Some(u.flag.clone()),
                         snapshot_at: row.updated_at.clone(),
-                    }),
-                    aib_name: None,
-                    restart_to_apply: None,
+                    };
+                    let (actual, last_seen, run_state) = if platform {
+                        (None, None, RunState::PlatformNotReported)
+                    } else if stale {
+                        (None, Some(told), RunState::Stale)
+                    } else if u.running {
+                        (Some(told), None, RunState::Running)
+                    } else {
+                        (Some(told), None, RunState::NotRunning)
+                    };
+                    SessionsLine {
+                        row: None,
+                        host: row.host.clone(),
+                        session: u.tmux.clone(),
+                        dir: u.cwd.clone(),
+                        actual,
+                        last_seen,
+                        run_state,
+                        run_reason: None,
+                        snapshot_at: Some(row.updated_at.clone()),
+                        aib_name: None,
+                        restart_to_apply: None,
+                    }
                 })
         })
         .collect();
@@ -2041,7 +2186,9 @@ pub fn sessions_lines(
 
 /// Fill in each row line's `aib_name`, and `restart_to_apply` where it can be told: a row that
 /// is `ok`, of this machine (`me`; a pid of another host's snapshot names nothing here), with a
-/// claude's pid told and a name to export, whose process's environment `running` can read.
+/// claude's pid told and a name to export, whose process's environment `running` can read. A
+/// stale line's pid is in `last_seen`, not `actual`, so it is never compared: what ran when the
+/// snapshot was taken says nothing of what is running now.
 /// `running` answers `None` when it cannot, and `Some(None)` for an environment with no
 /// `AIB_NAME`. It is given the pid's recorded start (`pid_start`, `None` where the snapshot told
 /// none) beside the pid, so a pid reused since the snapshot is told apart from the claude the
@@ -2081,9 +2228,15 @@ pub const RESTART_TO_APPLY: &str = "restart-to-apply";
 /// claude beyond the desired list). NUDGE is `default` for a row with none of its own, NOTIFY
 /// and WAKE_ON `-` for the log only and no board wake. GROUP and ALIASES (comma-separated) are `-`
 /// for none; AIB_NAME is what the row would export. FLAG is the snapshot's, with
-/// `restart-to-apply` added (`note_aib`). RUN is `yes` or `no`; ACTIVE and SNAP are
-/// ages; HEALTH is `?<status>` where the health cannot be told because the reporting build did
-/// not know the claude's pid-file status (`health_unknown`); everything not told is `-`. Every
+/// `restart-to-apply` added (`note_aib`). RUN is `yes` or `no` where a fresh report said so,
+/// `? (yes 3h ago)`/`? (no 3h ago)` where a stale one did then (`?` where it did not say),
+/// `n/a` where the platform never reports sessions, and `-` where it was not told; a stale
+/// line's PID, ACTIVE, HEALTH, WAKE and FLAG are `-`, its `last_seen` being not now. ACTIVE and
+/// SNAP are ages, SNAP wherever the host has a snapshot, said of this line or not; HEALTH is
+/// `?<status>` where the health cannot be told because the reporting build did
+/// not know the claude's pid-file status (`health_unknown`); everything not told is `-`. Under
+/// the table, one line says a platform does not report sessions where one was shown, and a
+/// legend for `?` where a stale line was. Every
 /// cell goes through `printable`, `args` and `env` (masked, `shown_env`) as JSON included: JSON
 /// escapes C0 itself, and would let DEL and C1 through as they are.
 pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
@@ -2167,10 +2320,29 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
             row.map(|r| r.state.to_owned()).unwrap_or_else(dash),
             row.and_then(|r| r.reason.as_deref().map(printable))
                 .unwrap_or_default(),
-            actual
-                .and_then(|a| a.running)
-                .map(|running| if running { "yes" } else { "no" }.to_owned())
-                .unwrap_or_else(dash),
+            match line.run_state {
+                RunState::Running => "yes".to_owned(),
+                RunState::NotRunning => "no".to_owned(),
+                RunState::PlatformNotReported => "n/a".to_owned(),
+                RunState::NotTold => dash(),
+                RunState::Stale => {
+                    let was = match line.last_seen.as_ref().and_then(|a| a.running) {
+                        Some(true) => Some("yes"),
+                        Some(false) => Some("no"),
+                        None => None,
+                    };
+                    match was {
+                        Some(word) => match line.snapshot_at.as_deref().and_then(parse_rfc3339_utc)
+                        {
+                            Some(t) => {
+                                format!("? ({word} {} ago)", format_age(now.saturating_sub(t)))
+                            }
+                            None => format!("? ({word})"),
+                        },
+                        None => "?".to_owned(),
+                    }
+                }
+            },
             actual
                 .and_then(|a| a.pid)
                 .map_or_else(dash, |pid| pid.to_string()),
@@ -2206,10 +2378,26 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
                     flags.join(",")
                 }
             },
-            age(actual.map(|a| a.snapshot_at.as_str())),
+            // the snapshot's age wherever the host has one, said of this line or not
+            age(line
+                .snapshot_at
+                .as_deref()
+                .or_else(|| actual.map(|a| a.snapshot_at.as_str()))),
         ]);
     }
-    align(&cells)
+    let mut out = align(&cells);
+    if lines
+        .iter()
+        .any(|l| l.run_state == RunState::PlatformNotReported)
+    {
+        out.push_str("n/a: this platform does not report sessions\n");
+    }
+    if lines.iter().any(|l| l.run_state == RunState::Stale) {
+        out.push_str(
+            "? = stale report: RUN is what the last report said (see SNAP), not what runs now\n",
+        );
+    }
+    out
 }
 
 /// The hosts table: HOST SSH CAPS STATE REASON.
@@ -2232,9 +2420,15 @@ pub fn render_hosts_table(rows: &[ListedHost]) -> String {
 }
 
 /// The lines as JSON, to be read by a person or a terminal: each row as it always was, with
-/// `aib_name`, `restart_to_apply` (`null` where it cannot be told) and `actual` — what the host's last snapshot said of the session — or `null` where that snapshot
-/// says nothing of the line. A line beyond the desired list has no row: its `state` is `null`
-/// and `actual` carries `running-not-desired`. Every control character inside a string is shown
+/// `aib_name`, `restart_to_apply` (`null` where it cannot be told), `run_state`
+/// (`running`/`not_running`/`stale`/`platform_not_reported`/`not_told`), `run_reason` (`null`
+/// unless `not_told`), `snapshot_at` (the host snapshot's moment, `null` where the host has
+/// none) and `actual` — what the host's last snapshot said of the session, or `null` where that
+/// snapshot says nothing of the line or is stale. Where stale, `actual` is `null` and
+/// `last_seen` holds what it would have held, so no reader can take an old `running: true` for
+/// now; elsewhere `last_seen` is `null`. A line beyond the desired list has no row: its `state` is `null`
+/// and `actual` carries `running-not-desired` — in `last_seen` instead where that snapshot is stale,
+/// its `actual` being `null`. Every control character inside a string is shown
 /// as `\u{…}`, as the table shows it: JSON's own escapes cover C0 only, and would let DEL and
 /// C1 through as they are.
 pub fn render_sessions_json(lines: &[SessionsLine]) -> String {
@@ -2281,7 +2475,13 @@ fn line_value(line: &SessionsLine, supervisor: Option<&Value>) -> Value {
     }
     value["aib_name"] = json!(line.aib_name);
     value["restart_to_apply"] = json!(line.restart_to_apply);
+    value["run_state"] = json!(line.run_state);
+    value["run_reason"] = json!(line.run_reason);
+    value["snapshot_at"] = json!(line.snapshot_at);
     value["actual"] = line.actual.as_ref().map_or(Value::Null, |a| {
+        serde_json::to_value(a).unwrap_or(Value::Null)
+    });
+    value["last_seen"] = line.last_seen.as_ref().map_or(Value::Null, |a| {
         serde_json::to_value(a).unwrap_or(Value::Null)
     });
     value
@@ -3780,7 +3980,7 @@ mod tests {
             squad: Some("bsr".into()),
             ..invalid
         };
-        let (told, none) = sessions_lines(&[ok, invalid, unreadable], None);
+        let (told, none) = sessions_lines(&[ok, invalid, unreadable], None, LISTING_NOW, 30 * 60);
         assert!(none.is_empty());
         let table = render_sessions_table(&told, LISTING_NOW);
         assert_eq!(table.lines().collect::<Vec<_>>(), lines.to_vec(), "{table}");
@@ -4166,7 +4366,7 @@ mod tests {
             out[0].reason.as_deref(),
             Some("args value must not contain control characters")
         );
-        let (lines, none) = sessions_lines(&out, None);
+        let (lines, none) = sessions_lines(&out, None, LISTING_NOW, 30 * 60);
         assert!(none.is_empty());
         let table = render_sessions_table(&lines, LISTING_NOW);
         // JSON escapes C0 itself; DEL and C1 are written as the table writes them elsewhere
@@ -4421,6 +4621,8 @@ mod tests {
                 in_squad("gpu", "lone", None, false),
             ],
             None,
+            LISTING_NOW,
+            30 * 60,
         );
         let v: Value = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
         assert_eq!(
@@ -4442,6 +4644,8 @@ mod tests {
                 in_squad("gpu", "lone", None, false),
             ],
             None,
+            LISTING_NOW,
+            30 * 60,
         );
         let supervisor = json!({"state": "unknown", "reason": "cort not found"});
         let v: Value =
@@ -4657,7 +4861,7 @@ mod tests {
                 }],
             ),
         ];
-        let (lines, undesired) = sessions_lines(&rows, Some(&snapshots));
+        let (lines, undesired) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
         assert_eq!(lines.len(), 3);
         // (session, window) found: told, with the snapshot's own moment
         assert_eq!(
@@ -4677,7 +4881,7 @@ mod tests {
         // a snapshot of a host that never pushed: nothing said of its rows
         assert!(lines.iter().all(|l| l.host != "mac"));
         // the snapshot table could not be read: nothing actual is told, and nothing beyond
-        let (blind, none) = sessions_lines(&rows, None);
+        let (blind, none) = sessions_lines(&rows, None, LISTING_NOW, 30 * 60);
         assert_eq!(blind.len(), 3);
         assert!(blind.iter().all(|l| l.actual.is_none()));
         assert!(none.is_empty());
@@ -4685,6 +4889,8 @@ mod tests {
         let (told, _) = sessions_lines(
             &[a_row("gpu", "bsr", None)],
             Some(&[a_snapshot("gpu", 60, vec![], vec![])]),
+            LISTING_NOW,
+            30 * 60,
         );
         assert!(told[0].actual.is_none());
         // a snapshot of a build before the fields: told, but each field not
@@ -4705,6 +4911,8 @@ mod tests {
         let (told, _) = sessions_lines(
             &[a_row("nuc", "bsr", None)],
             Some(&[a_snapshot("nuc", 60, vec![old], vec![])]),
+            LISTING_NOW,
+            30 * 60,
         );
         let actual = told[0].actual.as_ref().unwrap();
         assert_eq!(
@@ -4718,16 +4926,22 @@ mod tests {
             ),
             (None, None, None, None, None, "2026-11-20T10:10:12Z")
         );
-        // the claudes beyond the list are lines of the host whose snapshot said them
+        // the claudes beyond the list are lines of the host whose snapshot said them; gpu's
+        // snapshot is an hour old, past the limit, so its word is last_seen, not actual
         assert_eq!(undesired.len(), 1);
+        assert_eq!(undesired[0].run_state, RunState::Stale);
+        assert!(undesired[0].actual.is_none());
         assert_eq!(
             (
                 undesired[0].row.is_none(),
                 undesired[0].host.as_str(),
                 undesired[0].session.as_str(),
                 undesired[0].dir.as_deref(),
-                undesired[0].actual.as_ref().and_then(|a| a.pid),
-                undesired[0].actual.as_ref().and_then(|a| a.flag.as_deref()),
+                undesired[0].last_seen.as_ref().and_then(|a| a.pid),
+                undesired[0]
+                    .last_seen
+                    .as_ref()
+                    .and_then(|a| a.flag.as_deref()),
             ),
             (
                 true,
@@ -4739,7 +4953,12 @@ mod tests {
             )
         );
         // a host with no snapshot row of its own says nothing of its rows, and none beyond
-        let (told, beyond) = sessions_lines(&[a_row("mac", "m", None)], Some(&snapshots));
+        let (told, beyond) = sessions_lines(
+            &[a_row("mac", "m", None)],
+            Some(&snapshots),
+            LISTING_NOW,
+            30 * 60,
+        );
         assert!(told[0].actual.is_none());
         assert_eq!(beyond.len(), 1, "only gpu's snapshot told of one");
     }
@@ -4777,7 +4996,7 @@ mod tests {
                 vec![],
             ),
         ];
-        let (mut lines, undesired) = sessions_lines(&rows, Some(&snapshots));
+        let (mut lines, undesired) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
         lines.extend(undesired);
         let out = render_sessions_table(&lines, LISTING_NOW);
         let squeezed: Vec<String> = out.lines().map(squeeze).collect();
@@ -4786,8 +5005,11 @@ mod tests {
             [
                 "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
                 "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok yes 4242 1m busy - - 1m",
-                "- gpu bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok no - - - - desired-not-running 2h",
+                // gpu's report is two hours old, past the limit: RUN says what it said then,
+                // PID/ACTIVE/HEALTH/WAKE/FLAG are dashes, SNAP still its age, and a legend follows
+                "- gpu bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok ? (no 2h ago) - - - - - 2h",
                 "- nuc stray - - - /home/u/stray - - - - - - - - - - - yes 9 11m compact-stuck - running-not-desired 1m",
+                "? = stale report: RUN is what the last report said (see SNAP), not what runs now",
             ],
             "{out}"
         );
@@ -4796,7 +5018,7 @@ mod tests {
     #[test]
     fn the_sessions_table_without_snapshots_shows_dashes_for_all_it_cannot_tell() {
         let rows = vec![a_row("nuc", "bsr", None)];
-        let (lines, undesired) = sessions_lines(&rows, None);
+        let (lines, undesired) = sessions_lines(&rows, None, LISTING_NOW, 30 * 60);
         assert!(undesired.is_empty());
         let out = render_sessions_table(&lines, LISTING_NOW);
         let squeezed: Vec<String> = out.lines().map(squeeze).collect();
@@ -4808,6 +5030,353 @@ mod tests {
             ],
             "{out}"
         );
+    }
+
+    /// A snapshot as a macOS host pushes it: the desired report cannot be told there, fresh or old.
+    fn a_mac_snapshot(host: &str, age: u64) -> Row {
+        let mut row = a_snapshot(host, age, vec![], vec![]);
+        row.snapshot.os = "macos".into();
+        row.snapshot.desired_sessions = None;
+        row.snapshot.undesired_sessions = None;
+        row.snapshot.desired_sessions_error = Some("no process tree to read on this OS".to_owned());
+        row
+    }
+
+    /// A stale host's line: RUN says what the last report said then, never as now; PID, ACTIVE,
+    /// HEALTH, WAKE and FLAG are dashes; SNAP is its age. In JSON `actual` is null and the old
+    /// word is in `last_seen`, for the yes, the no and the not-said alike.
+    #[test]
+    fn a_stale_report_is_shown_as_then_not_now() {
+        let rows = vec![
+            a_row("yes-host", "bsr", None),
+            a_row("no-host", "bsr", None),
+            a_row("mute-host", "bsr", None),
+        ];
+        let snapshots = vec![
+            a_snapshot(
+                "yes-host",
+                10_800,
+                vec![desired("bsr", None, Some(true), Some("busy"), None)],
+                vec![UndesiredSession {
+                    tmux: "stray".to_owned(),
+                    pid: 9,
+                    cwd: None,
+                    running: true,
+                    activity_at: None,
+                    health: None,
+                    health_unknown: None,
+                    flag: "running-not-desired".to_owned(),
+                }],
+            ),
+            a_snapshot(
+                "no-host",
+                10_800,
+                vec![desired(
+                    "bsr",
+                    None,
+                    Some(false),
+                    None,
+                    Some("desired-not-running"),
+                )],
+                vec![],
+            ),
+            a_snapshot(
+                "mute-host",
+                10_800,
+                vec![desired("bsr", None, None, None, None)],
+                vec![],
+            ),
+        ];
+        let (lines, undesired) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
+        assert!(lines.iter().all(|l| l.run_state == RunState::Stale));
+        assert!(lines.iter().all(|l| l.actual.is_none()));
+        assert_eq!(
+            lines[0].last_seen.as_ref().and_then(|a| a.running),
+            Some(true)
+        );
+        assert_eq!(
+            lines[1].last_seen.as_ref().and_then(|a| a.running),
+            Some(false)
+        );
+        assert_eq!(lines[2].last_seen.as_ref().and_then(|a| a.running), None);
+        assert!(lines.iter().all(|l| l.snapshot_at.is_some()));
+        // the claude beyond the list of a stale host is read the same way
+        assert_eq!(undesired.len(), 1);
+        assert_eq!(undesired[0].run_state, RunState::Stale);
+        assert!(undesired[0].actual.is_none());
+        assert_eq!(undesired[0].last_seen.as_ref().and_then(|a| a.pid), Some(9));
+
+        let mut all = lines;
+        all.extend(undesired);
+        let out = render_sessions_table(&all, LISTING_NOW);
+        assert!(out.contains("? (yes 3h ago)"), "{out}");
+        assert!(out.contains("? (no 3h ago)"), "{out}");
+        // the stale yes line: no pid, no health, no flag from then
+        let yes_line = out.lines().find(|l| l.contains("yes-host")).unwrap();
+        assert!(yes_line.contains("? (yes 3h ago)"), "{out}");
+        assert!(
+            !yes_line.contains("4242") && !yes_line.contains("busy"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("this platform does not report sessions")
+                .count(),
+            0,
+            "{out}"
+        );
+
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&all)).unwrap();
+        let of = |host: &str, session: &str| {
+            v.iter()
+                .find(|l| l["host"] == host && l["session"] == session)
+                .unwrap()
+                .clone()
+        };
+        let yes = of("yes-host", "bsr");
+        assert_eq!(yes["run_state"], "stale");
+        assert_eq!(yes["actual"], Value::Null);
+        assert_eq!(yes["last_seen"]["running"], json!(true));
+        assert_eq!(yes["last_seen"]["pid"], json!(4242));
+        assert_eq!(yes["snapshot_at"], "2026-11-20T07:11:12Z");
+        assert_eq!(yes["run_reason"], Value::Null);
+        let no = of("no-host", "bsr");
+        assert_eq!(no["run_state"], "stale");
+        assert_eq!(no["last_seen"]["running"], json!(false));
+        let mute = of("mute-host", "bsr");
+        assert_eq!(mute["run_state"], "stale");
+        assert_eq!(mute["last_seen"]["running"], Value::Null);
+        let stray = of("yes-host", "stray");
+        assert_eq!(stray["run_state"], "stale");
+        assert_eq!(stray["actual"], Value::Null);
+        assert_eq!(stray["last_seen"]["running"], json!(true));
+    }
+
+    /// At exactly the limit a report is not stale; a second past it, it is — in the future as in
+    /// the past. An `updated_at` that cannot be read is stale however fresh everything else looks.
+    #[test]
+    fn stale_at_the_limit_not_at_it_and_never_fresh_unreadable() {
+        let rows = vec![a_row("nuc", "bsr", None)];
+        let at = |age: u64| {
+            sessions_lines(
+                &rows,
+                Some(&[a_snapshot(
+                    "nuc",
+                    age,
+                    vec![desired("bsr", None, Some(true), None, None)],
+                    vec![],
+                )]),
+                LISTING_NOW,
+                30 * 60,
+            )
+            .0[0]
+                .run_state
+        };
+        assert_eq!(at(30 * 60), RunState::Running);
+        assert_eq!(at(30 * 60 + 1), RunState::Stale);
+        // in the future: within the limit is fresh (at it included), just past it and far past
+        // it are stale — a clock ahead must not keep an old report looking fresh
+        for (ahead, stale) in [
+            (30 * 60 - 1, false),
+            (30 * 60, false),
+            (30 * 60 + 1, true),
+            (365 * 86_400, true),
+        ] {
+            assert_eq!(
+                report_is_stale(
+                    &crate::fleet::rfc3339_utc(LISTING_NOW + ahead),
+                    LISTING_NOW,
+                    30 * 60,
+                ),
+                stale,
+                "{ahead}s in the future"
+            );
+        }
+
+        let mut unreadable = a_snapshot(
+            "nuc",
+            60,
+            vec![desired("bsr", None, Some(true), None, None)],
+            vec![],
+        );
+        unreadable.updated_at = "yesterday".into();
+        let (lines, _) = sessions_lines(&rows, Some(&[unreadable]), LISTING_NOW, 30 * 60);
+        assert_eq!(lines[0].run_state, RunState::Stale);
+        assert!(lines[0].actual.is_none());
+        assert_eq!(
+            lines[0].last_seen.as_ref().and_then(|a| a.running),
+            Some(true)
+        );
+        assert_eq!(lines[0].snapshot_at.as_deref(), Some("yesterday"));
+        let out = render_sessions_table(&lines, LISTING_NOW);
+        assert!(out.contains("? (yes)"), "{out}");
+        assert!(!out.contains("ago"), "{out}");
+    }
+
+    /// macOS tells nothing of its desired sessions, fresh or three hours old: both are
+    /// `platform_not_reported` and `n/a`, with one line under the table saying so.
+    #[test]
+    fn macos_is_platform_not_reported_fresh_and_old() {
+        let rows = vec![
+            a_row("mac-fresh", "bsr", None),
+            a_row("mac-old", "bsr", None),
+        ];
+        let snapshots = vec![
+            a_mac_snapshot("mac-fresh", 60),
+            a_mac_snapshot("mac-old", 10_800),
+        ];
+        let (lines, _) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.run_state == RunState::PlatformNotReported),
+            "{lines:?}"
+        );
+        assert!(lines
+            .iter()
+            .all(|l| l.actual.is_none() && l.last_seen.is_none()));
+        assert!(lines.iter().all(|l| l.snapshot_at.is_some()));
+        let out = render_sessions_table(&lines, LISTING_NOW);
+        assert_eq!(
+            out.matches("n/a: this platform does not report sessions")
+                .count(),
+            1,
+            "{out}"
+        );
+        assert!(!out.contains("? = stale"), "{out}");
+        for line in out.lines().filter(|l| l.contains("mac-")) {
+            let squeezed = squeeze(line);
+            assert!(squeezed.split_whitespace().any(|w| w == "n/a"), "{out}");
+        }
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        assert!(
+            v.iter().all(|l| l["run_state"] == "platform_not_reported"),
+            "{v:?}"
+        );
+        assert!(v
+            .iter()
+            .all(|l| l["actual"] == Value::Null && l["last_seen"] == Value::Null));
+    }
+
+    /// What `not_told` says and why: no snapshot for the host, the snapshots unreadable, the
+    /// host's own error where its report could not be told, and no such session in a fresh
+    /// snapshot (whose SNAP still shows). A fresh no is `not_running`, a fresh yes `running`.
+    #[test]
+    fn not_told_carries_its_reason() {
+        let rows = vec![
+            a_row("nuc", "bsr", None),
+            a_row("gpu", "bsr", None),
+            a_row("error-host", "bsr", None),
+            a_row("other-host", "bsr", None),
+        ];
+        let mut error_host = a_snapshot("error-host", 60, vec![], vec![]);
+        error_host.snapshot.desired_sessions = None;
+        error_host.snapshot.desired_sessions_error =
+            Some("not told within the time left".to_owned());
+        let snapshots = vec![
+            a_snapshot(
+                "nuc",
+                60,
+                vec![desired(
+                    "bsr",
+                    None,
+                    Some(false),
+                    None,
+                    Some("desired-not-running"),
+                )],
+                vec![],
+            ),
+            error_host,
+            a_snapshot(
+                "other-host",
+                60,
+                vec![desired("other", None, Some(true), None, None)],
+                vec![],
+            ),
+        ];
+        let (lines, _) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
+        let run = |host: &str| {
+            let l = lines.iter().find(|l| l.host == host).unwrap();
+            (
+                l.run_state,
+                l.run_reason.as_deref().map(str::to_owned),
+                l.snapshot_at.clone(),
+            )
+        };
+        assert_eq!(
+            run("nuc"),
+            (
+                RunState::NotRunning,
+                None,
+                Some("2026-11-20T10:10:12Z".into())
+            )
+        );
+        assert_eq!(
+            run("gpu"),
+            (
+                RunState::NotTold,
+                Some("no snapshot for this host".into()),
+                None
+            )
+        );
+        assert_eq!(
+            run("error-host"),
+            (
+                RunState::NotTold,
+                Some("not told within the time left".into()),
+                Some("2026-11-20T10:10:12Z".into())
+            )
+        );
+        assert_eq!(
+            run("other-host"),
+            (
+                RunState::NotTold,
+                Some("no such session in the snapshot".into()),
+                Some("2026-11-20T10:10:12Z".into())
+            )
+        );
+        // SNAP is filled in where there is a snapshot but no word of the session
+        let out = render_sessions_table(&lines, LISTING_NOW);
+        let other = out.lines().find(|l| l.contains("other-host")).unwrap();
+        assert!(squeeze(other).ends_with("1m"), "{out}");
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        let gpu = v.iter().find(|l| l["host"] == "gpu").unwrap();
+        assert_eq!(gpu["run_state"], "not_told");
+        assert_eq!(gpu["run_reason"], "no snapshot for this host");
+        assert_eq!(gpu["snapshot_at"], Value::Null);
+        // the snapshots themselves could not be read
+        let (blind, _) = sessions_lines(&rows, None, LISTING_NOW, 30 * 60);
+        assert!(blind.iter().all(|l| l.run_state == RunState::NotTold));
+        assert!(blind
+            .iter()
+            .all(|l| l.run_reason.as_deref() == Some("snapshots unreadable")));
+        assert!(blind.iter().all(|l| l.snapshot_at.is_none()));
+    }
+
+    /// A fresh Linux host's line is unchanged but for the added fields: `actual` as it always
+    /// was, `run_state` saying what it says, `last_seen` null.
+    #[test]
+    fn a_fresh_linux_line_gains_only_the_added_fields() {
+        let rows = vec![a_row("nuc", "bsr", None)];
+        let snapshots = vec![a_snapshot(
+            "nuc",
+            60,
+            vec![desired("bsr", None, Some(true), Some("busy"), None)],
+            vec![],
+        )];
+        let (lines, _) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
+        assert_eq!(lines[0].run_state, RunState::Running);
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        assert_eq!(
+            v[0]["actual"],
+            json!({
+                "running": true, "pid": 4242, "activity_at": "2026-11-20T10:10:02Z",
+                "health": "busy", "snapshot_at": "2026-11-20T10:10:12Z",
+            })
+        );
+        assert_eq!(v[0]["run_state"], "running");
+        assert_eq!(v[0]["run_reason"], Value::Null);
+        assert_eq!(v[0]["snapshot_at"], "2026-11-20T10:10:12Z");
+        assert_eq!(v[0]["last_seen"], Value::Null);
     }
 
     #[test]
@@ -4828,7 +5397,7 @@ mod tests {
                 flag: "running-not-desired".to_owned(),
             }],
         )];
-        let (mut lines, undesired) = sessions_lines(&rows, Some(&snapshots));
+        let (mut lines, undesired) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
         lines.extend(undesired);
         let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
         assert_eq!(v.len(), 3);
@@ -4869,7 +5438,7 @@ mod tests {
             a_snapshot("nuc", 60, vec![plain], vec![]),
             a_snapshot("gpu", 60, vec![hostile], vec![]),
         ];
-        let (lines, undesired) = sessions_lines(&rows, Some(&snapshots));
+        let (lines, undesired) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
         assert!(undesired.is_empty());
         let out = render_sessions_table(&lines, LISTING_NOW);
         assert!(out.contains("?frobnicate"), "{out}");
@@ -4904,7 +5473,12 @@ mod tests {
             flag: "running-not-desired".to_owned(),
         };
         let snapshots = vec![a_snapshot("nuc", 60, vec![], vec![stray])];
-        let (lines, undesired) = sessions_lines(&[a_row("nuc", "bsr", None)], Some(&snapshots));
+        let (lines, undesired) = sessions_lines(
+            &[a_row("nuc", "bsr", None)],
+            Some(&snapshots),
+            LISTING_NOW,
+            30 * 60,
+        );
         let mut all = lines;
         all.extend(undesired);
         let out = render_sessions_table(&all, LISTING_NOW);
@@ -4929,7 +5503,12 @@ mod tests {
             flag: "running-not-desired".to_owned(),
         };
         let snapshots = vec![a_snapshot("nuc", 60, vec![], vec![stray])];
-        let (lines, undesired) = sessions_lines(&[a_row("nuc", "bsr", None)], Some(&snapshots));
+        let (lines, undesired) = sessions_lines(
+            &[a_row("nuc", "bsr", None)],
+            Some(&snapshots),
+            LISTING_NOW,
+            30 * 60,
+        );
         assert_eq!(undesired.len(), 1);
         assert_eq!(
             undesired[0]
@@ -5293,7 +5872,7 @@ mod tests {
         let mut told = desired("a", None, Some(true), Some("compact-stuck"), None);
         told.wake = Some("cannot-wake".to_owned());
         let snapshots = vec![a_snapshot("nuc", 60, vec![told], vec![])];
-        let (lines, _) = sessions_lines(&rows, Some(&snapshots));
+        let (lines, _) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
         let out = render_sessions_table(&lines, LISTING_NOW);
         let squeezed: Vec<String> = out.lines().map(squeeze).collect();
         assert!(
@@ -5505,7 +6084,8 @@ mod tests {
     #[test]
     fn aib_aliases_in_json_follows_args_and_env() {
         let row = a_row("nuc", "bsr", None);
-        let (lines, _) = sessions_lines(std::slice::from_ref(&row), Some(&[]));
+        let (lines, _) =
+            sessions_lines(std::slice::from_ref(&row), Some(&[]), LISTING_NOW, 30 * 60);
         let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
         assert_eq!(
             v[0]["aib_aliases"],
@@ -5516,7 +6096,7 @@ mod tests {
 
         let mut unreadable = row;
         unreadable.aib_aliases = None;
-        let (lines, _) = sessions_lines(&[unreadable], Some(&[]));
+        let (lines, _) = sessions_lines(&[unreadable], Some(&[]), LISTING_NOW, 30 * 60);
         let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
         assert!(
             v[0].get("aib_aliases").is_none(),
@@ -5535,7 +6115,7 @@ mod tests {
             flag: "running-not-desired".to_owned(),
         };
         let snapshots = vec![a_snapshot("nuc", 60, vec![], vec![stray])];
-        let (_, undesired) = sessions_lines(&[], Some(&snapshots));
+        let (_, undesired) = sessions_lines(&[], Some(&snapshots), LISTING_NOW, 30 * 60);
         let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&undesired)).unwrap();
         for key in ["aib_aliases", "args", "env"] {
             assert!(v[0].get(key).is_none(), "no row, no {key}: {}", v[0]);
@@ -5670,7 +6250,7 @@ mod tests {
                 .collect();
             snapshots.push(a_snapshot(host, 60, told, vec![]));
         }
-        let (mut lines, _) = sessions_lines(&rows, Some(&snapshots));
+        let (mut lines, _) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
         // as `ProcFs::claude_aib_name` answers: a start other than the one the process at the
         // pid has (500 here) is cannot tell, whatever pid and environment say
         note_aib(&mut lines, "/home/u", Some("nuc"), &|pid, start| {
@@ -5708,7 +6288,7 @@ mod tests {
         assert_eq!(lines[6].aib_name, None);
         assert_eq!(lines[4].aib_name.as_deref(), Some("reused,bsr"));
         // a machine whose name cannot be told compares nothing
-        let (mut unknown, _) = sessions_lines(&rows, Some(&snapshots));
+        let (mut unknown, _) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
         note_aib(&mut unknown, "/home/u", None, &|_, _| Some(None));
         assert!(unknown.iter().all(|l| l.restart_to_apply.is_none()));
 

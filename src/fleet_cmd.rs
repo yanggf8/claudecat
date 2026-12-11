@@ -8,7 +8,7 @@ use crate::fleet_sessions::{
 use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
 use crate::fleet_view::{
     attach_sleep, format_age, pick, render_table, render_tools_table, sleep_line, stale_secs,
-    summarize, Need, PickAsk, Pool, Routes, Summary,
+    summarize_with_report_stale, Need, PickAsk, Pool, Routes, Summary,
 };
 use std::io::Write;
 use std::path::PathBuf;
@@ -335,7 +335,10 @@ fn run_phase<T: Send + 'static>(
     }
 }
 
-fn summaries() -> Result<Vec<Summary>, String> {
+/// Every machine's last row. `limit` tells the report stale limit in seconds; it is asked only
+/// once the rows are there. `fleet pick` gives the default without reading the setting: it takes
+/// a STALE row exactly as an IDLE one, so the limit changes nothing it says.
+fn summaries(limit: fn() -> u64) -> Result<Vec<Summary>, String> {
     let config = config()?;
     let store = Store {
         config,
@@ -344,7 +347,45 @@ fn summaries() -> Result<Vec<Summary>, String> {
     };
     let now = crate::gate::unix_now();
     let rows = store.list().map_err(|e| format!("fleet: {e}"))?;
-    Ok(rows.iter().map(|r| summarize(r, now)).collect())
+    let stale_secs = limit();
+    Ok(rows
+        .iter()
+        .map(|r| summarize_with_report_stale(r, now, stale_secs))
+        .collect())
+}
+
+/// The fleet's report stale limit in seconds, as `report_stale_min` states it: unset is the
+/// default (`DEFAULT_REPORT_STALE_MIN` minutes). A value another writer left that is no positive
+/// integer of minutes, or a table that cannot be read, costs one line on stderr and the default:
+/// showing old reports as now is the fault this limit exists to prevent, and a listing that
+/// fails outright would prevent nothing. This is not `CLAUDECAT_FLEET_STALE_MIN`, which only
+/// `fleet pick` reads (there, a silent host is listed after the fresh ones).
+pub(crate) fn report_stale_limit_secs() -> u64 {
+    let default = crate::fleet_settings::DEFAULT_REPORT_STALE_MIN;
+    match with_store("report stale", |s| {
+        s.setting(crate::fleet_settings::REPORT_STALE_MIN)
+    }) {
+        Ok(Some(value)) => match crate::fleet_settings::parse_report_stale_min(&value) {
+            Some(minutes) => minutes.saturating_mul(60),
+            None => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "fleet: the report_stale_min setting (`{}`) is not a positive integer of minutes; {default} is used",
+                    printable(&value)
+                );
+                default * 60
+            }
+        },
+        Ok(None) => default * 60,
+        Err(e) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "fleet: the report_stale_min setting cannot be read; {default} is used ({})",
+                printable(&e)
+            );
+            default * 60
+        }
+    }
 }
 
 /// On stderr, after `prefix` (`fleet sessions`): the squads with two flagships or more and how
@@ -425,7 +466,7 @@ fn fleet_sleep_context() -> Option<(Vec<String>, Vec<crate::fleet_store::SleepRe
 /// was, each row gaining a `supervisor` object; the squads are in the table's lines only, and
 /// in `fleet sessions --json`. Above the table stands the supervisor line (`fleet_afk`).
 pub fn show(json: bool) -> i32 {
-    let mut rows = match summaries() {
+    let mut rows = match summaries(report_stale_limit_secs) {
         Ok(r) if r.is_empty() => r,
         Ok(r) => with_nicks(r),
         Err(e) => return fail(&e),
@@ -709,6 +750,70 @@ pub fn patrol_always_on_rm() -> i32 {
     }
 }
 
+/// `fleet report-stale-min`: the stale limit in effect, in minutes — the value set, or the
+/// default where none is. A value another writer left that is no positive integer costs one
+/// line on stderr and the default is shown, as every other reader of the setting does.
+pub fn report_stale_show(json: bool) -> i32 {
+    let what = "report-stale-min";
+    let key = crate::fleet_settings::REPORT_STALE_MIN;
+    let value = match with_store(what, |s| s.setting(key)) {
+        Ok(v) => v,
+        Err(e) => return fail(&e),
+    };
+    let default = crate::fleet_settings::DEFAULT_REPORT_STALE_MIN;
+    let minutes = match value.as_deref() {
+        None => default,
+        Some(v) => match crate::fleet_settings::parse_report_stale_min(v) {
+            Some(m) => m,
+            None => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "fleet {what}: the value set (`{}`) is not a positive integer of minutes; {default} is used",
+                    printable(v)
+                );
+                default
+            }
+        },
+    };
+    if json {
+        let shown = crate::fleet_sessions::shown_value(&serde_json::json!({ key: minutes }));
+        println!("{shown}");
+    } else {
+        println!("{minutes}");
+    }
+    0
+}
+
+pub fn report_stale_set(minutes: &str) -> i32 {
+    let what = "report-stale-min set";
+    let Some(minutes) = crate::fleet_settings::parse_report_stale_min(minutes) else {
+        return fail(&format!(
+            "fleet {what}: minutes must be a positive integer, got `{}`",
+            printable(minutes)
+        ));
+    };
+    let key = crate::fleet_settings::REPORT_STALE_MIN;
+    if let Err(e) = with_store(what, |s| s.set_setting(key, &minutes.to_string(), &now())) {
+        return fail(&e);
+    }
+    println!("saved: report_stale_min={minutes}");
+    0
+}
+
+pub fn report_stale_rm() -> i32 {
+    let what = "report-stale-min rm";
+    match with_store(what, |s| {
+        s.remove_setting(crate::fleet_settings::REPORT_STALE_MIN)
+    }) {
+        Ok(true) => {
+            println!("removed: report_stale_min");
+            0
+        }
+        Ok(false) => fail(&format!("fleet {what}: it is not set")),
+        Err(e) => fail(&e),
+    }
+}
+
 /// What `fleet pick` is to find room for, and the notice `--kind` earns when it is given. `--kind`
 /// sets the needs of its runs where `--need-mb` and `--need-load` say nothing; where they do, theirs
 /// are the needs.
@@ -778,7 +883,7 @@ pub fn pick_cmd(
     if let Some(notice) = notice {
         let _ = writeln!(std::io::stderr(), "{notice}");
     }
-    let rows = match summaries() {
+    let rows = match summaries(|| crate::fleet_settings::DEFAULT_REPORT_STALE_MIN * 60) {
         Ok(r) => r,
         Err(e) => return fail(&e),
     };
@@ -965,7 +1070,8 @@ pub fn sessions_cmd(host: Option<String>, squad: Option<String>, json: bool) -> 
         }
     };
     let now = crate::gate::unix_now();
-    let (mut lines, mut undesired) = sessions_lines(&rows, snapshots.as_deref());
+    let stale_secs = report_stale_limit_secs();
+    let (mut lines, mut undesired) = sessions_lines(&rows, snapshots.as_deref(), now, stale_secs);
     // the claudes beyond the desired list obey --host; a squad is a thing of rows, and they are
     // none of any squad's
     if squad.is_none() {
@@ -1267,7 +1373,7 @@ pub fn tools_cmd(host: Option<String>, json: bool) -> i32 {
         Ok(h) => h,
         Err(e) => return fail(&format!("fleet tools: {e}")),
     };
-    let rows = match summaries() {
+    let rows = match summaries(report_stale_limit_secs) {
         Ok(mut r) => {
             if let Some(host) = &host {
                 r.retain(|s| &s.host == host);
