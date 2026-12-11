@@ -4337,12 +4337,12 @@ mod tests {
     fn a_round_runs_the_ensure_of_every_day_and_never_the_one_of_a_boot() {
         let dir = tempfile::tempdir().unwrap();
         let (script, args) = (dir.path().join("systemd-run"), dir.path().join("args"));
-        std::fs::write(
+        // Written by a child process, never by this one: see `fleet_tmux::write_program`
+        // (`Text file busy` when a parallel test forks a writer).
+        crate::fleet_tmux::write_program(
             &script,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", args.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", args.display()),
+        );
         run_ensure_unit(
             script.to_str().unwrap(),
             PROGRAM,
@@ -4370,12 +4370,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
         let script = dir.path().join("systemd-run");
-        std::fs::write(
+        // Written by a child process, never by this one: see `fleet_tmux::write_program`
+        // (`Text file busy` when a parallel test forks a writer).
+        crate::fleet_tmux::write_program(
             &script,
-            format!("#!/bin/sh\necho $$ > {}\nsleep 30\n", pid_file.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\necho $$ > {}\nsleep 30\n", pid_file.display()),
+        );
         // a program may be slow to start: the time is given again, longer, until it has
         for millis in [300, 3_000, 15_000] {
             let budget = Duration::from_millis(millis);
@@ -4401,14 +4401,12 @@ mod tests {
         assert!(!alive, "the systemd-run child {pid} was left running");
         // a short successful and a failing client are told apart by their exit
         let ok = dir.path().join("ok");
-        std::fs::write(&ok, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fleet_tmux::write_program(&ok, "#!/bin/sh\nexit 0\n");
         assert!(
             run_ensure_unit(ok.to_str().unwrap(), PROGRAM, &[], Duration::from_secs(5)).is_ok()
         );
         let bad = dir.path().join("bad");
-        std::fs::write(&bad, "#!/bin/sh\nexit 3\n").unwrap();
-        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fleet_tmux::write_program(&bad, "#!/bin/sh\nexit 3\n");
         let err = run_ensure_unit(bad.to_str().unwrap(), PROGRAM, &[], Duration::from_secs(5))
             .unwrap_err();
         assert!(err.contains("exit status: 3"), "{err}");

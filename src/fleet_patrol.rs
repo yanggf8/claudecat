@@ -2713,7 +2713,7 @@ mod tests {
     #[test]
     fn ages_are_turso_s_arithmetic_and_past_30_minutes_is_stale() {
         let db = Sqlite::new();
-        db.stamp("INSERT INTO claudecat_fleet_patrol (role, host, heartbeat_at, effective_at, assigned_by, assigned_at) VALUES ('primary', 'nuc', strftime('%Y-%m-%dT%H:%M:%SZ','now','-31 minutes'), strftime('%Y-%m-%dT%H:%M:%SZ','now','-5 minutes'), 'i5', '2026-11-29T00:00:00Z'), ('backup', 'gpu', strftime('%Y-%m-%dT%H:%M:%SZ','now','-1800 seconds'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'i5', '2026-11-29T00:00:00Z')");
+        db.stamp("INSERT INTO claudecat_fleet_patrol (role, host, heartbeat_at, effective_at, assigned_by, assigned_at) VALUES ('primary', 'nuc', strftime('%Y-%m-%dT%H:%M:%SZ','now','-31 minutes'), strftime('%Y-%m-%dT%H:%M:%SZ','now','-5 minutes'), 'i5', '2026-11-29T00:00:00Z'), ('backup', 'gpu', strftime('%Y-%m-%dT%H:%M:%SZ','now','-1790 seconds'), strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'i5', '2026-11-29T00:00:00Z')");
         let rows = db.store().list_patrol().unwrap();
         let of = |role: &str| rows.iter().find(|r| r.role == role).unwrap();
         assert!(
@@ -2722,8 +2722,8 @@ mod tests {
             of("primary")
         );
         assert!((300..=305).contains(&of("primary").effective_age.unwrap()));
-        // exactly 30 minutes is not past it
-        assert!((1800..=1802).contains(&of("backup").heartbeat_age.unwrap()));
+        // just under 30 minutes, with room for a second that passes before the row is read
+        assert!((1790..=1795).contains(&of("backup").heartbeat_age.unwrap()));
         assert!(of("backup").effective_age.unwrap() <= 2, "just assigned");
         for r in &rows {
             assert_eq!(
@@ -2733,6 +2733,9 @@ mod tests {
         }
         assert!(is_stale(of("primary").heartbeat_age) && !is_stale(of("primary").effective_age));
         assert!(!is_stale(of("backup").heartbeat_age) && !is_stale(None) && !is_stale(Some(-5)));
+        // exactly 30 minutes is not past it, one second more is: told of fixed ages, as the age
+        // of a row is a second more whenever the clock ticks between its write and its read
+        assert!(!is_stale(Some(1800)) && is_stale(Some(1801)));
         // an old heartbeat alone moves nothing: the primary still gets rounds done, and the
         // backup stands by
         assert_eq!(

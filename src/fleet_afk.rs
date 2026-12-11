@@ -271,7 +271,6 @@ pub fn parse_answer(out: &str, _now: u64) -> Supervisor {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     const NOW: u64 = 1_796_900_000;
 
@@ -522,8 +521,9 @@ mod tests {
 
     fn script(dir: &std::path::Path, body: &str) -> String {
         let program = dir.join("cort");
-        fs::write(&program, body).unwrap();
-        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        // Written by a child process, never by this one: see `fleet_tmux::write_program`
+        // (`Text file busy` when a parallel test forks a writer).
+        crate::fleet_tmux::write_program(&program, body);
         program.to_string_lossy().into_owned()
     }
 
