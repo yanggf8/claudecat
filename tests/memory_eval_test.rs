@@ -12,6 +12,16 @@ fn digest(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// The one way this file starts the claudecat binary: `CORT_BIN` names nothing under `dir`
+/// (a test that wants a cort sets its own afterwards), never the machine's real one, and the
+/// background fleet push is off, so no run pushes this machine's row.
+fn claudecat_command(dir: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    cmd.env("CORT_BIN", dir.join("missing-cort"))
+        .env("CLAUDECAT_FLEET_AUTOPUSH", "0");
+    cmd
+}
+
 #[test]
 fn paired_report_counts_improvements_and_excludes_incomplete_pairs() {
     let t = common::Tmp(common::temp_dir());
@@ -72,10 +82,8 @@ fn paired_report_counts_improvements_and_excludes_incomplete_pairs() {
     assert_eq!(result.overall.memory_off_correct, 0);
     assert_eq!(result.overall.token_pairs, 1);
 
-    let cli = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+    let cli = claudecat_command(&t.0)
         .current_dir(&t.0)
-        // never the machine's real cort: a path that is not there (see gate_test)
-        .env("CORT_BIN", t.0.join("no-cort"))
         .args(["memory", "eval-report", "eval.json", "--json"])
         .output()
         .unwrap();

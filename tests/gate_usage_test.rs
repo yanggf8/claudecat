@@ -36,6 +36,8 @@ impl Fixture {
         cmd.args(args)
             // never the machine's real cort: a path that is not there (see gate_test)
             .env("CORT_BIN", self.temp.path().join("no-cort"))
+            // no run pushes this machine's fleet row or leaves a `fleet push` behind
+            .env("CLAUDECAT_FLEET_AUTOPUSH", "0")
             .env("CLAUDECAT_PROC_ROOT", self.temp.path().join("proc"))
             .env("CLAUDECAT_GATE_DIR", self.temp.path().join("gate"))
             .env(

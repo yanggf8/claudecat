@@ -412,18 +412,21 @@ fn present_cort(home: &std::path::Path) -> std::path::PathBuf {
     write_fake_cort(home, r#"{"afk":false}"#)
 }
 
-/// The one way this file starts the claudecat binary: `CORT_BIN` is set by default to a fake
+/// The one way this file starts the claudecat binary: the background fleet push is off (a test
+/// run must never push this host's row to the shared database or leave a detached `fleet push`
+/// behind; the tests of that push itself turn it on again, in `autopush_command` only), and
+/// `CORT_BIN` is set by default to a fake
 /// cort in `home` that says the supervisor is present, so no run reads the cort of the machine
 /// running the tests (which may not know `afk`, or may say the supervisor is away and change
 /// wake text, table headers and install refusals). A run that is tested under another state
 /// overrides `CORT_BIN` afterwards (see `run_vars` and `cort_answering`). `home` must outlive
 /// the run: the fake is a file in it.
-// The scan test `every_binary_launch_goes_through_claudecat_command` fails any launch that
-// sets no fake `CORT_BIN` of its own: a launch here goes through this helper (or a chain
-// setting `CORT_BIN` itself), never a bare one naming the binary.
+// The scan test `every_binary_launch_goes_through_claudecat_command` fails any naming of the
+// binary outside the helpers it lists.
 fn claudecat_command(home: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
     cmd.env("CORT_BIN", present_cort(home));
+    cmd.env("CLAUDECAT_FLEET_AUTOPUSH", "0");
     cmd
 }
 
@@ -1210,19 +1213,283 @@ fn an_always_on_value_that_does_not_parse_leaves_fleet_whole_with_one_stderr_lin
     );
 }
 
-/// Every launch of the claudecat binary anywhere in `tests/` and `src/` goes through a
-/// helper (or a chain) that sets `CORT_BIN` to a fake cort: a launch that bypasses it
-/// would read the real cort of the machine running the tests, so once cort knows `afk`
-/// these tests would pass or fail by whether the supervisor is away. A launch is the
-/// binary named in `Command::new(..)` or handed to a child as its `BIN` env; naming it
-/// as an expected string launches nothing and is not a launch. A launch is safe where
-/// the function holding it sets `CORT_BIN` (the helpers: `claudecat_command` here, the
-/// fixture `cmd`s, v3's `claudecat`), or where its own chain sets it before running
-/// (`memory_test` et al.). Files with no launch at all reach no cort either:
-/// `tests/claudecat.rs` calls the library in-process, `tests/fleet_macos_test.rs` starts
-/// copies of its own test binary as fake claudes, and in `src/` the only processes a
-/// `mod tests` re-executes are test binaries (`current_exe`), whose `main` is the test
-/// harness, never the claudecat CLI -- so `fleet_afk::read_at` cannot be reached there.
+/// One token of a Rust source: a string literal's content, or a word or punctuation mark of
+/// the code. Comments and layout are gone, so no rule below depends on how a line is broken.
+struct Token {
+    text: String,
+    string: bool,
+    line: usize,
+}
+
+fn tokens(source: &str) -> Vec<Token> {
+    let c: Vec<char> = source.chars().collect();
+    let at = |i: usize| c.get(i).copied().unwrap_or('\0');
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let (mut i, mut line, mut out) = (0, 1, Vec::new());
+    while i < c.len() {
+        let (from, start_line) = (i, line);
+        let mut push = |text: String, string| {
+            out.push(Token {
+                text,
+                string,
+                line: start_line,
+            })
+        };
+        // how many `#` open a raw string here (`r"`, `r#"`, `br"`), if one does
+        let raw = (at(i) == 'r' || (at(i) == 'b' && at(i + 1) == 'r'))
+            .then(|| {
+                let open = i + if at(i) == 'b' { 2 } else { 1 };
+                let hashes = (open..c.len()).take_while(|&j| c[j] == '#').count();
+                (at(open + hashes) == '"').then_some((open + hashes + 1, hashes))
+            })
+            .flatten();
+        if at(i) == '/' && at(i + 1) == '/' {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if at(i) == '/' && at(i + 1) == '*' {
+            let mut depth = 0;
+            while i < c.len() {
+                if at(i) == '/' && at(i + 1) == '*' {
+                    (depth, i) = (depth + 1, i + 2);
+                } else if at(i) == '*' && at(i + 1) == '/' {
+                    (depth, i) = (depth - 1, i + 2);
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if let Some((body, hashes)) = raw {
+            let mut j = body;
+            while j < c.len() && !(c[j] == '"' && (1..=hashes).all(|k| at(j + k) == '#')) {
+                j += 1;
+            }
+            push(c[body..j.min(c.len())].iter().collect(), true);
+            i = j + 1 + hashes;
+        } else if at(i) == '"' {
+            let mut j = i + 1;
+            while j < c.len() && c[j] != '"' {
+                j += if c[j] == '\\' { 2 } else { 1 };
+            }
+            push(c[i + 1..j.min(c.len())].iter().collect(), true);
+            i = j + 1;
+        } else if at(i) == '\'' && (at(i + 1) == '\\' || at(i + 2) == '\'') {
+            // a char literal (a lifetime has no closing quote): `'"'` opens no string
+            i += if at(i + 1) == '\\' { 3 } else { 2 };
+            while i < c.len() && c[i] != '\'' {
+                i += 1;
+            }
+            i += 1;
+        } else if word(at(i)) {
+            while word(at(i)) {
+                i += 1;
+            }
+            push(c[from..i].iter().collect(), false);
+        } else {
+            if !at(i).is_whitespace() {
+                push(at(i).to_string(), false);
+            }
+            i += 1;
+        }
+        line += c[from..i.min(c.len())]
+            .iter()
+            .filter(|&&ch| ch == '\n')
+            .count();
+    }
+    // a trailing comma is layout too: rustfmt writes one where it breaks a call
+    let mut i = 1;
+    while i < out.len() {
+        let closes = !out[i].string && [")", "]", "}"].contains(&out[i].text.as_str());
+        if closes && !out[i - 1].string && out[i - 1].text == "," {
+            out.remove(i - 1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Every function with a body in `t`: its name and the tokens from `fn` to its closing brace.
+fn functions(t: &[Token]) -> Vec<(&str, std::ops::Range<usize>)> {
+    let is = |i: usize, s: &str| !t[i].string && t[i].text == s;
+    let mut out = Vec::new();
+    for i in 0..t.len().saturating_sub(1) {
+        if !is(i, "fn")
+            || !t[i + 1]
+                .text
+                .starts_with(|c: char| c.is_alphabetic() || c == '_')
+        {
+            continue;
+        }
+        let (mut nested, mut braces) = (0i32, 0i32);
+        for j in i + 2..t.len() {
+            if is(j, "(") || is(j, "[") {
+                nested += 1;
+            } else if is(j, ")") || is(j, "]") {
+                nested -= 1;
+            } else if is(j, "{") {
+                braces += 1;
+            } else if is(j, "}") {
+                braces -= 1;
+                if braces == 0 {
+                    out.push((t[i + 1].text.as_str(), i..j + 1));
+                    break;
+                }
+            } else if is(j, ";") && braces == 0 && nested == 0 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Whether the code `needle` is in `hay`, however either of them is laid out.
+fn has(hay: &[Token], needle: &str) -> bool {
+    let needle = tokens(needle);
+    hay.windows(needle.len()).any(|w| {
+        w.iter()
+            .zip(&needle)
+            .all(|(a, b)| a.text == b.text && a.string == b.string)
+    })
+}
+
+/// The functions that may name the binary, by file: one in each file that starts it.
+const LAUNCH_HELPERS: [(&str, &str); 6] = [
+    ("tests/fleet_cli_test.rs", "claudecat_command"),
+    ("tests/gate_test.rs", "claudecat_command"),
+    ("tests/gate_usage_test.rs", "cmd"),
+    ("tests/memory_eval_test.rs", "claudecat_command"),
+    ("tests/memory_test.rs", "claudecat_command"),
+    ("tests/v3_cli_test.rs", "claudecat"),
+];
+
+/// What in `source` (the file `path`) could start the binary with the machine's real cort or
+/// with the background fleet push on, one `file:line: why` each. `CORT_BIN` may be pointed at
+/// a fake cort file, but removing it outside a launch helper, or setting it to the bare name
+/// `cort` (which looks the machine's real cort up on the PATH), is a violation. A key reached
+/// through a variable is not chased: `cmd.env(key, v)` / `cmd.env_remove(key)` carrying such a
+/// key (as `run_vars` does with its caller's pairs) is a deliberate act, not a slip of the kind
+/// this scan exists to catch, so the scan says so here and leaves it.
+fn launch_violations(path: &str, source: &str) -> Vec<String> {
+    // built in pieces so that this file's scan does not find itself
+    let binary = ["CARGO", "BIN"].join("_");
+    let autopush = ["CLAUDECAT_FLEET", "AUTOPUSH"].join("_");
+    let cort_bin = ["CORT", "BIN"].join("_");
+    let off = format!(r#".env("{autopush}", "0")"#);
+    let on = format!(r#".env("{autopush}", "1")"#);
+    let cort_removed = format!(r#".env_remove("{cort_bin}")"#);
+    let cort_bare = format!(r#".env("{cort_bin}", "cort")"#);
+    let t = tokens(source);
+    let all = functions(&t);
+    let starts = tokens("Command::new(");
+    // the innermost function around a token
+    let around = |i: usize| {
+        all.iter()
+            .filter(|(_, r)| r.contains(&i))
+            .min_by_key(|(_, r)| r.len())
+    };
+    let mut out = Vec::new();
+    for (i, token) in t.iter().enumerate() {
+        let (name, body) = match around(i) {
+            Some((name, range)) => (*name, &t[range.clone()]),
+            None => ("", &t[0..0]),
+        };
+        let helper = LAUNCH_HELPERS.contains(&(path, name));
+        let mut bad = |why: &str| out.push(format!("{path}:{}: {why}", token.line));
+        if token.string && token.text.contains(&binary) {
+            if !helper {
+                bad("names the binary outside its file's launch helper");
+            } else if !has(body, r#".env("CORT_BIN","#) || !has(body, &off) {
+                bad("a launch helper that does not set both CORT_BIN and the push off");
+            } else if body
+                .windows(starts.len())
+                .filter(|w| {
+                    w.iter()
+                        .zip(&starts)
+                        .all(|(a, b)| a.text == b.text && a.string == b.string)
+                })
+                .count()
+                != 1
+            {
+                // the settings above are on the one command the helper builds; a second
+                // start in it (named, or through its variable) would run without them
+                bad("a launch helper that starts more than one command");
+            }
+        }
+        if token.string && token.text.contains(&autopush) {
+            // `.env(` before it and `, "0")` after it
+            let call = &t[i.saturating_sub(3)..(i + 4).min(t.len())];
+            let allowed = (helper && has(call, &off))
+                || (path == "tests/fleet_cli_test.rs"
+                    && name == "autopush_command"
+                    && has(call, &on))
+                || (path == "src/fleet_cmd.rs" && name == "maybe_push_background");
+            if !allowed {
+                bad("changes the background push setting outside the helpers");
+            }
+        }
+        if token.string && token.text == cort_bin {
+            // `.env_remove(` before it, or `.env(` before it and `, "cort")` after it
+            let call = &t[i.saturating_sub(3)..(i + 4).min(t.len())];
+            if !helper && has(call, &cort_removed) {
+                bad("removes CORT_BIN outside a launch helper");
+            }
+            if has(call, &cort_bare) {
+                bad("points CORT_BIN at the bare name \"cort\", back at the PATH");
+            }
+        }
+        if !token.string && token.text == "env_clear" {
+            bad("clears the environment, the push setting with it");
+        }
+        // the one reader of the path: an expected line of `gate install`, no launch
+        if !token.string
+            && token.text == "get_program"
+            && (path, name)
+                != (
+                    "tests/gate_test.rs",
+                    "install_and_uninstall_forward_to_cort",
+                )
+        {
+            bad("takes the binary's path from a command, to start it without the helper");
+        }
+    }
+    // the push may be on only against a stub, from a home of the test's own, and waited for
+    for (name, range) in &all {
+        let body = &t[range.clone()];
+        let line = t[range.start].line;
+        if *name == "autopush_command" {
+            for value in [
+                r#".env("CLAUDECAT_FLEET_URL", &s.url)"#,
+                r#".env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")"#,
+                r#".env("HOME", data)"#,
+            ] {
+                if !has(body, value) {
+                    out.push(format!("{path}:{line}: autopush_command lacks `{value}`"));
+                }
+            }
+        } else if has(body, "autopush_command(")
+            && (!has(body, "run_to_the_end(")
+                || has(body, r#""HOME""#)
+                || has(body, r#""CLAUDECAT_FLEET_URL""#))
+        {
+            out.push(format!(
+                "{path}:{line}: {name} must run autopush_command through run_to_the_end, on its stub and home"
+            ));
+        }
+    }
+    out
+}
+
+/// Every launch of the claudecat binary anywhere in `tests/` and `src/` goes through the one
+/// helper of its file, which sets `CORT_BIN` to a fake cort (or to nothing there) and turns the
+/// background fleet push off: a launch that bypasses it would read the real cort of the machine
+/// running the tests, or push that machine's row to the shared database and leave a detached
+/// `fleet push` behind. So only those helpers may name the binary at all -- a variable, a
+/// constant or a split expression is a naming too. The push is turned on again in
+/// `autopush_command` alone. `src/` has no helper: the only processes a `mod tests` re-executes
+/// are test binaries (`current_exe`), never the claudecat CLI.
 #[test]
 fn every_binary_launch_goes_through_claudecat_command() {
     fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -1235,50 +1502,119 @@ fn every_binary_launch_goes_through_claudecat_command() {
             }
         }
     }
-    // built in two pieces so this test's own source is not itself a naming of the binary
-    let needle = ["CARGO_BIN_EXE", "claudecat"].join("_");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     collect(&root.join("tests"), &mut files);
     collect(&root.join("src"), &mut files);
     files.sort();
-    let fn_starts = ["\nfn ", "\npub fn ", "\n    fn ", "\n    pub fn "];
-    let mut bare: Vec<String> = Vec::new();
+    let mut bad = Vec::new();
     for path in &files {
         let source = std::fs::read_to_string(path).unwrap();
         let shown = path.strip_prefix(root).unwrap().display().to_string();
-        for (at, _) in source.match_indices(&needle) {
-            let line_start = source[..at].rfind('\n').map_or(0, |i| i + 1);
-            let prefix = &source[line_start..at];
-            let launch = prefix.contains("Command::new(")
-                || (prefix.contains(".env(") && prefix.contains("\"BIN\""));
-            if !launch {
-                continue;
-            }
-            // the function holding the launch, and this launch's own chain after it
-            let seg_start = fn_starts
-                .iter()
-                .filter_map(|p| source[..at].rfind(p).map(|i| i + 1))
-                .max()
-                .unwrap_or(0);
-            let seg_end = fn_starts
-                .iter()
-                .filter_map(|p| source[at..].find(p).map(|i| at + i + 1))
-                .min()
-                .unwrap_or(source.len());
-            let chain_end = source[at..].find(';').map_or(source.len(), |i| at + i);
-            let safe = source[seg_start..seg_end].contains("\"CORT_BIN\"")
-                || source[at..chain_end].contains("\"CORT_BIN\"");
-            if !safe {
-                let line = source[..at].matches('\n').count() + 1;
-                bare.push(format!("{shown}:{line}"));
-            }
-        }
+        bad.extend(launch_violations(&shown, &source));
+    }
+    // a scan that sees nothing passes anything: each listed helper must be there to be seen
+    for (file, name) in LAUNCH_HELPERS {
+        let source = std::fs::read_to_string(root.join(file)).unwrap();
+        let t = tokens(&source);
+        let binary = ["CARGO", "BIN"].join("_");
+        assert!(
+            functions(&t).iter().any(|(n, r)| *n == name
+                && t[r.clone()]
+                    .iter()
+                    .any(|k| k.string && k.text.contains(&binary))),
+            "the scan finds no launch in {file} fn {name}"
+        );
     }
     assert!(
-        bare.is_empty(),
-        "launches of the claudecat binary that set no fake CORT_BIN (a helper that sets CORT_BIN, or .env(\"CORT_BIN\", ..) in the chain, so no run reads the real cort): {}",
-        bare.join(", ")
+        bad.is_empty(),
+        "launches that can reach the real cort or start the real fleet push:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// The scan names a launch however it is written, and is not satisfied by words near it.
+#[test]
+fn the_launch_scan_is_not_got_around_by_the_way_a_launch_is_written() {
+    // `@BIN@` and `@PUSH@` stand for the two names, which this file may not spell
+    let found = |path: &str, source: &str| {
+        let source = source
+            .replace("@BIN@", &["CARGO", "BIN", "EXE_claudecat"].join("_"))
+            .replace("@PUSH@", &["CLAUDECAT_FLEET", "AUTOPUSH"].join("_"));
+        launch_violations(path, &source)
+            .iter()
+            .map(|v| v.split(':').nth(1).unwrap().parse::<usize>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let file = "tests/memory_test.rs";
+    let good = "fn claudecat_command() -> Command {\n\
+        let mut c = Command::new(env!(\"@BIN@\"));\n\
+        c.env(\"CORT_BIN\", x).env(\n\"@PUSH@\",\n\"0\",\n);\n c\n}\n";
+    assert_eq!(found(file, good), [0usize; 0]);
+    // through a variable
+    let by_variable = "fn t() {\nlet bin = env!(\"@BIN@\");\nCommand::new(bin);\n}\n";
+    assert_eq!(found(file, by_variable), [2]);
+    // a second start inside the helper itself, named or through its variable
+    let two = "fn claudecat_command() {\nlet a = Command::new(env!(\"@BIN@\"));\nlet b = Command::new(env!(\"@BIN@\"));\na.env(\"CORT_BIN\", x).env(\"@PUSH@\", \"0\");\n}\n";
+    assert_eq!(found(file, two), [2, 3], "{two}");
+    let two_var = "fn claudecat_command() {\nlet bin = env!(\"@BIN@\");\nCommand::new(bin);\nCommand::new(bin).env(\"CORT_BIN\", x).env(\"@PUSH@\", \"0\");\n}\n";
+    assert_eq!(found(file, two_var), [2], "{two_var}");
+    // split over lines, and outside any function
+    let split = "fn t() {\nCommand::new(\nenv!(\n\"@BIN@\"\n),\n);\n}\n";
+    assert_eq!(found(file, split), [4]);
+    assert_eq!(found(file, "const B: &str = env!(\"@BIN@\");\n"), [1]);
+    // the name of a helper counts only in its own file, and src/ has none
+    assert_eq!(found("src/x.rs", good), [2, 4]);
+    // words near it are no setting: not a comment, not a string
+    for near in [
+        "// c.env(\"@PUSH@\", \"0\");",
+        "let s = \"AUTOPUSH 0\";",
+        "/* .env(\"@PUSH@\", \"0\") */ let q = '\"';",
+    ] {
+        let unset = format!(
+            "fn claudecat_command() {{\n{near}\nCommand::new(env!(\"@BIN@\")).env(\"CORT_BIN\", x);\n}}\n"
+        );
+        assert_eq!(found(file, &unset), [3], "{near}");
+    }
+    // turned on again, removed, or cleared after the helper
+    for after in [
+        "c.env(\"@PUSH@\", \"1\");",
+        "c.env_remove(\"@PUSH@\");",
+        "c.env_clear();",
+        "Command::new(c.get_program());",
+    ] {
+        let source = format!("fn t() {{\n{after}\n}}\n");
+        assert_eq!(found(file, &source), [2], "{after}");
+    }
+    // `CORT_BIN` removed outside a helper, or pointed back at the PATH by its bare name --
+    // the second even inside a helper: a helper that set it so would defeat itself
+    let removed = "fn t() {\nc.env_remove(\"CORT_BIN\");\n}\n";
+    assert_eq!(found(file, removed), [2], "{removed}");
+    for bare in [
+        "fn t() {\nc.env(\"CORT_BIN\", \"cort\");\n}\n",
+        "fn claudecat_command() {\nc.env(\"CORT_BIN\", \"cort\");\n}\n",
+    ] {
+        assert_eq!(found(file, bare), [2], "{bare}");
+    }
+    // inside a helper, removing it is the helper's own business; a fake cort under any name
+    // that is not the bare one is fine anywhere (a path, or a file called `no-cort`)
+    let helper_removed = "fn claudecat_command() {\nc.env_remove(\"CORT_BIN\");\n}\n";
+    assert_eq!(found(file, helper_removed), [0usize; 0]);
+    let fake = "fn t() {\nc.env(\"CORT_BIN\", \"no-cort\");\n}\n";
+    assert_eq!(found(file, fake), [0usize; 0]);
+    // the push's own helper: the values count, not the words
+    let own = "fn autopush_command(s: &Stub, data: &Path) {\n\
+        c.env(\"@PUSH@\", \"1\")\n\
+        .env(\"CLAUDECAT_FLEET_URL\", &s.url)\n\
+        .env(\"CLAUDECAT_FLEET_TOKEN\", \"TOPSECRET-TOKEN\")\n\
+        .env(\"HOME\", data);\n}\n";
+    let here = "tests/fleet_cli_test.rs";
+    assert_eq!(found(here, own), [0usize; 0]);
+    let real_home = own.replace("\"HOME\", data", "\"HOME\", std::env::var(\"HOME\")");
+    assert_eq!(found(here, &real_home), [1]);
+    assert_eq!(
+        found(here, "fn t() {\nautopush_command(&s, d).output();\n}\n"),
+        [1]
     );
 }
 
@@ -4937,95 +5273,226 @@ fn wait_for(s: &Stub, n: usize) -> usize {
     s.requests.lock().unwrap().len()
 }
 
-/// The detached `fleet push` children a `run_live` under `data` started that are still
-/// running. On a system without /proc: none can be told, so none are named.
-#[cfg(target_os = "linux")]
-fn fleet_push_children(data: &std::path::Path) -> Vec<u32> {
-    let needle = format!("CLAUDECAT_DATA_DIR={}", data.display());
-    let mut found = Vec::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        if pid == std::process::id() {
-            continue;
-        }
-        let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
-        let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
-        if !cmdline.contains("fleet push") {
-            continue;
-        }
-        let environ = std::fs::read(entry.path().join("environ")).unwrap_or_default();
-        if String::from_utf8_lossy(&environ).contains(&needle) {
-            found.push(pid);
-        }
-    }
-    found
-}
-
-#[cfg(not(target_os = "linux"))]
-fn fleet_push_children(_data: &std::path::Path) -> Vec<u32> {
-    Vec::new()
-}
-
-/// Waits for the detached `fleet push` a `run_live` started under `data` to end — it must,
-/// within its own deadline — and fails the test if it had to kill it: the kill comes first
-/// (so no test here leaves its child running, panic included), then the failure, naming the
-/// pids killed and the reason (outlived a full autopush deadline plus slack for the child
-/// to start and this host to schedule it all).
-///
-/// Finding none is only meaningful where a push was shown to have started some other way:
-/// callers with a listening stub assert its request count before calling this (the stub
-/// cannot count a request nobody is listening for, so the unreachable-fleet test shows the
-/// start by the stamp its gate wrote instead — see there), and on a system without /proc
-/// none can be told at all, so nothing is shown there.
-fn wait_no_fleet_push_child(data: &std::path::Path) {
-    // 15 s: the autopush's own 10 s whole-run deadline, plus startup and scheduling slack.
-    for _ in 0..150 {
-        if fleet_push_children(data).is_empty() {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let pids = fleet_push_children(data);
-    if pids.is_empty() {
-        return;
-    }
-    for pid in &pids {
-        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
-    }
-    for _ in 0..20 {
-        if fleet_push_children(data).is_empty() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    panic!(
-        "a detached fleet push under {} outlived its 10 s autopush deadline (plus slack); \
-         killed {:?} by pid; still running: {:?}",
-        data.display(),
-        pids,
-        fleet_push_children(data)
-    );
-}
-
-/// Run `claudecat <args>` on the real /proc (no fixture marker), as an agent would.
-fn run_live(s: &Stub, data: &std::path::Path, args: &[&str]) -> Output {
-    claudecat_command(data)
-        .args(args)
+/// The one command of this file with the background push on, whatever the host running the
+/// tests has set: it is for the tests of that push. The fleet is `s` and HOME is `data`, so the
+/// push can reach nothing but the stub. Run it with `run_to_the_end` only.
+fn autopush_command(s: &Stub, data: &std::path::Path) -> Command {
+    let mut cmd = claudecat_command(data);
+    cmd.env("CLAUDECAT_FLEET_AUTOPUSH", "1")
         .env("CLAUDECAT_FLEET_URL", &s.url)
         .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+        .env("HOME", data)
         .env("CLAUDECAT_DATA_DIR", data)
-        .env("CLAUDECAT_GATE_DIR", data.join("gate"))
+        .env("CLAUDECAT_GATE_DIR", data.join("gate"));
+    cmd
+}
+
+/// How long a run's leftovers may take to end: the automatic push's own deadline over its whole
+/// run (10 s, `fleet_cmd::AUTOPUSH_TIMEOUT_SECS`), and slack for a loaded machine to start and
+/// schedule it. A push that outlives its deadline fails the test.
+const PUSH_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Run `cmd` and then wait until every process it started has ended too, the detached
+/// `fleet push` included, all under the one `limit`. Returns the output and how long `cmd`
+/// itself took.
+///
+/// `cmd` starts in a process group of its own (`process_group(0)`), and the detached push
+/// `maybe_push_background` spawns sets no group of its own (`src/fleet_cmd.rs`), so it stays
+/// in that group. The programs such a push itself starts through `fleet_tmux::run_bounded`
+/// have groups of their own and are not the group's to kill.
+///
+/// stdout and stderr go to temp files, where nothing can block on a full pipe or an unread
+/// end, and the wait polls the socket read and the leader against the deadline, so a command
+/// that hangs, or a child of its that keeps its stdout open, is bound by the same limit as a
+/// leftover -- and how long the command itself took is when the leader ended, not when what
+/// it left behind did. All of the processes and their holders inherit one end of a socket, so
+/// the other end reads end-of-file when the last holder is gone: no race with a child not yet
+/// started.
+///
+/// Past the limit the group is killed. Its id is surely this run's: the leader is only looked at
+/// (`has_ended`) and not reaped until the group was signalled, and an unreaped leader keeps its
+/// pid, and so the group's id, from being given to another. A program in a group of its own
+/// can outlive the kill, the parent that would have ended it being gone: a few seconds are
+/// given, the failure says whether the socket was closed by then, and such a program is left.
+fn run_to_the_end(mut cmd: Command, limit: std::time::Duration) -> (Output, std::time::Duration) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    let (mut ours, theirs) = UnixStream::pair().unwrap();
+    // set while the other end is open: macOS refuses it (EINVAL) once the last one is closed.
+    // The value is the slice the wait below polls in, not the limit itself.
+    ours.set_read_timeout(Some(std::time::Duration::from_millis(10)))
+        .unwrap();
+    let held = theirs.as_raw_fd();
+    // SAFETY: `fcntl` is async-signal-safe, and `held` is open until after the spawn. The
+    // close-on-exec flag is cleared in this child alone, so no other test's child keeps it.
+    unsafe {
+        cmd.pre_exec(move || match libc::fcntl(held, libc::F_SETFD, 0) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    let stdout_file = tempfile::NamedTempFile::new().unwrap();
+    let stderr_file = tempfile::NamedTempFile::new().unwrap();
+    cmd.process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(
+            std::fs::File::create(stdout_file.path()).unwrap(),
+        ))
+        .stderr(std::process::Stdio::from(
+            std::fs::File::create(stderr_file.path()).unwrap(),
+        ));
+    let started = std::time::Instant::now();
+    let mut child = cmd.spawn().unwrap();
+    let pgid = libc::pid_t::try_from(child.id()).unwrap();
+    drop(theirs);
+    // The one limit, over the command and over what it leaves: poll the leader and the
+    // socket end (its end-of-file: the last holder gone, the leader among them) in slices
+    // until both are done or the deadline passes. Where a holder closed its end and ran on,
+    // the leader's own wait is still bounded by the same deadline. How long the command
+    // itself took is taken when the leader ends, here, not when this wait as a whole does.
+    let mut eof = false;
+    let mut took = None;
+    while !(eof && took.is_some()) && started.elapsed() < limit {
+        if took.is_none() && has_ended(&child) {
+            took = Some(started.elapsed());
+        }
+        if eof {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        } else {
+            // a slice of the wait: the read times out and the loop looks at the leader again
+            eof = matches!(ours.read(&mut [0u8; 1]), Ok(0));
+        }
+    }
+    let Some(took) = took.filter(|_| eof) else {
+        let state = if took.is_some() || has_ended(&child) {
+            "had ended"
+        } else {
+            "was still running"
+        };
+        // SAFETY: `kill` has no memory preconditions; the leader is not reaped yet, so the
+        // group id is this run's.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = child.wait();
+        // bounded: what the kill did not end must fail the test, not hang it
+        // (refused where the other end is closed by now: the read then ends at once)
+        let _ = ours.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let gone = ours.read(&mut [0u8; 1]);
+        panic!(
+            "still running after {limit:?}: the command {state}; killed its group, then {gone:?}"
+        );
+    };
+    let output = Output {
+        status: child.wait().unwrap(),
+        stdout: std::fs::read(stdout_file.path()).unwrap(),
+        stderr: std::fs::read(stderr_file.path()).unwrap(),
+    };
+    (output, took)
+}
+
+/// Whether `child` has ended, without reaping it: its pid stays its own until `wait`.
+fn has_ended(child: &std::process::Child) -> bool {
+    // SAFETY: an all-zero `siginfo_t` is valid, and `waitid` writes only to it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    let asked = unsafe { libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, flags) };
+    // nothing ended leaves the zeroes
+    asked == 0 && info.si_signo == libc::SIGCHLD
+}
+
+/// Run `claudecat <args>` on the real /proc (no fixture marker), as an agent would, and wait
+/// for the push it started; also how long the command itself took.
+fn run_live_timed(
+    s: &Stub,
+    data: &std::path::Path,
+    args: &[&str],
+) -> (Output, std::time::Duration) {
+    let mut cmd = autopush_command(s, data);
+    cmd.args(args)
         .env("CLAUDECAT_MIN_AVAILABLE_MB", "1")
         .env("CLAUDECAT_MAX_LOAD", "100000")
         .env("CLAUDECAT_MAX_MEM_PRESSURE", "100")
-        .env_remove("CLAUDECAT_PROC_ROOT")
-        .output()
-        .unwrap()
+        .env_remove("CLAUDECAT_PROC_ROOT");
+    run_to_the_end(cmd, PUSH_LIMIT)
+}
+
+fn run_live(s: &Stub, data: &std::path::Path, args: &[&str]) -> Output {
+    run_live_timed(s, data, args).0
+}
+
+#[test]
+fn a_run_is_over_only_when_what_it_left_behind_has_ended() {
+    let home = tempfile::tempdir().unwrap();
+    let mark = home.path().join("ended");
+    let mut cmd = Command::new("sh");
+    // the child keeps the command's stdout (a temp file now, not a pipe): what it writes
+    // there after the command itself ended is part of the output, and the run waits for it
+    cmd.args([
+        "-c",
+        r#"(sleep 1; echo done; : > "$HOME/ended") & echo start"#,
+    ])
+    .env("HOME", home.path());
+    let (output, _) = run_to_the_end(cmd, PUSH_LIMIT);
+    assert!(mark.exists(), "returned while the child was still running");
+    assert_eq!(text(&output.stdout), "start\ndone\n");
+}
+
+/// Run `cmd` under a 1 s limit, expecting the past-the-limit failure: its message, and how
+/// long the run took to fail.
+fn past_the_limit(cmd: Command) -> (String, std::time::Duration) {
+    let began = std::time::Instant::now();
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_to_the_end(cmd, std::time::Duration::from_secs(1))
+    }));
+    let said = *ran
+        .expect_err("still running past the limit must fail the test")
+        .downcast::<String>()
+        .unwrap();
+    (said, began.elapsed())
+}
+
+#[test]
+fn what_a_run_left_behind_past_the_limit_is_killed_with_its_group() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 20 >/dev/null 2>&1 &"]);
+    let (said, took) = past_the_limit(cmd);
+    assert!(said.contains("the command had ended"), "{said}");
+    // end-of-file after the kill: the left-behind child was gone, not merely signalled --
+    // the portable proof, with no /proc to scan
+    assert!(said.ends_with("then Ok(0)"), "{said}");
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "the run took {took:?}: the limit did not bound it"
+    );
+}
+
+#[test]
+fn a_command_still_running_past_the_limit_is_killed_with_its_group() {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 20"]);
+    let (said, took) = past_the_limit(cmd);
+    assert!(said.contains("the command was still running"), "{said}");
+    assert!(said.ends_with("then Ok(0)"), "{said}");
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "the run took {took:?}: the limit did not bound the command itself"
+    );
+}
+
+#[test]
+fn a_child_keeping_stdout_open_past_the_limit_is_killed_with_its_group() {
+    let mut cmd = Command::new("sh");
+    // no redirect: the child holds the stdout it inherited. A piped stdout, waited on to its
+    // end, would hold the run until the child ends on its own (20 s here); the limit must
+    // bound the wait instead, and kill the child with its group
+    cmd.args(["-c", "sleep 20 &"]);
+    let (said, took) = past_the_limit(cmd);
+    assert!(said.contains("the command had ended"), "{said}");
+    assert!(said.ends_with("then Ok(0)"), "{said}");
+    assert!(
+        took < std::time::Duration::from_secs(10),
+        "the run took {took:?}: the limit did not bound a wait on the child's stdout"
+    );
 }
 
 #[test]
@@ -5045,7 +5512,6 @@ fn status_pushes_in_the_background_at_most_once_a_minute() {
     )
     .unwrap();
     run_live(&s, data.path(), &["status"]);
-    std::thread::sleep(std::time::Duration::from_millis(1500));
     assert_eq!(
         s.requests.lock().unwrap().len(),
         1,
@@ -5055,8 +5521,6 @@ fn status_pushes_in_the_background_at_most_once_a_minute() {
     std::fs::write(data.path().join("fleet-last-push"), "1\n").unwrap();
     run_live(&s, data.path(), &["status"]);
     assert_eq!(wait_for(&s, 2), 2);
-    // The stub's two requests show both pushes started; now wait for the last to end.
-    wait_no_fleet_push_child(data.path());
 }
 
 #[test]
@@ -5074,10 +5538,9 @@ fn gate_run_and_check_also_trigger_the_push() {
     let o = run_live(&s, data.path(), &["gate", "check", "--kind", "other"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(wait_for(&s, 2), 2);
-    // The stub's two requests show both pushes started; now wait for the last to end.
-    wait_no_fleet_push_child(data.path());
-    // The gate's push is a plain `fleet push`: it never refreshes the Windows sleep
-    // reading -- no third (sleep) request, and no hourly sleep stamp in the data dir.
+    // `run_live` returned, so both pushes have ended. The gate's push is a plain `fleet push`: it
+    // never refreshes the Windows sleep reading -- no third (sleep) request, and no hourly sleep
+    // stamp in the data dir.
     assert_eq!(s.requests.lock().unwrap().len(), 2);
     assert!(
         !data.path().join("fleet-sleep-read").exists(),
@@ -5092,31 +5555,22 @@ fn an_unreachable_fleet_never_fails_or_delays_the_gate() {
         requests: Default::default(),
     };
     let data = tempfile::tempdir().unwrap();
-    let started = std::time::Instant::now();
-    let o = run_live(
+    let (o, took) = run_live_timed(
         &dead,
         data.path(),
         &["gate", "run", "--kind", "other", "--", "true"],
     );
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
     assert!(!text(&o.stderr).contains("fleet"), "{}", text(&o.stderr));
-    // A push was started, shown by the stamp the gate wrote for it before spawning (the
-    // "1" this test seeded is gone). No stub request count can show it here: nothing
-    // listens on port 9 to count one. So `wait_no_fleet_push_child` finding none below is
-    // that started push having ended, not a push that never began.
+    // A push was started, shown by the stamp the gate wrote for it before spawning: there was
+    // none in this directory. No stub request count can show it here: nothing listens on port
+    // 9 to count one. `run_live_timed` has waited for that push to end.
     let stamp = std::fs::read_to_string(data.path().join("fleet-last-push")).unwrap();
     assert!(
         stamp.trim().parse::<u64>().is_ok_and(|t| t > 1),
         "the gate's autopush stamp was not refreshed: {stamp:?}"
     );
-    // The detached push the gate started must end within its own 10 s autopush deadline,
-    // not linger (collecting real /proc counts included: that deadline is the whole run's).
-    wait_no_fleet_push_child(data.path());
 }
 
 #[test]
@@ -5131,16 +5585,9 @@ fn fixture_proc_root_never_pushes() {
         "MemAvailable: 4096000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
     )
     .unwrap();
-    claudecat_command(data.path())
-        .args(["status"])
-        .env("CLAUDECAT_FLEET_URL", &s.url)
-        .env("CLAUDECAT_FLEET_TOKEN", "T")
-        .env("CLAUDECAT_DATA_DIR", data.path())
-        .env("CLAUDECAT_GATE_DIR", data.path().join("gate"))
-        .env("CLAUDECAT_PROC_ROOT", &proc_dir)
-        .output()
-        .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let mut cmd = autopush_command(&s, data.path());
+    cmd.args(["status"]).env("CLAUDECAT_PROC_ROOT", &proc_dir);
+    run_to_the_end(cmd, PUSH_LIMIT);
     assert!(s.requests.lock().unwrap().is_empty());
 }
 

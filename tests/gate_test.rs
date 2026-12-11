@@ -6,6 +6,29 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
+/// Whether a denial says that nearly the whole default warm-up (60 s) is left. The admission
+/// before it was made just now, but a second, or a few on a slow runner, may have passed.
+fn warm_up_just_begun(line: &str) -> bool {
+    let left = line
+        .split_once("warm-up passes (at most ")
+        .and_then(|(_, rest)| rest.split_once("s)"))
+        .and_then(|(secs, _)| secs.parse::<u64>().ok());
+    left.is_some_and(|secs| (45..=60).contains(&secs))
+}
+
+/// The one way this file starts the claudecat binary. `CORT_BIN` is never the machine's real
+/// cort: a path that is not there, so a run that ever read the supervisor's state would say
+/// `cort not found`, deterministically. The background fleet push is off, so no run pushes this
+/// machine's row or leaves a `fleet push` behind. `BIN` is for a child script that runs the
+/// binary again (it inherits all of this).
+fn claudecat_command(dir: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    cmd.env("CORT_BIN", dir.join("no-cort"))
+        .env("CLAUDECAT_FLEET_AUTOPUSH", "0")
+        .env("BIN", env!("CARGO_BIN_EXE_claudecat"));
+    cmd
+}
+
 struct Fixture {
     temp: TempDir,
 }
@@ -51,13 +74,8 @@ impl Fixture {
         self.temp.path().join("gate")
     }
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+        let mut cmd = claudecat_command(self.temp.path());
         cmd.args(args)
-            // never the machine's real cort: a path that is not there, so a run that
-            // ever read the supervisor's state would say `cort not found`, deterministically
-            .env("CORT_BIN", self.temp.path().join("no-cort"))
-            // for a child script that runs the binary again (it inherits this env)
-            .env("BIN", env!("CARGO_BIN_EXE_claudecat"))
             .env("CLAUDECAT_PROC_ROOT", self.proc())
             .env("CLAUDECAT_GATE_DIR", self.gate())
             .env(
@@ -446,7 +464,7 @@ fn install_and_uninstall_forward_to_cort() {
             "hook-gate",
             "set",
             "--",
-            env!("CARGO_BIN_EXE_claudecat"),
+            f.cmd(&[]).get_program().to_str().unwrap(),
             "gate",
             "hook"
         ]
@@ -1531,7 +1549,7 @@ fn reservation_denies_while_holder_warms_up_and_not_after() {
     assert!(line.starts_with("gate denied (reserved) "), "{line}");
     // One holder in two locks reserves once.
     assert!(line.contains("reserved=gradle:3072MB "), "{line}");
-    assert!(line.contains("warm-up passes (at most 60s)"), "{line}");
+    assert!(warm_up_just_begun(&line), "{line}");
     assert_eq!(line.lines().count(), 1);
 
     let old = Fixture::new("0.5", 0);
@@ -1678,7 +1696,7 @@ fn hook_admission_reserves_memory_until_warmup_passes() {
     assert!(line.contains("reserved=gradle:3072MB "), "{line}");
     // No slot or lock holder exists, only the admission: wait for the warm-up, not for holders.
     assert!(!line.contains("holders above"), "{line}");
-    assert!(line.contains("warm-up passes (at most 60s)"), "{line}");
+    assert!(warm_up_just_begun(&line), "{line}");
     assert_eq!(line.lines().count(), 1);
     let status = String::from_utf8(f.run(&["status"]).stdout).unwrap();
     assert!(status.contains("reserved=gradle:3072MB"), "{status}");
@@ -1969,7 +1987,7 @@ fn warming_up_gradle_test_reserves_one_estimate_per_fork() {
     let line = deny_line(&hook_command(&f, "cargo test", f.temp.path()));
     assert!(line.starts_with("gate denied (reserved) "), "{line}");
     assert!(line.contains("reserved=gradle:6144MB "), "{line}");
-    assert!(line.contains("warm-up passes (at most 60s)"), "{line}");
+    assert!(warm_up_just_begun(&line), "{line}");
     assert_eq!(line.lines().count(), 1);
 
     // A holder may run its Gradle command through a shell.
@@ -2102,7 +2120,7 @@ fn gradle_test_admission_reserves_one_estimate_per_fork() {
     assert!(line.starts_with("gate denied (reserved) "), "{line}");
     assert!(line.contains("reserved=gradle:6144MB "), "{line}");
     // No slot or lock holder exists, only the admission.
-    assert!(line.contains("warm-up passes (at most 60s)"), "{line}");
+    assert!(warm_up_just_begun(&line), "{line}");
     assert!(!line.contains("holders above"), "{line}");
 
     // The same session's next Gradle run replaces the row, forks included.
@@ -3905,13 +3923,10 @@ fn status_pair(f: &Fixture, env: &[(&str, &str)]) -> (String, serde_json::Value)
 /// fleet row is pushed.
 #[cfg(target_os = "macos")]
 fn native_status(dir: &std::path::Path, json: bool) -> Output {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    let mut cmd = claudecat_command(dir);
     cmd.arg("status")
-        // never the machine's real cort (see `Fixture::cmd`)
-        .env("CORT_BIN", dir.join("no-cort"))
         .env("CLAUDECAT_GATE_DIR", dir.join("gate"))
         .env("CLAUDECAT_GATE_LOG", dir.join("state/gate-denies.jsonl"))
-        .env("CLAUDECAT_FLEET_AUTOPUSH", "0")
         .env_remove("CLAUDECAT_PROC_ROOT")
         .env_remove("CLAUDECAT_MAX_LOAD")
         .env_remove("CLAUDECAT_MAX_MEM_PRESSURE")
@@ -4100,8 +4115,8 @@ fn a_hold_lasts_as_long_as_its_holder() {
             "-c",
             &script,
         ])
-        // `BIN` (the binary, for the child script above) is set by `Fixture::cmd`, as
-        // is `CORT_BIN`: the nested run inherits both, never the real cort
+        // `BIN` (the binary, for the child script above) is set by `claudecat_command`, as
+        // are `CORT_BIN` and the push setting: the nested run inherits all of them
         // A warm-up of 1s: whatever holds the load after it is the hold.
         .env("CLAUDECAT_RESERVE_WARMUP_SECS", "1")
         .stdout(Stdio::null())

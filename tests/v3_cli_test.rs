@@ -395,10 +395,7 @@ fn the_rules_file_has_no_seeded_block_and_names_the_table_prefix() {
 /// was the same on every machine whatever each was built from.
 #[test]
 fn version_tells_the_commit_the_binary_was_built_from() {
-    let o = Command::new(env!("CARGO_BIN_EXE_claudecat"))
-        .arg("--version")
-        // never the machine's real cort, even for `--version` (see `claudecat` above)
-        .env("CORT_BIN", "no-such-cort")
+    let o = claudecat(&common::temp_dir(), &["--version"])
         .output()
         .unwrap();
     assert!(o.status.success());

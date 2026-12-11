@@ -9,11 +9,20 @@ fn calls_of(calls: &Path) -> String {
     fs::read_to_string(calls).unwrap_or_default()
 }
 
+/// The one way this file starts the claudecat binary: `CORT_BIN` names nothing under `dir`
+/// (a test that wants a cort sets its own afterwards), never the machine's real one, and the
+/// background fleet push is off, so no run pushes this machine's row.
+fn claudecat_command(dir: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
+    cmd.env("CORT_BIN", dir.join("missing-cort"))
+        .env("CLAUDECAT_FLEET_AUTOPUSH", "0");
+    cmd
+}
+
 #[test]
 fn memory_commands_delegate_to_cort_without_echoing_a_private_query_on_launch_failure() {
     let t = common::Tmp(common::temp_dir());
-    let result = Command::new(env!("CARGO_BIN_EXE_claudecat"))
-        .env("CORT_BIN", t.0.join("missing-cort"))
+    let result = claudecat_command(&t.0)
         .args([
             "memory",
             "recall",
@@ -44,8 +53,7 @@ fn every_ledger_verb_forwards_to_cort() {
         "resolve",
         "recall",
     ] {
-        let result = Command::new(env!("CARGO_BIN_EXE_claudecat"))
-            .env("CORT_BIN", t.0.join("missing-cort"))
+        let result = claudecat_command(&t.0)
             .args(["memory", verb])
             .output()
             .unwrap();
@@ -65,8 +73,7 @@ fn every_ledger_verb_forwards_to_cort() {
 fn memory_help_is_answered_here_and_names_cort_for_the_ledger_verbs() {
     let t = common::Tmp(common::temp_dir());
     for spelling in ["--help", "-h", "help"] {
-        let result = Command::new(env!("CARGO_BIN_EXE_claudecat"))
-            .env("CORT_BIN", t.0.join("missing-cort"))
+        let result = claudecat_command(&t.0)
             .args(["memory", spelling])
             .output()
             .unwrap();
@@ -87,8 +94,7 @@ fn memory_help_is_answered_here_and_names_cort_for_the_ledger_verbs() {
             "{spelling}: {stdout}"
         );
     }
-    let verb_help = Command::new(env!("CARGO_BIN_EXE_claudecat"))
-        .env("CORT_BIN", t.0.join("missing-cort"))
+    let verb_help = claudecat_command(&t.0)
         .args(["memory", "recall", "--help"])
         .output()
         .unwrap();
@@ -102,7 +108,7 @@ fn memory_help_is_answered_here_and_names_cort_for_the_ledger_verbs() {
 fn memory_usage_is_forwarded_to_cort_as_it_came_and_with_corts_exit_code() {
     let t = common::Tmp(common::temp_dir());
     let (cort, calls) = common::fake_cort(&t.0);
-    let result = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+    let result = claudecat_command(&t.0)
         .env("CORT_BIN", &cort)
         .args(["memory", "usage", "--days", "7", "--json"])
         .output()
@@ -127,7 +133,7 @@ fn memory_help_of_a_forwarded_verb_asks_cort_for_that_verbs_help() {
     for verb in ["record", "usage", "sync"] {
         let t = common::Tmp(common::temp_dir());
         let (cort, calls) = common::fake_cort(&t.0);
-        let result = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+        let result = claudecat_command(&t.0)
             .env("CORT_BIN", &cort)
             .args(["memory", "help", verb])
             .output()
@@ -147,7 +153,7 @@ fn memory_help_of_a_forwarded_verb_asks_cort_for_that_verbs_help() {
 fn memory_help_of_a_forwarded_verb_keeps_what_follows_the_verb() {
     let t = common::Tmp(common::temp_dir());
     let (cort, calls) = common::fake_cort(&t.0);
-    let result = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+    let result = claudecat_command(&t.0)
         .env("CORT_BIN", &cort)
         .args([
             "memory", "help", "record", "--key", "k", "--claim", "a claim",
@@ -178,7 +184,7 @@ fn memory_help_of_memory_itself_and_of_eval_report_stays_here() {
     ] {
         let t = common::Tmp(common::temp_dir());
         let (cort, calls) = common::fake_cort(&t.0);
-        let result = Command::new(env!("CARGO_BIN_EXE_claudecat"))
+        let result = claudecat_command(&t.0)
             .env("CORT_BIN", &cort)
             .args(&args)
             .output()
@@ -195,7 +201,7 @@ fn memory_help_of_memory_itself_and_of_eval_report_stays_here() {
     for flag in ["-h", "--help"] {
         let t = common::Tmp(common::temp_dir());
         let (cort, calls) = common::fake_cort(&t.0);
-        Command::new(env!("CARGO_BIN_EXE_claudecat"))
+        claudecat_command(&t.0)
             .env("CORT_BIN", &cort)
             .args(["memory", "help", flag])
             .output()
