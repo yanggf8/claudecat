@@ -4,7 +4,9 @@ use crate::fleet_store::{idle_text, sleep_state, Row, SleepReading, SleepState};
 use serde::Serialize;
 
 /// A row older than this (seconds) is reported IDLE: machines only report while running gates, so
-/// silence means no work. Its resources are the last reported values.
+/// silence means no work. Its resources are the last reported values. Older than the report
+/// stale limit (`fleet_settings::REPORT_STALE_MIN`, 30 minutes where unset) it is STALE instead:
+/// read exactly as an IDLE row is, but nothing in it is presented as now.
 pub const IDLE_SECS: u64 = 180;
 
 /// The warm-up window a row is read with when it reports none. A row of a build that reports
@@ -17,6 +19,9 @@ const DEFAULT_WARMUP_SECS: u64 = crate::gate::DEFAULT_RESERVE_WARMUP_SECS;
 pub enum State {
     Ok,
     Idle,
+    /// No report for longer than the stale limit: read as IDLE is, but said plainly, so its last
+    /// reported values cannot be taken for now.
+    Stale,
     Unknown,
 }
 
@@ -370,12 +375,30 @@ fn blocked(status: &serde_json::Value, load_1m: Option<f64>, max_load: Option<f6
         .unwrap_or_default()
 }
 
+/// `summarize_with_report_stale` at the default report stale limit. Known limit, left as it is:
+/// an `updated_at` further in the future than the limit is not stale here (its age saturates at
+/// 0), unlike `fleet sessions`' `report_is_stale` — changing it would change what `fleet pick`
+/// does with such a row, so fixing it waits for that to be decided.
 pub fn summarize(row: &Row, now: u64) -> Summary {
+    summarize_with_report_stale(
+        row,
+        now,
+        crate::fleet_settings::DEFAULT_REPORT_STALE_MIN * 60,
+    )
+}
+
+/// `summarize` at a fleet's report stale limit (seconds): past it a readable row is STALE, at it
+/// IDLE, inside `IDLE_SECS` OK. An `updated_at` that cannot be read has no age to tell and is
+/// never fresh: it is past any limit. Everything IDLE gets, a STALE row gets.
+pub fn summarize_with_report_stale(row: &Row, now: u64, report_stale_secs: u64) -> Summary {
     let snap = &row.snapshot;
+    let unreadable_at = parse_rfc3339_utc(&row.updated_at).is_none();
     let age_secs = parse_rfc3339_utc(&row.updated_at).map_or(u64::MAX, |t| now.saturating_sub(t));
     let status = snap.status.as_ref();
     let state = if status.is_none() {
         State::Unknown
+    } else if unreadable_at || age_secs > report_stale_secs {
+        State::Stale
     } else if age_secs > IDLE_SECS {
         State::Idle
     } else {
@@ -383,7 +406,7 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
     };
     let null = serde_json::Value::Null;
     let st = status.unwrap_or(&null);
-    let idle = state == State::Idle;
+    let idle = matches!(state, State::Idle | State::Stale);
     let capacity = st.get("capacity").filter(|c| c.is_object());
     let (load_1m, max_load) = (st["load_1m"].as_f64(), st["limits"]["max_load"].as_f64());
     let mem_available_mb = st["mem_available_mb"].as_u64();
@@ -401,9 +424,13 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
     let warmup_secs = capacity
         .and_then(|c| c["warmup_secs"].as_u64())
         .unwrap_or(DEFAULT_WARMUP_SECS);
-    let stale = age_secs > warmup_secs;
+    let past_warmup = age_secs > warmup_secs;
     // A figure of the capacity, in a row young enough for its reservations to count.
-    let fresh = |figure: &str| capacity.filter(|_| !stale).and_then(|c| c.get(figure));
+    let fresh = |figure: &str| {
+        capacity
+            .filter(|_| !past_warmup)
+            .and_then(|c| c.get(figure))
+    };
     // `gate run --hold-load`: held for as long as its holder lives, so past the warm-up window as
     // well -- but not once the row is IDLE: a machine that stopped reporting may have no holder
     // left. A build that reports no holds holds none.
@@ -415,7 +442,7 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
     // What is still warming up: nothing once the row is past its window. A row can be IDLE and
     // still inside it when its window is longer than IDLE_SECS. None where a fresh row reports no
     // figure.
-    let warming_load = if stale {
+    let warming_load = if past_warmup {
         Some(0.0)
     } else {
         fresh("reserved_load").and_then(serde_json::Value::as_f64)
@@ -433,7 +460,7 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
     let mut blocked = blocked(st, load_1m, max_load);
     // A `load` block that what is left out of the row -- its reservations once stale, its holds
     // once IDLE -- alone caused is dropped with them.
-    if (stale || idle)
+    if (past_warmup || idle)
         && load_1m
             .zip(max_load)
             .zip(warming_load)
@@ -476,7 +503,7 @@ pub fn summarize(row: &Row, now: u64) -> Summary {
         warming: capacity
             .and_then(|c| c["warming"].as_u64())
             .and_then(|w| usize::try_from(w).ok())
-            .map(|warming| if stale { 0 } else { warming }),
+            .map(|warming| if past_warmup { 0 } else { warming }),
         holders: counted("holders"),
         compiling: counted("compiling"),
         sessions_busy: if idle {
@@ -573,7 +600,8 @@ pub(crate) fn align(cells: &[Vec<String>]) -> String {
 /// its headroom in cores. MISS counts the desired sessions that are not running, where the
 /// machine told of them; NORC those whose Claude runs with remote control off (4.8). RUN counts the `gate run` jobs and COMP the compiler processes, each on
 /// its own; a dash says the row cannot tell, which is the case for every idle row. Idle rows show
-/// the last reported load and memory, marked as old values. BUILD is the commit the machine's
+/// the last reported load and memory, marked as old values; a row past the stale limit is STALE,
+/// read as IDLE is but said so, its SESS, MISS and NORC starred like its load. BUILD is the commit the machine's
 /// binary was built from (`short_build`), as of its last report. NICK is the machine's nickname
 /// (`fleet nick`), a dash where it has none; columns are lined up by terminal width.
 pub fn render_table(rows: &[Summary]) -> String {
@@ -586,8 +614,12 @@ pub fn render_table(rows: &[Summary]) -> String {
     let dash = || "-".to_owned();
     let gb = |mb: u64| format!("{:.1}", mb as f64 / 1024.0);
     for r in rows {
-        // Idle rows show the last reported load and memory: mark them as old values.
-        let old = if r.state == State::Idle { "*" } else { "" };
+        // Idle and stale rows show the last reported load and memory: mark them as old values.
+        let old = if matches!(r.state, State::Idle | State::Stale) {
+            "*"
+        } else {
+            ""
+        };
         cells.push([
             r.host.clone(),
             r.nick
@@ -596,6 +628,7 @@ pub fn render_table(rows: &[Summary]) -> String {
             match r.state {
                 State::Ok => "ok",
                 State::Idle => "IDLE",
+                State::Stale => "STALE",
                 State::Unknown => "UNKNOWN",
             }
             .to_owned(),
@@ -622,12 +655,13 @@ pub fn render_table(rows: &[Summary]) -> String {
             if r.sessions_unsupported {
                 dash()
             } else {
-                r.sessions_total.to_string()
+                format!("{}{old}", r.sessions_total)
             },
-            // not told is a dash: 0 would say that none is missing
+            // not told is a dash: 0 would say that none is missing; an old row's count is a
+            // last reported value, starred like its load
             r.desired_missing
-                .map_or_else(dash, |missing| missing.to_string()),
-            r.desired_no_rc.map_or_else(dash, |n| n.to_string()),
+                .map_or_else(dash, |missing| format!("{missing}{old}")),
+            r.desired_no_rc.map_or_else(dash, |n| format!("{n}{old}")),
             short_build(r.build.as_deref()),
         ]);
     }
@@ -640,7 +674,7 @@ pub fn render_table(rows: &[Summary]) -> String {
                 .unwrap_or(0)
         })
         .collect();
-    let footnote = rows.iter().any(|r| r.state == State::Idle);
+    let any = |state: State| rows.iter().any(|r| r.state == state);
     let mut out = cells
         .iter()
         .map(|c| {
@@ -650,8 +684,13 @@ pub fn render_table(rows: &[Summary]) -> String {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    if footnote {
+    if any(State::Idle) {
         out.push_str("* last reported values (see AGE); IDLE = no recent report, no work\n");
+    } else if any(State::Stale) {
+        out.push_str("* last reported values (see AGE)\n");
+    }
+    if any(State::Stale) {
+        out.push_str("STALE = no report for longer than the limit, nothing is known of now\n");
     }
     out
 }
@@ -819,7 +858,7 @@ pub fn render_tools_table(rows: &[Summary]) -> String {
 pub fn pick(rows: &[Summary], ask: &PickAsk) -> Vec<Pick> {
     let mut fit: Vec<Pick> = rows
         .iter()
-        .filter(|r| matches!(r.state, State::Ok | State::Idle))
+        .filter(|r| matches!(r.state, State::Ok | State::Idle | State::Stale))
         .filter(|r| r.blocked.is_empty())
         .filter_map(|r| {
             // Told outside, where this machine and the hosts table are read: here a unit test
@@ -852,7 +891,8 @@ pub fn pick(rows: &[Summary], ask: &PickAsk) -> Vec<Pick> {
                 load_1m: r.load_1m?,
                 max_load: r.max_load?,
                 blocked: r.blocked.clone(),
-                idle: r.state == State::Idle,
+                // STALE is IDLE under its own name: the same silent host, the same figures.
+                idle: matches!(r.state, State::Idle | State::Stale),
                 age_secs: r.age_secs,
                 stale,
                 route,
@@ -1564,6 +1604,103 @@ mod tests {
         );
     }
 
+    /// Past the report stale limit a readable row is STALE, not IDLE; at the limit it is not.
+    /// The limit is the fleet setting's (30 minutes by default), given here in seconds.
+    #[test]
+    fn stale_past_the_report_limit_not_at_it() {
+        let at = |age: u64, limit: u64| {
+            summarize_with_report_stale(&row("a", age, Ok(old_status(1, 0.0, 0, 1))), NOW, limit)
+                .state
+        };
+        assert_eq!(at(300, 300), State::Idle);
+        assert_eq!(at(301, 300), State::Stale);
+        // the default stands where no setting is read: 30 minutes
+        assert_eq!(
+            summarize(&row("a", 30 * 60, Ok(old_status(1, 0.0, 0, 1))), NOW).state,
+            State::Idle
+        );
+        assert_eq!(
+            summarize(&row("a", 30 * 60 + 1, Ok(old_status(1, 0.0, 0, 1))), NOW).state,
+            State::Stale
+        );
+        assert_eq!(
+            json_of(&summarize_with_report_stale(
+                &row("a", 301, Ok(old_status(1, 0.0, 0, 1))),
+                NOW,
+                300
+            ))["state"],
+            "stale"
+        );
+    }
+
+    /// An `updated_at` that cannot be read has no age to tell: it is stale, never fresh.
+    #[test]
+    fn an_unreadable_updated_at_is_stale_never_fresh() {
+        let mut r = row("a", 5, Ok(old_status(1, 0.0, 0, 1)));
+        r.updated_at = "yesterday".into();
+        assert_eq!(summarize(&r, NOW).state, State::Stale);
+        assert_eq!(
+            summarize_with_report_stale(&r, NOW, u64::MAX).state,
+            State::Stale
+        );
+    }
+
+    /// STALE is IDLE under its own name: one and the same stored row (its load, holders and
+    /// busy sessions included), read under a limit it is inside as IDLE and under one it is past
+    /// as STALE, differs in no field but `state`, and `pick` takes it the same either way.
+    #[test]
+    fn pick_treats_a_stale_row_exactly_as_an_idle_one() {
+        let mut st = status(Some(capacity(2.0, 9000, 0.0, 0, json!([]))));
+        st["load_1m"] = 2.0.into();
+        st["holders"] = json!([
+            {"pid": 1, "kind": "build", "command": ["cargo", "test"], "started_at": 1},
+            {"pid": 2, "kind": "other", "command": ["sleep", "1"], "started_at": 1},
+        ]);
+        st["compiling"] = json!([{"pid": 3, "name": "rustc", "cwd": "/x"}]);
+        let stored = row("a", 400, Ok(st));
+        let idle = summarize_with_report_stale(&stored, NOW, 900);
+        let stale = summarize_with_report_stale(&stored, NOW, 300);
+        assert_eq!(idle.state, State::Idle);
+        assert_eq!(stale.state, State::Stale);
+        // every field but `state`: load the idle one back with the stale one's state and
+        // compare the whole summaries
+        let mut relabelled = idle.clone();
+        relabelled.state = stale.state;
+        assert_eq!(relabelled, stale);
+        let picked = plain_pick(&[idle, stale], Need::NOTHING);
+        assert_eq!(picked.len(), 2, "{picked:?}");
+        assert!(picked.iter().all(|p| p.idle), "{picked:?}");
+        assert_eq!(picked[0], picked[1]);
+    }
+
+    /// A stale row's table line says STALE, stars its last reported values (SESS, MISS and NORC like
+    /// LOAD), and the footnote says what STALE means; an idle row's has no STALE line.
+    #[test]
+    fn a_stale_rows_table_line_stars_its_last_reported_values() {
+        let mut stale = summarize(&row("old", 7_200, Ok(old_status(9000, 1.0, 0, 1))), NOW);
+        assert_eq!(stale.state, State::Stale);
+        stale.desired_missing = Some(2);
+        stale.desired_no_rc = Some(1);
+        let out = render_table(std::slice::from_ref(&stale));
+        let cells: Vec<&str> = out.lines().nth(1).unwrap().split_whitespace().collect();
+        assert_eq!(cells[2], "STALE", "{out}");
+        assert!(
+            cells[6].ends_with('*') && cells[7].ends_with('*') && cells[8].ends_with('*'),
+            "{out}"
+        );
+        assert_eq!(cells[13], "3*", "{out}");
+        assert_eq!(cells[14..16], ["2*", "1*"], "{out}");
+        assert!(
+            out.contains("STALE = no report for longer than the limit"),
+            "{out}"
+        );
+        assert!(out.contains("* last reported values"), "{out}");
+        assert!(!out.contains("no work"), "nothing is known of it: {out}");
+        let idle = summarize(&row("idle", 400, Ok(old_status(9000, 1.0, 0, 1))), NOW);
+        let out = render_table(std::slice::from_ref(&idle));
+        assert!(!out.contains("STALE ="), "{out}");
+    }
+
     /// Idle means the machine has stopped reporting: whether anything runs there now is not to be
     /// known -- two holders and a compiler were running when it last said -- so neither figure
     /// claims 0. The figures are the last reported ones.
@@ -1722,7 +1859,7 @@ mod tests {
                 "-",
                 "-",
                 "-",
-                "3",
+                "3*",
                 "-",
                 "-",
                 b,

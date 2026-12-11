@@ -1,7 +1,8 @@
 //! Settings of the whole fleet (`claudecat_fleet_settings`): what every machine is to go by and no
-//! machine holds in a file of its own. Two so far: `patrol_notify`, who is told how every boot
-//! ensure went, and `always_on`, which hosts are expected to stay up (the patrol warns of
-//! those whose Windows sleep timeout is not `never`; not set claims nothing).
+//! machine holds in a file of its own. Three so far: `patrol_notify`, who is told how every boot
+//! ensure went; `always_on`, which hosts are expected to stay up (the patrol warns of those whose
+//! Windows sleep timeout is not `never`; not set claims nothing); and `report_stale_min`, how old
+//! a host's report may be before what it said is shown as stale rather than as now.
 
 use serde_json::{json, Value};
 
@@ -49,6 +50,20 @@ pub fn parse_always_on(value: &str) -> Result<Vec<String>, String> {
 /// `hosts` as the `always_on` setting's value: a JSON array of host names.
 pub fn always_on_value(hosts: &[String]) -> String {
     serde_json::to_string(hosts).unwrap_or_else(|_| "[]".into())
+}
+
+/// How old, in minutes, a host's report may be before `fleet` and `fleet sessions` stop showing
+/// what it said as now. A positive integer; not set, or set to anything else, is
+/// `DEFAULT_REPORT_STALE_MIN`. This is not `CLAUDECAT_FLEET_STALE_MIN`, which only `fleet pick`
+/// reads, to list old hosts after fresh ones.
+pub const REPORT_STALE_MIN: &str = "report_stale_min";
+
+/// The stale limit in minutes where `report_stale_min` is not set or cannot be read.
+pub const DEFAULT_REPORT_STALE_MIN: u64 = 30;
+
+/// `value` as a stale limit in minutes: a positive integer, or `None` where it is not one.
+pub fn parse_report_stale_min(value: &str) -> Option<u64> {
+    value.parse::<u64>().ok().filter(|n| *n > 0)
 }
 
 impl<H: Http> Store<'_, H> {
@@ -246,6 +261,15 @@ mod tests {
     fn an_always_on_value_that_is_not_a_list_of_hosts_is_refused() {
         for bad in ["mgpu", "{}", r#"["mgpu",3]"#, r#"[""]"#, ""] {
             assert!(parse_always_on(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_stale_limit_is_a_positive_integer_of_minutes() {
+        assert_eq!(parse_report_stale_min("30"), Some(30));
+        assert_eq!(parse_report_stale_min("1"), Some(1));
+        for bad in ["", "0", "-1", "1.5", "abc", " 5", "5 "] {
+            assert_eq!(parse_report_stale_min(bad), None, "{bad:?}");
         }
     }
 }
