@@ -69,8 +69,9 @@ pub struct Summary {
     /// The commit the machine's binary was built from, as its row tells it; null in a row of a
     /// build before it.
     pub build: Option<String>,
-    /// The tools the machine depends on (codex, turso, wrangler), as its row tells them: None
-    /// where the row told nothing of them, which is not written.
+    /// The tools the machine depends on (codex, turso, wrangler, agy), as its row tells them:
+    /// None where the row told nothing of them, which is not written. Within them `agy` keeps
+    /// its own not-told (`None`, no key) apart from not-installed (`Some(None)`, `null`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<crate::fleet_tools::Tools>,
     /// What people call the machine (`fleet nick`): None where it has no nickname, or the
@@ -655,30 +656,61 @@ pub fn render_table(rows: &[Summary]) -> String {
     out
 }
 
-/// One tool of a `Tools`, by position: 0 codex, 1 turso, 2 wrangler.
-fn tool_of(
-    tools: &crate::fleet_tools::Tools,
-    which: usize,
-) -> Option<&crate::fleet_tools::ToolInfo> {
-    match which {
-        0 => tools.codex.as_ref(),
-        1 => tools.turso.as_ref(),
-        _ => tools.wrangler.as_ref(),
-    }
+/// One column of the tools table: how a tool is headed, what prefix its version prints with,
+/// whether a login is shown for it, and where in a `Tools` it is read. The getter tells the tool
+/// apart in three states, as its field does: the outer `None` is a row of a build before the
+/// tool was told (for `codex`/`turso`/`wrangler` no such row has a `tools` at all, and they are
+/// always told where one is), `Some(None)` the binary not found on that host, and
+/// `Some(Some(..))` what its probe told. Everything that walks the tools walks this one list, so
+/// the next tool is one entry here.
+struct ToolColumn {
+    header: &'static str,
+    prefix: &'static str,
+    show_login: bool,
+    get: fn(&crate::fleet_tools::Tools) -> Option<Option<&crate::fleet_tools::ToolInfo>>,
 }
+
+const TOOL_COLUMNS: [ToolColumn; 4] = [
+    ToolColumn {
+        header: "CODEX",
+        prefix: "codex-cli ",
+        show_login: true,
+        get: |tools| Some(tools.codex.as_ref()),
+    },
+    ToolColumn {
+        header: "TURSO",
+        prefix: "turso version ",
+        show_login: true,
+        get: |tools| Some(tools.turso.as_ref()),
+    },
+    ToolColumn {
+        header: "WRANGLER",
+        prefix: "",
+        show_login: true,
+        get: |tools| Some(tools.wrangler.as_ref()),
+    },
+    // agy: no prefix to strip, and no login shown -- none is probed, so its cell is the version
+    // alone, with no ` ?` for a login that was never asked.
+    ToolColumn {
+        header: "AGY",
+        prefix: "",
+        show_login: false,
+        get: |tools| tools.agy.as_ref().map(|agy| agy.as_ref()),
+    },
+];
 
 /// The version most rows report for one tool -- most frequent, the lexicographically smallest on a
 /// tie, so the answer does not depend on row order -- and `None` where fewer than two rows report a
 /// version for it, there being nothing to differ from yet.
-fn modal_version(rows: &[Summary], which: usize) -> Option<String> {
+fn modal_version(rows: &[Summary], column: &ToolColumn) -> Option<String> {
     let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     let mut reporting = 0usize;
     for row in rows {
         let Some(version) = row
             .tools
             .as_ref()
-            .and_then(|t| tool_of(t, which))
-            .and_then(|info| info.version.as_deref())
+            .and_then(|t| (column.get)(t))
+            .and_then(|info| info.and_then(|info| info.version.as_deref()))
         else {
             continue;
         };
@@ -693,75 +725,80 @@ fn modal_version(rows: &[Summary], which: usize) -> Option<String> {
     ranked.first().map(|(version, _)| (*version).to_owned())
 }
 
-/// One tool's cell in the tools table. `-` is a row that told nothing of tools (a build before
-/// it), `absent` a binary not found on that host, `?` a probe that failed or told no version.
-/// Otherwise the version as printed with its known prefix stripped, then the login state --
-/// ` in`, ` out`, or ` ?` where it could not be told -- and the first ten characters of the expiry
-/// (its date) where there is one. A trailing `*` marks a version differing from `modal`.
-fn tool_cell(row: &Summary, which: usize, modal: Option<&str>) -> String {
+/// One tool's cell in the tools table. `-` is a row that told nothing of the tool (a build before
+/// it, or no tools at all), `absent` a binary not found on that host, `?` a probe that failed or
+/// told no version. Otherwise the version as printed with its known prefix stripped, then -- where
+/// the column shows a login -- the login state, ` in`, ` out`, or ` ?` where it could not be told,
+/// and the first ten characters of the expiry (its date) where there is one. A trailing `*` marks
+/// a version differing from `modal`.
+fn tool_cell(row: &Summary, column: &ToolColumn, modal: Option<&str>) -> String {
     let Some(tools) = &row.tools else {
         return "-".to_owned();
     };
-    let Some(info) = tool_of(tools, which) else {
+    let Some(info) = (column.get)(tools) else {
+        return "-".to_owned();
+    };
+    let Some(info) = info else {
         return "absent".to_owned();
     };
     let Some(version) = &info.version else {
         return "?".to_owned();
     };
-    let stripped = match which {
-        0 => version.strip_prefix("codex-cli ").unwrap_or(version),
-        1 => version.strip_prefix("turso version ").unwrap_or(version),
-        _ => version.as_str(),
+    let stripped = version.strip_prefix(column.prefix).unwrap_or(version);
+    let (login, expiry) = if column.show_login {
+        let login = match info.logged_in {
+            Some(true) => " in",
+            Some(false) => " out",
+            None => " ?",
+        };
+        let expiry = info
+            .login_expires_at
+            .as_ref()
+            .map_or_else(String::new, |e| {
+                format!(" exp {}", e.chars().take(10).collect::<String>())
+            });
+        (login, expiry)
+    } else {
+        ("", String::new())
     };
-    let login = match info.logged_in {
-        Some(true) => " in",
-        Some(false) => " out",
-        None => " ?",
-    };
-    let expiry = info
-        .login_expires_at
-        .as_ref()
-        .map_or_else(String::new, |e| {
-            format!(" exp {}", e.chars().take(10).collect::<String>())
-        });
     let star = modal.is_some_and(|m| m != version);
     format!("{stripped}{login}{expiry}{}", if star { "*" } else { "" })
 }
 
-/// The table of `claudecat fleet tools`: one line per host, by host name, with the codex, turso and
-/// wrangler each host reports. A version that differs from the fleet's most common one for that
-/// tool carries a trailing `*`, and the legend under the table says so; where no tool has two
+/// The table of `claudecat fleet tools`: one line per host, by host name, with every tool of
+/// `TOOL_COLUMNS` each host reports. A version that differs from the fleet's most common one for
+/// that tool carries a trailing `*`, and the legend under the table says so; where no tool has two
 /// reports to compare there is no star and no legend. No rows, just the header.
 pub fn render_tools_table(rows: &[Summary]) -> String {
-    let modals: [Option<String>; 3] = [
-        modal_version(rows, 0),
-        modal_version(rows, 1),
-        modal_version(rows, 2),
-    ];
+    let modals: Vec<Option<String>> = TOOL_COLUMNS
+        .iter()
+        .map(|column| modal_version(rows, column))
+        .collect();
     let mut sorted: Vec<&Summary> = rows.iter().collect();
     sorted.sort_by(|a, b| a.host.cmp(&b.host));
-    let mut cells: Vec<Vec<String>> = vec![vec![
-        "HOST".to_owned(),
-        "CODEX".to_owned(),
-        "TURSO".to_owned(),
-        "WRANGLER".to_owned(),
-    ]];
+    let mut cells: Vec<Vec<String>> = vec![std::iter::once("HOST".to_owned())
+        .chain(TOOL_COLUMNS.iter().map(|column| column.header.to_owned()))
+        .collect()];
     for row in &sorted {
-        cells.push(vec![
-            row.host.clone(),
-            tool_cell(row, 0, modals[0].as_deref()),
-            tool_cell(row, 1, modals[1].as_deref()),
-            tool_cell(row, 2, modals[2].as_deref()),
-        ]);
+        cells.push(
+            std::iter::once(row.host.clone())
+                .chain(
+                    TOOL_COLUMNS
+                        .iter()
+                        .zip(&modals)
+                        .map(|(column, modal)| tool_cell(row, column, modal.as_deref())),
+                )
+                .collect(),
+        );
     }
     let mut out = align(&cells);
-    let differs = (0..3).any(|which| {
-        modals[which].as_deref().is_some_and(|modal| {
+    let differs = TOOL_COLUMNS.iter().zip(&modals).any(|(column, modal)| {
+        modal.as_deref().is_some_and(|modal| {
             rows.iter().any(|row| {
                 row.tools
                     .as_ref()
-                    .and_then(|t| tool_of(t, which))
-                    .and_then(|info| info.version.as_deref())
+                    .and_then(|t| (column.get)(t))
+                    .and_then(|info| info.and_then(|info| info.version.as_deref()))
                     .is_some_and(|v| v != modal)
             })
         })
@@ -1107,11 +1144,13 @@ mod tests {
         codex: Option<crate::fleet_tools::ToolInfo>,
         turso: Option<crate::fleet_tools::ToolInfo>,
         wrangler: Option<crate::fleet_tools::ToolInfo>,
+        agy: Option<Option<crate::fleet_tools::ToolInfo>>,
     ) -> Option<crate::fleet_tools::Tools> {
         Some(crate::fleet_tools::Tools {
             codex,
             turso,
             wrangler,
+            agy,
         })
     }
 
@@ -1137,6 +1176,7 @@ mod tests {
                     Some(false),
                     Some("2027-01-02T03:04:05Z"),
                 )),
+                Some(Some(tool_info(Some("1.5.28"), None, None))),
             ),
         );
         let unsure = with_tools(
@@ -1145,6 +1185,7 @@ mod tests {
                 Some(tool_info(None, None, None)),
                 Some(tool_info(Some("turso version v1.0.32"), None, None)),
                 None,
+                Some(None),
             ),
         );
         assert_eq!(
@@ -1156,11 +1197,11 @@ mod tests {
         assert_eq!(lines.len(), 4, "{out}");
         assert_eq!(
             lines[0].split_whitespace().collect::<Vec<_>>(),
-            ["HOST", "CODEX", "TURSO", "WRANGLER"]
+            ["HOST", "CODEX", "TURSO", "WRANGLER", "AGY"]
         );
         assert_eq!(
             lines[1].split_whitespace().collect::<Vec<_>>(),
-            ["a-old", "-", "-", "-"],
+            ["a-old", "-", "-", "-", "-"],
             "{out}"
         );
         assert!(lines[2].contains("0.174.0 in"), "{}", lines[2]);
@@ -1170,11 +1211,18 @@ mod tests {
             "{}",
             lines[2]
         );
+        // agy shows its version alone: no ` ?` for a login that is never probed
+        assert!(lines[2].contains("1.5.28"), "{}", lines[2]);
+        assert!(!lines[2].contains("1.5.28 ?"), "{}", lines[2]);
         assert!(lines[3].contains('?'), "{}", lines[3]);
         assert!(lines[3].contains("v1.0.32 ?"), "{}", lines[3]);
+        assert!(lines[3].contains("absent"), "{}", lines[3]);
         // one report per tool at most, so nothing differs from anything and no legend is printed
         assert!(!out.contains('*'), "{out}");
-        assert_eq!(render_tools_table(&[]), "HOST  CODEX  TURSO  WRANGLER\n");
+        assert_eq!(
+            render_tools_table(&[]),
+            "HOST  CODEX  TURSO  WRANGLER  AGY\n"
+        );
     }
 
     #[test]
@@ -1182,7 +1230,12 @@ mod tests {
         let at = |host: &str, version: &str| {
             with_tools(
                 host,
-                all_tools(Some(tool_info(Some(version), Some(true), None)), None, None),
+                all_tools(
+                    Some(tool_info(Some(version), Some(true), None)),
+                    None,
+                    None,
+                    None,
+                ),
             )
         };
         let rows = vec![
@@ -1226,6 +1279,132 @@ mod tests {
         // a single report differs from nothing there is to compare it with
         let out = render_tools_table(&[at("only", "codex-cli 0.174.0")]);
         assert!(!out.contains('*'), "{out}");
+    }
+
+    #[test]
+    fn the_tools_table_tells_agy_apart_in_three_states_and_stars_it() {
+        // the other three tools present and in, so only the agy cell differs between rows
+        let at = |host: &str, agy: Option<Option<crate::fleet_tools::ToolInfo>>| {
+            with_tools(
+                host,
+                all_tools(
+                    Some(tool_info(Some("codex-cli 0.174.0"), Some(true), None)),
+                    Some(tool_info(Some("turso version v1.0.32"), Some(true), None)),
+                    Some(tool_info(Some("4.131.2"), Some(true), None)),
+                    agy,
+                ),
+            )
+        };
+        let rows = vec![
+            at("a-notold", None),
+            at("b-absent", Some(None)),
+            at("c-failed", Some(Some(tool_info(None, None, None)))),
+            at(
+                "d-common",
+                Some(Some(tool_info(Some("1.5.28"), None, None))),
+            ),
+            at(
+                "e-common",
+                Some(Some(tool_info(Some("1.5.28"), None, None))),
+            ),
+            at("f-off", Some(Some(tool_info(Some("1.4.0"), None, None)))),
+        ];
+        // the JSON keeps the three states apart, and a not-told agy is written back not told
+        assert!(
+            json_of(&rows[0])["tools"].get("agy").is_none(),
+            "{:?}",
+            json_of(&rows[0])
+        );
+        assert!(json_of(&rows[1])["tools"]["agy"].is_null());
+        assert_eq!(json_of(&rows[2])["tools"]["agy"], json!({}));
+        assert_eq!(
+            json_of(&rows[3])["tools"]["agy"],
+            json!({"version": "1.5.28"}),
+            "no logged_in key: agy's login is never told"
+        );
+
+        let out = render_tools_table(&rows);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 8, "{out}");
+        let agy_cell = |line: &str| line.split_whitespace().last().unwrap().to_owned();
+        assert_eq!(agy_cell(lines[1]), "-", "a build before agy: {out}");
+        assert_eq!(agy_cell(lines[2]), "absent", "{out}");
+        assert_eq!(agy_cell(lines[3]), "?", "{out}");
+        assert_eq!(
+            agy_cell(lines[4]),
+            "1.5.28",
+            "the version alone, no login suffix: {out}"
+        );
+        assert_eq!(agy_cell(lines[5]), "1.5.28", "{out}");
+        assert_eq!(
+            agy_cell(lines[6]),
+            "1.4.0*",
+            "off the common version: {out}"
+        );
+        assert_eq!(
+            lines[7],
+            "* differs from the fleet's most common version for that tool"
+        );
+        // the other three columns are unchanged by agy's arrival
+        assert!(lines[4].contains("0.174.0 in"), "{}", lines[4]);
+        assert!(lines[4].contains("v1.0.32 in"), "{}", lines[4]);
+        assert!(lines[4].contains("4.131.2 in"), "{}", lines[4]);
+    }
+
+    #[test]
+    fn every_tool_column_reads_its_own_field() {
+        let tools = all_tools(
+            Some(tool_info(Some("codex-cli 9.0.0"), Some(true), None)),
+            Some(tool_info(
+                Some("turso version 8.0.0"),
+                Some(false),
+                Some("2027-01-02T03:04:05Z"),
+            )),
+            Some(tool_info(Some("7.0.0"), None, None)),
+            Some(Some(tool_info(Some("1.5.28"), None, None))),
+        )
+        .unwrap();
+        // each entry of the one list reads its own tool's field, none another's
+        let versions: Vec<Option<&str>> = TOOL_COLUMNS
+            .iter()
+            .map(|column| {
+                (column.get)(&tools).and_then(|info| info.and_then(|info| info.version.as_deref()))
+            })
+            .collect();
+        assert_eq!(
+            versions,
+            [
+                Some("codex-cli 9.0.0"),
+                Some("turso version 8.0.0"),
+                Some("7.0.0"),
+                Some("1.5.28")
+            ]
+            .to_vec()
+        );
+        // and the table puts each in its own column, in the list's order
+        let out = render_tools_table(&[with_tools("only", Some(tools))]);
+        let header = out.lines().next().unwrap();
+        let row = out.lines().nth(1).unwrap();
+        let at =
+            |s: &str, needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle} in {s}"));
+        assert!(
+            at(header, "CODEX") < at(header, "TURSO")
+                && at(header, "TURSO") < at(header, "WRANGLER")
+                && at(header, "WRANGLER") < at(header, "AGY"),
+            "{header}"
+        );
+        assert!(row.contains("9.0.0 in"), "{row}");
+        assert!(row.contains("8.0.0 out exp 2027-01-02"), "{row}");
+        assert!(row.contains("7.0.0 ?"), "{row}");
+        assert!(row.contains("1.5.28"), "{row}");
+        assert!(!row.contains("1.5.28 ?"), "agy has no login suffix: {row}");
+        assert!(
+            at(row, "9.0.0") < at(row, "8.0.0")
+                && at(row, "8.0.0") < at(row, "7.0.0")
+                && at(row, "7.0.0") < at(row, "1.5.28"),
+            "{row}"
+        );
+        assert!(!out.contains('*'), "one report differs from nothing: {out}");
     }
 
     #[test]

@@ -160,7 +160,8 @@ enum FleetAction {
         #[command(subcommand)]
         action: WslKeepaliveAction,
     },
-    /// The codex, turso and wrangler versions each machine reports, and whether it is logged in
+    /// The codex, turso, wrangler and agy versions each machine reports, and whether codex,
+    /// turso and wrangler are logged in
     Tools {
         /// Only this host's tools (`.` is this machine)
         #[arg(long)]

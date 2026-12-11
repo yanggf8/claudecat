@@ -1258,7 +1258,8 @@ pub fn hosts_cmd(json: bool) -> i32 {
     0
 }
 
-/// Every machine's codex, turso and wrangler versions and login states, or only one host's
+/// Every machine's codex, turso, wrangler and agy versions and login states (agy's login is
+/// never probed), or only one host's
 /// (`.` is this machine): a table, or JSON. A host that has not pushed, or no machine at all, is
 /// exit 1 with the remedy, as `hosts` answers an empty store.
 pub fn tools_cmd(host: Option<String>, json: bool) -> i32 {

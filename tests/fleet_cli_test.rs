@@ -858,20 +858,42 @@ fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
                 Some("2026-01-02T03:04:05Z"),
             )),
             wrangler: None,
+            agy: Some(Some(tool_info(Some("1.5.28"), None, None))),
+        }),
+    );
+    // a row of a build before agy was told: tools present, no `agy` key in them
+    let notold = db_row_tools(
+        "ccc-tools",
+        5,
+        Ok(new_status(0.5, 9000, 6.0, &[])),
+        Some(claudecat::fleet_tools::Tools {
+            codex: None,
+            turso: None,
+            wrangler: None,
+            agy: None,
         }),
     );
     let silent = db_row("bbb-tools", 5, Ok(new_status(0.5, 9000, 6.0, &[])));
-    let s = stub(vec![told, silent], 200);
+    let s = stub(vec![told, silent, notold], 200);
 
     let o = run(&s, &["fleet", "tools"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let out = text(&o.stdout);
     assert!(out.contains("HOST"), "{out}");
     assert!(out.contains("CODEX"), "{out}");
+    assert!(out.contains("AGY"), "{out}");
     assert!(out.contains("aaa-tools"), "{out}");
     assert!(out.contains("0.174.0 in"), "{out}");
     assert!(out.contains("v1.0.32 out exp 2026-01-02"), "{out}");
+    assert!(out.contains("1.5.28"), "agy's version alone: {out}");
+    assert!(!out.contains("1.5.28 ?"), "no login suffix for agy: {out}");
     assert!(out.contains("bbb-tools"), "{out}");
+    // a build before agy was told: a dash in its AGY column, as in every column of a silent row
+    let ccc_line = out
+        .lines()
+        .find(|l| l.starts_with("ccc-tools"))
+        .unwrap_or_else(|| panic!("ccc-tools row: {out}"));
+    assert!(ccc_line.trim_end().ends_with('-'), "{ccc_line}");
     assert!(
         !out.contains('*'),
         "one report per tool drifts from nothing: {out}"
@@ -880,7 +902,7 @@ fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
     let o = run(&s, &["fleet", "tools", "--json"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v.len(), 2, "{v:?}");
+    assert_eq!(v.len(), 3, "{v:?}");
     let aaa = v.iter().find(|r| r["host"] == "aaa-tools").unwrap();
     assert_eq!(aaa["tools"]["codex"]["version"], "codex-cli 0.174.0");
     assert_eq!(aaa["tools"]["codex"]["logged_in"], true);
@@ -890,8 +912,18 @@ fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
         "2026-01-02T03:04:05Z"
     );
     assert!(aaa["tools"]["wrangler"].is_null(), "{aaa}");
+    assert_eq!(aaa["tools"]["agy"]["version"], "1.5.28");
+    assert!(
+        aaa["tools"]["agy"].get("logged_in").is_none(),
+        "agy's login is left out: {aaa}"
+    );
     let bbb = v.iter().find(|r| r["host"] == "bbb-tools").unwrap();
     assert!(bbb.get("tools").is_none(), "a row that told nothing: {bbb}");
+    let ccc = v.iter().find(|r| r["host"] == "ccc-tools").unwrap();
+    assert!(
+        ccc["tools"].get("agy").is_none(),
+        "a row before agy was told has no agy key, written back the same: {ccc}"
+    );
 }
 
 #[test]
@@ -904,6 +936,7 @@ fn fleet_tools_host_filter_hits_and_an_unknown_host_exits_1() {
             codex: Some(tool_info(Some("codex-cli 0.174.0"), Some(true), None)),
             turso: None,
             wrangler: None,
+            agy: Some(None),
         }),
     );
     let other = db_row("bbb-tools", 5, Ok(new_status(0.5, 9000, 6.0, &[])));
