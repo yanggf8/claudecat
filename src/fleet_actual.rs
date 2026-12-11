@@ -75,6 +75,27 @@ pub const COMPACT_STUCK: &str = "compact-stuck";
 /// Idle, and its last assistant line says the API call failed.
 pub const API_ERROR: &str = "api-error";
 
+/// How far ahead of now a quota's `resetsAt` is believed: 8 days. The longest quota window is a
+/// week, so a time further off than that and a day of slack is no reset of it, and waiting for
+/// it would keep a stopped session from being woken until then.
+pub const QUOTA_RESET_MAX_AHEAD_SECS: u64 = 8 * 24 * 60 * 60;
+
+/// The quota reset time of a failed API call, where it is a `rate_limit` with a usable
+/// `quotaLimits.resetsAt` (a positive integer no more than `QUOTA_RESET_MAX_AHEAD_SECS` after
+/// `now`; a time already past is usable): the one parser `health` and the boot wake's refusal
+/// (`fleet_wake::api_refusal_line`) share, so the two never disagree on what is usable. `None`
+/// for any other error, a missing `quotaLimits`, or an unusable time.
+pub fn quota_resets_at(value: &Value, now: u64) -> Option<u64> {
+    if value.get("error").and_then(Value::as_str) != Some("rate_limit") {
+        return None;
+    }
+    value
+        .get("quotaLimits")
+        .and_then(|q| q.get("resetsAt"))
+        .and_then(Value::as_u64)
+        .filter(|at| *at > 0 && *at <= now.saturating_add(QUOTA_RESET_MAX_AHEAD_SECS))
+}
+
 /// `CLAUDECAT_STUCK_COMPACT_MIN` in minutes: the default where it is not set, and where it is
 /// set to anything but a positive whole number, that value is ignored after `warn` says one
 /// line and the default is used — the report never fails for it.
@@ -153,11 +174,20 @@ pub(crate) fn cwd_of(file: &Value, procs: &ProcSnapshot, pid: u32) -> Option<Str
         .or_else(|| procs.procs.get(&pid).and_then(|p| p.cwd.clone()))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has asked `transcript_tail` for a transcript: what a test
+    /// counts to see that the key path of a wake asks for none.
+    pub(crate) static TRANSCRIPT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The last `TRANSCRIPT_TAIL` bytes of a transcript, as lines. A transcript that is not there
 /// is an empty tail (nothing has been written to read); one that is there and cannot be read
 /// is `None` — cannot tell. Where the read starts past the beginning, the first line is
 /// dropped: it may be half of one.
 fn transcript_tail(path: &Path) -> Option<Vec<String>> {
+    #[cfg(test)]
+    TRANSCRIPT_READS.with(|n| n.set(n.get() + 1));
     let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
@@ -231,7 +261,9 @@ fn activity_at(file: &Value, transcript: Option<&Path>) -> Option<String> {
 /// says the API call failed). `None` where it cannot be told: no own file, a status this build
 /// does not know (`unknown_status` carries it, never a guess), a transcript that cannot be
 /// read, or a moment in it that cannot be read where the rule needs it.
-/// With it, for `compact-stuck` and `api-error`, the key of the episode (`Health::episode`).
+/// With it, for `compact-stuck` and `api-error`, the key of the episode (`Health::episode`); for
+/// an `api-error` that is a `rate_limit` with a usable reset time, that time too
+/// (`Health::quota_resets_at`).
 fn health(
     cwd: Option<&str>,
     config: &Path,
@@ -257,7 +289,7 @@ fn health(
     // the last compaction and the last assistant message of the tail, each by its place in it;
     // a line that is not JSON (half a line, or worse) is skipped, and so is a sidechain's
     let mut compact: Option<(usize, Option<u64>, bool, Option<String>)> = None;
-    let mut assistant: Option<(usize, bool, Option<String>)> = None;
+    let mut assistant: Option<(usize, bool, Option<String>, Option<u64>)> = None;
     // a line's own id, else (for a compaction only) the moment it says: what tells one episode
     // from another
     let uuid = |value: &Value| {
@@ -297,7 +329,8 @@ fn health(
             compact = Some((place, at, manual, key));
         } else if value.get("type").and_then(Value::as_str) == Some("assistant") {
             let failed = value.get("isApiErrorMessage") == Some(&Value::Bool(true));
-            assistant = Some((place, failed, uuid(&value)));
+            let quota = failed.then(|| quota_resets_at(&value, now)).flatten();
+            assistant = Some((place, failed, uuid(&value), quota));
         }
     }
     if let Some((at, moment, manual, key)) = compact {
@@ -311,6 +344,7 @@ fn health(
                 return Some(Health {
                     name: COMPACT_STUCK.to_owned(),
                     episode: key,
+                    quota_resets_at: None,
                 });
             }
             // a failed call before the compaction is behind it: not this session's state now
@@ -318,9 +352,10 @@ fn health(
         }
     }
     Some(match assistant {
-        Some((_, true, key)) => Health {
+        Some((_, true, key, quota_resets_at)) => Health {
             name: API_ERROR.to_owned(),
             episode: key,
+            quota_resets_at,
         },
         _ => Health::of(idle),
     })
@@ -334,6 +369,11 @@ pub struct Health {
     /// uuid); for `api-error`, the `uuid` of the failed assistant line. What a wake counts its
     /// tries under. `None` for any other health, and where the line has no key to give.
     pub episode: Option<String>,
+    /// For an `api-error` whose failed line is a `rate_limit` with a usable
+    /// `quotaLimits.resetsAt` (`quota_resets_at`): when the quota resets, so the stuck wake can
+    /// wait for it instead of spending its tries. `None` for any other health or error, and
+    /// where no usable time came.
+    pub quota_resets_at: Option<u64>,
 }
 
 impl Health {
@@ -341,6 +381,7 @@ impl Health {
         Health {
             name: name.to_owned(),
             episode: None,
+            quota_resets_at: None,
         }
     }
 }
@@ -352,6 +393,8 @@ pub struct ClaudeFiles {
     pub health: Option<String>,
     /// The episode of a `compact-stuck` or `api-error` health (`Health::episode`).
     pub episode: Option<String>,
+    /// The quota reset of an `api-error` health (`Health::quota_resets_at`).
+    pub quota_resets_at: Option<u64>,
     /// The claude's status in its own pid file, as it is written (`idle`, `busy`, `waiting`,
     /// `shell`, or whatever a future build writes).
     pub status: Option<String>,
@@ -405,12 +448,19 @@ pub fn claude_files(
     ClaudeFiles {
         activity_at: activity_at(&file, transcript.as_deref()),
         episode: told.as_ref().and_then(|h| h.episode.clone()),
+        quota_resets_at: told.as_ref().and_then(|h| h.quota_resets_at),
         health: told.map(|h| h.name),
-        status: file
-            .get("status")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
+        status: status_of(&file),
     }
+}
+
+/// The `status` a claude's own pid file (`own_pid_file`) says, as it is written. The one
+/// reading of it, shared by `claude_files` and by the key path of a wake
+/// (`fleet_wake::same_claude_status`), which reads the pid file and nothing after it.
+pub(crate) fn status_of(file: &Value) -> Option<String> {
+    file.get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 /// The claudes below any of `pane_pids`, lowest pid first, each once: the same processes
@@ -798,6 +848,77 @@ mod tests {
         assert_eq!((told.health.as_deref(), told.episode), (Some(BUSY), None));
         let told = of("waiting", &[]);
         assert_eq!((told.health.as_deref(), told.episode), (Some(DIALOG), None));
+        drop(t);
+    }
+
+    #[test]
+    fn a_rate_limit_api_error_carries_its_usable_quota_reset_and_no_other_health_does() {
+        let (t, home) = home();
+        let pid = 7;
+        let cwd = "/home/yanggf/a/claudecat";
+        let procs = plain(one_claude(pid, cwd, None));
+        let of = |lines: &[String]| {
+            pid_file(
+                &home,
+                pid,
+                json!({"status": "idle", "sessionId": "s1", "cwd": cwd}),
+            );
+            transcript(&home, cwd, "s1", lines, 0);
+            claude_files(&procs, &procs.snapshot(), &home, pid, NOW, STUCK)
+        };
+        let failed = |fields: Value| {
+            let mut line = json!({
+                "type": "assistant", "uuid": "a-9", "isApiErrorMessage": true
+            });
+            for (k, v) in fields.as_object().unwrap() {
+                line[k] = v.clone();
+            }
+            said(line)
+        };
+        let at = NOW + 1800;
+        // a `rate_limit` with a usable `resetsAt`: carried, with the api-error health
+        let told = of(&[failed(json!({
+            "error": "rate_limit", "quotaLimits": {"resetsAt": at}
+        }))]);
+        assert_eq!(
+            (told.health.as_deref(), told.quota_resets_at),
+            (Some(API_ERROR), Some(at))
+        );
+        // no usable reset -- missing, the wrong shape, or outside the sane range -- and
+        // another error: an api-error still, but no reset time
+        for fields in [
+            json!({"error": "rate_limit"}),
+            json!({"error": "rate_limit", "quotaLimits": {"resetsAt": "soon"}}),
+            json!({"error": "rate_limit", "quotaLimits": {"resetsAt": 0}}),
+            json!({"error": "rate_limit",
+                   "quotaLimits": {"resetsAt": NOW + QUOTA_RESET_MAX_AHEAD_SECS + 1}}),
+            json!({"error": "authentication_failed", "quotaLimits": {"resetsAt": at}}),
+            json!({}),
+        ] {
+            let told = of(&[failed(fields.clone())]);
+            assert_eq!(
+                (told.health.as_deref(), told.quota_resets_at),
+                (Some(API_ERROR), None),
+                "{fields}"
+            );
+        }
+        // the boundary: eight days ahead is believed, a second further is not
+        let far = NOW + 8 * 24 * 3600;
+        for (at, believed) in [(far, Some(far)), (far + 1, None)] {
+            let told = of(&[failed(json!({
+                "error": "rate_limit", "quotaLimits": {"resetsAt": at}
+            }))]);
+            assert_eq!(told.quota_resets_at, believed, "{at}");
+        }
+        // a real assistant line after it, and another health altogether: no reset time
+        let told = of(&[
+            failed(json!({"error": "rate_limit", "quotaLimits": {"resetsAt": at}})),
+            said(json!({"type": "assistant", "uuid": "a-10"})),
+        ]);
+        assert_eq!(
+            (told.health.as_deref(), told.quota_resets_at),
+            (Some(IDLE), None)
+        );
         drop(t);
     }
 

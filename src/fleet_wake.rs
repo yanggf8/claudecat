@@ -37,15 +37,19 @@
 //! A board wake never changes ensure's exit code.
 //!
 //! A `--boot` run also wakes each restored session once, to say that its background work is gone,
-//! and looks whether it moved (`boot_wake`).
+//! and looks whether it moved (`boot_wake`): a real assistant line is movement at once, also
+//! where an API error follows it, in the same poll or a later one; an API-error line with no
+//! real line before or after it is a refusal, and a momentary `busy` alone is decided only at
+//! its deadline.
 use crate::fleet::rfc3339_utc;
 use crate::fleet_actual::{
     at_prompt, cap_unknown_status, claude_files, claudes_below, cwd_of, outermost, own_pid_file,
-    stuck_compact_minutes, transcript_path, unknown_status, wakeable_idle, ClaudeFiles, API_ERROR,
-    BUSY, COMPACT_STUCK, DIALOG, IDLE, IDLE_SHELLS, STATUS_BUSY,
+    quota_resets_at, status_of, stuck_compact_minutes, transcript_path, unknown_status,
+    wakeable_idle, ClaudeFiles, API_ERROR, BUSY, COMPACT_STUCK, DIALOG, IDLE, IDLE_SHELLS,
+    STATUS_BUSY,
 };
 use crate::fleet_afk::Supervisor;
-use crate::fleet_ensure::{append_log, Env, RowOutcome, StateFile};
+use crate::fleet_ensure::{append_log, write_private, Env, RowOutcome, StateFile};
 use crate::fleet_proc::ProcSnapshot;
 use crate::fleet_report::{BootWake, Check, Verdict, Woke};
 use crate::fleet_sessions::{
@@ -72,6 +76,23 @@ pub const DIALOG_STUCK_MIN_ENV: &str = "CLAUDECAT_DIALOG_STUCK_MIN";
 pub const DIALOG_STUCK_MIN_DEFAULT: u64 = 10;
 /// A notice that is still true is told again after this many minutes, not before.
 pub const NOTIFY_REPEAT_MIN: u64 = 60;
+/// A `--boot` run that started more than this many minutes after the machine booted types no
+/// boot wake: its text says the machine has just restarted, which long after the boot it has
+/// not. A value that is not a positive whole number is ignored with one line on stderr and
+/// the default used, read the way `CLAUDECAT_PATROL_SILENT_DAYS` is (`fleet_patrol`).
+pub const BOOT_WAKE_MAX_AGE_MIN_ENV: &str = "CLAUDECAT_BOOT_WAKE_MAX_AGE_MIN";
+/// The limit above where `BOOT_WAKE_MAX_AGE_MIN_ENV` says nothing usable: one hour.
+pub const BOOT_WAKE_MAX_AGE_MIN_DEFAULT: u64 = 60;
+/// The two readings that must both see a claude idle before the first key of a wake
+/// (`submit_nudge`) are this far apart.
+const IDLE_CONFIRM_INTERVAL: Duration = Duration::from_secs(2);
+/// At most this many bytes of the wake-send record (`record_send`): past it the old half
+/// goes and the record is rewritten whole from what is left.
+pub const WAKE_SENDS_MAX_BYTES: u64 = 1 << 20;
+/// Which wake a `submit_nudge` sending belongs to, as the wake-send record says it.
+pub const SEND_STUCK: &str = "stuck";
+pub const SEND_BOARD: &str = "board";
+pub const SEND_BOOT: &str = "boot";
 
 /// The text typed for one wake: `base` under the fixed prefix and, where the supervisor is
 /// AFK (`（監督 AFK，自 HH:MM，自己決定，不行就放 cort question，不要停下來等）`) or cannot be told
@@ -196,6 +217,9 @@ pub struct WakeConfig {
     pub dialog_secs: u64,
     /// `CLAUDECAT_STUCK_COMPACT_MIN` in seconds: how old a compaction is to be stuck.
     pub stuck_secs: u64,
+    /// `CLAUDECAT_BOOT_WAKE_MAX_AGE_MIN` in seconds: how long after the boot a `--boot` run
+    /// may start and still type the boot wake.
+    pub boot_wake_max_age_secs: u64,
 }
 
 impl Default for WakeConfig {
@@ -205,6 +229,7 @@ impl Default for WakeConfig {
             retry_secs: WAKE_RETRY_MIN_DEFAULT * 60,
             dialog_secs: DIALOG_STUCK_MIN_DEFAULT * 60,
             stuck_secs: crate::fleet_actual::STUCK_COMPACT_MIN_DEFAULT * 60,
+            boot_wake_max_age_secs: BOOT_WAKE_MAX_AGE_MIN_DEFAULT * 60,
         }
     }
 }
@@ -243,6 +268,13 @@ impl WakeConfig {
             dialog_secs: positive(get, warn, DIALOG_STUCK_MIN_ENV, DIALOG_STUCK_MIN_DEFAULT)
                 .saturating_mul(60),
             stuck_secs: stuck_compact_minutes(get, warn).saturating_mul(60),
+            boot_wake_max_age_secs: positive(
+                get,
+                warn,
+                BOOT_WAKE_MAX_AGE_MIN_ENV,
+                BOOT_WAKE_MAX_AGE_MIN_DEFAULT,
+            )
+            .saturating_mul(60),
         }
     }
 }
@@ -1058,7 +1090,7 @@ enum Try {
     /// Keys went, and the claude may have taken them: to be watched. `stopped` is the skip that
     /// ended the typing half way.
     Typed {
-        watch: Watch,
+        watch: Box<Watch>,
         stopped: Option<String>,
     },
     /// The text is in the box and no Enter was taken.
@@ -1107,10 +1139,15 @@ fn boot_try(env: &Env, state: &mut StateFile, sleeper: &mut Sleeper, booted_at: 
             );
         }
     };
-    // where its transcript ends now: what comes after is after the wake
-    let watch = Watch {
+    // where its transcript ends now: what comes after is after the wake. Its moved window
+    // starts at its own submission, set below where the keys' outcome is known.
+    let transcript = Transcript::end_of(env, target.claude.pid);
+    let mut watch = Watch {
         claude: target.claude,
-        transcript: Transcript::end_of(env, target.claude.pid),
+        transcript,
+        deadline: 0,
+        busy_seen: false,
+        refusal: None,
     };
     let sent = submit_nudge(
         env,
@@ -1120,14 +1157,17 @@ fn boot_try(env: &Env, state: &mut StateFile, sleeper: &mut Sleeper, booted_at: 
         // nothing of this boot's is in the box before the one boot wake
         &mut None,
         None,
+        &sleeper.row.session,
+        SEND_BOOT,
         &target.guard,
     );
     match sent {
         Ok(WOKEN) => {
             state.boot_left.remove(&sleeper.row.session);
             save(state, sleeper);
+            watch.deadline = env.clock.now() + env.timing.boot_moved_wait.as_secs();
             Try::Typed {
-                watch,
+                watch: Box::new(watch),
                 stopped: None,
             }
         }
@@ -1136,10 +1176,13 @@ fn boot_try(env: &Env, state: &mut StateFile, sleeper: &mut Sleeper, booted_at: 
             take_back(state, sleeper);
             Try::NotTyped(stop.action)
         }
-        Err(stop) => Try::Typed {
-            watch,
-            stopped: Some(stop.action),
-        },
+        Err(stop) => {
+            watch.deadline = env.clock.now() + env.timing.boot_moved_wait.as_secs();
+            Try::Typed {
+                watch: Box::new(watch),
+                stopped: Some(stop.action),
+            }
+        }
     }
 }
 
@@ -1149,8 +1192,14 @@ fn boot_try(env: &Env, state: &mut StateFile, sleeper: &mut Sleeper, booted_at: 
 /// from there through a fixed-size buffer and judges only complete lines -- a partial last
 /// line waits for its newline, kept in `pending`, and a line over `TRANSCRIPT_LINE_MAX` is
 /// skipped, not held -- so a transcript of any size is never held in memory whole, and nothing
-/// already read is read again. Another file at the path (a replaced or compacted transcript),
-/// or one shorter than the offset, is "cannot be told", never judged from the offset on.
+/// already read is read again. One step reads at most `TRANSCRIPT_POLL_MAX` bytes; what is
+/// left waits for the next step. Another file at the path (a replaced or compacted transcript),
+/// or one shorter than the offset, is "cannot be told", never judged from the offset on. A
+/// truncate-and-regrow past the offset between two polls keeps the inode and a length past
+/// the offset, so identity and length alone do not tell it: each step also keeps a hash of
+/// the last `TRANSCRIPT_TAIL_WINDOW` bytes up to the offset and re-reads them at the next
+/// step's start -- a mismatch is cannot be told. What that does not tell: a replacement that
+/// leaves that tail window byte for byte as it was (only earlier bytes changed) is not seen.
 struct Transcript {
     path: PathBuf,
     /// Bytes read so far: the next step reads on from here.
@@ -1158,6 +1207,10 @@ struct Transcript {
     /// (device, inode) of the file `offset` is in; `None` where the file was not there yet, and
     /// the first step then adopts the identity of the file it finds.
     id: Option<(u64, u64)>,
+    /// Hash of the last bytes up to `offset` (`tail_hash` of the file), checked at the next
+    /// step before anything is read on from `offset`; `None` where not taken yet (the first
+    /// step then takes it), and where `offset` is 0.
+    tail: Option<u64>,
     /// The bytes of the line being read, up to `TRANSCRIPT_LINE_MAX`; empty at a line boundary.
     pending: Vec<u8>,
     /// The line being read passed `TRANSCRIPT_LINE_MAX`: its rest is dropped at its newline.
@@ -1166,6 +1219,34 @@ struct Transcript {
 
 /// How much of a transcript one step of `Transcript::answered` reads at a time.
 const TRANSCRIPT_CHUNK: usize = 8 * 1024;
+/// How much of a transcript one poll of `Transcript::answered` reads at most: a poll reads
+/// to the end of the file as it now is, but no further than this; the rest is the next poll's.
+const TRANSCRIPT_POLL_MAX: u64 = 4 << 20;
+/// How many of the bytes just before the offset the tail hash covers (`Transcript::tail`).
+const TRANSCRIPT_TAIL_WINDOW: u64 = 4096;
+
+/// FNV-1a (64-bit) of `bytes`: the tail hash. Handwritten because nothing else here hashes:
+/// a stored fingerprint only has to agree with itself at the next poll, never with another
+/// program's.
+fn tail_hash(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+/// The tail hash of the file `file` reads, for the bytes just before `offset` (the last
+/// `TRANSCRIPT_TAIL_WINDOW` of them): `None` where they cannot be read.
+fn end_hash(file: &mut std::fs::File, offset: u64) -> Option<u64> {
+    use std::io::{Read as _, Seek as _};
+    let start = offset.saturating_sub(TRANSCRIPT_TAIL_WINDOW);
+    let mut bytes = vec![0u8; usize::try_from(offset - start).ok()?];
+    file.seek(SeekFrom::Start(start)).ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    Some(tail_hash(&bytes))
+}
 /// A line of a transcript longer than this is skipped (never judged, never held): real lines
 /// are far smaller, and one longer than this is not where movement is read from.
 const TRANSCRIPT_LINE_MAX: usize = 1024 * 1024;
@@ -1179,6 +1260,57 @@ fn assistant_line(line: &[u8]) -> bool {
             && v["isSidechain"] != true
             && v["isApiErrorMessage"] != true
             && v["message"]["model"] != "<synthetic>"
+    })
+}
+
+/// An API-error line of the conversation itself: what the refusal was (`error`, already
+/// reduced to a plain word or `API 錯誤`) and, for a `rate_limit`, when the quota resets
+/// (`resets_at`, a usable unix time or `None`). Nothing else of the line is kept, and the
+/// message text never is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ApiRefusal {
+    error: String,
+    resets_at: Option<u64>,
+}
+
+/// What one poll of a transcript since the last offset found: a real assistant line, and
+/// the last API-error line if any (`None` where neither came). `more` says unread data
+/// remains: the offset is short of the length the file had when this poll opened it, so
+/// what this poll found is an incomplete reading.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TranscriptPoll {
+    real: bool,
+    refusal: Option<ApiRefusal>,
+    more: bool,
+}
+
+/// `error` where it is a plain word (`[a-z_]{1,40}`), and `API 錯誤` otherwise: the one
+/// word a transcript line may contribute to a report or a log, never its message text.
+fn plain_error(error: &str) -> String {
+    let plain = !error.is_empty()
+        && error.chars().count() <= 40
+        && error.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    if plain {
+        error.to_owned()
+    } else {
+        "API 錯誤".to_owned()
+    }
+}
+
+/// Whether `line` is a failed API call of the conversation itself, and what it refused with.
+/// A sidechain line is not one; a `<synthetic>` model is exactly what a refusal is written
+/// with. `quotaLimits.resetsAt` is kept only for a `rate_limit` and only where it is usable
+/// as of `now` (`fleet_actual::quota_resets_at`).
+fn api_refusal_line(line: &[u8], now: u64) -> Option<ApiRefusal> {
+    let v: serde_json::Value = serde_json::from_slice(line).ok()?;
+    if v["type"] != "assistant" || v["isSidechain"] == true || v["isApiErrorMessage"] != true {
+        return None;
+    }
+    let raw = v["error"].as_str().unwrap_or("");
+    let resets_at = quota_resets_at(&v, now);
+    Some(ApiRefusal {
+        error: plain_error(raw),
+        resets_at,
     })
 }
 
@@ -1196,17 +1328,23 @@ impl Transcript {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
             Err(_) => return None,
         };
+        let tail = match (offset, std::fs::File::open(&path)) {
+            (0, _) => None,
+            (_, Ok(mut file)) => Some(end_hash(&mut file, offset)?),
+            _ => return None,
+        };
         Some(Transcript {
             path,
             offset,
             id,
+            tail,
             pending: Vec::new(),
             skipping: false,
         })
     }
 
     /// One stretch of the line being read, ended by a newline where `complete` says so.
-    fn feed(&mut self, part: &[u8], complete: bool, found: &mut bool) {
+    fn feed(&mut self, part: &[u8], complete: bool, now: u64, found: &mut TranscriptPoll) {
         if self.skipping {
             if complete {
                 self.skipping = false;
@@ -1222,16 +1360,32 @@ impl Transcript {
         self.pending.extend_from_slice(part);
         if complete {
             if assistant_line(&self.pending) {
-                *found = true;
+                found.real = true;
+            } else if let Some(refusal) = api_refusal_line(&self.pending, now) {
+                found.refusal = Some(refusal);
             }
             self.pending.clear();
         }
     }
 
     /// Whether an assistant line of the conversation itself came after the offset last time,
-    /// reading on from there to the end of the file as it now is. `None`: it cannot be told --
-    /// the file is another one than the offset is in, or shorter than the offset, or unreadable.
+    /// over `poll`: kept for the reading steps that judge that alone.
+    #[cfg(test)]
     fn answered(&mut self) -> Option<bool> {
+        self.poll(crate::gate::unix_now()).map(|p| p.real)
+    }
+
+    /// What came after the offset last time -- a real assistant line, an API-error line, or
+    /// nothing -- reading on from there to the end of the file as it now is, at most
+    /// `TRANSCRIPT_POLL_MAX` bytes this poll. A real line ends the poll at its chunk, as
+    /// `answered` always has; an API-error line does not, for a real line may follow it in
+    /// the same stretch (the claude retried). `None`: it cannot be told -- the file is another
+    /// one than the offset is in, or shorter than the offset, or unreadable, or the bytes just
+    /// before the offset are no longer the ones the last poll ended on (truncated and regrown
+    /// past the offset, which length alone would not tell). The poll that is returned says
+    /// in `more` whether the offset is still short of the length the file had when this
+    /// poll opened it.
+    fn poll(&mut self, now: u64) -> Option<TranscriptPoll> {
         use std::os::unix::fs::MetadataExt;
         let mut file = match std::fs::File::open(&self.path) {
             Ok(file) => file,
@@ -1240,11 +1394,12 @@ impl Transcript {
                     && self.offset == 0
                     && self.id.is_none() =>
             {
-                return Some(false)
+                return Some(TranscriptPoll::default())
             }
             Err(_) => return None,
         };
         let meta = file.metadata().ok()?;
+        let opened_len = meta.len();
         let id = (meta.dev(), meta.ino());
         match self.id {
             None => self.id = Some(id),
@@ -1254,26 +1409,48 @@ impl Transcript {
         if meta.len() < self.offset {
             return None;
         }
+        // the tail the last poll ended on is still there: a file truncated and regrown past
+        // the offset between polls fails here, where inode and length would both pass. Where
+        // no hash was taken yet (a Transcript built at the end of a file), take it now.
+        if self.offset > 0 {
+            match self.tail {
+                Some(kept) if end_hash(&mut file, self.offset)? != kept => return None,
+                Some(_) => {}
+                None => self.tail = Some(end_hash(&mut file, self.offset)?),
+            }
+        }
         file.seek(SeekFrom::Start(self.offset)).ok()?;
-        let mut found = false;
+        let mut found = TranscriptPoll::default();
+        let mut read_now: u64 = 0;
         let mut buf = [0u8; TRANSCRIPT_CHUNK];
+        // `read` returns `io::Result` (`std::io::Read` is in scope at the module top)
         loop {
-            let n = file.read(&mut buf).ok()?;
+            if read_now >= TRANSCRIPT_POLL_MAX {
+                break;
+            }
+            let want = usize::try_from((TRANSCRIPT_POLL_MAX - read_now).min(buf.len() as u64))
+                .unwrap_or(buf.len());
+            let n = file.read(&mut buf[..want]).ok()?;
             if n == 0 {
                 break;
             }
+            read_now += n as u64;
             self.offset += n as u64;
             let chunk = &buf[..n];
             let mut start = 0;
             while let Some(at) = chunk[start..].iter().position(|&b| b == b'\n') {
-                self.feed(&chunk[start..start + at], true, &mut found);
+                self.feed(&chunk[start..start + at], true, now, &mut found);
                 start += at + 1;
             }
-            self.feed(&chunk[start..], false, &mut found);
-            if found {
+            self.feed(&chunk[start..], false, now, &mut found);
+            if found.real {
                 break;
             }
         }
+        if self.offset > 0 {
+            self.tail = Some(end_hash(&mut file, self.offset)?);
+        }
+        found.more = self.offset < opened_len;
         Some(found)
     }
 }
@@ -1282,10 +1459,20 @@ impl Transcript {
 struct Watch {
     claude: ClaudeId,
     transcript: Option<Transcript>,
+    /// When its own moved window ends: its submission plus `boot_moved_wait`. Each session's
+    /// window starts at its own submission, not at one deadline shared by all of them.
+    deadline: u64,
+    /// `busy` was seen since the wake, with neither a real line nor an API error decided yet.
+    busy_seen: bool,
+    /// The last API-error line since the wake, where one came and no real line followed it.
+    refusal: Option<ApiRefusal>,
 }
 
 enum Seen {
     Moved,
+    /// The API refused the wake's call and no real assistant line followed the error: it has
+    /// not moved, however busy it was a moment ago.
+    Refused(ApiRefusal),
     /// Not so far; `told` is whether both its status and its transcript could be read.
     Still {
         told: bool,
@@ -1296,48 +1483,118 @@ enum Seen {
 
 impl Watch {
     /// By the claude's own files, never by its screen: a spinner or a clock in a status line
-    /// changes that with nothing done.
+    /// changes that with nothing done. A real assistant line is movement at once, also
+    /// where an API error follows it, in the same poll or a later one: the claude did work,
+    /// and the stop after it belongs to the ordinary ensure, which waits for the reset. An
+    /// API-error line with no real line before or after it is a refusal, once the claude is
+    /// no longer busy (while it is busy it may still retry into a real line) and at the
+    /// deadline at the latest: a momentary `busy` alone is not movement. `busy` with
+    /// neither line is not decided at once: watched to the deadline, it is movement there
+    /// if no API error came. Where the transcript cannot be read, `busy` counts as
+    /// movement, as it always has. While a poll stopped short of the end of the file as it
+    /// opened it (`TranscriptPoll::more`), what was read is incomplete: it never decides
+    /// a refusal -- not while the claude is idle, and at the deadline it says only that it
+    /// cannot be told (`Still { told: false }`), never a refusal or movement from the
+    /// incomplete reading; a real line found is still movement at once.
     fn look(&mut self, env: &Env) -> Seen {
         let procs = env.procs.snapshot();
         let pid = self.claude.pid;
         let there = procs.comm(pid).is_some_and(crate::fleet::is_claude_comm)
             && procs.procs.get(&pid).and_then(|p| p.start) == self.claude.start;
         let status = there.then(|| files_of(env, &procs, pid).status).flatten();
-        let answered = self.transcript.as_mut().and_then(Transcript::answered);
-        if status.as_deref() == Some(STATUS_BUSY) || answered == Some(true) {
-            Seen::Moved
-        } else if !there {
-            Seen::Gone
-        } else {
-            Seen::Still {
-                told: status.is_some() && answered.is_some(),
+        let now = env.clock.now();
+        let poll = self.transcript.as_mut().and_then(|t| t.poll(now));
+        if let Some(refusal) = poll.as_ref().and_then(|p| p.refusal.clone()) {
+            self.refusal = Some(refusal);
+        }
+        let busy = status.as_deref() == Some(STATUS_BUSY);
+        if busy {
+            self.busy_seen = true;
+        }
+        if poll.as_ref().is_some_and(|p| p.real) {
+            return Seen::Moved;
+        }
+        if !there {
+            return Seen::Gone;
+        }
+        // no transcript to read at all, or none readable this poll: `busy` is all there is
+        if busy && (self.transcript.is_none() || poll.is_none()) {
+            return Seen::Moved;
+        }
+        // unread data remains past this poll: the reading is incomplete, so no refusal is
+        // decided from it -- at the deadline it cannot be told, never refused or moved
+        if poll.as_ref().is_some_and(|p| p.more) {
+            return Seen::Still { told: false };
+        }
+        let expired = self.deadline > 0 && env.clock.now() >= self.deadline;
+        if let Some(refusal) = &self.refusal {
+            if expired || (status.is_some() && !busy) {
+                return Seen::Refused(refusal.clone());
             }
         }
+        if expired && self.busy_seen {
+            return Seen::Moved;
+        }
+        Seen::Still {
+            told: status.is_some() && poll.is_some(),
+        }
     }
+}
+
+/// The `叫醒後沒動` words of a refusal: a `rate_limit` names when the quota resets again
+/// (the date too where it is not today, in the report's own local time; `重置時間不明`
+/// where no usable reset time came), any other API error names the error alone.
+fn refused_words(now: u64, refusal: &ApiRefusal) -> String {
+    if refusal.error == "rate_limit" {
+        return match refusal.resets_at {
+            Some(at) => {
+                let shown = crate::fleet_report::local_time(at);
+                let clock = shown.get(11..16).unwrap_or("-");
+                if shown.get(..10) == crate::fleet_report::local_time(now).get(..10) {
+                    format!("叫醒了，但額度用完，{clock} 重置")
+                } else {
+                    format!(
+                        "叫醒了，但額度用完，{} {clock} 重置",
+                        shown.get(..10).unwrap_or("-")
+                    )
+                }
+            }
+            None => "叫醒了，但額度用完，重置時間不明".to_owned(),
+        };
+    }
+    format!("叫醒了，但 claude 回 API 錯誤（{}）", refusal.error)
 }
 
 const CANNOT_TELL: &str = "無法判斷";
 
 /// Look at the claudes already typed into once: one that moved, or is gone, is done and said.
 /// Shared by the two waits of `boot_wake`: while the claudes not yet at their prompts are still
-/// being waited for (`last` false, so a still one simply stays watched), and after that wait
-/// (`last` at the one shared moved deadline, where a still one that could be told is done as
-/// not moved). Watching starts with the typing, not after it: a claude that went busy and idle
-/// again while another was still waited for is seen moving, and is not reported on activity
-/// long after its wake in the second wait alone.
+/// being waited for, and after that wait. Each watched claude has its own moved deadline from
+/// its own submission (`Watch::deadline`): a still one stays watched until its own deadline,
+/// where a still one that could be told is done as not moved (and one that could not, as
+/// cannot be told). Watching starts with the typing, not after it: a claude that went busy and
+/// idle again while another was still waited for is seen moving, and is not reported on activity
+/// long after its wake in the second wait alone. A claude seen moving is written into
+/// `StateFile::boot_moved` -- a mark separate from `boot_left`, which is not dropped here: the
+/// text may still be in the box, the claude busy from remote input.
 fn poll_watched(
     env: &Env,
+    state: &mut StateFile,
     sleepers: &[Sleeper],
     came_to: &mut [Option<Woke>],
     watched: &mut Vec<(usize, Watch, Option<String>)>,
-    last: bool,
 ) {
     watched.retain_mut(|(i, watch, stopped)| {
-        let (action, woke) = match watch.look(env) {
-            Seen::Moved => ("moved", Woke::Moved),
-            Seen::Still { .. } if !last => return true,
+        let expired = env.clock.now() >= watch.deadline;
+        let (action, woke): (String, Woke) = match watch.look(env) {
+            Seen::Moved => ("moved".to_owned(), Woke::Moved),
+            Seen::Refused(refusal) => (
+                format!("refused:{}", refusal.error),
+                Woke::Still(refused_words(env.clock.now(), &refusal)),
+            ),
+            Seen::Still { .. } if !expired => return true,
             Seen::Still { told: true } => (
-                "no-movement",
+                "no-movement".to_owned(),
                 Woke::Still(match stopped {
                     Some(why) => format!("打字途中停住：{}", plain(why)),
                     None => format!(
@@ -1346,10 +1603,20 @@ fn poll_watched(
                     ),
                 }),
             ),
-            Seen::Still { told: false } | Seen::Gone => {
-                ("cannot-tell", Woke::Still(CANNOT_TELL.to_owned()))
-            }
+            Seen::Still { told: false } if !expired => return true,
+            Seen::Still { told: false } | Seen::Gone => (
+                "cannot-tell".to_owned(),
+                Woke::Still(CANNOT_TELL.to_owned()),
+            ),
         };
+        if woke == Woke::Moved {
+            state.boot_moved.insert(sleepers[*i].row.session.clone());
+            if let Err(e) = state.save(&env.paths.state()) {
+                sleepers[*i]
+                    .log(env)
+                    .line(None, &format!("boot-wake:state-unwritable: {e}"));
+            }
+        }
         sleepers[*i]
             .log(env)
             .line(None, &format!("boot-wake:{action}"));
@@ -1358,23 +1625,42 @@ fn poll_watched(
     });
 }
 
+/// Whether a `--boot` run that started at `started_at` is too late to type the boot wake,
+/// `max_age_secs` being the setting's limit: the run's own start against the boot's time.
+/// The time the boot wake itself begins is not the test -- a run started in time that was
+/// slow past the limit by then still wakes.
+fn too_late_to_wake(started_at: u64, booted_at: u64, max_age_secs: u64) -> bool {
+    started_at.saturating_sub(booted_at) > max_age_secs
+}
+
 /// The one wake of a `--boot` run, after its last attempt: what ran in the sessions before the
 /// reboot — background jobs, board watches, timers — died with the machine, and a claude brought
 /// back sits at its prompt. The session of each enabled row whose last check was `ok` is typed
 /// one text and submitted, once per boot (`StateFile::boot_woken`), by the path of every wake
 /// (`can_type`, the second reading, tmux's guard, `submit_nudge`); the row's `--nudge` is not used.
-/// Claudes not at their prompts yet are waited for `boot_wake_wait`; the ones typed into are
-/// watched for being at work from their typing on, in those same rounds and then up to
-/// `boot_moved_wait` after that wait: each wait is one deadline for all of them.
+/// Claudes not at their prompts yet are waited for `boot_wake_wait` (one deadline for all of
+/// them); the ones typed into are watched for being at work from their typing on, in those same
+/// rounds and then each up to `boot_moved_wait` from its own submission -- polling goes on
+/// between submissions, so an early wake's window is its own, not measured from the last one.
 /// Each decision and its outcome is a line of the ensure log. What each session came to,
 /// in the rows' order.
+///
+/// Too late is told from when this run started (`started_at`, read at the run's start in
+/// `fleet_ensure::run`) as well as from the boot's own time read here, when the boot wake
+/// begins: a run that started more than `boot_wake_max_age_secs` after the boot types
+/// nothing, writes no mark and lists its sessions under 沒有叫醒 -- its text says the machine
+/// has just restarted. A run that itself started in time but was slow (its attempts took it
+/// past the limit by the time this begins, up to the unit's 75 minutes) still wakes: it is
+/// told apart by its start, which the boot's own remaining time cannot show.
 pub fn boot_wake(
     env: &Env,
     state: &mut StateFile,
     listed: &[Listed],
     checks: &[Check],
     booted_at: u64,
+    started_at: u64,
 ) -> Vec<BootWake> {
+    let too_late = too_late_to_wake(started_at, booted_at, env.wake.boot_wake_max_age_secs);
     let mut sleepers: Vec<Sleeper> = Vec::new();
     // a disabled row that `--include-disabled` had ensure handle is checked, and not woken
     let mut disabled = Vec::new();
@@ -1402,11 +1688,21 @@ pub fn boot_wake(
     // each with why it was last not typed into
     let mut waiting: Vec<(usize, String)> = Vec::new();
     for (i, sleeper) in sleepers.iter().enumerate() {
-        if state.boot_woken.contains(&sleeper.row.session) {
+        if state.boot_moved.contains(&sleeper.row.session) {
+            // seen moving after this boot's keys, its own mark (`boot_left` may still hold
+            // its text, and is not dropped for that): moved, not "not confirmed"
+            sleeper.log(env).line(None, "boot-wake:skip:already-moved");
+            came_to[i] = Some(Woke::Moved);
+        } else if state.boot_woken.contains(&sleeper.row.session) {
             // its text still kept: that wake was not submitted, or ended half way
             let confirmed = !state.boot_left.contains_key(&sleeper.row.session);
             let (action, woke) = if confirmed {
-                ("already-woken", Woke::Left("這次開機已經叫醒過"))
+                // what it came to is not stored (a refusal, say), and is not read again: said
+                // as that, among those not seen moving
+                (
+                    "already-woken",
+                    Woke::Still("這次開機已經送過叫醒字句，結果沒有再讀一次".to_owned()),
+                )
             } else {
                 (
                     "earlier-not-confirmed",
@@ -1417,6 +1713,10 @@ pub fn boot_wake(
                 .log(env)
                 .line(None, &format!("boot-wake:skip:{action}"));
             came_to[i] = Some(woke);
+        } else if too_late {
+            // this run started too long after the boot: no key, no mark written
+            sleeper.log(env).line(None, "boot-wake:skip:too-late");
+            came_to[i] = Some(Woke::Left("這次開機已經很久了，不叫醒"));
         } else {
             waiting.push((i, String::new()));
         }
@@ -1453,7 +1753,7 @@ pub fn boot_wake(
                 Try::Typed { watch, stopped } => {
                     let said = stopped.as_deref().unwrap_or(WOKEN);
                     log.line(None, &format!("boot-wake:{said}"));
-                    watched.push((i, watch, stopped));
+                    watched.push((i, *watch, stopped));
                 }
                 Try::NotSubmitted => {
                     log.line(None, &format!("boot-wake:{NOT_SUBMITTED}"));
@@ -1464,7 +1764,7 @@ pub fn boot_wake(
             }
             // the ones already typed into are looked at in these rounds too, not only after
             // this wait: one that moved is done here, while the others are still waited for
-            poll_watched(env, &sleepers, &mut came_to, &mut watched, false);
+            poll_watched(env, state, &sleepers, &mut came_to, &mut watched);
         }
         waiting = later;
         if waiting.is_empty() {
@@ -1472,10 +1772,8 @@ pub fn boot_wake(
         }
         env.clock.sleep(env.timing.poll_every);
     }
-    let deadline = env.clock.now() + env.timing.boot_moved_wait.as_secs();
     while !watched.is_empty() {
-        let last = env.clock.now() >= deadline;
-        poll_watched(env, &sleepers, &mut came_to, &mut watched, last);
+        poll_watched(env, state, &sleepers, &mut came_to, &mut watched);
         if !watched.is_empty() {
             env.clock.sleep(env.timing.poll_every);
         }
@@ -2047,6 +2345,7 @@ fn board_round(
         claude,
         &nudge,
         also_own.as_deref(),
+        SEND_BOARD,
         &guard,
     );
     let (action, keys_went, confirmed) = match sent {
@@ -2111,6 +2410,21 @@ fn board_round(
     Some(action)
 }
 
+/// The `skip:quota-until-…` action of a `rate_limit` whose reset `at` is still ahead: its local
+/// clock, with the date where it is not today (the report's own `local_time`).
+fn quota_until(now: u64, at: u64) -> String {
+    let shown = crate::fleet_report::local_time(at);
+    let clock = shown.get(11..16).unwrap_or("-");
+    if shown.get(..10) == crate::fleet_report::local_time(now).get(..10) {
+        format!("skip:quota-until-{clock}")
+    } else {
+        format!(
+            "skip:quota-until-{} {clock}",
+            shown.get(..10).unwrap_or("-")
+        )
+    }
+}
+
 /// An idle claude that stopped (`health` is `compact-stuck` or `api-error`): the episode it is
 /// in, and the wake of it, or why not. The action as it is logged.
 #[allow(clippy::too_many_arguments)]
@@ -2152,6 +2466,20 @@ fn stuck(
         });
     }
     let episode = wake.episode.as_mut().expect("set above");
+    // The quota is still used up (`api-error` health, `Health::quota_resets_at`): typing now
+    // would only be refused again and spend the episode's tries on it, so nothing is typed
+    // and nothing is counted -- `wakes`, `last_wake_at`, `gave_up` and `notified_at` all stay
+    // as they are, and no notice is sent. The episode above is still made or kept. This is
+    // before the give-up check below: tries used before the refusal do not give up, and are
+    // not told of, while the reset is still ahead; at or after it everything goes on as usual
+    // with the tries it had.
+    if let Some(resets_at) = files.quota_resets_at {
+        if resets_at > now {
+            let action = quota_until(now, resets_at);
+            log.line(Some(&episode_key), &action);
+            return action;
+        }
+    }
     let since_last = episode.last_wake_at.map(|t| now.saturating_sub(t));
     let waited = since_last.is_none_or(|s| s >= config.retry_secs);
     // the max is used: still stopped after the interval is the end of trying
@@ -2325,6 +2653,7 @@ fn type_nudge(
         claude,
         &nudge,
         None,
+        SEND_STUCK,
         &guard,
     ) {
         Ok(WOKEN) => {
@@ -2358,8 +2687,10 @@ fn type_nudge(
 /// start is known), and it is a claude. `None` where it is not that process or its status
 /// cannot be told -- in particular a claude that ended and another that took its pane (or its
 /// pid) is not `claude`, whatever the pid file of the pid now says, so no key of `submit_nudge`
-/// is pressed for it. The pid file itself is still only read through `claude_files`, which
-/// accepts it only where it is the process's own (`fleet_actual::own_pid_file`).
+/// is pressed for it. This is the reading on the key path, in this order: the process snapshot
+/// and the identity in it, then the pid file, accepted only where it is the process's own
+/// (`fleet_actual::own_pid_file`), and its status (`fleet_actual::status_of`). The pid file
+/// is the last thing read: no transcript, nothing else.
 fn same_claude_status(env: &Env, claude: &ClaudeId) -> Option<String> {
     let procs = env.procs.snapshot();
     let proc = procs.procs.get(&claude.pid)?;
@@ -2372,15 +2703,7 @@ fn same_claude_status(env: &Env, claude: &ClaudeId) -> Option<String> {
     {
         return None;
     }
-    claude_files(
-        env.procs,
-        &procs,
-        &env.home,
-        claude.pid,
-        env.clock.now(),
-        env.wake.stuck_secs,
-    )
-    .status
+    own_pid_file(env.procs, &procs, &env.home, claude.pid).and_then(|(_, file)| status_of(&file))
 }
 
 /// `submit_nudge` for a wake that comes after the boot wake's: the boot text the state file keeps
@@ -2397,10 +2720,13 @@ fn submit_over_boot_text(
     claude: &ClaudeId,
     nudge: &str,
     also_own: Option<&str>,
+    kind: &str,
     guard: &Guard,
 ) -> Result<&'static str, Stop> {
     let mut left = state.boot_left.get(session).cloned();
-    let sent = submit_nudge(env, pane_id, claude, nudge, &mut left, also_own, guard);
+    let sent = submit_nudge(
+        env, pane_id, claude, nudge, &mut left, also_own, session, kind, guard,
+    );
     if left.is_none() {
         state.boot_left.remove(session);
     }
@@ -2423,6 +2749,11 @@ pub(crate) struct Screen {
     pub(crate) input: Option<Vec<String>>,
     /// `esc to interrupt` is in the footer just below the box: Claude is working on something.
     pub(crate) working: bool,
+    /// A dialog of some kind is on the screen: a menu in the box or just below it, or a ruled
+    /// screen whose first line is not the box's prompt. A screen with no rules at all has no
+    /// box to tell a dialog from; it is unreadable (`input` is `None`), which no key treats
+    /// any better. No key is ever pressed into a screen that says dialog.
+    pub(crate) dialog: bool,
 }
 
 /// What an input box holds, against the nudge of the row.
@@ -2595,6 +2926,7 @@ pub(crate) fn parse_screen(capture: &str) -> Screen {
     let none = Screen {
         input: None,
         working: false,
+        dialog: false,
     };
     let [.., top, bottom] = rules.as_slice() else {
         return none;
@@ -2611,7 +2943,10 @@ pub(crate) fn parse_screen(capture: &str) -> Screen {
     let menu =
         menu_line(&unprompted) || (top + 1..bottom).chain(below).any(|i| menu_line(&plain[i]));
     if !prompt_at_column_0 || menu {
-        return none;
+        return Screen {
+            dialog: true,
+            ..none
+        };
     }
     let mut input = Vec::new();
     for (i, l) in (top + 1..bottom).zip(inside) {
@@ -2633,6 +2968,67 @@ pub(crate) fn parse_screen(capture: &str) -> Screen {
     Screen {
         input: Some(input),
         working,
+        dialog: false,
+    }
+}
+
+/// What the trim of the wake-send record keeps: the old half goes, so the whole lines after
+/// the first newline at or past the middle. With no newline from the middle on there is no
+/// whole line there to keep, and nothing is kept.
+fn newer_half(all: &[u8]) -> &[u8] {
+    let half = all.len() / 2;
+    let from = all[half..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(all.len(), |at| half + at + 1);
+    &all[from..]
+}
+
+/// One line of the wake-send record (`Paths::wake_sends`): when, the host, the session, which
+/// wake (`SEND_STUCK`/`SEND_BOARD`/`SEND_BOOT`), the status read before the first key (`-`
+/// where it could not be told) and how it ended (`submitted`, `not-submitted`, `given-up`).
+/// Appended to the record file in the data directory; past `WAKE_SENDS_MAX_BYTES` the old
+/// half goes and the rest is rewritten whole. Nothing of a screen and nothing of a board
+/// message is ever in it: the host, session and status are the only words from outside, each
+/// printable-escaped (the status capped, as statuses are carried elsewhere). A record that
+/// cannot be written changes nothing else: one line on stderr saying so. The ensure log
+/// already carries each wake decision's action, but not this, per sending: the host, which
+/// wake sent it, the status read before, and the one ended word -- hence this file.
+fn record_send(env: &Env, session: &str, kind: &str, status: Option<&str>, outcome: &str) {
+    let file = env.paths.wake_sends();
+    let line = json!({
+        "ts": rfc3339_utc(env.clock.now()),
+        "host": env.self_host.as_deref().map_or("-".to_owned(), printable),
+        "session": printable(session),
+        "wake": kind,
+        "status": status.map_or_else(|| "-".to_owned(), |s| printable(&cap_unknown_status(s))),
+        "outcome": outcome,
+    });
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut handle = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&file)?;
+        handle.write_all(line.to_string().as_bytes())?;
+        handle.write_all(b"\n")?;
+        drop(handle);
+        if std::fs::metadata(&file).is_ok_and(|m| m.len() > WAKE_SENDS_MAX_BYTES) {
+            let all = std::fs::read(&file)?;
+            write_private(&file, newer_half(&all))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = written {
+        (env.say)(&format!(
+            "fleet ensure: the wake-send record {} could not be written ({e}): the wake itself is unchanged.",
+            file.display()
+        ));
     }
 }
 
@@ -2651,10 +3047,18 @@ pub(crate) fn parse_screen(capture: &str) -> Screen {
 ///    more text of this wake's own (the board wake's other nudge text): a box of exactly
 ///    one copy of it is ours too, cleared the same way — the copy an earlier round typed
 ///    under the other judgement is never read as a person's draft;
-/// 2. the nudge is typed alone, `SETTLE` is waited and the box must hold it;
-/// 3. Enter is pressed as a press of its own, and the screen is read every `POLL`, up to
-///    `CONFIRM_POLLS` times, for the box empty or `esc to interrupt`; if not, Enter again, up to
-///    `ENTER_RETRIES` times more, and never a retyping.
+/// 2. the nudge is typed alone, `SETTLE` is waited and the screen is read again: the wake
+///    text really in the box, no dialog of any kind on the screen and the claude still at its
+///    prompt, or no Enter is pressed and this sending ends, the text left for the next round;
+/// 3. Enter is pressed as a press of its own, on that reading alone (below), and the screen
+///    is read every `POLL`, up to `CONFIRM_POLLS` times, for the box empty or
+///    `esc to interrupt`; if not, the screen is read again the same way and Enter only then,
+///    up to `ENTER_RETRIES` times more, and never a retyping. Before the first key of all,
+///    two readings `IDLE_CONFIRM_INTERVAL` apart must both see the claude idle (step 1's
+///    first reading and the one after the interval); a claude waiting for an answer or an
+///    approval -- here `waiting` or unknown, unknown counting as waiting -- or a screen that
+///    shows a dialog gets no key at all. One record of the sending goes to the wake-send
+///    record (`record_send`) whatever it came to.
 ///
 /// Every press is its own tmux run under tmux's own guard, and the reading before it -- the
 /// first one for the first press, the one after the press before for the rest -- is of the
@@ -2665,10 +3069,16 @@ pub(crate) fn parse_screen(capture: &str) -> Screen {
 /// `Ok`: `woken`, or `not-submitted`.
 ///
 /// The claude of those readings is the one claude it started for, by pid and start time
-/// (`same_claude_status`), and `press` reads it once more immediately before every key -- the
-/// text, each `C-u`, each Enter and the Enter's retries -- and presses nothing where another
-/// claude has taken the pane (or the pid) meanwhile: the tmux guard alone only knows the pane
-/// and the name in front of it, not which claude it is.
+/// (`same_claude_status`), and `press` reads it once more immediately before every key but
+/// Enter -- the text and each `C-u` -- and presses nothing where another claude has taken the
+/// pane (or the pid) meanwhile: the tmux guard alone only knows the pane and the name in
+/// front of it, not which claude it is. An Enter is pressed on the verified reading just
+/// before it -- screen, process snapshot and identity, then the status -- with nothing
+/// between the check and the tmux run: no second capture, no sleep, no further status
+/// reading. For every key the status in the pid file is the last thing read before the tmux
+/// run, and no transcript is read there. The status can still change between that reading and
+/// tmux taking the key, and nothing outside Claude Code can make the two one step; that gap,
+/// very short, is left.
 ///
 /// Known limit, accepted: a clear that is cut off half way -- some `C-u`s gone, then this wake
 /// stops before the box is empty (a crash, a failed press) -- leaves the start of the boot
@@ -2677,6 +3087,7 @@ pub(crate) fn parse_screen(capture: &str) -> Screen {
 /// takes the remainder for a person's draft from then on, so that session is not woken over
 /// it. That is accepted rather than recognised across wakes: the start of a text could be a
 /// person's own words, and a person's text is never cleared.
+#[allow(clippy::too_many_arguments)]
 fn submit_nudge(
     env: &Env,
     pane_id: &str,
@@ -2684,12 +3095,53 @@ fn submit_nudge(
     nudge: &str,
     left: &mut Option<String>,
     also_own: Option<&str>,
+    session: &str,
+    kind: &str,
+    guard: &Guard,
+) -> Result<&'static str, Stop> {
+    let mut status_before: Option<String> = None;
+    let result = submit_nudge_inner(
+        env,
+        pane_id,
+        claude,
+        nudge,
+        left,
+        also_own,
+        &mut status_before,
+        guard,
+    );
+    let outcome = match &result {
+        Ok(WOKEN) => "submitted",
+        Ok(_) => "not-submitted",
+        Err(_) => "given-up",
+    };
+    record_send(env, session, kind, status_before.as_deref(), outcome);
+    result
+}
+
+/// `submit_nudge`'s own work; `status_before` is where it leaves, for the record
+/// `submit_nudge` writes, the status of the reading just before the first key -- the one that
+/// key was pressed on, never overwritten by a later one; where no key went, of the last
+/// reading before it gave up. `None` where that status could not be told.
+#[allow(clippy::too_many_arguments)]
+fn submit_nudge_inner(
+    env: &Env,
+    pane_id: &str,
+    claude: &ClaudeId,
+    nudge: &str,
+    left: &mut Option<String>,
+    also_own: Option<&str>,
+    status_before: &mut Option<String>,
     guard: &Guard,
 ) -> Result<&'static str, Stop> {
     let mut went = false;
-    let press = |keys: Keys, went: &mut bool| {
+    let press = |keys: Keys, went: &mut bool, status_before: &mut Option<String>| {
         // immediately before the key: still the same claude, still at its prompt
-        if !at_prompt(same_claude_status(env, claude).as_deref()) {
+        let status = same_claude_status(env, claude);
+        if !*went {
+            status_before.clone_from(&status);
+        }
+        if !at_prompt(status.as_deref()) {
             return Err(Stop {
                 action: CHANGED_MID_WAKE.to_owned(),
                 revert: !*went,
@@ -2727,7 +3179,19 @@ fn submit_nudge(
         action: action.to_owned(),
         revert: !went,
     };
-    // nothing has gone yet: a capture that fails here is not a wake that was tried
+    // nothing has gone yet: a capture that fails here is not a wake that was tried. Two
+    // readings in a row, `IDLE_CONFIRM_INTERVAL` apart, must both see this claude at its
+    // prompt before any key: this first of the two, and the operative `first` below. A
+    // status that is not known counts as waiting, like every other non-prompt status.
+    let probe_status = match env.tmux.capture(pane_id) {
+        Ok(_) => same_claude_status(env, claude),
+        Err(_) => return Err(stop("skip:input-unreadable", went)),
+    };
+    *status_before = probe_status.clone();
+    if !at_prompt(probe_status.as_deref()) {
+        return Err(stop(CHANGED_MID_WAKE, went));
+    }
+    env.clock.sleep(IDLE_CONFIRM_INTERVAL);
     let first = match env.tmux.capture(pane_id) {
         Ok(c) => parse_screen(&c),
         Err(_) => return Err(stop("skip:input-unreadable", went)),
@@ -2735,6 +3199,7 @@ fn submit_nudge(
     // the claude's status at the same moment, the same reader `can_type` uses: this reading is
     // the one before the first press, as every later reading is the one before the press after it
     let first_status = same_claude_status(env, claude);
+    *status_before = first_status.clone();
     if first.input.is_some() && left.as_ref().is_some_and(|text| !first.contains(text)) {
         *left = None;
     }
@@ -2752,11 +3217,16 @@ fn submit_nudge(
             .find(|text| matches!(first.held(text), Some(Held::Nudges(1)))),
         _ => None,
     };
+    // the reading the first Enter is pressed on: the one just after the typing where this
+    // round typed, taken fresh at the Enter where it did not (an earlier round's copy)
+    let mut ready: Option<(Screen, Option<String>)> = None;
     match held {
         None => return Err(stop("skip:input-unreadable", went)),
         Some(Held::Draft) if boot_text.is_none() => return Err(stop("skip:input-has-draft", went)),
         // a dialog came up between the reading before the keys and this one: no key has gone
-        _ if !at_prompt(first_status.as_deref()) => return Err(stop(CHANGED_MID_WAKE, went)),
+        _ if !at_prompt(first_status.as_deref()) || first.dialog => {
+            return Err(stop(CHANGED_MID_WAKE, went))
+        }
         Some(Held::Nudges(1)) => {}
         held => {
             if held != Some(Held::Empty) {
@@ -2764,7 +3234,7 @@ fn submit_nudge(
                 let lines = first.input.as_ref().map_or(0, Vec::len);
                 let mut cleared = false;
                 for _ in 0..2 * lines + 1 {
-                    press(Keys::ClearLine, &mut went)?;
+                    press(Keys::ClearLine, &mut went, status_before)?;
                     env.clock.sleep(SETTLE_KEY);
                     let (screen, status) = read()?;
                     let part = boot_text.is_some() && screen.begins(ours);
@@ -2786,20 +3256,58 @@ fn submit_nudge(
                     return Err(stop("skip:input-not-cleared", went));
                 }
             }
-            press(Keys::Literal(nudge), &mut went)?;
+            press(Keys::Literal(nudge), &mut went, status_before)?;
             env.clock.sleep(SETTLE);
+            // the second step of the two: the text was sent, so the screen is read again and
+            // the wake text must really be in the box, no dialog on it and the claude still
+            // at its prompt, before any Enter (`ready`, pressed on in the loop below with
+            // nothing between this reading and the key)
             let (screen, status) = read()?;
             match screen.held(nudge) {
                 Some(Held::Draft) => return Err(stop("skip:input-has-draft", went)),
+                Some(Held::Nudges(1))
+                    if at_prompt(status.as_deref()) && !screen.dialog && !screen.working =>
+                {
+                    ready = Some((screen, status));
+                }
                 _ if !at_prompt(status.as_deref()) => return Err(stop(CHANGED_MID_WAKE, went)),
-                Some(Held::Nudges(1)) => {}
                 _ => return Err(stop("skip:typed-not-seen", went)),
             }
         }
     }
-    for retry in 0..=ENTER_RETRIES {
-        press(Keys::Enter, &mut went)?;
-        let mut last = None;
+    for _retry in 0..=ENTER_RETRIES {
+        // the same reading before each Enter, retries included: the post-typing one where
+        // this round typed (`ready`), a fresh one where it did not and before every retry.
+        // It must hold exactly one copy of the nudge, no dialog on the screen and the claude
+        // at its prompt; anything else -- a draft, a dialog, a status that is not known,
+        // which counts as waiting -- presses nothing and leaves the text for the next round.
+        let (screen, status) = match ready.take() {
+            Some(found) => found,
+            None => read()?,
+        };
+        if !went {
+            status_before.clone_from(&status);
+        }
+        match screen.held(nudge) {
+            Some(Held::Draft) => return Err(stop("skip:input-has-draft", went)),
+            Some(Held::Nudges(1))
+                if at_prompt(status.as_deref()) && !screen.dialog && !screen.working => {}
+            _ => return Err(stop(CHANGED_MID_WAKE, went)),
+        }
+        // nothing avoidable between that check and the key: no second capture, no sleep, no
+        // further status reading -- the tmux run goes now, on this reading alone. (What a
+        // status change between the reading and tmux taking the key still leaves is not
+        // avoidable from outside Claude Code, and the README says so plainly.)
+        match env.tmux.send_keys(pane_id, Keys::Enter, guard) {
+            Ok(Sent::Typed) => went = true,
+            Ok(Sent::Refused) => return Err(stop("skip:guard", went)),
+            Err(e) => {
+                return Err(Stop {
+                    action: format!("skip:send-failed ({e})"),
+                    revert: false,
+                })
+            }
+        }
         for _ in 0..CONFIRM_POLLS {
             env.clock.sleep(POLL);
             let (screen, status) = read()?;
@@ -2813,15 +3321,6 @@ fn submit_nudge(
             if screen.working || screen.input.as_ref().is_some_and(Vec::is_empty) {
                 return Ok(WOKEN);
             }
-            last = Some((screen, status));
-        }
-        if retry == ENTER_RETRIES {
-            break;
-        }
-        // the next Enter only into the box and the claude the last Enter went into
-        let again = last.expect("CONFIRM_POLLS is not 0");
-        if !at_prompt(again.1.as_deref()) || again.0.held(nudge) != Some(Held::Nudges(1)) {
-            return Err(stop(CHANGED_MID_WAKE, went));
         }
     }
     Ok(NOT_SUBMITTED)
@@ -3201,9 +3700,10 @@ mod tests {
                 config.max_wakes,
                 config.retry_secs,
                 config.dialog_secs,
-                config.stuck_secs
+                config.stuck_secs,
+                config.boot_wake_max_age_secs
             ),
-            (3, 15 * 60, 10 * 60, 10 * 60)
+            (3, 15 * 60, 10 * 60, 10 * 60, 60 * 60)
         );
         assert!(said.borrow().is_empty());
         let env: BTreeMap<&str, &str> = BTreeMap::from([
@@ -3219,9 +3719,10 @@ mod tests {
                 config.max_wakes,
                 config.retry_secs,
                 config.dialog_secs,
-                config.stuck_secs
+                config.stuck_secs,
+                config.boot_wake_max_age_secs
             ),
-            (5, 20 * 60, 3 * 60, 7 * 60)
+            (5, 20 * 60, 3 * 60, 7 * 60, 60 * 60)
         );
         assert!(said.borrow().is_empty());
     }
@@ -3755,14 +4256,243 @@ mod tests {
         }
     }
 
+    #[test]
+    fn quota_until_names_the_local_clock_and_the_date_where_it_is_not_today() {
+        let now = crate::gate::unix_now();
+        let clock = |at: u64| crate::fleet_report::local_time(at)[11..16].to_owned();
+        let today = crate::fleet_report::local_time(now)
+            .get(..10)
+            .unwrap()
+            .to_owned();
+        let at = now + 1800;
+        let want = if crate::fleet_report::local_time(at).get(..10) == Some(today.as_str()) {
+            format!("skip:quota-until-{}", clock(at))
+        } else {
+            format!(
+                "skip:quota-until-{} {}",
+                crate::fleet_report::local_time(at)[..10].to_owned(),
+                clock(at)
+            )
+        };
+        assert_eq!(quota_until(now, at), want);
+        // a day on carries its date, whatever the clock does
+        let far = now + 25 * 3600;
+        assert_eq!(
+            quota_until(now, far),
+            format!(
+                "skip:quota-until-{} {}",
+                crate::fleet_report::local_time(far)[..10].to_owned(),
+                clock(far)
+            )
+        );
+    }
+
+    #[test]
+    fn an_api_error_line_is_told_apart_with_only_its_error_and_a_usable_reset() {
+        let now = crate::gate::unix_now();
+        let refusal = |line: &str| api_refusal_line(line.as_bytes(), now);
+        let at = now + 1800;
+        // a reset is believed up to eight days ahead, and not a second further
+        let far = now + 8 * 24 * 3600;
+        for (resets_at, believed) in [(far, Some(far)), (far + 1, None)] {
+            let line = json!({"type": "assistant", "isApiErrorMessage": true,
+                              "error": "rate_limit", "quotaLimits": {"resetsAt": resets_at}});
+            assert_eq!(
+                refusal(&line.to_string()).expect("a refusal").resets_at,
+                believed
+            );
+        }
+        // the real quota shape, message text and all: only the error and the reset are kept
+        let quota = format!(
+            r#"{{"type":"assistant","isSidechain":false,"isApiErrorMessage":true,"error":"rate_limit","message":{{"model":"<synthetic>","content":"SECRET-MESSAGE-TEXT"}},"quotaLimits":{{"status":"rejected","resetsAt":{at},"rateLimitType":"five_hour"}}}}"#
+        );
+        let got = refusal(&quota);
+        assert_eq!(
+            got,
+            Some(ApiRefusal {
+                error: "rate_limit".to_owned(),
+                resets_at: Some(at),
+            })
+        );
+        assert!(
+            !format!("{got:?}").contains("SECRET"),
+            "no message text is kept: {got:?}"
+        );
+        // another refusal, no quota at all
+        assert_eq!(
+            refusal(
+                r#"{"type":"assistant","isApiErrorMessage":true,"error":"authentication_failed"}"#
+            ),
+            Some(ApiRefusal {
+                error: "authentication_failed".to_owned(),
+                resets_at: None,
+            })
+        );
+        // no quota limits, a reset of the wrong shape or outside a sane range, or a reset
+        // on an error that is not rate_limit: no usable reset time
+        for line in [
+            r#"{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit"}"#.to_owned(),
+            format!(
+                r#"{{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","quotaLimits":{{"resetsAt":"{at}"}}}}"#
+            ),
+            format!(
+                r#"{{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","quotaLimits":{{"resetsAt":{at}.5}}}}"#
+            ),
+            r#"{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","quotaLimits":{"resetsAt":-1}}"#.to_owned(),
+            r#"{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","quotaLimits":{"resetsAt":0}}"#.to_owned(),
+            json!({"type": "assistant", "isApiErrorMessage": true, "error": "rate_limit",
+                   "quotaLimits": {"resetsAt": now + crate::fleet_actual::QUOTA_RESET_MAX_AHEAD_SECS + 1}})
+            .to_string(),
+            format!(
+                r#"{{"type":"assistant","isApiErrorMessage":true,"error":"authentication_failed","quotaLimits":{{"resetsAt":{at}}}}}"#
+            ),
+        ] {
+            let got = refusal(&line).expect("a refusal");
+            assert_eq!(got.resets_at, None, "{line}");
+        }
+        // an error that is no plain word is `API 錯誤`, and a real or a sidechain line is
+        // no refusal at all
+        for line in [
+            r#"{"type":"assistant","isApiErrorMessage":true,"error":"Rate Limit!"}"#,
+            r#"{"type":"assistant","isApiErrorMessage":true,"error":""}"#,
+            r#"{"type":"assistant","isApiErrorMessage":true}"#,
+        ] {
+            assert_eq!(
+                refusal(line).map(|r| r.error),
+                Some("API 錯誤".to_owned()),
+                "{line}"
+            );
+        }
+        let long = format!("\"{}\"", "a".repeat(41));
+        assert_eq!(
+            refusal(&format!(
+                r#"{{"type":"assistant","isApiErrorMessage":true,"error":{long}}}"#
+            ))
+            .map(|r| r.error),
+            Some("API 錯誤".to_owned())
+        );
+        for not in [
+            r#"{"type":"assistant","error":"rate_limit"}"#,
+            r#"{"type":"assistant","isApiErrorMessage":true,"isSidechain":true,"error":"rate_limit"}"#,
+            r#"{"type":"user","isApiErrorMessage":true,"error":"rate_limit"}"#,
+            r#"{"type":"assistant","message":{"model":"claude-x"}}"#,
+            "not json",
+        ] {
+            assert_eq!(refusal(not), None, "{not}");
+        }
+        // and the report words: the reset's clock (today) or date and clock, the unknown
+        // reset, and the other error naming itself
+        let now = crate::gate::unix_now();
+        let clock = crate::fleet_afk::local_hhmm(&rfc3339_utc(now + 1800));
+        assert_eq!(
+            refused_words(
+                now,
+                &ApiRefusal {
+                    error: "rate_limit".to_owned(),
+                    resets_at: Some(now + 1800),
+                }
+            ),
+            // within the day, unless the half hour crosses local midnight: then the date
+            // belongs there, and the same words say so
+            if crate::fleet_report::local_time(now).get(..10)
+                == crate::fleet_report::local_time(now + 1800).get(..10)
+            {
+                format!("叫醒了，但額度用完，{clock} 重置")
+            } else {
+                format!(
+                    "叫醒了，但額度用完，{} {clock} 重置",
+                    crate::fleet_report::local_time(now + 1800)
+                        .get(..10)
+                        .unwrap_or("-")
+                )
+            }
+        );
+        // either way the reset's time stands in the words, and a far-off day carries its date
+        assert!(refused_words(
+            now,
+            &ApiRefusal {
+                error: "rate_limit".to_owned(),
+                resets_at: Some(now + 25 * 3600),
+            }
+        )
+        .contains(&crate::fleet_report::local_time(now + 25 * 3600)[..16]));
+        assert_eq!(
+            refused_words(
+                now,
+                &ApiRefusal {
+                    error: "rate_limit".to_owned(),
+                    resets_at: None,
+                }
+            ),
+            "叫醒了，但額度用完，重置時間不明"
+        );
+        assert_eq!(
+            refused_words(
+                now,
+                &ApiRefusal {
+                    error: "authentication_failed".to_owned(),
+                    resets_at: None,
+                }
+            ),
+            "叫醒了，但 claude 回 API 錯誤（authentication_failed）"
+        );
+    }
+
+    #[test]
+    fn a_transcript_poll_tells_a_real_line_from_an_api_error_line() {
+        use std::io::Write;
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("s1.jsonl");
+        fs::write(&path, "{\"type\":\"user\"}\n").unwrap();
+        let mut tr = transcript_at(&path);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let at = crate::gate::unix_now() + 1800;
+        file.write_all(
+            format!(
+                "{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"quotaLimits\":{{\"resetsAt\":{at}}}}}\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            tr.poll(crate::gate::unix_now()),
+            Some(TranscriptPoll {
+                real: false,
+                refusal: Some(ApiRefusal {
+                    error: "rate_limit".to_owned(),
+                    resets_at: Some(at),
+                }),
+                more: false,
+            })
+        );
+        assert_eq!(tr.answered(), Some(false));
+        // a real line after the error: the retry, read as movement
+        file.write_all(b"{\"type\":\"assistant\",\"uuid\":\"w\"}\n")
+            .unwrap();
+        assert_eq!(
+            tr.poll(crate::gate::unix_now()),
+            Some(TranscriptPoll {
+                real: true,
+                refusal: None,
+                more: false,
+            })
+        );
+    }
+
     /// A transcript at the end of `path`, as `Transcript::end_of` leaves one there.
     fn transcript_at(path: &std::path::Path) -> Transcript {
         use std::os::unix::fs::MetadataExt;
         let meta = fs::metadata(path).unwrap();
+        let tail = (meta.len() > 0)
+            .then(|| end_hash(&mut fs::File::open(path).unwrap(), meta.len()).unwrap());
         Transcript {
             path: path.to_owned(),
             offset: meta.len(),
             id: Some((meta.dev(), meta.ino())),
+            tail,
             pending: Vec::new(),
             skipping: false,
         }
@@ -3839,6 +4569,116 @@ mod tests {
     }
 
     #[test]
+    fn the_boot_wake_age_limit_is_sixty_minutes_unless_the_setting_says_a_positive_number() {
+        // unset: the default, silently
+        let said = RefCell::new(Vec::new());
+        let config = WakeConfig::from_env(&|_| None, &|l| said.borrow_mut().push(l.to_owned()));
+        assert_eq!(config.boot_wake_max_age_secs, 60 * 60);
+        assert!(said.borrow().is_empty());
+        // set to a positive whole number of minutes: that many minutes
+        let get = |k: &str| (k == BOOT_WAKE_MAX_AGE_MIN_ENV).then(|| "30".to_owned());
+        let config = WakeConfig::from_env(&get, &|l| said.borrow_mut().push(l.to_owned()));
+        assert_eq!(config.boot_wake_max_age_secs, 30 * 60);
+        assert!(said.borrow().is_empty(), "{:?}", said.borrow());
+        // anything else: one line, and the default
+        for bad in ["0", "-1", "abc", "1.5", ""] {
+            let said = RefCell::new(Vec::new());
+            let get = |k: &str| (k == BOOT_WAKE_MAX_AGE_MIN_ENV).then(|| bad.to_owned());
+            let config = WakeConfig::from_env(&get, &|l| said.borrow_mut().push(l.to_owned()));
+            assert_eq!(config.boot_wake_max_age_secs, 60 * 60, "{bad:?}");
+            let said = said.into_inner();
+            assert_eq!(said.len(), 1, "{bad:?}: {said:?}");
+            assert!(
+                said[0].contains(BOOT_WAKE_MAX_AGE_MIN_ENV) && said[0].contains("using 60"),
+                "{said:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn too_late_is_told_by_when_the_run_started_not_by_when_the_wake_begins() {
+        let booted = 1_000_000;
+        let hour = 3600;
+        // started in time, and the wake begins long past the limit (a slow run): still wakes
+        assert!(!too_late_to_wake(booted + 120, booted, hour));
+        // started exactly at the limit: still wakes
+        assert!(!too_late_to_wake(booted + hour, booted, hour));
+        // started past the limit (a manual --boot long after the boot): too late
+        assert!(too_late_to_wake(booted + hour + 1, booted, hour));
+        assert!(too_late_to_wake(booted + 70 * 60, booted, hour));
+    }
+
+    #[test]
+    fn the_record_trim_ends_and_keeps_whole_lines_of_the_newer_half() {
+        assert_eq!(newer_half(b"ab\ncd\nef\n"), b"ef\n");
+        // no newline at all, and none from the middle on: no whole line there, nothing kept
+        assert_eq!(newer_half(b"abcdefghij"), b"");
+        assert_eq!(newer_half(b"a\nbcdefghij"), b"");
+        assert_eq!(newer_half(b""), b"");
+    }
+
+    #[test]
+    fn a_dialog_screen_says_dialog_and_a_box_does_not() {
+        let rule = "\u{2500}".repeat(40);
+        let dialog = format!("{rule}\n\u{1b}[36m\u{276f} 1. Yes\u{1b}[0m\n  2. No\n{rule}\n");
+        assert!(parse_screen(&dialog).dialog);
+        assert_eq!(parse_screen(&dialog).input, None);
+        let boxed = boxed("\u{276f}\u{a0}hello");
+        assert!(!parse_screen(&boxed).dialog);
+        assert_eq!(parse_screen(&boxed).input, Some(vec!["hello".to_owned()]));
+    }
+
+    #[test]
+    fn a_transcript_truncated_and_regrown_past_the_offset_is_cannot_be_told() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("s1.jsonl");
+        fs::write(&path, "{\"type\":\"user\",\"pad\":\"aaaaaaaaaaaaaaaa\"}\n").unwrap();
+        let mut tr = transcript_at(&path);
+        // the same inode, longer than the offset, different bytes where the offset ends: a
+        // truncate-and-regrow between polls. Length and inode alone would pass it.
+        fs::write(
+            &path,
+            "{\"type\":\"user\",\"pad\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}\n\
+             {\"type\":\"assistant\",\"uuid\":\"z\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            tr.answered(),
+            None,
+            "regrown past the offset is not read on from it"
+        );
+    }
+
+    #[test]
+    fn one_poll_reads_at_most_the_named_limit_and_the_next_poll_reads_on() {
+        use std::io::Write;
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("s1.jsonl");
+        fs::write(&path, "{\"type\":\"user\"}\n").unwrap();
+        let at = fs::metadata(&path).unwrap().len();
+        let mut tr = transcript_at(&path);
+        let user = format!("{{\"type\":\"user\",\"pad\":\"{}\"}}\n", "x".repeat(1000));
+        let lines = (TRANSCRIPT_POLL_MAX / user.len() as u64 + 2) as usize;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        for _ in 0..lines {
+            file.write_all(user.as_bytes()).unwrap();
+        }
+        drop(file);
+        assert_eq!(tr.answered(), Some(false));
+        assert_eq!(
+            tr.offset,
+            at + TRANSCRIPT_POLL_MAX,
+            "one poll stops at the named limit, not at the end of the file"
+        );
+        // the next poll reads on from there to the end of what is there
+        assert_eq!(tr.answered(), Some(false));
+        assert_eq!(tr.offset, at + lines as u64 * user.len() as u64);
+    }
+
+    #[test]
     fn a_large_transcript_tail_is_read_once_and_not_again() {
         use std::io::{Seek, SeekFrom, Write};
         let t = tempfile::tempdir().unwrap();
@@ -3875,5 +4715,329 @@ mod tests {
         file.write_all(b"{\"type\":\"assistant\",\"uuid\":\"w\"}\n")
             .unwrap();
         assert_eq!(tr.answered(), Some(true));
+    }
+
+    /// A clock a `Watch` test turns itself.
+    struct WatchClock(std::cell::Cell<u64>);
+
+    impl crate::fleet_ensure::Clock for WatchClock {
+        fn now(&self) -> u64 {
+            self.0.get()
+        }
+
+        fn sleep(&self, d: Duration) {
+            self.0.set(self.0.get() + d.as_secs().max(1));
+        }
+    }
+
+    /// A tmux that does nothing: `Watch::look` asks it nothing.
+    struct NoTmux;
+
+    impl crate::fleet_tmux::Tmux for NoTmux {
+        fn is_default_socket(&self) -> bool {
+            false
+        }
+
+        fn server_pid(&self) -> Result<Option<u32>, String> {
+            Ok(None)
+        }
+
+        fn panes(&self) -> Result<Vec<Pane>, String> {
+            Ok(Vec::new())
+        }
+
+        fn clients(&self) -> Result<Vec<crate::fleet_tmux::Client>, String> {
+            Ok(Vec::new())
+        }
+
+        fn start_session(&self, _session: &str, _dir: &str) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn new_window(&self, _session_id: &str, _window: &str, _dir: &str) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn send(&self, _pane_id: &str, _line: &str, _guard: &Guard) -> Result<Sent, String> {
+            Err("unused".to_owned())
+        }
+
+        fn send_keys(&self, _pane_id: &str, _keys: Keys, _guard: &Guard) -> Result<Sent, String> {
+            Err("unused".to_owned())
+        }
+
+        fn capture(&self, _pane_id: &str) -> Result<String, String> {
+            Err("unused".to_owned())
+        }
+
+        fn set_hold(&self, _session_id: &str, _on: bool) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn kill_session(&self, _session: &str) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+    }
+
+    struct NoSystemd;
+
+    impl crate::fleet_tmux::Systemd for NoSystemd {
+        fn present(&self) -> bool {
+            false
+        }
+
+        fn user_manager(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn tmpfiles_active(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    /// A board that does nothing: `Watch::look` posts and reads none.
+    struct NoBoard;
+
+    impl Board for NoBoard {
+        fn post(&self, _board: &str, _to: &str, _author: &str, _body: &str) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn read(&self, _board: &str, _since: Option<u64>) -> Result<Vec<BoardMessage>, String> {
+            Ok(Vec::new())
+        }
+
+        fn pending(&self, _board: &str, _reader: &str) -> Result<Option<u64>, String> {
+            Ok(None)
+        }
+    }
+
+    fn no_rows() -> Result<Vec<Vec<serde_json::Value>>, String> {
+        Err("no rows".to_owned())
+    }
+
+    fn no_wsl_boot() -> Option<crate::fleet_wsl::BootFacts> {
+        None
+    }
+
+    fn no_patrol_notify() -> Result<Option<String>, String> {
+        Ok(None)
+    }
+
+    fn no_say(_: &str) {}
+
+    /// The least `Env` a `Watch` test needs: one claude (pid 4242, started at 777) whose
+    /// own pid file says `status`, and nothing else of the world.
+    struct WatchHarness {
+        tmp: tempfile::TempDir,
+        home: String,
+        procs: crate::fleet_proc::Fixed,
+        clock: WatchClock,
+        allow: crate::fleet_allow::Allow,
+        paths: crate::fleet_ensure::Paths,
+        tmux: NoTmux,
+        systemd: NoSystemd,
+        board: NoBoard,
+    }
+
+    impl WatchHarness {
+        fn new(status: &str) -> WatchHarness {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let sessions = home.join(".claude").join("sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            fs::write(
+                sessions.join("4242.json"),
+                format!(
+                    "{{\"pid\":4242,\"procStart\":777,\"status\":\"{status}\",\
+                     \"cwd\":\"/work\",\"sessionId\":\"s1\"}}\n"
+                ),
+            )
+            .unwrap();
+            let mut procs = BTreeMap::new();
+            procs.insert(
+                4242,
+                crate::fleet_proc::Proc {
+                    comm: "claude".to_owned(),
+                    pgid: 4242,
+                    tpgid: Some(4242),
+                    cwd: Some("/work".to_owned()),
+                    default_socket_tmux: false,
+                    start: Some(777),
+                },
+            );
+            let paths = crate::fleet_ensure::Paths {
+                runtime_dir: None,
+                runtime_base: tmp.path().join("run"),
+                uid: 0,
+                data_dir: tmp.path().join("data"),
+                state_dir: tmp.path().join("state"),
+                claude_json: tmp.path().join("home/.claude.json"),
+                claude_sessions: sessions,
+            };
+            WatchHarness {
+                home: home.to_string_lossy().into_owned(),
+                procs: crate::fleet_proc::Fixed(ProcSnapshot::new(procs, BTreeMap::new())),
+                clock: WatchClock(std::cell::Cell::new(2_000_000)),
+                allow: crate::fleet_allow::Allow::default(),
+                paths,
+                tmux: NoTmux,
+                systemd: NoSystemd,
+                board: NoBoard,
+                tmp,
+            }
+        }
+
+        fn env(&self) -> Env<'_> {
+            Env {
+                os: "linux",
+                boot: false,
+                dry_run: false,
+                include_disabled: false,
+                hold: None,
+                release: None,
+                retry: None,
+                paths: self.paths.clone(),
+                home: self.home.clone(),
+                allow: &self.allow,
+                self_host: Some("me".to_owned()),
+                procs: &self.procs,
+                tmux: &self.tmux,
+                systemd: &self.systemd,
+                clock: &self.clock,
+                timing: crate::fleet_ensure::Timing::default(),
+                rows: &no_rows,
+                wsl_boot: &no_wsl_boot,
+                patrol_notify: &no_patrol_notify,
+                push: None,
+                keys: None,
+                say: &no_say,
+                wake: WakeConfig::default(),
+                board: &self.board,
+                supervisor: Supervisor::Present,
+            }
+        }
+
+        fn now(&self) -> u64 {
+            self.clock.0.get()
+        }
+
+        /// A transcript at `path` after `initial`, and a `Watch` of the harness's claude
+        /// over it, its deadline at `deadline`.
+        fn watched(&self, initial: &str, deadline: u64) -> (std::path::PathBuf, Watch) {
+            let path = self.tmp.path().join("s1.jsonl");
+            fs::write(&path, initial).unwrap();
+            (
+                path.clone(),
+                Watch {
+                    claude: ClaudeId {
+                        pid: 4242,
+                        start: Some(777),
+                    },
+                    transcript: Some(transcript_at(&path)),
+                    deadline,
+                    busy_seen: false,
+                    refusal: None,
+                },
+            )
+        }
+    }
+
+    const ERROR_LINE: &str =
+        "{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"overloaded\"}\n";
+    const REAL_LINE: &str = "{\"type\":\"assistant\",\"uuid\":\"w\"}\n";
+
+    /// Append to `path` an API-error line, then more than one poll's worth of other
+    /// lines, then a real assistant line.
+    fn append_beyond_one_poll(path: &std::path::Path) {
+        use std::io::Write;
+        let user = format!("{{\"type\":\"user\",\"pad\":\"{}\"}}\n", "x".repeat(1000));
+        let lines = (TRANSCRIPT_POLL_MAX / user.len() as u64 + 2) as usize;
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(ERROR_LINE.as_bytes()).unwrap();
+        for _ in 0..lines {
+            file.write_all(user.as_bytes()).unwrap();
+        }
+        file.write_all(REAL_LINE.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn watch_never_refuses_on_an_incomplete_reading_and_moves_once_the_real_line_is_read() {
+        let h = WatchHarness::new("idle");
+        let (path, mut watch) = h.watched("{\"type\":\"user\"}\n", h.now() + 3600);
+        append_beyond_one_poll(&path);
+        let env = h.env();
+        // the first poll stops at the named limit with the error read and the real line
+        // still unread: idle, but not a refusal -- the reading is incomplete
+        assert!(
+            matches!(watch.look(&env), Seen::Still { told: false }),
+            "an incomplete reading decides no refusal"
+        );
+        // reading on, the real line is reached: movement, and never a refusal on the way
+        let mut moved = false;
+        for _ in 0..10 {
+            match watch.look(&env) {
+                Seen::Moved => {
+                    moved = true;
+                    break;
+                }
+                Seen::Refused(refusal) => {
+                    panic!("refused from an incomplete reading: {refusal:?}")
+                }
+                Seen::Still { .. } => {}
+                Seen::Gone => panic!("the claude is gone"),
+            }
+        }
+        assert!(moved, "the real line past one poll's worth is movement");
+    }
+
+    #[test]
+    fn watch_at_its_deadline_with_unread_data_says_it_cannot_be_told_not_refused() {
+        let h = WatchHarness::new("idle");
+        let (path, mut watch) = h.watched("{\"type\":\"user\"}\n", h.now());
+        append_beyond_one_poll(&path);
+        let env = h.env();
+        assert!(
+            matches!(watch.look(&env), Seen::Still { told: false }),
+            "at the deadline with data unread: cannot be told, never refused or moved"
+        );
+    }
+
+    #[test]
+    fn watch_moves_on_a_real_line_whichever_side_of_an_api_error_it_stands() {
+        use std::io::Write;
+        // a real line, then an API error in the same poll: the claude did work
+        for (what, tail) in [
+            ("real then error", format!("{REAL_LINE}{ERROR_LINE}")),
+            ("error then real", format!("{ERROR_LINE}{REAL_LINE}")),
+        ] {
+            let h = WatchHarness::new("idle");
+            let (path, mut watch) = h.watched("{\"type\":\"user\"}\n", h.now() + 3600);
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(tail.as_bytes()).unwrap();
+            drop(file);
+            let env = h.env();
+            assert!(
+                matches!(watch.look(&env), Seen::Moved),
+                "{what} in one poll is movement"
+            );
+        }
+        // an API error alone, the claude idle: a refusal
+        let h = WatchHarness::new("idle");
+        let (path, mut watch) = h.watched("{\"type\":\"user\"}\n", h.now() + 3600);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(ERROR_LINE.as_bytes()).unwrap();
+        drop(file);
+        let env = h.env();
+        assert!(
+            matches!(&watch.look(&env), Seen::Refused(r) if r.error == "overloaded"),
+            "an API error alone, idle, is a refusal"
+        );
     }
 }

@@ -30,15 +30,21 @@ pub const STATE_FILE: &str = "fleet-ensure-state.json";
 /// One JSON line per row and ensure (4.3).
 pub const LOG_FILE: &str = "fleet-ensure.log";
 pub const LOCK_FILE: &str = "fleet-ensure.lock";
-/// Written when a `--boot` ensure has finished — whether it succeeded or not, so that a failed
-/// boot never holds the regular ensure off for `boot_grace`: on the tmpfs, so a new boot has
-/// none. A boot ensure killed before its end leaves none.
+/// Written when a `--boot` ensure has finished its attempts — whether it succeeded or not, so
+/// that a failed boot never holds the regular ensure off for `boot_grace`: on the tmpfs, so a
+/// new boot has none. It is written before the boot wake and the report (`finish` in `run`),
+/// so a boot ensure killed during the boot wake still leaves one; one killed during its
+/// attempts leaves none.
 pub const MARKER_FILE: &str = "boot-done";
 /// The panes claude was seen in, in the user's state directory: it has to outlive a boot, which
 /// the runtime directory does not (`fleet_report`).
 pub const CLAUDE_PANES_FILE: &str = "fleet-claude-panes.json";
 /// What each recipient was last told is failing, and when, beside the pane list (`fleet_report`).
 pub const FAILURES_FILE: &str = "fleet-failures-posted.json";
+/// One JSON line per wake sending (`fleet_wake::submit_nudge`): when, host, session, which
+/// wake, the status read before it and how it ended. In the data directory, beside the state
+/// file; never a screen's contents nor a board message's text.
+pub const WAKE_SENDS_FILE: &str = "fleet-wake-sends.log";
 /// How often a `--boot` run tries the whole ensure, the first time included, before it gives up
 /// and tells so; the regular ensure goes on from there.
 pub const BOOT_ATTEMPTS: u32 = 3;
@@ -46,13 +52,21 @@ pub const BOOT_ATTEMPTS: u32 = 3;
 /// regular ensure that is running; three attempts of up to `tmpfiles_wait`, `turso_retry_total`,
 /// `tmux_wait` and `continuum_wait` each, two waits of `boot_retry_every` between them; and
 /// `turso_retry_total` again for the patrol notify at the end; and the two waits of the boot wake,
-/// `boot_wake_wait` and `boot_moved_wait` (31 minutes in all). Then every row
+/// `boot_wake_wait` and `boot_moved_wait` (31 minutes in all; `boot_moved_wait` is now per
+/// session from its own submission, and those windows overlap in parallel polling, so the run
+/// still ends at most one window after the last submission). Then every row
 /// of every attempt, up to `pane_start` and `confirm_timeout`: 27 minutes for 12 rows. The boot
-/// wake types one session after another, up to about 32 s each (`fleet_wake::submit_nudge`): 6.4
-/// minutes for 12. Then, at the end, the posts, up to `POST_TIMEOUT` each (13 of them, 6.5 minutes, where each of the 12 rows
+/// wake types one session after another, up to about 35 s each (`fleet_wake::submit_nudge`,
+/// its idle-confirm interval included): 7 minutes for 12. Then, at the end, the posts, up to `POST_TIMEOUT` each (13 of them, 6.5 minutes, where each of the 12 rows
 /// names another recipient and the patrol watcher is one more), and the push with the keys sync
 /// after it, a few requests of `DEFAULT_TIMEOUT_SECS` each. The rest is slack. A host with more
-/// than 12 rows may need a larger value.
+/// than 12 rows may need a larger value. Left out of the count, as the README's unit comment
+/// says: the stuck and board wakes of each attempt reading the board (up to `POST_TIMEOUT`
+/// per row) and typing, the WSL boot facts at the end (up to 30 s), and the wake-send record
+/// (`fleet_wake`): one local append per sending, with an at-most-1 MiB file rewritten whole
+/// when it passes the limit. That slack is why 75 minutes still fits the 12-row model the
+/// test checks (which doubles the posts and the push): the costs added since were seconds
+/// per wake, not minutes.
 pub const BOOT_UNIT_TIMEOUT: &str = "75min";
 /// The session that keeps a server up while continuum restores, closed last.
 pub const BOOT_SESSION: &str = "claudecat-boot";
@@ -94,6 +108,10 @@ impl Paths {
 
     pub fn failures_posted(&self) -> PathBuf {
         self.state_dir.join(FAILURES_FILE)
+    }
+
+    pub fn wake_sends(&self) -> PathBuf {
+        self.data_dir.join(WAKE_SENDS_FILE)
     }
 }
 
@@ -391,6 +409,14 @@ pub struct StateFile {
     /// without it. By session name; a file from before it has none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub boot_left: BTreeMap<String, String>,
+    /// The sessions of this boot whose claude was seen moving after the boot wake's keys
+    /// (`fleet_wake::boot_wake`), by name: a separate mark from `boot_left`, which stays
+    /// while the wake text may still be in the box (a claude seen moving may be busy from
+    /// remote input with that text still there, so `boot_left` is not dropped on movement).
+    /// A second `--boot` of this boot reports such a session as moved, not as "not
+    /// confirmed". A file from before it has none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub boot_moved: BTreeSet<String>,
 }
 
 impl StateFile {
@@ -1938,6 +1964,10 @@ fn mark_boot_done(env: &Env, marker: &Path) {
 /// one came to is told.
 pub fn run(env: &Env) -> i32 {
     let say = |line: String| (env.say)(&line);
+    // when this run itself started: the boot wake's age limit is told from it, so that a run
+    // started in time but slow still wakes, where a run started long after the boot does not
+    // (`fleet_wake::boot_wake`)
+    let started_at = env.clock.now();
     // 1. a Mac is restored by the system
     if env.os == "macos" {
         say("fleet ensure: a Mac is restored by the system itself; nothing is done.".to_owned());
@@ -2100,6 +2130,7 @@ pub fn run(env: &Env) -> i32 {
                 listed,
                 checks,
                 ran.booted_at,
+                started_at,
             )),
             _ => None,
         };
@@ -3629,7 +3660,8 @@ mod tests {
     /// The moment, each wait asked for, and a lock of another ensure: held until as many waits
     /// as said were taken.
     struct FakeClock(
-        Cell<u64>,
+        // shared, so that a change of the world can be made by what the clock says
+        Rc<Cell<u64>>,
         RefCell<Vec<Duration>>,
         RefCell<Option<(usize, Lock)>>,
     );
@@ -3823,7 +3855,7 @@ mod tests {
         /// What happens to the world while a board read is under way (it takes up to 30 s).
         on_board_read: RefCell<Option<Change>>,
         /// Whether a `--boot` run is the first of its boot to the boot wake. The harness says no
-        /// unless a test says yes: the rows' sessions are then written down as woken already, so
+        /// unless a test says yes: the rows' sessions are then written down as woken and moved, so
         /// that a test of anything else of a boot sees no key and no wait of the wake.
         boot_wakes: Cell<bool>,
     }
@@ -3911,7 +3943,11 @@ mod tests {
                     active_after: Cell::new(1),
                     polls: Cell::new(0),
                 },
-                clock: FakeClock(Cell::new(0), RefCell::new(Vec::new()), RefCell::new(None)),
+                clock: FakeClock(
+                    Rc::new(Cell::new(0)),
+                    RefCell::new(Vec::new()),
+                    RefCell::new(None),
+                ),
                 wsl: Cell::new(None),
                 wsl_reads: Cell::new(0),
                 watcher: RefCell::new(Ok(None)),
@@ -3999,16 +4035,17 @@ mod tests {
             self.run_paths(os, o, paths)
         }
 
-        /// The sessions of the rows still to be read, written down as woken in this boot.
+        /// The sessions of the rows still to be read, written down as woken in this boot and
+        /// seen moving after it: nothing of them is left to say that did not go well.
         fn woken_already(&self, paths: &Paths) {
             let Some(Ok((boot, _))) = paths.runtime_dir.as_deref().map(boot_identity) else {
                 return;
             };
             let mut state = StateFile::load(&paths.state(), &boot);
             for row in self.rows.borrow().iter().flatten().flatten() {
-                state
-                    .boot_woken
-                    .extend(row[1]["value"].as_str().map(str::to_owned));
+                let session = row[1]["value"].as_str().map(str::to_owned);
+                state.boot_woken.extend(session.clone());
+                state.boot_moved.extend(session);
             }
             let _ = state.save(&paths.state());
         }
@@ -5599,6 +5636,7 @@ mod tests {
             boards: BTreeMap::new(),
             boot_woken: BTreeSet::new(),
             boot_left: BTreeMap::new(),
+            boot_moved: BTreeSet::new(),
         };
         state.rows.insert(
             StateFile::key("gone", None, "2026-11-29T00:00:00Z"),
@@ -6333,6 +6371,7 @@ mod tests {
             boards: BTreeMap::new(),
             boot_woken: Default::default(),
             boot_left: Default::default(),
+            boot_moved: Default::default(),
         };
         // the report does not call it ok
         assert_eq!(
@@ -6791,6 +6830,25 @@ mod tests {
 
     fn answer_line(uuid: &str) -> Value {
         json!({"type": "assistant", "uuid": uuid})
+    }
+
+    /// The quota refusal's real shape, with `resets_at` where it has a usable one.
+    fn rate_limit_line(uuid: &str, resets_at: Option<u64>) -> Value {
+        let mut quotas = json!({"status": "rejected", "rateLimitType": "five_hour"});
+        if let Some(at) = resets_at {
+            quotas["resetsAt"] = json!(at);
+        }
+        json!({"type": "assistant", "uuid": uuid, "isSidechain": false,
+               "isApiErrorMessage": true, "error": "rate_limit",
+               "message": {"model": "<synthetic>", "content": "SECRET-TRANSCRIPT-TEXT"},
+               "quotaLimits": quotas})
+    }
+
+    /// Another refusal, with no quota at all.
+    fn auth_failed_line(uuid: &str) -> Value {
+        json!({"type": "assistant", "uuid": uuid, "isApiErrorMessage": true,
+               "error": "authentication_failed",
+               "message": {"model": "<synthetic>", "content": "SECRET-TRANSCRIPT-TEXT"}})
     }
 
     /// Claude Code's pid file of `pid` and the transcript of its conversation, under the home.
@@ -7256,10 +7314,11 @@ mod tests {
         assert!(h.w.keys().is_empty());
         assert_eq!(wake_actions(&h), ["skip:input-unreadable"]);
         assert_eq!(wake_state(&h).episode.map_or(0, |e| e.wakes), 0);
-        // the read after the typing fails: keys went, the wake stays counted
+        // the read after the typing fails: keys went, the wake stays counted (captures: the
+        // idle-confirm probe, the operative first reading, then this one)
         let h = H::new();
         stuck_for_submit(&h);
-        h.w.capture_fails_from.set(Some(1));
+        h.w.capture_fails_from.set(Some(2));
         wake_run(&h, wake_cells("bsr", None, None));
         assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE)]);
         assert!(wake_actions(&h)[0].starts_with("skip:send-failed"));
@@ -7498,7 +7557,215 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_claude_no_longer_idle_at_the_second_reading_gets_no_key() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        // the first of the two idle-confirm readings (capture 0) is idle; by the second
+        // (capture 1), an interval later, the claude waits on a dialog: no key at all
+        let (pid, dir) = (h.w.claude_pids()[0], h.home());
+        at_capture(&h, 1, move |_| set_status(&dir, pid, "waiting"));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
+        assert_eq!(wake_actions(&h), ["skip:changed-mid-wake"]);
+        assert_eq!(wake_state(&h).episode.map_or(0, |e| e.wakes), 0);
+        // and the interval between the two readings was waited
+        assert!(
+            h.clock
+                .1
+                .borrow()
+                .iter()
+                .any(|d| *d == Duration::from_secs(2)),
+            "{:?}",
+            h.clock.1.borrow()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_draft_at_the_reading_before_enter_gets_no_enter() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        // captures: probe, operative first, then the reading after the typing, just before
+        // Enter: a person's draft is in the box there now -- the text went, no Enter does
+        at_capture(&h, 2, draft_appears);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE)]);
+        assert_eq!(wake_actions(&h), ["skip:input-has-draft"]);
+        assert_eq!(*h.w.input.borrow(), ["SECRET-DRAFT-OF-A-PERSON"]);
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_draft_at_the_fresh_reading_before_an_enter_only_gets_no_enter() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        // one copy already in the box: the fresh reading before its Enter (capture 2, after
+        // probe and operative) shows a draft instead -- nothing is pressed, nothing counted
+        *h.w.input.borrow_mut() = vec![DEFAULT_NUDGE.to_owned()];
+        at_capture(&h, 2, draft_appears);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert!(h.w.keys().is_empty(), "{:?}", h.w.keys());
+        assert_eq!(wake_actions(&h), ["skip:input-has-draft"]);
+        assert_eq!(wake_state(&h).episode.map_or(0, |e| e.wakes), 0);
+    }
+
+    /// `change` runs as the check just before the first key takes its process snapshot: after
+    /// the last reading of the screen (the second capture) and of the status with it.
+    #[cfg(target_os = "linux")]
+    fn at_first_press_check(h: &H, change: impl Fn(&W) + 'static) {
+        let snapshots = Cell::new(0);
+        *h.w.at_snapshot.borrow_mut() = Some(Box::new(move |w: &W| {
+            if w.captures.get() == 2 && w.keys.borrow().is_empty() {
+                snapshots.set(snapshots.get() + 1);
+                // the first is the one of the reading itself, the second the check's
+                if snapshots.get() == 2 {
+                    change(w);
+                }
+            }
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn no_key_went(h: &H) {
+        assert!(h.w.keys().is_empty(), "{:?}", h.w.keys());
+        assert!(h.w.sent().is_empty());
+        assert_eq!(wake_actions(h), ["skip:changed-mid-wake"]);
+        assert_eq!(wake_state(h).episode.map_or(0, |e| e.wakes), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_claude_replaced_before_the_text_gets_no_text() {
+        let h = H::new();
+        let pane = stuck_for_submit(&h);
+        let old = h.w.claude_pids()[0];
+        start_is(&h.w, old, 111);
+        // every reading of the box saw the old claude at its prompt; another one has the pane
+        // by the check just before the text
+        at_first_press_check(&h, replace_claude(&h, &pane, "bsr", old));
+        wake_run(&h, wake_cells("bsr", None, None));
+        no_key_went(&h);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dialog_just_before_the_text_gets_no_text() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        let (pid, dir) = (h.w.claude_pids()[0], h.home());
+        at_first_press_check(&h, move |_| set_status(&dir, pid, "waiting"));
+        wake_run(&h, wake_cells("bsr", None, None));
+        no_key_went(&h);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_replaced_just_before_a_c_u_gets_no_c_u() {
+        let h = H::new();
+        let pane = stuck_for_submit(&h);
+        let old = h.w.claude_pids()[0];
+        start_is(&h.w, old, 111);
+        *h.w.input.borrow_mut() = vec![DEFAULT_NUDGE.to_owned(); 3];
+        at_first_press_check(&h, replace_claude(&h, &pane, "bsr", old));
+        wake_run(&h, wake_cells("bsr", None, None));
+        no_key_went(&h);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dialog_just_before_a_c_u_gets_no_c_u() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        *h.w.input.borrow_mut() = vec![DEFAULT_NUDGE.to_owned(); 3];
+        let (pid, dir) = (h.w.claude_pids()[0], h.home());
+        at_first_press_check(&h, move |_| set_status(&dir, pid, "waiting"));
+        wake_run(&h, wake_cells("bsr", None, None));
+        no_key_went(&h);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_status_that_turns_waiting_after_the_capture_and_the_snapshot_gets_no_enter() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        // the reading before the Enter: its capture (the third) is taken with the claude idle,
+        // and the dialog comes as its process snapshot is taken; the status is read after both
+        let (pid, dir) = (h.w.claude_pids()[0], h.home());
+        *h.w.at_snapshot.borrow_mut() = Some(Box::new(move |w: &W| {
+            if w.captures.get() == 3 && w.keys.borrow().len() == 1 {
+                set_status(&dir, pid, "waiting");
+            }
+        }));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), [typed(DEFAULT_NUDGE)]);
+        assert_eq!(wake_actions(&h), ["skip:changed-mid-wake"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_transcript_is_read_between_the_first_reading_of_a_wake_and_its_keys() {
+        use crate::fleet_actual::TRANSCRIPT_READS;
+        let h = H::new();
+        stuck_for_submit(&h);
+        // several copies in the box: C-u, the text and Enter are all on the path
+        *h.w.input.borrow_mut() = vec![DEFAULT_NUDGE.to_owned(); 2];
+        let first = Rc::new(Cell::new(None));
+        let at_keys = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&first);
+        at_capture(&h, 0, move |_| seen.set(Some(TRANSCRIPT_READS.get())));
+        for press in 0..8 {
+            let seen = Rc::clone(&at_keys);
+            after_press(&h, press, move |_| {
+                seen.borrow_mut().push(TRANSCRIPT_READS.get());
+            });
+        }
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys().last().map(String::as_str), Some("Enter"));
+        let first = first.get().expect("the box was read");
+        assert!(first > 0, "the counter counts: the row's health reads it");
+        assert_eq!(*at_keys.borrow(), vec![first; h.w.keys().len()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_send_record_holds_the_status_read_before_the_first_key() {
+        let recorded = |h: &H| -> Value {
+            let text = fs::read_to_string(h.paths(&Opts::default()).wake_sends()).unwrap();
+            serde_json::from_str(text.lines().last().unwrap()).unwrap()
+        };
+        // `shell` is a prompt too: the wake goes on under it, and the record keeps what was
+        // there before the text, not what a later Enter was pressed on
+        let h = H::new();
+        stuck_for_submit(&h);
+        let (pid, dir) = (h.w.claude_pids()[0], h.home());
+        after_press(&h, 0, move |_| set_status(&dir, pid, "shell"));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys().len(), 2);
+        assert_eq!(recorded(&h)["status"], "idle");
+        // the Enter is the first key (one copy was in the box): its retries do not overwrite
+        let h = H::new();
+        stuck_for_submit(&h);
+        *h.w.input.borrow_mut() = vec![DEFAULT_NUDGE.to_owned()];
+        h.w.swallow_enter.set(true);
+        let (pid, dir) = (h.w.claude_pids()[0], h.home());
+        after_press(&h, 0, move |_| set_status(&dir, pid, "shell"));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys(), ["Enter", "Enter", "Enter"]);
+        assert_eq!(recorded(&h)["status"], "idle");
+        // and the check just before the first key is the last reading before it
+        let h = H::new();
+        stuck_for_submit(&h);
+        let (pid, dir) = (h.w.claude_pids()[0], h.home());
+        at_first_press_check(&h, move |_| set_status(&dir, pid, "shell"));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.w.keys().len(), 2);
+        assert_eq!(recorded(&h)["status"], "shell");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_replaced_before_the_first_reading_gets_no_key() {
         let h = H::new();
         let pane = stuck_for_submit(&h);
         let old = h.w.claude_pids()[0];
@@ -7635,8 +7902,13 @@ mod tests {
             3,
             "{slept:?}"
         );
-        // and the reading is after the wait: the capture after a C-u comes after its sleep
-        assert_eq!(slept[..3], [settle; 3], "{slept:?}");
+        // and the reading is after the wait: the capture after a C-u comes after its sleep;
+        // before the first C-u the two idle-confirm readings' interval is waited
+        assert_eq!(
+            slept[..4],
+            [Duration::from_secs(2), settle, settle, settle],
+            "{slept:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -7664,6 +7936,101 @@ mod tests {
         minutes(&h, 16);
         wake_run(&h, wake_cells("bsr", None, None));
         assert_eq!(wake_state(&h).label(), Some(WOKEN));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_sending_underscores_one_wake_send_record_and_no_record_writes_the_wake_itself() {
+        let h = H::new();
+        stuck_for_submit(&h);
+        wake_run(&h, wake_cells("bsr", None, None));
+        let file = h.paths(&Opts::default()).wake_sends();
+        let text = fs::read_to_string(&file).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        let record = &lines[0];
+        assert_eq!(record["host"], "me");
+        assert_eq!(record["session"], "bsr");
+        assert_eq!(record["wake"], "stuck");
+        assert_eq!(record["status"], "idle");
+        assert_eq!(record["outcome"], "submitted");
+        assert!(
+            record["ts"].as_str().is_some_and(|t| t.ends_with('Z')),
+            "{record}"
+        );
+        assert!(
+            !text.contains(DEFAULT_NUDGE),
+            "the wake text is in no record: {text}"
+        );
+        assert_eq!(mode(&file), 0o600);
+        // not submitted: the outcome says so, and it is the same record file
+        let h = H::new();
+        stuck_for_submit(&h);
+        h.w.swallow_enter.set(true);
+        wake_run(&h, wake_cells("bsr", None, None));
+        let text = fs::read_to_string(h.paths(&Opts::default()).wake_sends()).unwrap();
+        assert!(text.contains("\"outcome\":\"not-submitted\""), "{text}");
+        assert!(!text.contains(DEFAULT_NUDGE), "{text}");
+        // a board sending is recorded as the board wake's, and no board text is in it
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        let text = fs::read_to_string(h.paths(&Opts::default()).wake_sends()).unwrap();
+        assert!(
+            text.contains("\"wake\":\"board\"") && text.contains("\"outcome\":\"submitted\""),
+            "{text}"
+        );
+        assert!(!text.contains("SECRET-BOARD-BODY"), "{text}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wake_send_record_past_its_limit_keeps_only_the_newer_half_and_an_unwritable_one_changes_nothing(
+    ) {
+        // past the named limit the old half goes: the record is still whole lines, and the
+        // sending's own line is the last of them
+        let h = H::new();
+        stuck_for_submit(&h);
+        let file = h.paths(&Opts::default()).wake_sends();
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let old = "x\n".repeat((crate::fleet_wake::WAKE_SENDS_MAX_BYTES / 2 + 16) as usize);
+        fs::write(&file, old).unwrap();
+        wake_run(&h, wake_cells("bsr", None, None));
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(
+            (text.len() as u64) <= crate::fleet_wake::WAKE_SENDS_MAX_BYTES,
+            "{} bytes",
+            text.len()
+        );
+        let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert_eq!(last["outcome"], "submitted");
+        assert!(
+            text.lines().all(|l| l == "x" || l.starts_with('{')),
+            "{text:.80}"
+        );
+
+        // unwritable: one line said, the wake went all the same
+        let h = H::new();
+        stuck_for_submit(&h);
+        let file = h.paths(&Opts::default()).wake_sends();
+        fs::create_dir_all(&file).unwrap();
+        let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(wake_actions(&h), [WOKEN]);
+        assert!(
+            said.iter()
+                .filter(|l| l.contains("wake-send record"))
+                .count()
+                == 1,
+            "{said:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -7792,6 +8159,131 @@ mod tests {
         minutes(&h, 1);
         assert_eq!(wake_run(&h, row()).0, 0);
         assert!(wake_state(&h).episode.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rate_limit_with_a_future_reset_is_not_typed_into_or_counted_until_the_reset() {
+        let h = H::new();
+        let resets_at = h.now.get() + 1800;
+        stuck_session(
+            &h,
+            "bsr",
+            "idle",
+            &[rate_limit_line("r-1", Some(resets_at))],
+        );
+        let row = || wake_cells("bsr", None, Some(NOTIFY));
+        // two ordinary rounds before the reset: no key, no try counted, no notice -- the
+        // episode is made and kept, and each round says it waits for the quota
+        for _ in 0..2 {
+            let (code, said) = wake_run(&h, row());
+            assert_eq!(code, 0, "{said:?}");
+            assert!(h.w.keys().is_empty(), "{:?}", h.w.keys());
+            assert!(h.w.sent().is_empty());
+            assert!(
+                wake_actions(&h)
+                    .last()
+                    .unwrap()
+                    .starts_with("skip:quota-until-"),
+                "{:?}",
+                wake_actions(&h)
+            );
+            let ep = wake_state(&h).episode.expect("the episode is still made");
+            assert_eq!(
+                (ep.wakes, ep.last_wake_at, ep.gave_up, ep.notified_at),
+                (0, None, false, None)
+            );
+            assert!(h.posts.borrow().is_empty(), "no notice before the reset");
+        }
+        // at the reset: the usual stuck wake, with its first try counted then
+        minutes(&h, 31);
+        assert!(h.now.get() >= resets_at);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 1, "one nudge at the reset");
+        assert_eq!(h.w.sent()[0].1, DEFAULT_NUDGE);
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+        assert!(h.posts.borrow().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rate_limit_with_no_usable_reset_or_another_error_is_woken_as_today() {
+        let mut unusable = rate_limit_line("r-1", Some(1_800_000_000));
+        unusable["quotaLimits"]["resetsAt"] = json!("soon");
+        for line in [
+            rate_limit_line("r-1", None),
+            unusable,
+            rate_limit_line("r-1", Some(0)),
+            auth_failed_line("a-1"),
+            api_error_line("a-2"),
+        ] {
+            let h = H::new();
+            stuck_session(&h, "bsr", "idle", &[line]);
+            let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
+            assert_eq!(code, 0, "{said:?}");
+            assert_eq!(h.w.sent().len(), 1, "woken at once, as today");
+            assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tries_used_before_a_quota_refusal_neither_give_up_nor_notify_before_the_reset() {
+        let h = H::new();
+        let (_, claude, _) = stuck_session(&h, "bsr", "idle", &[api_error_line("e-1")]);
+        let dir = format!("{}/bsr", h.home());
+        let row = || wake_cells("bsr", None, Some(NOTIFY));
+        // the tries are spent on ordinary failures, one retry interval apart
+        for _ in 0..3 {
+            assert_eq!(wake_run(&h, row()).0, 0);
+            minutes(&h, 15);
+        }
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 3);
+        // now the failure is the quota, resetting half an hour on: although the interval has
+        // passed (today's give-up point), this round types nothing, gives up nothing and
+        // tells nobody
+        let resets_at = h.now.get() + 1800;
+        claude_files(
+            &h,
+            claude,
+            "idle",
+            &dir,
+            &[rate_limit_line("r-2", Some(resets_at))],
+        );
+        let sent = h.w.sent().len();
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "not cannot-wake before the reset: {said:?}");
+        assert_eq!(h.w.sent().len(), sent, "nothing typed");
+        let ep = wake_state(&h).episode.unwrap();
+        assert_eq!(
+            (ep.wakes, ep.gave_up, ep.notified_at),
+            (3, false, None),
+            "the spent tries stay, ungiven-up"
+        );
+        assert!(h.posts.borrow().is_empty(), "no notice before the reset");
+        assert!(wake_actions(&h)
+            .last()
+            .unwrap()
+            .starts_with("skip:quota-until-"));
+        // at the reset the episode goes on as today with the tries it had: still stopped after
+        // the interval past the max is `cannot-wake`, exit 5, and the board is told
+        minutes(&h, 31);
+        assert!(h.now.get() >= resets_at);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, crate::fleet_ensure::WAKE_EXIT, "{said:?}");
+        assert_eq!(h.w.sent().len(), sent, "still nothing typed past the max");
+        let ep = wake_state(&h).episode.unwrap();
+        assert!(ep.gave_up && ep.notified_at.is_some());
+        assert_eq!(
+            h.posts.borrow().clone(),
+            [(
+                "claude-code".to_owned(),
+                "NUC".to_owned(),
+                "claudecat@me".to_owned(),
+                "me/bsr: api-error not woken after 3 tries".to_owned()
+            )]
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -11621,8 +12113,9 @@ mod tests {
             "{BOOT_UNIT_TIMEOUT}"
         );
         // the boot wake types one session after another, each up to its submit's longest
-        // (about 32 s); with every row a session of its own it still fits, without the slack
-        let typing = rows * Duration::from_secs(32);
+        // (about 35 s, the idle-confirm interval included); with every row a session of its
+        // own it still fits, without the slack
+        let typing = rows * Duration::from_secs(35);
         assert!(
             Duration::from_secs(minutes * 60) >= waits + rows * per_row + typing + posts + push,
             "{BOOT_UNIT_TIMEOUT}"
@@ -12127,6 +12620,57 @@ mod tests {
         writeln!(file, "{line}").unwrap();
     }
 
+    /// After the boot wake's Enter (press 1) the claude goes busy and `line` lands in its
+    /// transcript; once the error has been read busy (the confirm reading, then the watch's
+    /// first look), it is idle again at the next reading. `sightings` counts the readings
+    /// that already see `line`'s uuid in the transcript.
+    #[cfg(target_os = "linux")]
+    fn busy_then_line(h: &H, session: &str, pid: u32, line: Value) {
+        works_after(h, 1, session, pid);
+        let home = h.home();
+        let (session2, line2) = (session.to_owned(), line.clone());
+        after_press(h, 1, move |_| transcript_gains(&home, &session2, &line2));
+        let uuid = line["uuid"].as_str().unwrap_or("").to_owned();
+        let (home, session, marker, sightings) =
+            (h.home(), session.to_owned(), h.marker(), Cell::new(0));
+        *h.w.at_snapshot.borrow_mut() = Some(Box::new(move |_| {
+            if !marker.exists() {
+                return;
+            }
+            let slug: String = format!("{home}/{session}")
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            let text = fs::read_to_string(
+                Path::new(&home).join(format!(".claude/projects/{slug}/s1.jsonl")),
+            )
+            .unwrap_or_default();
+            if text.contains(&uuid) {
+                sightings.set(sightings.get() + 1);
+                if sightings.get() == 3 {
+                    status_is(&home, &session, pid, "idle");
+                }
+            }
+        }));
+    }
+
+    /// A boot wake busy a moment, refused by the quota, idle again at the reset half an
+    /// hour on. Returns the claude, its pane and the reset time.
+    #[cfg(target_os = "linux")]
+    fn refused_boot(h: &H) -> (u32, String, u64) {
+        watched(h);
+        let (claude, pane) = restored(h, "bsr");
+        let resets_at = h.now.get() + 1800;
+        busy_then_line(h, "bsr", claude, rate_limit_line("r-1", Some(resets_at)));
+        let (code, said) = boot(h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            boot_actions(h),
+            ["boot-wake:woken", "boot-wake:refused:rate_limit"]
+        );
+        (claude, pane, resets_at)
+    }
+
     /// The claude takes the Enter that is press `n` and goes to work.
     #[cfg(target_os = "linux")]
     fn works_after(h: &H, n: usize, session: &str, pid: u32) {
@@ -12234,8 +12778,11 @@ mod tests {
         assert!(!body.contains("已恢復"), "{body}");
         assert_eq!(watcher_line(&h), first_line(&h, "ok"));
         assert_eq!(boot_actions(&h), ["boot-wake:woken", "boot-wake:moved"]);
-        // the pane set's stable wait and the two waits of the typing: neither of the wake's own
-        assert_eq!(waited(&h), 5 + 2);
+        // the pane set's stable wait and the typing's waits (the idle-confirm interval, the
+        // settle after the typing and one confirm poll), then the claude's own moved window
+        // to its deadline: `busy` with a readable transcript and no line yet is not decided
+        // at once, so the whole window is waited out before it is movement
+        assert_eq!(waited(&h), 5 + 2 + 1 + 1 + 120);
     }
 
     #[cfg(target_os = "linux")]
@@ -12314,9 +12861,10 @@ mod tests {
         status_is(&h.home(), "bsr", claude, "idle");
         boot(&h, vec![telling("bsr", NOTIFY)]);
         assert_eq!(h.w.keys().len(), 2, "a second --boot of the same boot");
+        // seen moving in the first run, its own mark says so here too
         assert_eq!(
             wake_lines(&posted(&h)[0].2),
-            "叫醒後有動：無\n叫醒後沒動：無\n沒有叫醒：\n  bsr: 這次開機已經叫醒過"
+            "叫醒後有動：bsr\n叫醒後沒動：無\n沒有叫醒：無"
         );
         assert_eq!(watcher_line(&h), first_line(&h, "ok"));
         h.push(vec![telling("bsr", NOTIFY)]);
@@ -12361,13 +12909,122 @@ mod tests {
         assert_eq!(boot_actions(&h), ["boot-wake:skip:state-unwritable"]);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_boot_after_a_not_submitted_wake_retypes_nothing_and_says_not_confirmed() {
+        let h = H::new();
+        watched(&h);
+        restored(&h, "bsr");
+        h.w.swallow_enter.set(true);
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(boot_actions(&h), ["boot-wake:not-submitted"]);
+        let keys = h.w.keys().len();
+        assert!(keeps_a_boot_text(&h), "the text may still be in the box");
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(
+            h.w.keys().len(),
+            keys,
+            "a second --boot types nothing again"
+        );
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            "叫醒後有動：無\n叫醒後沒動：\n  bsr: 這次開機已經叫醒過，但沒有確認送出；不重打\n沒有叫醒：無"
+        );
+        assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_seen_moving_with_its_text_still_kept_is_moved_on_the_second_boot() {
+        let h = H::new();
+        watched(&h);
+        let (claude, _) = restored(&h, "bsr");
+        // busy from remote input right after the text went in: no Enter is pressed into it,
+        // the text stays kept, and the claude is seen moving all the same
+        works_after(&h, 0, "bsr", claude);
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(h.w.keys().len(), 1, "the text, no Enter: {:?}", h.w.keys());
+        assert!(
+            keeps_a_boot_text(&h),
+            "boot_left is not dropped on movement"
+        );
+        assert!(
+            StateFile::read(&h.paths(&Opts::default()).state())
+                .unwrap()
+                .boot_moved
+                .contains("bsr"),
+            "its own seen-moving mark is written"
+        );
+        assert!(posted(&h)[0].2.contains("\n叫醒後有動：bsr\n"));
+        let sends = fs::read_to_string(h.paths(&Opts::default()).wake_sends()).unwrap();
+        assert!(
+            sends.contains("\"wake\":\"boot\"") && sends.contains("\"outcome\":\"given-up\""),
+            "{sends}"
+        );
+        status_is(&h.home(), "bsr", claude, "idle");
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(h.w.keys().len(), 1, "a second --boot types nothing again");
+        // moved by its own mark, not "not confirmed" by the text still kept
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            "叫醒後有動：bsr\n叫醒後沒動：無\n沒有叫醒：無"
+        );
+        assert_eq!(watcher_line(&h), first_line(&h, "ok"));
+        assert!(
+            keeps_a_boot_text(&h),
+            "still kept: the text may still be in the box"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_run_started_more_than_the_limit_after_the_boot_types_nothing() {
+        let h = H::new();
+        watched(&h);
+        restored(&h, "bsr");
+        // the run starts more than an hour after this boot: its text would say the machine
+        // has just restarted, so nothing is typed, no mark is written, and `ok` stays
+        minutes(&h, 61);
+        let (code, said) = boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty(), "{:?}", h.w.keys());
+        assert!(marked(&h).is_empty(), "no mark is written");
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            "叫醒後有動：無\n叫醒後沒動：無\n沒有叫醒：\n  bsr: 這次開機已經很久了，不叫醒"
+        );
+        assert_eq!(watcher_line(&h), first_line(&h, "ok"));
+        assert_eq!(boot_actions(&h), ["boot-wake:skip:too-late"]);
+        // within the limit: typed as before
+        let h = H::new();
+        watched(&h);
+        let (claude, _) = restored(&h, "bsr");
+        works_after(&h, 1, "bsr", claude);
+        minutes(&h, 30);
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(h.w.sent().len(), 1);
+        assert!(posted(&h)[0].2.contains("\n叫醒後有動：bsr\n"));
+    }
+
     #[test]
     fn a_state_file_from_before_the_boot_wake_reads_and_one_with_no_mark_is_written_as_before() {
         let old: StateFile = serde_json::from_str(r#"{"boot":"b","rows":{}}"#).unwrap();
-        assert!(old.boot_woken.is_empty() && old.boot_left.is_empty());
+        assert!(old.boot_woken.is_empty() && old.boot_left.is_empty() && old.boot_moved.is_empty());
         assert_eq!(
             serde_json::to_string(&old).unwrap(),
             r#"{"boot":"b","rows":{}}"#
+        );
+        // a file holding the removed `boot_refused` field still loads (it is simply not read)
+        let kept: StateFile = serde_json::from_str(
+            r#"{"boot":"b","rows":{},"boot_refused":{"bsr":{"claude":{"pid":7,"start":null},"error":"rate_limit","resets_at":1798765432,"nudge":"x","transcript_path":"/nowhere","transcript_offset":12}}}"#,
+        )
+        .unwrap();
+        assert_eq!(kept.boot, "b");
+        assert_eq!(
+            serde_json::to_string(&kept).unwrap(),
+            r#"{"boot":"b","rows":{}}"#,
+            "the removed field is not written back"
         );
     }
 
@@ -12395,7 +13052,227 @@ mod tests {
             transcript_gains(&home, "bsr", &api_error_line("a-1"));
         });
         boot(&h, vec![telling("bsr", NOTIFY)]);
-        assert!(posted(&h)[0].2.contains("\n叫醒後有動：無\n"));
+        // the failed call alone is a refusal, not the old "no movement": its line carries
+        // no error word, so the report names no error
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            "叫醒後有動：無\n叫醒後沒動：\n  bsr: 叫醒了，但 claude 回 API 錯誤（API 錯誤）\n沒有叫醒：無"
+        );
+        assert!(!posted(&h)[0].2.contains("SECRET-TRANSCRIPT-TEXT"));
+        assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+        assert_eq!(
+            boot_actions(&h),
+            ["boot-wake:woken", "boot-wake:refused:API 錯誤"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn busy_then_a_rate_limit_line_is_refused_not_moved_and_the_reset_is_reported() {
+        let h = H::new();
+        watched(&h);
+        let (claude, _) = restored(&h, "bsr");
+        let resets_at = h.now.get() + 1800;
+        busy_then_line(&h, "bsr", claude, rate_limit_line("r-1", Some(resets_at)));
+        let (code, said) = boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(code, 0, "{said:?}");
+        let clock = crate::fleet_afk::local_hhmm(&rfc3339_utc(resets_at));
+        let same_day = crate::fleet_report::local_time(h.now.get()).get(..10)
+            == crate::fleet_report::local_time(resets_at).get(..10);
+        let words = if same_day {
+            format!("叫醒了，但額度用完，{clock} 重置")
+        } else {
+            format!(
+                "叫醒了，但額度用完，{} {clock} 重置",
+                crate::fleet_report::local_time(resets_at)
+                    .get(..10)
+                    .unwrap()
+            )
+        };
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            format!("叫醒後有動：無\n叫醒後沒動：\n  bsr: {words}\n沒有叫醒：無")
+        );
+        assert!(!posted(&h)[0].2.contains("SECRET-TRANSCRIPT-TEXT"));
+        assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+        assert_eq!(
+            boot_actions(&h),
+            ["boot-wake:woken", "boot-wake:refused:rate_limit"]
+        );
+        let state = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        assert!(!state.boot_moved.contains("bsr"), "not moved");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn busy_then_other_refusals_are_refused_with_their_words() {
+        for (line, words, logged) in [
+            (
+                auth_failed_line("a-1"),
+                "叫醒了，但 claude 回 API 錯誤（authentication_failed）",
+                "boot-wake:refused:authentication_failed",
+            ),
+            (
+                rate_limit_line("r-1", None),
+                "叫醒了，但額度用完，重置時間不明",
+                "boot-wake:refused:rate_limit",
+            ),
+        ] {
+            let h = H::new();
+            watched(&h);
+            let (claude, _) = restored(&h, "bsr");
+            busy_then_line(&h, "bsr", claude, line);
+            let (code, said) = boot(&h, vec![telling("bsr", NOTIFY)]);
+            assert_eq!(code, 0, "{said:?}");
+            assert_eq!(
+                wake_lines(&posted(&h)[0].2),
+                format!("叫醒後有動：無\n叫醒後沒動：\n  bsr: {words}\n沒有叫醒：無")
+            );
+            assert!(!posted(&h)[0].2.contains("SECRET-TRANSCRIPT-TEXT"));
+            assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+            assert_eq!(boot_actions(&h), ["boot-wake:woken", logged]);
+            let state = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+            assert!(!state.boot_moved.contains("bsr"), "not moved");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_line_after_a_rate_limit_error_is_moved() {
+        let h = H::new();
+        watched(&h);
+        let (claude, _) = restored(&h, "bsr");
+        busy_then_line(
+            &h,
+            "bsr",
+            claude,
+            rate_limit_line("r-1", Some(h.now.get() + 1800)),
+        );
+        // the retry answers: a real line after the error, at the reading after busy saw it
+        let home = h.home();
+        let readings = Cell::new(0);
+        let marker = h.marker();
+        let uuid_home = home.clone();
+        *h.w.at_snapshot.borrow_mut() = Some(Box::new(move |_| {
+            if !marker.exists() {
+                return;
+            }
+            let slug: String = format!("{uuid_home}/bsr")
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            let text = fs::read_to_string(
+                Path::new(&uuid_home).join(format!(".claude/projects/{slug}/s1.jsonl")),
+            )
+            .unwrap_or_default();
+            if text.contains("r-1") {
+                readings.set(readings.get() + 1);
+                if readings.get() == 3 {
+                    status_is(&uuid_home, "bsr", claude, "idle");
+                    transcript_gains(&uuid_home, "bsr", &answer_line("a-real"));
+                }
+            }
+        }));
+        let (code, said) = boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(code, 0, "{said:?}");
+        assert!(posted(&h)[0].2.contains("\n叫醒後有動：bsr\n"), "{said:?}");
+        assert_eq!(watcher_line(&h), first_line(&h, "ok"));
+        assert_eq!(boot_actions(&h), ["boot-wake:woken", "boot-wake:moved"]);
+        let state = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        assert!(state.boot_moved.contains("bsr"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_wake_refused_by_the_quota_is_woken_by_an_ordinary_ensure_only_after_the_reset() {
+        let h = H::new();
+        let (_, _, resets_at) = refused_boot(&h);
+        let keys = h.w.keys();
+        // before the reset: an ordinary ensure types nothing -- the quota is still used up, so
+        // the ordinary stuck wake waits for the reset instead of spending a try on a refusal;
+        // the episode is made, but nothing is counted and nobody is told
+        let (code, said) = wake_run(&h, telling("bsr", NOTIFY));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.keys(), keys, "before resetsAt");
+        assert!(
+            wake_actions(&h)
+                .last()
+                .unwrap()
+                .starts_with("skip:quota-until-"),
+            "{:?}",
+            wake_actions(&h)
+        );
+        let ep = wake_state(&h).episode.expect("the episode is still made");
+        assert_eq!((ep.wakes, ep.gave_up, ep.notified_at), (0, false, None));
+        // at the reset: the ordinary stuck wake (the row's own nudge, not the boot text) types
+        // exactly one nudge, and counts it
+        minutes(&h, 31);
+        assert!(h.now.get() >= resets_at);
+        let sent_before = h.w.sent().len();
+        let (code, said) = wake_run(&h, telling("bsr", NOTIFY));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), sent_before + 1, "exactly one nudge");
+        assert_eq!(h.w.sent().last().unwrap().1, DEFAULT_NUDGE);
+        assert_eq!(
+            h.w.keys()[keys.len()..],
+            [format!("type {DEFAULT_NUDGE}"), "Enter".to_owned()]
+        );
+        assert_eq!(wake_state(&h).episode.unwrap().wakes, 1);
+        // and no second nudge inside the retry interval
+        let keys_len = h.w.keys().len();
+        wake_run(&h, telling("bsr", NOTIFY));
+        assert_eq!(h.w.keys().len(), keys_len);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_session_has_its_own_moved_deadline_from_its_own_submission() {
+        let h = H::new();
+        watched(&h);
+        restored(&h, "early");
+        let (late, _) = restored(&h, "late");
+        status_is(&h.home(), "late", late, "busy");
+        // `early` is submitted at once, `late` comes to its prompt half a minute on. Then
+        // both answer at one moment: after the window of `early` closed, inside `late`'s
+        let sent = Rc::new(Cell::new(None));
+        let (at, clock) = (Rc::clone(&sent), Rc::clone(&h.clock.0));
+        after_press(&h, 1, move |_| at.set(Some(clock.get())));
+        let (clock, home) = (Rc::clone(&h.clock.0), h.home());
+        let (prompted, answered) = (Cell::new(false), Cell::new(false));
+        *h.w.at_snapshot.borrow_mut() = Some(Box::new(move |_| {
+            let Some(sent) = sent.get() else {
+                return;
+            };
+            if clock.get() >= sent + 30 && !prompted.replace(true) {
+                status_is(&home, "late", late, "idle");
+            }
+            if clock.get() >= sent + 130 && !answered.replace(true) {
+                transcript_gains(&home, "early", &answer_line("e"));
+                transcript_gains(&home, "late", &answer_line("l"));
+            }
+        }));
+        let (code, said) = boot(&h, vec![telling("early", NOTIFY), telling("late", NOTIFY)]);
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 2, "{said:?}");
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            "叫醒後有動：late\n叫醒後沒動：\n  early: 已送出，2 分鐘內沒有動靜\n沒有叫醒：無"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_boot_does_not_call_a_refused_session_ok() {
+        let h = H::new();
+        refused_boot(&h);
+        let keys = h.w.keys();
+        let (code, said) = boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.keys(), keys, "nothing is typed again");
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            "叫醒後有動：無\n叫醒後沒動：\n  bsr: 這次開機已經送過叫醒字句，結果沒有再讀一次\n沒有叫醒：無"
+        );
         assert_eq!(watcher_line(&h), first_line(&h, "partial"));
     }
 
@@ -12419,7 +13296,7 @@ mod tests {
             boot_actions(&h),
             ["boot-wake:woken", "boot-wake:no-movement"]
         );
-        assert_eq!(waited(&h), 5 + 2 + 120);
+        assert_eq!(waited(&h), 5 + 2 + 1 + 1 + 120);
     }
 
     #[cfg(target_os = "linux")]
@@ -12444,7 +13321,11 @@ mod tests {
             wake_lines(&one_post(&h)),
             "叫醒後有動：無\n叫醒後沒動：\n  bsr: 無法判斷\n沒有叫醒：無"
         );
-        assert_eq!(waited(&h), 5 + 2, "a claude that is gone is not waited for");
+        assert_eq!(
+            waited(&h),
+            5 + 2 + 1 + 1,
+            "a claude that is gone is not waited for"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -12501,7 +13382,9 @@ mod tests {
         }
         boot(&h, rows());
         assert_eq!(h.w.sent().len(), 3);
-        assert_eq!(waited(&h), 5 + 3 * 2 + 120, "not 120 for each");
+        // each typing waits idle-confirm 2 + settle 1 + one confirm poll 1; then one moved
+        // window from the last submission (the windows overlap), not 120 for each
+        assert_eq!(waited(&h), 5 + 3 * 4 + 120, "not 120 for each");
     }
 
     #[cfg(target_os = "linux")]
@@ -12806,12 +13689,14 @@ mod tests {
             wake_lines(&posted(&h)[0].2),
             "叫醒後有動：fast\n叫醒後沒動：\n  slow: 已送出，2 分鐘內沒有動靜\n沒有叫醒：無"
         );
+        // `fast` was seen busy with a readable transcript and no line: not decided until
+        // its own deadline, which is before `slow`'s (it was submitted first)
         assert_eq!(
             boot_actions(&h),
             [
                 "boot-wake:woken",
-                "boot-wake:moved",
                 "boot-wake:woken",
+                "boot-wake:moved",
                 "boot-wake:no-movement"
             ]
         );
