@@ -747,6 +747,14 @@ pub fn collect() -> FleetSnapshot {
         .expect("without require_host, collect_inner always collects")
 }
 
+/// The collector's one line for a host name that cannot be told (`collect_within`'s
+/// `require_host` rule below). The push tells this one failure apart from every other
+/// collector error by matching it whole (`fleet_cmd::push_run_inner`), so the sentence
+/// stands in this one place only: the collector, that check, the push-failed phrase for
+/// the kind, and the tests all name this constant, and rewording it in one place cannot
+/// silently turn the kind into `Other` in another.
+pub const HOST_NAME_UNKNOWN: &str = "this machine's host name cannot be told";
+
 /// `collect` under a deadline, for `fleet push`: told how much time it has, it gives every
 /// subprocess in it at most `min(its own bound, what is left)` -- the host name's command, the
 /// tmux pane list, the desired-sessions report and the tool probes -- so it ends by itself at
@@ -778,7 +786,7 @@ fn collect_inner(
     let host = match crate::host::resolve_host_within(budget.allow(crate::host::HOSTNAME_BUDGET)) {
         Some(host) => host,
         None if require_host => {
-            return Err("this machine's host name cannot be told".to_owned());
+            return Err(HOST_NAME_UNKNOWN.to_owned());
         }
         None => "unknown".into(),
     };

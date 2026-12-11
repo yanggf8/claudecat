@@ -272,7 +272,7 @@ mod tests {
         let store = Store {
             config: crate::fleet_store::Config {
                 url: "turso://db.example.io".into(),
-                token: "T".into(),
+                token: "SECRET-TOKEN".into(),
             },
             http: &m,
             timeout: Duration::from_secs(2),
@@ -328,7 +328,7 @@ mod tests {
             let store = Store {
                 config: crate::fleet_store::Config {
                     url: "turso://db.example.io".into(),
-                    token: "T".into(),
+                    token: "SECRET-TOKEN".into(),
                 },
                 http: &m,
                 timeout: Duration::from_secs(2),
@@ -397,7 +397,7 @@ mod tests {
         let store = Store {
             config: crate::fleet_store::Config {
                 url: "turso://db.example.io".into(),
-                token: "T".into(),
+                token: "SECRET-TOKEN".into(),
             },
             http: &m,
             timeout: Duration::from_secs(2),

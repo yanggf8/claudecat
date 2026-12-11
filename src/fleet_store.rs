@@ -1,7 +1,11 @@
 //! Turso storage for fleet snapshots over the HTTP pipeline API (`POST <db>/v2/pipeline`).
 //! One row per host in `claudecat_fleet`; credentials come from the environment or from the
-//! file `cort memory configure` writes. The token never appears in output or error text.
-use crate::fleet::FleetSnapshot;
+//! file `cort memory configure` writes. Whitespace around the token is trimmed, and a token
+//! that is then empty, holds anything but visible ASCII, or looks like a URL is refused --
+//! naming where it came from, never the token -- as is a URL with no accepted scheme, so
+//! the token never appears in output or error text; an error text that holds the token is
+//! replaced whole (see `scrub_token`).
+use crate::fleet::{FleetSnapshot, HOST_NAME_UNKNOWN};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -56,6 +60,8 @@ pub const SELECT_WAKE_SQL: &str =
 /// How the error of a statement Turso refused begins (`Store::pipeline`), as told apart from a
 /// database that was not reached at all.
 pub(crate) const STATEMENT_FAILED: &str = "Turso statement failed";
+/// The one line for a refused token (HTTP 401/403).
+const TOKEN_REFUSED: &str = "Turso rejected the token (HTTP 401/403); re-run `cort memory configure --url URL --token-stdin` with a valid token";
 
 /// Database URL and auth token. `Debug` hides the token.
 #[derive(Clone, PartialEq)]
@@ -70,11 +76,115 @@ impl std::fmt::Debug for Config {
     }
 }
 
+/// What kind of failure an error is, decided where it arose -- the HTTP answer, the
+/// transport, the pipeline reply, a phase deadline, the collector -- never by searching
+/// the finished sentence. One fixed lower-case word each: the push note stores the word
+/// (and, for `Http`, the status number beside it), never any text of an error.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailKind {
+    NoConfig,
+    ConfigBroken,
+    TokenRefused,
+    Unreachable,
+    Http,
+    StatementRefused,
+    TimedOut,
+    HostUnknown,
+    Other,
+}
+
+impl FailKind {
+    /// The word the note file stores for this kind: its serde name, quotes off.
+    pub(crate) fn word(&self) -> String {
+        serde_json::to_string(self)
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_owned()
+    }
+
+    /// The kind a stored word names, or `None` where it names none. The word is the
+    /// serde name `word` spells, so this is the same mapping read the other way.
+    pub(crate) fn parse(word: &str) -> Option<FailKind> {
+        serde_json::from_str(&format!("\"{word}\"")).ok()
+    }
+
+    /// The kind in words of ours, for `push_failed`'s one line: the store kinds in
+    /// their fixed sentences, the push-only kinds in short ones.
+    pub(crate) fn phrase(&self, http_status: Option<u16>) -> String {
+        match self {
+            FailKind::NoConfig => "no usable configuration".to_owned(),
+            FailKind::ConfigBroken => "the configuration is broken".to_owned(),
+            FailKind::TimedOut => "it timed out".to_owned(),
+            FailKind::HostUnknown => HOST_NAME_UNKNOWN.to_owned(),
+            FailKind::Other => "it failed for another reason".to_owned(),
+            kind => kind.fixed_text(http_status),
+        }
+    }
+
+    /// Our fixed sentence for a kind, with no detail from any error text: what replaces
+    /// a whole error text that holds the token (`scrub_token`).
+    fn fixed_text(&self, http_status: Option<u16>) -> String {
+        match self {
+            FailKind::TokenRefused => TOKEN_REFUSED.to_owned(),
+            FailKind::Unreachable => "cannot reach Turso".to_owned(),
+            FailKind::Http => match http_status {
+                Some(code) => format!("Turso answered HTTP {code}"),
+                None => "Turso answered HTTP".to_owned(),
+            },
+            FailKind::StatementRefused => STATEMENT_FAILED.to_owned(),
+            _ => "Turso request failed".to_owned(),
+        }
+    }
+}
+
+/// A Turso error with its kind beside its text: callers that only print it read `text`
+/// (byte for byte as it was), and the push note reads `kind` and never the text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreError {
+    pub kind: FailKind,
+    pub http_status: Option<u16>,
+    pub text: String,
+}
+
+impl StoreError {
+    fn new(kind: FailKind, text: String) -> StoreError {
+        StoreError {
+            kind,
+            http_status: None,
+            text,
+        }
+    }
+    pub(crate) fn other(text: String) -> StoreError {
+        StoreError::new(FailKind::Other, text)
+    }
+    fn http(code: u16) -> StoreError {
+        StoreError {
+            kind: FailKind::Http,
+            http_status: Some(code),
+            text: format!("Turso answered HTTP {code}"),
+        }
+    }
+}
+
 /// The HTTP layer, behind a trait so tests never touch the network.
 pub trait Http {
     /// POST `body` as JSON with a bearer token; returns the response body.
     fn post(&self, url: &str, token: &str, body: &str, timeout: Duration)
         -> Result<String, String>;
+    /// `post` with the kind of a failure beside its text. The default keeps a plain
+    /// implementation's text and calls it `Other`; `UreqHttp` decides the kind where each
+    /// answer arises.
+    fn post_typed(
+        &self,
+        url: &str,
+        token: &str,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<String, StoreError> {
+        self.post(url, token, body, timeout)
+            .map_err(StoreError::other)
+    }
 }
 
 pub struct UreqHttp;
@@ -87,6 +197,17 @@ impl Http for UreqHttp {
         body: &str,
         timeout: Duration,
     ) -> Result<String, String> {
+        self.post_typed(url, token, body, timeout)
+            .map_err(|e| e.text)
+    }
+
+    fn post_typed(
+        &self,
+        url: &str,
+        token: &str,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<String, StoreError> {
         // The one true thing about ureq 2.12.1's timeouts (its vendored `agent.rs`,
         // `stream.rs` and `resolve.rs`): `.timeout_connect()` defaults to 30 s and takes
         // precedence over `.timeout()` for the connect, so both are set here to `timeout`.
@@ -101,7 +222,12 @@ impl Http for UreqHttp {
         // `timeout` only inside that one resolution (past it, the deadline is already
         // spent and the next check fails); `fleet_cmd::run_phase`'s thread backstop is
         // what bounds the push around it.
+        // No redirect is followed: Turso's pipeline never answers one, and the token and the
+        // host stay where they were configured instead of following a `Location` elsewhere
+        // (a redirected request could also name that other host in its errors). A 3xx is
+        // answered below with the one line `Turso answered HTTP <code>`.
         let agent = ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(timeout)
             .timeout(timeout)
             .build();
@@ -111,15 +237,97 @@ impl Http for UreqHttp {
             .set("Content-Type", "application/json")
             .send_string(body)
         {
-            Ok(resp) => resp.into_string().map_err(|e| format!("reading response: {e}")),
-            Err(ureq::Error::Status(401 | 403, _)) => {
-                Err("Turso rejected the token (HTTP 401/403); re-run `cort memory configure --url URL --token-stdin` with a valid token".into())
-            }
-            Err(ureq::Error::Status(code, _)) => Err(format!("Turso answered HTTP {code}")),
-            // The transport error text names the host, never a header.
-            Err(ureq::Error::Transport(t)) => Err(format!("cannot reach Turso: {t}")),
+            // With `redirects(0)` a 3xx arrives as an `Ok` response; it is Turso answering
+            // HTTP <code>, never a reply to read (its body is no pipeline result).
+            Ok(resp) if (300..400).contains(&resp.status()) => Err(StoreError::http(resp.status())),
+            Ok(resp) => resp.into_string().map_err(|e| StoreError {
+                kind: FailKind::Other,
+                http_status: None,
+                text: scrub_token(
+                    format!("reading response: {e}"),
+                    token,
+                    "reading response failed",
+                ),
+            }),
+            Err(ureq::Error::Status(401 | 403, _)) => Err(StoreError::new(
+                FailKind::TokenRefused,
+                TOKEN_REFUSED.to_owned(),
+            )),
+            Err(ureq::Error::Status(code, _)) => Err(StoreError::http(code)),
+            // The transport error text names the host, and for a header ureq cannot send it
+            // spells the whole header line, token included (`invalid header 'Authorization:
+            // Bearer …'`) -- ureq does say that, for a token holding a newline, a control
+            // character or a non-ASCII one. Where the text holds the token it is therefore
+            // replaced whole here, whatever it says.
+            Err(ureq::Error::Transport(t)) => Err(StoreError {
+                kind: FailKind::Unreachable,
+                http_status: None,
+                text: scrub_token(
+                    format!("cannot reach Turso: {t}"),
+                    token,
+                    "cannot reach Turso",
+                ),
+            }),
         }
     }
+}
+
+/// `text`, or `fallback` whole where `text` holds the token as configured or trimmed (a
+/// token carrying a trailing newline is spelled in a header line with that newline, and
+/// without it in the error's first line). No placeholder is put inside the text. If even
+/// the fixed sentence holds the token (a token such as `the`), that does not matter and
+/// is not handled.
+fn scrub_token(text: String, token: &str, fallback: &str) -> String {
+    for needle in [token, token.trim()] {
+        if !needle.is_empty() && text.contains(needle) {
+            return fallback.to_owned();
+        }
+    }
+    text
+}
+
+/// The token trimmed, then only visible ASCII (0x21..=0x7e) may stand in it. Anything
+/// else -- empty once trimmed, a space or a tab inside, a control or a non-ASCII
+/// character -- is refused with an error naming where the token came from (`from`) and
+/// never the token itself. ureq itself can send spaces and tabs; we refuse them because
+/// no Turso token has any, and one that does was pasted wrong. (A token ureq cannot send
+/// at all it would only answer by spelling it, token included, in its error.) A token
+/// holding `://` looks like a URL pasted into the token's place (the two swapped): it is
+/// refused the same way, without printing it, because as a host in a request URL it would
+/// be spelled out in transport errors.
+fn checked_token(token: &str, from: &str) -> Result<String, String> {
+    let token = token.trim();
+    if token.is_empty() || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(format!(
+            "fleet: the token {from} is empty or holds characters that are not visible ASCII; set a token of visible ASCII only"
+        ));
+    }
+    if token.contains("://") {
+        return Err(format!(
+            "fleet: the token {from} looks like a URL (it contains `://`); check that the URL and the token are not swapped"
+        ));
+    }
+    Ok(token.to_owned())
+}
+
+/// The database URL trimmed, then it must begin with a scheme the pipeline URL accepts
+/// (`http://`, `https://`, `libsql://` or its alias `turso://`) with something after it.
+/// Anything else -- no scheme, another scheme, or nothing after the scheme -- is refused
+/// with an error naming where the URL came from (`from`) and never the URL itself: a URL
+/// holding the token pasted into its place would otherwise be spelled out in transport
+/// errors as the host name.
+fn checked_url(url: &str, from: &str) -> Result<String, String> {
+    let url = url.trim();
+    let rest = ["http://", "https://", "libsql://", "turso://"]
+        .iter()
+        .find_map(|scheme| url.strip_prefix(scheme));
+    let accepted = rest.is_some_and(|rest| !rest.trim_end_matches('/').is_empty());
+    if !accepted {
+        return Err(format!(
+            "fleet: the URL {from} does not start with http://, https://, libsql:// or turso://; set the database URL with one of those schemes"
+        ));
+    }
+    Ok(url.to_owned())
 }
 
 /// `turso://h`, `libsql://h` or `https://h[/]` -> `https://h/v2/pipeline`.
@@ -154,7 +362,12 @@ pub fn cort_config_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf>
 pub fn resolve_config(env: &dyn Fn(&str) -> Option<String>) -> Result<Config, String> {
     let set = |k: &str| env(k).filter(|v| !v.is_empty());
     match (set("CLAUDECAT_FLEET_URL"), set("CLAUDECAT_FLEET_TOKEN")) {
-        (Some(url), Some(token)) => return Ok(Config { url, token }),
+        (Some(url), Some(token)) => {
+            return Ok(Config {
+                url: checked_url(&url, "in CLAUDECAT_FLEET_URL")?,
+                token: checked_token(&token, "in CLAUDECAT_FLEET_TOKEN")?,
+            })
+        }
         (Some(_), None) => return Err("fleet: CLAUDECAT_FLEET_URL is set but CLAUDECAT_FLEET_TOKEN is not; set both or unset the URL".into()),
         (None, Some(_)) => return Err("fleet: CLAUDECAT_FLEET_TOKEN is set but CLAUDECAT_FLEET_URL is not; set both or unset the token".into()),
         (None, None) => {}
@@ -178,7 +391,10 @@ pub fn resolve_config(env: &dyn Fn(&str) -> Option<String>) -> Result<Config, St
             .map(str::to_owned)
     };
     match (field("url"), field("token")) {
-        (Some(url), Some(token)) => Ok(Config { url, token }),
+        (Some(url), Some(token)) => Ok(Config {
+            url: checked_url(&url, &format!("in {}", path.display()))?,
+            token: checked_token(&token, &format!("in {}", path.display()))?,
+        }),
         _ => Err(format!(
             "fleet: {} lacks url or token; re-run `cort memory configure --url URL --token-stdin`",
             path.display()
@@ -402,11 +618,15 @@ pub struct Store<'a, H: Http> {
 impl<H: Http> Store<'_, H> {
     /// Send `statements` (plus a close) in one pipeline call; returns one result per statement.
     pub(crate) fn pipeline(&self, statements: Vec<Value>) -> Result<Vec<Value>, String> {
-        let mut out = Vec::new();
-        for result in self.pipeline_results(statements)? {
-            out.push(result?);
-        }
-        Ok(out)
+        self.pipeline_typed(statements).map_err(|e| e.text)
+    }
+
+    /// `pipeline` with the kind of a failure beside its text: the first statement that failed
+    /// is the failure of the call.
+    pub(crate) fn pipeline_typed(&self, statements: Vec<Value>) -> Result<Vec<Value>, StoreError> {
+        self.pipeline_results_typed(statements)?
+            .into_iter()
+            .collect()
     }
 
     /// Like `pipeline`, but the results are kept apart: one `Err` per statement Turso
@@ -419,30 +639,67 @@ impl<H: Http> Store<'_, H> {
         &self,
         statements: Vec<Value>,
     ) -> Result<Vec<Result<Value, String>>, String> {
+        Ok(self
+            .pipeline_results_typed(statements)
+            .map_err(|e| e.text)?
+            .into_iter()
+            .map(|result| result.map_err(|e| e.text))
+            .collect())
+    }
+
+    /// What every call above is made of. Every error leaving the store passes `scrub_token`
+    /// here or in `UreqHttp::post_typed` -- transport and HTTP texts there, and the statement
+    /// and batch-step messages of a pipeline reply here -- so no text a caller prints can hold
+    /// the token. The kind is decided in the branch that raised it.
+    fn pipeline_results_typed(
+        &self,
+        statements: Vec<Value>,
+    ) -> Result<Vec<Result<Value, StoreError>>, StoreError> {
         let n = statements.len();
         let mut requests = statements;
         requests.push(json!({"type": "close"}));
         let body = json!({"requests": requests}).to_string();
-        let reply = self.http.post(
-            &pipeline_url(&self.config.url),
-            &self.config.token,
-            &body,
-            self.timeout,
-        )?;
+        let reply = self
+            .http
+            .post_typed(
+                &pipeline_url(&self.config.url),
+                &self.config.token,
+                &body,
+                self.timeout,
+            )
+            .map_err(|mut e| {
+                let fallback = e.kind.fixed_text(e.http_status);
+                e.text = scrub_token(e.text, &self.config.token, &fallback);
+                e
+            })?;
         let reply: Value = serde_json::from_str(&reply)
-            .map_err(|_| "Turso sent a reply that is not JSON".to_owned())?;
+            .map_err(|_| StoreError::other("Turso sent a reply that is not JSON".to_owned()))?;
+        // A refused statement and a failed batch step alike: the database's message,
+        // scrubbed whole where it holds the token.
+        let statement_failed = |msg: &str| StoreError {
+            kind: FailKind::StatementRefused,
+            http_status: None,
+            text: scrub_token(
+                format!("{STATEMENT_FAILED}: {msg}"),
+                &self.config.token,
+                STATEMENT_FAILED,
+            ),
+        };
         let results = reply["results"].as_array().cloned().unwrap_or_default();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let Some(result) = results.get(i) else {
-                out.push(Err("Turso reply is missing statement results".to_owned()));
+                out.push(Err(StoreError::other(
+                    "Turso reply is missing statement results".to_owned(),
+                )));
                 continue;
             };
             if result["type"] == "error" {
-                let msg = result["error"]["message"]
-                    .as_str()
-                    .unwrap_or("unknown error");
-                out.push(Err(format!("{STATEMENT_FAILED}: {msg}")));
+                out.push(Err(statement_failed(
+                    result["error"]["message"]
+                        .as_str()
+                        .unwrap_or("unknown error"),
+                )));
                 continue;
             }
             // A batch is `ok` whatever its steps came to: a step that failed says so in
@@ -451,8 +708,9 @@ impl<H: Http> Store<'_, H> {
                 .as_array()
                 .and_then(|errors| errors.iter().find(|e| !e.is_null()))
             {
-                let msg = failed["message"].as_str().unwrap_or("unknown error");
-                out.push(Err(format!("{STATEMENT_FAILED}: {msg}")));
+                out.push(Err(statement_failed(
+                    failed["message"].as_str().unwrap_or("unknown error"),
+                )));
                 continue;
             }
             out.push(Ok(result.clone()));
@@ -461,8 +719,17 @@ impl<H: Http> Store<'_, H> {
     }
 
     pub fn push(&self, snap: &FleetSnapshot) -> Result<(), String> {
-        let payload = serde_json::to_string(snap).map_err(|e| e.to_string())?;
-        self.pipeline(vec![
+        self.push_typed(snap).map_err(|e| e.text)
+    }
+
+    /// `push` with the kind of a failure beside its text, for the push note.
+    pub fn push_typed(&self, snap: &FleetSnapshot) -> Result<(), StoreError> {
+        let payload = serde_json::to_string(snap).map_err(|e| StoreError {
+            kind: FailKind::Other,
+            http_status: None,
+            text: scrub_token(e.to_string(), &self.config.token, "Turso request failed"),
+        })?;
+        self.pipeline_typed(vec![
             execute(CREATE_SQL),
             upsert_request(&snap.host, &snap.collected_at, &payload),
         ])
@@ -1175,6 +1442,169 @@ mod tests {
         };
         let c = resolve_config(&env).unwrap();
         assert_eq!((c.url.as_str(), c.token.as_str()), ("turso://x.io", "T"));
+    }
+
+    /// Whitespace around the token is trimmed, from the environment and from cort's file
+    /// alike: a pasted `"TOKEN\n"` is used as `"TOKEN"`, and the header carries no more
+    /// than the trimmed token.
+    #[test]
+    fn config_trims_whitespace_around_the_token() {
+        let env = |k: &str| match k {
+            "CLAUDECAT_FLEET_URL" => Some("turso://x.io".to_owned()),
+            "CLAUDECAT_FLEET_TOKEN" => Some("TOKEN\n".to_owned()),
+            _ => None,
+        };
+        assert_eq!(resolve_config(&env).unwrap().token, "TOKEN");
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().to_string_lossy().into_owned();
+        fs::write(
+            t.path().join("turso-memory.json"),
+            r#"{"url":"turso://file.io","token":"  FILE-TOKEN\n"}"#,
+        )
+        .unwrap();
+        let env = move |k: &str| (k == "CORT_MEMORY_DIR").then(|| dir.clone());
+        assert_eq!(resolve_config(&env).unwrap().token, "FILE-TOKEN");
+    }
+
+    /// A token holding anything but visible ASCII -- a newline inside it, a non-ASCII
+    /// character, or nothing but whitespace -- is refused, from the environment and from
+    /// cort's file alike: the error names where the token came from and holds none of
+    /// the token itself (not its hidden character, nor a raw newline of its own).
+    #[test]
+    fn config_refuses_a_token_it_cannot_send_without_printing_it() {
+        // The error names where the token came from (`source`) and holds none of it.
+        let check = |err: &str, source: &str, token: &str| {
+            assert!(err.contains(source), "{token:?}: {err}");
+            assert!(!err.contains(token), "{token:?}: {err}");
+            assert!(!err.contains('Ø'), "{token:?}: {err}");
+            assert!(!err.contains('\n'), "{token:?}: {err}");
+        };
+        for token in ["TO\nKEN", "TØKEN", " \n\t "] {
+            let env = |k: &str| match k {
+                "CLAUDECAT_FLEET_URL" => Some("turso://x.io".to_owned()),
+                "CLAUDECAT_FLEET_TOKEN" => Some(token.to_owned()),
+                _ => None,
+            };
+            check(
+                &resolve_config(&env).unwrap_err(),
+                "CLAUDECAT_FLEET_TOKEN",
+                token,
+            );
+            let t = tempfile::tempdir().unwrap();
+            let path = t.path().join("turso-memory.json");
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"url":"turso://file.io","token":{}}}"#,
+                    serde_json::to_string(token).unwrap()
+                ),
+            )
+            .unwrap();
+            let dir = t.path().to_string_lossy().into_owned();
+            let env = move |k: &str| (k == "CORT_MEMORY_DIR").then(|| dir.clone());
+            check(
+                &resolve_config(&env).unwrap_err(),
+                &path.display().to_string(),
+                token,
+            );
+        }
+    }
+
+    /// A token holding `://` -- a URL pasted into the token's place, the two swapped --
+    /// is refused from the environment and from cort's file alike, naming where it came
+    /// from and holding none of the token (no marker of it stands in the error).
+    #[test]
+    fn config_refuses_a_token_that_looks_like_a_url_without_printing_it() {
+        let token = "https://MARKER-TOKEN.example.io";
+        let env = |k: &str| match k {
+            "CLAUDECAT_FLEET_URL" => Some("turso://x.io".to_owned()),
+            "CLAUDECAT_FLEET_TOKEN" => Some(token.to_owned()),
+            _ => None,
+        };
+        let err = resolve_config(&env).unwrap_err();
+        assert!(err.contains("CLAUDECAT_FLEET_TOKEN"), "{err}");
+        assert!(!err.contains(token), "{err}");
+        assert!(!err.contains("MARKER-TOKEN"), "{err}");
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("turso-memory.json");
+        fs::write(
+            &path,
+            format!(
+                r#"{{"url":"turso://file.io","token":{}}}"#,
+                serde_json::to_string(token).unwrap()
+            ),
+        )
+        .unwrap();
+        let dir = t.path().to_string_lossy().into_owned();
+        let env = move |k: &str| (k == "CORT_MEMORY_DIR").then(|| dir.clone());
+        let err = resolve_config(&env).unwrap_err();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(!err.contains(token), "{err}");
+        assert!(!err.contains("MARKER-TOKEN"), "{err}");
+    }
+
+    /// A URL with no accepted scheme -- another scheme, or the token pasted into the
+    /// URL's place with no scheme at all -- is refused from the environment and from
+    /// cort's file alike, naming where it came from and holding none of the URL.
+    #[test]
+    fn config_refuses_a_url_without_an_accepted_scheme_without_printing_it() {
+        for url in ["ftp://MARKER-URL.example.io", "MARKER-URL-TOKEN"] {
+            let env = |k: &str| match k {
+                "CLAUDECAT_FLEET_URL" => Some(url.to_owned()),
+                "CLAUDECAT_FLEET_TOKEN" => Some("TOKEN".to_owned()),
+                _ => None,
+            };
+            let err = resolve_config(&env).unwrap_err();
+            assert!(err.contains("CLAUDECAT_FLEET_URL"), "{url}: {err}");
+            assert!(!err.contains(url), "{url}: {err}");
+            assert!(!err.contains("MARKER-URL"), "{url}: {err}");
+            let t = tempfile::tempdir().unwrap();
+            let path = t.path().join("turso-memory.json");
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"url":{},"token":"FILE-TOKEN"}}"#,
+                    serde_json::to_string(url).unwrap()
+                ),
+            )
+            .unwrap();
+            let dir = t.path().to_string_lossy().into_owned();
+            let env = move |k: &str| (k == "CORT_MEMORY_DIR").then(|| dir.clone());
+            let err = resolve_config(&env).unwrap_err();
+            assert!(err.contains(&path.display().to_string()), "{url}: {err}");
+            assert!(!err.contains(url), "{url}: {err}");
+            assert!(!err.contains("MARKER-URL"), "{url}: {err}");
+        }
+        // the accepted schemes still resolve, from either source
+        for url in [
+            "http://127.0.0.1:9",
+            "https://db.example.io",
+            "libsql://db.example.io",
+            "turso://db.example.io",
+        ] {
+            let env = |k: &str| match k {
+                "CLAUDECAT_FLEET_URL" => Some(url.to_owned()),
+                "CLAUDECAT_FLEET_TOKEN" => Some("TOKEN".to_owned()),
+                _ => None,
+            };
+            assert_eq!(resolve_config(&env).unwrap().url, url, "{url}");
+        }
+    }
+
+    /// Whatever a transport error says, where it holds the token the whole text is
+    /// replaced by our fixed sentence: ureq answers a header value it cannot send by
+    /// spelling the whole header line, token included.
+    #[test]
+    fn a_transport_error_holding_the_token_is_replaced_whole() {
+        let err = UreqHttp
+            .post(
+                "http://127.0.0.1:9/v2/pipeline",
+                "BAD\nMARKER-TOKEN",
+                "{}",
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+        assert_eq!(err, "cannot reach Turso", "{err}");
     }
 
     #[test]

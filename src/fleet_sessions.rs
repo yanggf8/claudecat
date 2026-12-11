@@ -3115,7 +3115,7 @@ mod tests {
         let store = Store {
             config: Config {
                 url: "turso://db.example.io".into(),
-                token: "T".into(),
+                token: "SECRET-TOKEN".into(),
             },
             http: &reply,
             timeout: std::time::Duration::from_secs(2),
@@ -3272,7 +3272,7 @@ mod tests {
         let store = Store {
             config: Config {
                 url: "turso://db.example.io".into(),
-                token: "T".into(),
+                token: "SECRET-TOKEN".into(),
             },
             http: &asked,
             timeout: std::time::Duration::from_secs(2),

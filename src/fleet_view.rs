@@ -1,6 +1,6 @@
 //! Reading fleet rows: per-host summary, the human table, and `pick` ordering.
 use crate::fleet_nicks::{display_width, pad};
-use crate::fleet_store::{idle_text, sleep_state, Row, SleepReading, SleepState};
+use crate::fleet_store::{idle_text, sleep_state, FailKind, Row, SleepReading, SleepState};
 use serde::Serialize;
 
 /// A row older than this (seconds) is reported IDLE: machines only report while running gates, so
@@ -23,6 +23,35 @@ pub enum State {
     /// reported values cannot be taken for now.
     Stale,
     Unknown,
+}
+
+/// The last automatic fleet push on this machine that failed, kept only on that machine (the
+/// note beside `fleet-last-push`; see `fleet_cmd`): when it failed, how many automatic pushes
+/// have failed in a row since the last success, and what kind of failure it was.
+/// `http_status` is set only where the database answered HTTP. A successful push removes
+/// the note, so its presence says the newest snapshot has not reached the fleet.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct PushFailed {
+    pub at_secs: u64,
+    pub consecutive: u64,
+    pub kind: FailKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+}
+
+impl PushFailed {
+    /// The one line `claudecat fleet` prints above its table while the note stands. It
+    /// says the kind in words of ours and ends by naming `claudecat fleet push` as the
+    /// way to see the whole error.
+    pub fn line(&self) -> String {
+        format!(
+            "last automatic fleet push failed at {} ({} in a row): {}; \
+             run `claudecat fleet push` to see the whole error",
+            crate::fleet::rfc3339_utc(self.at_secs),
+            self.consecutive,
+            self.kind.phrase(self.http_status)
+        )
+    }
 }
 
 /// One machine, as its last row tells. Every figure is None where the row cannot tell it: a
@@ -94,6 +123,11 @@ pub struct Summary {
     /// so a host with no setting -- and every row of `fleet pick` -- is unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake_timer: Option<crate::fleet_wake_timer::WakeTimerInfo>,
+    /// This machine's last failed automatic push, as its local note tells it: only ever set on
+    /// this machine's own row, and only by `fleet` reading its own note. None -- and not
+    /// written -- everywhere else, other machines' rows included: their notes are theirs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub push_failed: Option<PushFailed>,
 }
 
 /// One always-on host's sleep state, as `fleet --json` writes it in that host's row under
@@ -530,6 +564,7 @@ pub fn summarize_with_report_stale(row: &Row, now: u64, report_stale_secs: u64) 
         nick: None,
         sleep: None,
         wake_timer: None,
+        push_failed: None,
     }
 }
 
@@ -2487,6 +2522,45 @@ mod tests {
         assert_eq!(
             reported("r", 200, reserved).blocked,
             vec!["load".to_owned()]
+        );
+    }
+
+    /// The note is one line for the table's head and one object in the JSON of this machine's
+    /// own row; without it neither is written, and a row from `summarize` never carries one --
+    /// only `fleet` reading its own note puts it there.
+    #[test]
+    fn a_push_failed_note_is_one_line_and_one_json_object_on_its_own_row_only() {
+        let note = PushFailed {
+            at_secs: NOW,
+            consecutive: 3,
+            kind: FailKind::Http,
+            http_status: Some(500),
+        };
+        assert_eq!(
+            note.line(),
+            "last automatic fleet push failed at 2026-11-20T10:11:12Z (3 in a row): \
+             Turso answered HTTP 500; run `claudecat fleet push` to see the whole error"
+        );
+        assert!(!note.line().contains('\n'));
+        let mut mine = unreported("nuc", 0, 0.0, 4000);
+        assert!(mine.push_failed.is_none());
+        assert!(
+            json_of(&mine).get("push_failed").is_none(),
+            "no note, no field"
+        );
+        mine.push_failed = Some(note.clone());
+        let other = unreported("gpu", 0, 0.0, 4000);
+        let v = json_of(&mine);
+        assert_eq!(v["push_failed"]["at_secs"], NOW);
+        assert_eq!(v["push_failed"]["consecutive"], 3);
+        assert_eq!(v["push_failed"]["kind"], "http");
+        assert_eq!(v["push_failed"]["http_status"], 500);
+        assert!(v["push_failed"].get("error").is_none(), "{v}");
+        assert!(json_of(&other).get("push_failed").is_none());
+        // The table itself is unchanged by the note: it is the line above it that tells it.
+        assert_eq!(
+            render_table(std::slice::from_ref(&mine)),
+            render_table(std::slice::from_ref(&other)).replace("gpu", "nuc")
         );
     }
 }

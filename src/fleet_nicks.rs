@@ -152,7 +152,7 @@ mod tests {
         let store = Store {
             config: crate::fleet_store::Config {
                 url: "http://x".into(),
-                token: "t".into(),
+                token: "SECRET-TOKEN".into(),
             },
             http: &http,
             timeout: std::time::Duration::from_secs(1),

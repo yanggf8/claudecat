@@ -5,13 +5,15 @@ use crate::fleet_sessions::{
     render_hosts_json, render_hosts_table, render_sessions_table, sessions_lines, squad_lines,
     squads, Doubled, HostRow, Membership, SessionRow, Start, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
 };
-use crate::fleet_store::{resolve_config, Config, Store, UreqHttp};
+use crate::fleet_store::{
+    resolve_config, Config, FailKind, Store, StoreError, UreqHttp, NO_CONFIG,
+};
 use crate::fleet_view::{
     attach_sleep, format_age, pick, render_table, render_tools_table, sleep_line, stale_secs,
-    summarize_with_report_stale, Need, PickAsk, Pool, Routes, Summary,
+    summarize_with_report_stale, Need, PickAsk, Pool, PushFailed, Routes, Summary,
 };
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Gate and status push at most this often (seconds).
@@ -58,6 +60,30 @@ pub(crate) fn fail(msg: &str) -> i32 {
     1
 }
 
+/// The mark `maybe_push_background` puts on the detached child it spawns, and only there: how
+/// that child tells an automatic push -- whose failure is written down in the note file, its
+/// parent being long gone -- from every other push that reaches `push` through the same door
+/// (an explicit `fleet push`, and `fleet ensure`'s in-process one). An environment variable,
+/// not a flag: the detached `fleet push` command line stays the one a person types, and the
+/// gate that spawns it sets this only on that child. `push` takes it out of the environment at
+/// its top, before any thread or child of its own starts, and keeps it in a variable, so a
+/// child of the push -- a collect probe, say -- never inherits the mark.
+const AUTOMATIC_PUSH_ENV: &str = "CLAUDECAT_PUSH_IS_AUTOMATIC";
+
+/// Take the automatic-push mark out of the environment, as the first thing `push` does: its
+/// verdict stays in the returned bool, and no thread or child the push starts from here on
+/// can inherit the mark.
+fn take_automatic_push() -> bool {
+    let automatic = std::env::var(AUTOMATIC_PUSH_ENV).is_ok_and(|v| v == "1");
+    std::env::remove_var(AUTOMATIC_PUSH_ENV);
+    automatic
+}
+
+/// A push failure: the store's error type already carries kind, status and text -- the
+/// text for the person who ran the push, the kind for the note, decided where the error
+/// arose (`fleet_store`, `run_phase`, the collector), never by searching the sentence.
+type PushError = StoreError;
+
 /// Collect this machine's snapshot and upsert its row. One deadline covers the whole run —
 /// collecting and requesting together — so whatever phase hangs (a probe inside `collect`, a
 /// connect the OS drops) ends the push at the deadline instead of outliving it: the request's
@@ -66,6 +92,18 @@ pub(crate) fn fail(msg: &str) -> i32 {
 /// subprocess in it at `min(its own bound, what is left)`, so it ends by itself — children
 /// killed and reaped — before this run's thread deadline, which is only the backstop for
 /// whatever no cap reached.
+///
+/// It keeps the failed-autopush note true: a
+/// success -- any push's, automatic or explicit -- removes the note, the newest snapshot having
+/// been sent; a failure writes or grows it only when this push is the automatic one
+/// (`AUTOMATIC_PUSH_ENV`). An explicit push that fails already says so on stderr to the person
+/// who ran it, and counting it would mislabel it an automatic failure and inflate the streak.
+/// The note is best-effort either way: unwritable, it changes neither the exit code nor the
+/// output.
+///
+/// The note carries no lock: two pushes at once can count two failures as one, or an
+/// older failure can write after a newer success cleared it, standing until the next
+/// success. The 60-second spacing makes the overlap rare.
 pub fn push(timeout_secs: u64) -> i32 {
     push_with(timeout_secs, true)
 }
@@ -76,9 +114,25 @@ pub fn push(timeout_secs: u64) -> i32 {
 /// so the gate's automatic push (every minute) and a plain `fleet push` never take a
 /// reading; and at most once an hour even there (`refresh_sleep_reading`'s stamp).
 pub fn push_with(timeout_secs: u64, refresh_sleep: bool) -> i32 {
+    let automatic = take_automatic_push();
     let config = match config() {
         Ok(c) => c,
-        Err(e) => return fail(&e),
+        Err(e) => {
+            if automatic {
+                // No config at all is its own kind; every other config error -- invalid
+                // JSON, a missing field, only one env var set, a refused URL or token --
+                // is a broken config. The note stores only the kind's word, never the
+                // error's text (which names the config file and its problem), so no
+                // config text reaches it either way.
+                let kind = if e == NO_CONFIG {
+                    FailKind::NoConfig
+                } else {
+                    FailKind::ConfigBroken
+                };
+                record_push_failed(&push_failed_path(), crate::gate::unix_now(), kind, None);
+            }
+            return fail(&e);
+        }
     };
     match push_run(
         timeout_secs,
@@ -86,9 +140,129 @@ pub fn push_with(timeout_secs: u64, refresh_sleep: bool) -> i32 {
         crate::fleet::collect_within,
         refresh_sleep,
     ) {
-        Ok(()) => 0,
-        Err(e) => fail(&format!("fleet push: {e}")),
+        Ok(()) => {
+            clear_push_failed(&push_failed_path());
+            0
+        }
+        Err(e) => {
+            if automatic {
+                record_push_failed(
+                    &push_failed_path(),
+                    crate::gate::unix_now(),
+                    e.kind,
+                    e.http_status,
+                );
+            }
+            fail(&format!("fleet push: {}", e.text))
+        }
     }
+}
+
+/// The note of the last failed automatic push: beside `fleet-last-push` in the data directory,
+/// one small file, only the newest failure kept -- no log that grows.
+pub fn push_failed_path() -> PathBuf {
+    crate::data_dir::data_dir().join("fleet-push-failed")
+}
+
+/// This machine's failed-autopush note, where it stands and reads as one was written; a missing
+/// or unreadable or malformed file tells nothing (None), never a guessed failure. Only a
+/// regular file of at most `PUSH_FAILED_MAX_BYTES` counts -- judged by `symlink_metadata`,
+/// opened through no symlink and non-blocking, so a FIFO is never waited on and a link is
+/// never followed. That bounds the file's type and size, not time: it does not bound a
+/// read on a stalled filesystem.
+pub fn read_push_failed() -> Option<PushFailed> {
+    read_push_failed_at(&push_failed_path())
+}
+
+/// Most bytes of a note file that is still trusted as one: a note `record_push_failed`
+/// writes is a few dozen bytes, so anything past this was not written by a push of this
+/// machine.
+const PUSH_FAILED_MAX_BYTES: usize = 4096;
+
+fn read_push_failed_at(path: &Path) -> Option<PushFailed> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Only a plain file, judged without following anything: a symlink, a FIFO (whose blocking
+    // open would wait for its other end) or a directory is not a note, and none of them is
+    // read -- the open below is non-blocking, so the check and the open cannot be raced into
+    // a wait either.
+    let looked = std::fs::symlink_metadata(path).ok()?;
+    if !looked.is_file() || looked.len() > PUSH_FAILED_MAX_BYTES as u64 {
+        return None;
+    }
+    // Opened through no symlink, and non-blocking besides: a FIFO swapped in between the
+    // check above and this open is opened at once (a blocking open would wait for its
+    // writer) and then refused by the file check below, instead of waited on. Read bounded,
+    // so a file that grows under the read is still never taken whole.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(PUSH_FAILED_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > PUSH_FAILED_MAX_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    parse_push_failed(&text)
+}
+
+/// `at_secs`, then the streak, then the kind's word -- and, for an HTTP answer, its
+/// status number as a fourth line. An unknown word, a bad number or too many lines is
+/// no note.
+fn parse_push_failed(text: &str) -> Option<PushFailed> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() != 3 && lines.len() != 4 {
+        return None;
+    }
+    let at_secs: u64 = lines[0].trim().parse().ok()?;
+    let consecutive: u64 = lines[1].trim().parse().ok()?;
+    if consecutive == 0 {
+        return None;
+    }
+    let kind = FailKind::parse(lines[2].trim())?;
+    // An HTTP answer's note has its status line; every other kind's has exactly three.
+    if (kind == FailKind::Http) != (lines.len() == 4) {
+        return None;
+    }
+    let http_status = match kind {
+        FailKind::Http => Some(lines[3].trim().parse::<u16>().ok()?),
+        _ => None,
+    };
+    Some(PushFailed {
+        at_secs,
+        consecutive,
+        kind,
+        http_status,
+    })
+}
+
+/// Write the newest automatic failure, counting it onto the streak the note already keeps (a
+/// note that cannot be read starts the streak at 1). Only our time, streak and kind(word,
+/// with an HTTP status number where there is one) are stored -- never any text of the
+/// error. Best-effort: an unwritable data directory leaves the push exactly as it was --
+/// same exit, same output, just nothing written down.
+fn record_push_failed(path: &Path, at_secs: u64, kind: FailKind, http_status: Option<u16>) {
+    let consecutive =
+        read_push_failed_at(path).map_or(1, |note| note.consecutive.saturating_add(1));
+    let mut text = format!("{at_secs}\n{consecutive}\n{}\n", kind.word());
+    if let (FailKind::Http, Some(status)) = (kind, http_status) {
+        text.push_str(&format!("{status}\n"));
+    }
+    let _ = crate::data_dir::write_atomic(path, &text);
+}
+
+/// A successful push (see `push`) sent the newest snapshot, so any failure before it is past:
+/// remove the note. Best-effort, like the writing.
+fn clear_push_failed(path: &Path) {
+    let _ = std::fs::remove_file(path);
 }
 
 /// How often `push` retakes this machine's Windows sleep reading (seconds): the stamp file
@@ -211,7 +385,7 @@ fn refresh_sleep_reading_with(
         // last reading stands. The stamp above already bars a retry within the interval.
         return Ok(());
     }
-    let host = host_name().ok_or_else(|| "this machine's host name cannot be told".to_owned())?;
+    let host = host_name().ok_or_else(|| crate::fleet::HOST_NAME_UNKNOWN.to_owned())?;
     let left = budget.saturating_sub(began.elapsed());
     if left.is_zero() {
         return Err("no time left in this push to record the sleep timeouts".into());
@@ -232,13 +406,18 @@ fn refresh_sleep_reading_with(
 /// as a backstop. Errors carry no `fleet push: ` prefix; a request failure names its phase
 /// (`request: …`), as a deadline expiry does (`timed out during collect …`). A collector's
 /// own error (a host name that cannot be told, `fleet::collect_within`) goes out as it is,
-/// and nothing is requested: there is no row to write it under.
+/// and nothing is requested: there is no row to write it under. The kind is decided where
+/// each error arose: the store's, a phase deadline's (`run_phase`), and -- the collector
+/// answering with plain text -- its one named error, this machine's host name that
+/// cannot be told, matched whole against `fleet::HOST_NAME_UNKNOWN` at this boundary
+/// (the one constant the collector returns it by); every other collector error is
+/// `Other`.
 fn push_run(
     timeout_secs: u64,
     config: Config,
     collect: impl FnOnce(Duration) -> Result<crate::fleet::FleetSnapshot, String> + Send + 'static,
     refresh_sleep: bool,
-) -> Result<(), String> {
+) -> Result<(), PushError> {
     let snapshot_config = config.clone();
     let refresh_config = config;
     push_run_inner(
@@ -258,7 +437,7 @@ fn push_run(
                 http: &HTTP,
                 timeout,
             }
-            .push(snap)
+            .push_typed(snap)
         },
     )
 }
@@ -271,10 +450,10 @@ fn push_run_inner(
     timeout_secs: u64,
     collect: impl FnOnce(Duration) -> Result<crate::fleet::FleetSnapshot, String> + Send + 'static,
     refresh: impl FnOnce(Instant, Duration) -> Result<(), String>,
-    write_snapshot: impl FnOnce(&crate::fleet::FleetSnapshot, Duration) -> Result<(), String>
+    write_snapshot: impl FnOnce(&crate::fleet::FleetSnapshot, Duration) -> Result<(), PushError>
         + Send
         + 'static,
-) -> Result<(), String> {
+) -> Result<(), PushError> {
     let budget = Duration::from_secs(timeout_secs.max(1));
     let began = Instant::now();
     let allowance = collect_allowance(budget);
@@ -283,10 +462,24 @@ fn push_run_inner(
         budget,
         budget.saturating_sub(began.elapsed()),
         move || collect(allowance),
-    )??;
+    )?
+    .map_err(|e| {
+        if e == crate::fleet::HOST_NAME_UNKNOWN {
+            PushError {
+                kind: FailKind::HostUnknown,
+                http_status: None,
+                text: e,
+            }
+        } else {
+            PushError::other(e)
+        }
+    })?;
     let left = budget.saturating_sub(began.elapsed());
     run_phase("request", budget, left, move || {
-        write_snapshot(&snap, left).map_err(|e| format!("request: {e}"))
+        write_snapshot(&snap, left).map_err(|mut e| {
+            e.text = format!("request: {}", e.text);
+            e
+        })
     })??;
     // The snapshot row is written; the sleep reading rides what time is left of this push's
     // own deadline, so it can never outlive it. Its failure is said on stderr and nowhere
@@ -318,20 +511,21 @@ pub(crate) fn run_phase<T: Send + 'static>(
     total: Duration,
     budget: Duration,
     work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, String> {
+) -> Result<T, PushError> {
     let (done, heard) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = done.send(work());
     });
     match heard.recv_timeout(budget) {
         Ok(v) => Ok(v),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-            "timed out during {phase} after {} s",
-            total.as_secs()
-        )),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(format!(
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(PushError {
+            kind: FailKind::TimedOut,
+            http_status: None,
+            text: format!("timed out during {phase} after {} s", total.as_secs()),
+        }),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(PushError::other(format!(
             "{phase} failed: its thread stopped without answering"
-        )),
+        ))),
     }
 }
 
@@ -552,12 +746,27 @@ fn fleet_sleep_context() -> Option<SleepWakeContext> {
 
 /// Every machine's latest snapshot: a table, or JSON. The JSON is the array of hosts it always
 /// was, each row gaining a `supervisor` object; the squads are in the table's lines only, and
-/// in `fleet sessions --json`. Above the table stands the supervisor line (`fleet_afk`).
+/// in `fleet sessions --json`. Above the table stands the supervisor line (`fleet_afk`); this
+/// machine's failed-autopush note, while it stands, is the one line just above the table and
+/// the `push_failed` field of its own row in the JSON. Where neither has a place for it -- the
+/// list itself cannot be read, the text list is empty (no machine has pushed yet: the case
+/// where every push has failed, which is what the note is for), or in JSON this machine has
+/// no row (or its name cannot be told) for the field to ride on -- the line is said on
+/// stderr instead, so stdout stays clean for `--json`; a list that cannot be read is the
+/// usual companion of a failed push, and must not hide the note that says so.
 pub fn show(json: bool) -> i32 {
+    // Read before the list, so a list that fails -- unreachable database, refused token,
+    // the usual reasons of a failed push -- cannot return before the note is read.
+    let push_failed = read_push_failed();
     let mut rows = match summaries(report_stale_limit_secs) {
         Ok(r) if r.is_empty() => r,
         Ok(r) => with_nicks(r),
-        Err(e) => return fail(&e),
+        Err(e) => {
+            if let Some(note) = &push_failed {
+                let _ = writeln!(std::io::stderr(), "{}", note.line());
+            }
+            return fail(&e);
+        }
     };
     // the sleep line (`fleet_view::sleep_line`) and the `sleep` field of an always-on host's
     // row ride on this one read; nothing is read for an empty fleet, which says its failure
@@ -575,11 +784,36 @@ pub fn show(json: bool) -> i32 {
             &context.wakes,
         );
     }
+    // This machine's failed-autopush note rides on its own row (`push_failed`, not written
+    // where there is none) and, in the text table, also as the one line above the table.
+    // Reading it never fails the table: no note, no line, no field.
+    let mut attached = false;
+    if let Some(note) = &push_failed {
+        if let Some(me) = crate::host::resolve_host() {
+            for row in &mut rows {
+                if row.host == me {
+                    row.push_failed = Some(note.clone());
+                    attached = true;
+                    break;
+                }
+            }
+        }
+    }
     if json {
+        if let Some(note) = &push_failed {
+            if !attached {
+                let _ = writeln!(std::io::stderr(), "{}", note.line());
+            }
+        }
         let now = crate::gate::unix_now();
         let supervisor = crate::fleet_afk::read_at(now);
         println!("{}", fleet_json(&rows, &supervisor, now));
     } else if rows.is_empty() {
+        // No table for the line to stand above, and no row for it to ride on: said on
+        // stderr, as on the other paths where neither has a place for it.
+        if let Some(note) = &push_failed {
+            let _ = writeln!(std::io::stderr(), "{}", note.line());
+        }
         return fail(
             "fleet: no machine has pushed yet; run `claudecat fleet push` on each machine",
         );
@@ -622,6 +856,9 @@ pub fn show(json: bool) -> i32 {
             ) {
                 println!("{line}");
             }
+        }
+        if let Some(note) = &push_failed {
+            println!("{}", note.line());
         }
         print!("{}", render_table(&rows));
     }
@@ -1598,8 +1835,17 @@ pub fn maybe_push_background() {
     let last = std::fs::read_to_string(&stamp)
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok());
-    // No config means this machine is not part of the fleet: do not even fork.
-    if !due(last, now) || config().is_err() {
+    if !due(last, now) {
+        return;
+    }
+    // No config at all (`NO_CONFIG`) means this machine is not part of the fleet: do not
+    // even fork, and leave neither stamp nor note. Every other config error -- a broken
+    // config file, a missing field, only one env var set, a refused URL or token -- still
+    // forks: the child re-reads the config, fails with that error, and writes the note
+    // (kind `config_broken`), which is what makes a broken config visible instead of a
+    // host silently going IDLE. The two are told apart by the shared `NO_CONFIG`
+    // constant, never by a copied sentence.
+    if matches!(config(), Err(e) if e == NO_CONFIG) {
         return;
     }
     // Stamp before spawning, so a failing push is retried a minute later, not on every command.
@@ -1608,6 +1854,8 @@ pub fn maybe_push_background() {
         return;
     };
     let spawned = std::process::Command::new(exe)
+        // The child itself writes the note if this push fails: this parent may be gone by then.
+        .env(AUTOMATIC_PUSH_ENV, "1")
         .args([
             "fleet",
             "push",
@@ -2093,7 +2341,8 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(err.contains("timed out during collect"), "{err}");
+        assert_eq!(err.kind, FailKind::TimedOut, "{err:?}");
+        assert!(err.text.contains("timed out during collect"), "{err:?}");
         assert!(
             began.elapsed() < Duration::from_secs(4),
             "the deadline ends the push, not the collector: {:?}",
@@ -2110,11 +2359,12 @@ mod tests {
         let err = push_run(
             1,
             dummy_config(),
-            |_allowance| Err("this machine's host name cannot be told".to_owned()),
+            |_allowance| Err(crate::fleet::HOST_NAME_UNKNOWN.to_owned()),
             false,
         )
         .unwrap_err();
-        assert_eq!(err, "this machine's host name cannot be told");
+        assert_eq!(err.kind, FailKind::HostUnknown, "{err:?}");
+        assert_eq!(err.text, crate::fleet::HOST_NAME_UNKNOWN);
     }
 
     #[test]
@@ -2137,15 +2387,159 @@ mod tests {
             false,
         )
         .unwrap_err();
-        assert!(err.contains("request"), "{err}");
+        assert!(err.text.contains("request"), "{err:?}");
         assert!(
-            err.contains("timed out") || err.contains("cannot reach"),
-            "{err}"
+            err.text.contains("timed out") || err.text.contains("cannot reach"),
+            "{err:?}"
         );
         assert!(
             began.elapsed() < Duration::from_secs(6),
             "{:?}",
             began.elapsed()
+        );
+    }
+
+    /// The automatic mark is taken out of the environment (`take_automatic_push`, the first
+    /// thing `push` does), so a child started from here on does not inherit it: the child
+    /// finds no such variable at all, while the push keeps the verdict in its own bool.
+    #[test]
+    fn a_child_of_push_does_not_see_the_automatic_mark() {
+        std::env::set_var(AUTOMATIC_PUSH_ENV, "1");
+        assert!(take_automatic_push());
+        assert!(std::env::var(AUTOMATIC_PUSH_ENV).is_err());
+        let out = std::process::Command::new("sh")
+            .args(["-c", "printenv CLAUDECAT_PUSH_IS_AUTOMATIC"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success() && out.stdout.is_empty(),
+            "the child saw the mark: {:?} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout)
+        );
+        // and it stays taken: a second push in this process is not automatic either
+        assert!(!take_automatic_push());
+    }
+
+    /// The note file: a failure writes when and how many in a row, the next failure counts up
+    /// onto it, a success's removal takes it whole, and a note that cannot be read starts the
+    /// streak again at 1 rather than counting on a guess.
+    #[test]
+    fn the_note_counts_a_streak_and_a_clear_removes_it() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("fleet-push-failed");
+        assert!(read_push_failed_at(&path).is_none());
+        record_push_failed(&path, 100, FailKind::Http, Some(500));
+        assert_eq!(
+            read_push_failed_at(&path),
+            Some(PushFailed {
+                at_secs: 100,
+                consecutive: 1,
+                kind: FailKind::Http,
+                http_status: Some(500),
+            })
+        );
+        // only the newest is kept, and only our words: time, streak, the kind and --
+        // for an HTTP answer -- its status number, never any text of an error
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "100\n1\nhttp\n500\n", "{text:?}");
+        record_push_failed(&path, 160, FailKind::TimedOut, None);
+        let note = read_push_failed_at(&path).unwrap();
+        assert_eq!((note.at_secs, note.consecutive), (160, 2));
+        assert_eq!((note.kind, note.http_status), (FailKind::TimedOut, None));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 3, "{text:?}");
+        clear_push_failed(&path);
+        assert!(read_push_failed_at(&path).is_none());
+        assert!(!path.exists());
+        // a malformed note (here: somebody else's stamp) tells nothing and counts from 1
+        std::fs::write(&path, "123\n").unwrap();
+        assert!(read_push_failed_at(&path).is_none());
+        record_push_failed(&path, 200, FailKind::Other, None);
+        assert_eq!(read_push_failed_at(&path).unwrap().consecutive, 1);
+    }
+
+    /// An unwritable data directory changes nothing: recording and clearing into a path whose
+    /// parent is a plain file simply does not happen, and neither panics.
+    #[test]
+    fn an_unwritable_note_path_writes_and_clears_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let blocker = t.path().join("not-a-dir");
+        std::fs::write(&blocker, "x").unwrap();
+        let path = blocker.join("fleet-push-failed");
+        record_push_failed(&path, 100, FailKind::Other, None);
+        clear_push_failed(&path);
+        assert!(read_push_failed_at(&path).is_none());
+        assert_eq!(std::fs::read_to_string(&blocker).unwrap(), "x");
+    }
+
+    /// A note file nobody honest wrote tells nothing, and reading it never waits: a FIFO
+    /// (read on a thread under a timeout, so a regression fails instead of hanging), a
+    /// symlink, and a file past the bound are refused; inside the bound, an unknown kind
+    /// word, a bad number or too many lines is likewise no note.
+    #[test]
+    fn the_note_is_trusted_only_as_a_bounded_regular_file() {
+        let t = tempfile::tempdir().unwrap();
+        let valid = "100\n2\nhttp\n500\n";
+        let path = t.path().join("fleet-push-failed");
+        // a directory is no note
+        std::fs::create_dir(&path).unwrap();
+        assert!(read_push_failed_at(&path).is_none());
+        std::fs::remove_dir(&path).unwrap();
+        // a link to a good note is not followed
+        let target = t.path().join("elsewhere");
+        std::fs::write(&target, valid).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(
+            read_push_failed_at(&path).is_none(),
+            "a symlink tells nothing"
+        );
+        std::fs::remove_file(&path).unwrap();
+        // a FIFO, read on a thread under a timeout (see the doc comment)
+        let made = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed");
+        let fifo_path = path.clone();
+        let (sent, heard) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(read_push_failed_at(&fifo_path));
+        });
+        let read = heard
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reading a FIFO waited");
+        assert!(read.is_none(), "a FIFO tells nothing");
+        std::fs::remove_file(&path).unwrap();
+        // past the bound: no note, though its first lines are a good note's
+        std::fs::write(&path, format!("{valid}{}", "x".repeat(5000))).unwrap();
+        assert!(
+            read_push_failed_at(&path).is_none(),
+            "an oversized file tells nothing"
+        );
+        // inside the bound, still no note: an unknown kind word, a bad number (the
+        // streak, or an HTTP status), too many lines, a status where none belongs, and
+        // an HTTP kind with no status line
+        for bad in [
+            "100\n1\nsomething_else\n",
+            "100\nx\nhttp\n500\n",
+            "100\n1\nhttp\nx\n",
+            "100\n1\nhttp\n99999\n",
+            "100\n1\nother\n500\n",
+            "100\n1\nother\nextra\n",
+            "100\n1\nhttp\n",
+            "x\n1\nother\n",
+            "100\n0\nother\n",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(read_push_failed_at(&path).is_none(), "{bad:?}");
+        }
+        // and the good one still reads
+        std::fs::write(&path, valid).unwrap();
+        let note = read_push_failed_at(&path).unwrap();
+        assert_eq!(
+            (note.kind, note.http_status, note.consecutive),
+            (FailKind::Http, Some(500), 2)
         );
     }
 }

@@ -103,6 +103,9 @@ fn tool_info(
 fn serve(status_code: u16, reply: impl Fn(&Value) -> Value + Send + 'static) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    // a 3xx answer carries a `Location` back at this stub, so a client that follows it
+    // is seen asking twice (and again, until it gives up)
+    let target = url.clone();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&requests);
     std::thread::spawn(move || {
@@ -146,9 +149,14 @@ fn serve(status_code: u16, reply: impl Fn(&Value) -> Value + Send + 'static) -> 
                 serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
             seen.lock().unwrap().push((auth, body.clone()));
             let reply = reply(&body).to_string();
+            let location = if (300..400).contains(&status_code) {
+                format!("Location: {target}/v2/pipeline\r\n")
+            } else {
+                String::new()
+            };
             let _ = write!(
                 stream,
-                "HTTP/1.1 {status_code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                "HTTP/1.1 {status_code} X\r\n{location}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
         }
@@ -5755,6 +5763,31 @@ fn autopush_command(s: &Stub, data: &std::path::Path) -> Command {
     cmd
 }
 
+/// `cmd` (from `autopush_command`) with no fleet env config at all and cort's config
+/// directory at `cort`: what the broken-config and no-config autopush tests run. Named
+/// here, apart from them, because the launch scan forbids a test that starts an
+/// autopush from also naming the fleet URL env var (see
+/// `every_binary_launch_goes_through_claudecat_command`).
+fn without_fleet_config(cmd: &mut Command, cort: &std::path::Path) {
+    cmd.env_remove("CLAUDECAT_FLEET_URL")
+        .env_remove("CLAUDECAT_FLEET_TOKEN")
+        .env("CORT_MEMORY_DIR", cort)
+        .env("CLAUDECAT_MIN_AVAILABLE_MB", "1")
+        .env("CLAUDECAT_MAX_LOAD", "100000")
+        .env("CLAUDECAT_MAX_MEM_PRESSURE", "100")
+        .env_remove("CLAUDECAT_PROC_ROOT");
+}
+
+/// `cmd` (from `autopush_command`) with its token env var removed, the URL left standing:
+/// only one of the two env vars set.
+fn without_fleet_token(cmd: &mut Command) {
+    cmd.env_remove("CLAUDECAT_FLEET_TOKEN")
+        .env("CLAUDECAT_MIN_AVAILABLE_MB", "1")
+        .env("CLAUDECAT_MAX_LOAD", "100000")
+        .env("CLAUDECAT_MAX_MEM_PRESSURE", "100")
+        .env_remove("CLAUDECAT_PROC_ROOT");
+}
+
 /// How long a run's leftovers may take to end: the automatic push's own deadline over its whole
 /// run (10 s, `fleet_cmd::AUTOPUSH_TIMEOUT_SECS`), and slack for a loaded machine to start and
 /// schedule it. A push that outlives its deadline fails the test.
@@ -6039,6 +6072,598 @@ fn an_unreachable_fleet_never_fails_or_delays_the_gate() {
         stamp.trim().parse::<u64>().is_ok_and(|t| t > 1),
         "the gate's autopush stamp was not refreshed: {stamp:?}"
     );
+}
+
+/// The note of a failing automatic push (`fleet-push-failed`, beside the stamp): when, how
+/// many in a row, the kind of the failure (and its HTTP status number), and no token, no
+/// URL and no error text in it. The second failure in a row counts 2, and a succeeding
+/// automatic push removes the note whole.
+#[test]
+fn a_failing_autopush_leaves_the_note_counts_two_and_a_success_removes_it() {
+    let failing = stub(vec![], 500);
+    let data = tempfile::tempdir().unwrap();
+    let note_path = data.path().join("fleet-push-failed");
+    let read_note = |label: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(&note_path)
+            .unwrap_or_else(|e| panic!("{label}: no note was left behind: {e}"));
+        let lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        assert_eq!(lines.len(), 4, "{label}: {text:?}");
+        assert!(
+            lines[0].parse::<u64>().is_ok_and(|t| t > 1),
+            "{label}: not a when: {text:?}"
+        );
+        // no token and no URL in it: only time, streak, kind and the status number
+        assert!(
+            !text.contains("TOPSECRET") && !text.contains(&failing.url) && !text.contains("://"),
+            "{label}: the note holds a token or a URL: {text:?}"
+        );
+        lines
+    };
+    let o = run_live(&failing, data.path(), &["status"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let first = read_note("first failure");
+    assert_eq!(first[1], "1", "{first:?}");
+    assert_eq!(
+        (first[2].as_str(), first[3].as_str()),
+        ("http", "500"),
+        "{first:?}"
+    );
+    // due again, and fails again: the streak counts up, the newest kind stands
+    std::fs::write(data.path().join("fleet-last-push"), "1\n").unwrap();
+    run_live(&failing, data.path(), &["status"]);
+    let second = read_note("second failure");
+    assert_eq!(second[1], "2", "{second:?}");
+    assert_eq!(
+        (second[2].as_str(), second[3].as_str()),
+        ("http", "500"),
+        "{second:?}"
+    );
+    // a succeeding automatic push removes it
+    let ok = stub(vec![], 200);
+    std::fs::write(data.path().join("fleet-last-push"), "1\n").unwrap();
+    run_live(&ok, data.path(), &["status"]);
+    assert!(!note_path.exists(), "a success must remove the note");
+}
+
+/// A broken config still leaves a note: the parent does not fork only where there is no
+/// config at all; with a config that will not resolve -- invalid JSON in cort's file, a
+/// file lacking its token, or only one of the two env vars set -- it forks as usual, the
+/// child fails on the config and writes the note with kind `config_broken`. The note
+/// holds no config text and no error text: no invented marker from the broken config, no
+/// URL, no token, no file name.
+#[test]
+fn a_broken_config_still_leaves_a_config_broken_note() {
+    let s = stub(vec![], 200);
+    let check_note = |data: &std::path::Path, label: &str| {
+        let note_path = data.join("fleet-push-failed");
+        let text_note = std::fs::read_to_string(&note_path)
+            .unwrap_or_else(|e| panic!("{label}: no note was left behind: {e}"));
+        let lines: Vec<&str> = text_note.lines().collect();
+        assert_eq!(lines.len(), 3, "{label}: {text_note:?}");
+        assert_eq!(lines[1], "1", "{label}: {text_note:?}");
+        assert_eq!(lines[2], "config_broken", "{label}: {text_note:?}");
+        assert!(
+            !text_note.contains("MARKER")
+                && !text_note.contains("TOPSECRET")
+                && !text_note.contains("://")
+                && !text_note.contains("turso-memory")
+                && !text_note.contains(&s.url),
+            "{label}: the note holds config or error text: {text_note:?}"
+        );
+        assert!(
+            data.join("fleet-last-push").exists(),
+            "{label}: a broken config still stamps the attempted push"
+        );
+    };
+    // invalid JSON in cort's file
+    {
+        let data = tempfile::tempdir().unwrap();
+        let cort = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cort.path().join("turso-memory.json"),
+            "not json MARKER-CONFIG-TEXT",
+        )
+        .unwrap();
+        let mut cmd = autopush_command(&s, data.path());
+        cmd.args(["status"]);
+        without_fleet_config(&mut cmd, cort.path());
+        let (o, _) = run_to_the_end(cmd, PUSH_LIMIT);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        check_note(data.path(), "invalid JSON");
+    }
+    // cort's file lacks its token
+    {
+        let data = tempfile::tempdir().unwrap();
+        let cort = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cort.path().join("turso-memory.json"),
+            r#"{"url":"https://MARKER-CONFIG-HOST.example.io"}"#,
+        )
+        .unwrap();
+        let mut cmd = autopush_command(&s, data.path());
+        cmd.args(["status"]);
+        without_fleet_config(&mut cmd, cort.path());
+        let (o, _) = run_to_the_end(cmd, PUSH_LIMIT);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        check_note(data.path(), "missing token");
+    }
+    // only one env var set
+    {
+        let data = tempfile::tempdir().unwrap();
+        let mut cmd = autopush_command(&s, data.path());
+        cmd.args(["status"]);
+        without_fleet_token(&mut cmd);
+        let (o, _) = run_to_the_end(cmd, PUSH_LIMIT);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        check_note(data.path(), "one env var only");
+    }
+}
+
+/// No config at all -- neither env var, and no cort file -- means this machine is not
+/// part of the fleet: the parent does not fork, so there is no stamp, no note and no
+/// request, exactly as a machine outside the fleet must be left alone.
+#[test]
+fn no_config_at_all_leaves_no_stamp_no_note_and_no_child() {
+    let s = stub(vec![], 200);
+    let data = tempfile::tempdir().unwrap();
+    let cort = tempfile::tempdir().unwrap();
+    let mut cmd = autopush_command(&s, data.path());
+    cmd.args(["status"]);
+    without_fleet_config(&mut cmd, cort.path());
+    let (o, _) = run_to_the_end(cmd, PUSH_LIMIT);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(
+        !data.path().join("fleet-last-push").exists(),
+        "no config at all must not stamp a push that never started"
+    );
+    assert!(
+        !data.path().join("fleet-push-failed").exists(),
+        "no config at all must not leave a note"
+    );
+    assert!(
+        s.requests.lock().unwrap().is_empty(),
+        "no config at all must not start a child that pushes"
+    );
+}
+
+/// A 401 from the database is `token_refused` in the note of the automatic push that hit
+/// it -- never `other`, and with no HTTP status line beside it.
+#[test]
+fn an_autopush_answered_401_leaves_a_token_refused_note() {
+    let s = stub(vec![], 401);
+    let data = tempfile::tempdir().unwrap();
+    run_live(&s, data.path(), &["status"]);
+    assert_eq!(wait_for(&s, 1), 1, "the automatic push was attempted");
+    let text_note = std::fs::read_to_string(data.path().join("fleet-push-failed")).unwrap();
+    let lines: Vec<&str> = text_note.lines().collect();
+    assert_eq!(lines.len(), 3, "{text_note:?}");
+    assert_eq!(lines[1], "1", "{text_note:?}");
+    assert_eq!(lines[2], "token_refused", "{text_note:?}");
+    assert!(
+        !text_note.contains("TOPSECRET") && !text_note.contains("://"),
+        "the note holds a token or a URL: {text_note:?}"
+    );
+}
+
+/// A statement the database refuses is `statement_refused` in the note of the automatic
+/// push that hit it -- never `other` -- and the database's message is not in the note.
+#[test]
+fn an_autopush_with_a_refused_statement_leaves_a_statement_refused_note() {
+    let reply = json!({"results":[
+        {"type":"error","error":{"message":"forced refusal MARKER-STATEMENT"}},
+        {"type":"ok","response":{"type":"close"}}
+    ]});
+    let s = serve(200, move |_| reply.clone());
+    let data = tempfile::tempdir().unwrap();
+    run_live(&s, data.path(), &["status"]);
+    assert_eq!(wait_for(&s, 1), 1, "the automatic push was attempted");
+    let text_note = std::fs::read_to_string(data.path().join("fleet-push-failed")).unwrap();
+    let lines: Vec<&str> = text_note.lines().collect();
+    assert_eq!(lines.len(), 3, "{text_note:?}");
+    assert_eq!(lines[1], "1", "{text_note:?}");
+    assert_eq!(lines[2], "statement_refused", "{text_note:?}");
+    assert!(
+        !text_note.contains("MARKER") && !text_note.contains("TOPSECRET"),
+        "the note holds the database's message: {text_note:?}"
+    );
+}
+
+/// An explicit `fleet push` is not the automatic one: its failure is the one line on stderr
+/// the person ran it for, so it neither writes nor grows the note -- but its success clears
+/// the note, the newest snapshot having been sent either way.
+#[test]
+fn an_explicit_push_failure_writes_no_note_but_a_success_clears_it() {
+    let home = tempfile::tempdir().unwrap();
+    let data_dir = home.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let note_path = data_dir.join("fleet-push-failed");
+    let standing = "100\n2\nhttp\n500\n";
+    std::fs::write(&note_path, standing).unwrap();
+    let failing = stub(vec![], 500);
+    let o = run_home(home.path(), &failing, &["fleet", "push"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    assert!(
+        text(&o.stderr).starts_with("fleet push: "),
+        "{}",
+        text(&o.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&note_path).unwrap(),
+        standing,
+        "an explicit failure must not touch the note"
+    );
+    let ok = stub(vec![], 200);
+    let o = run_home(home.path(), &ok, &["fleet", "push"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(!note_path.exists(), "an explicit success clears the note");
+}
+
+/// While the note stands, `fleet` on this machine says it on the one line above its table and
+/// carries it as `push_failed` in this row's JSON; other rows carry nothing, and with no note
+/// there is no line and no field.
+#[test]
+fn fleet_shows_the_failed_autopush_note_above_its_table_and_in_its_json() {
+    let home = tempfile::tempdir().unwrap();
+    let data_dir = home.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let note_path = data_dir.join("fleet-push-failed");
+    let me = this_host();
+    let s = stub(
+        vec![
+            db_row(&me, 10, Ok(status(5000, 0.5, 1))),
+            db_row("some-other-host", 10, Ok(status(5000, 0.5, 1))),
+        ],
+        200,
+    );
+    let line = "last automatic fleet push failed at 2026-11-20T10:11:12Z (3 in a row): \
+                Turso answered HTTP 500; run `claudecat fleet push` to see the whole error";
+    std::fs::write(&note_path, "1795169472\n3\nhttp\n500\n").unwrap();
+    let o = run_home(home.path(), &s, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    let lines: Vec<&str> = out.lines().collect();
+    let at: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| **l == line)
+        .map(|(i, _)| i)
+        .collect();
+    let header = lines
+        .iter()
+        .position(|l| l.starts_with("HOST"))
+        .expect("the table header");
+    assert_eq!(at.len(), 1, "exactly one such line: {out}");
+    assert!(at[0] < header, "the line stands above the table: {out}");
+    let o = run_home(home.path(), &s, &["fleet", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let rows = v.as_array().unwrap();
+    let mine = rows.iter().find(|r| r["host"] == me).unwrap();
+    let other = rows
+        .iter()
+        .find(|r| r["host"] == "some-other-host")
+        .unwrap();
+    assert_eq!(mine["push_failed"]["at_secs"], 1_795_169_472);
+    assert_eq!(mine["push_failed"]["consecutive"], 3);
+    assert_eq!(mine["push_failed"]["kind"], "http");
+    assert_eq!(mine["push_failed"]["http_status"], 500);
+    assert!(mine["push_failed"].get("error").is_none(), "{mine}");
+    assert!(other.get("push_failed").is_none(), "{other}");
+    // without the note: no line, no field, the tables unchanged
+    std::fs::remove_file(&note_path).unwrap();
+    let o = run_home(home.path(), &s, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(!text(&o.stdout).contains("automatic fleet push failed"));
+    let o = run_home(home.path(), &s, &["fleet", "--json"]);
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let mine = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["host"] == me)
+        .unwrap();
+    assert!(mine.get("push_failed").is_none(), "{mine}");
+}
+
+/// A failing automatic push against a host that cannot be resolved: ureq's transport error
+/// names the host outside any URL (`…resolve dns name 'db.example.invalid:443': …`), and
+/// the note -- the line `fleet` shows and the JSON carries -- holds none of it, because it
+/// holds no error text at all: only the time, the streak and the kind, `unreachable` here
+/// (decided where the transport failed), so no host, `host:port`, token or URL stands in it.
+#[test]
+fn an_autopush_to_an_unresolvable_host_leaves_no_host_in_the_note() {
+    let mut nowhere = stub(vec![], 200);
+    nowhere.url = "https://db.example.invalid".to_owned();
+    let data = tempfile::tempdir().unwrap();
+    let mut cmd = autopush_command(&nowhere, data.path());
+    cmd.args(["status"])
+        .env("CLAUDECAT_MIN_AVAILABLE_MB", "1")
+        .env("CLAUDECAT_MAX_LOAD", "100000")
+        .env("CLAUDECAT_MAX_MEM_PRESSURE", "100")
+        .env_remove("CLAUDECAT_PROC_ROOT");
+    let (o, _) = run_to_the_end(cmd, PUSH_LIMIT);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let note_path = data.path().join("fleet-push-failed");
+    let text_note = std::fs::read_to_string(&note_path)
+        .unwrap_or_else(|e| panic!("no note was left behind: {e}"));
+    let lines: Vec<&str> = text_note.lines().collect();
+    assert_eq!(lines.len(), 3, "{text_note:?}");
+    assert_eq!(lines[1], "1", "{text_note:?}");
+    assert_eq!(lines[2], "unreachable", "{text_note:?}");
+    assert!(
+        !text_note.to_lowercase().contains("db.example.invalid"),
+        "the host stands in the note: {text_note:?}"
+    );
+    assert!(
+        !text_note.contains("TOPSECRET") && !text_note.contains("://"),
+        "a token or a URL stands in the note: {text_note:?}"
+    );
+}
+
+/// The list itself cannot be read -- the stub answers 500, the usual companion of a failed
+/// push -- and `fleet` still says the standing note, on stderr in both shapes: returning
+/// before the note was read would hide exactly the failure the note exists to report, and
+/// `--json` keeps stdout clean (here: empty, the command having failed).
+#[test]
+fn fleet_says_the_note_on_stderr_when_the_list_cannot_be_read() {
+    let home = tempfile::tempdir().unwrap();
+    let data_dir = home.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(
+        data_dir.join("fleet-push-failed"),
+        "1795169472\n3\nhttp\n500\n",
+    )
+    .unwrap();
+    let line = "last automatic fleet push failed at 2026-11-20T10:11:12Z (3 in a row): \
+                Turso answered HTTP 500; run `claudecat fleet push` to see the whole error";
+    let failing = stub(vec![], 500);
+    for args in [&["fleet"][..], &["fleet", "--json"][..]] {
+        let o = run_home(home.path(), &failing, args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {}", text(&o.stdout));
+        assert!(
+            text(&o.stderr).contains(line),
+            "{args:?}: the note line is not on stderr: {}",
+            text(&o.stderr)
+        );
+        assert!(
+            !text(&o.stdout).contains(line),
+            "{args:?}: the note line leaked onto stdout: {}",
+            text(&o.stdout)
+        );
+    }
+}
+
+/// The text list is empty -- no machine has pushed yet, the case where every push has
+/// failed since install, which is what the note is for -- and `fleet` still says the
+/// standing note, on stderr beside the one line it fails with.
+#[test]
+fn fleet_text_with_no_rows_says_the_note_on_stderr() {
+    let home = tempfile::tempdir().unwrap();
+    let data_dir = home.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(
+        data_dir.join("fleet-push-failed"),
+        "1795169472\n3\nhttp\n500\n",
+    )
+    .unwrap();
+    let line = "last automatic fleet push failed at 2026-11-20T10:11:12Z (3 in a row): \
+                Turso answered HTTP 500; run `claudecat fleet push` to see the whole error";
+    let s = stub(vec![], 200);
+    let o = run_home(home.path(), &s, &["fleet"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    assert!(
+        text(&o.stderr).contains(line),
+        "the note line is not on stderr: {}",
+        text(&o.stderr)
+    );
+    assert!(
+        text(&o.stderr).contains("no machine has pushed yet"),
+        "the empty-list line is not on stderr: {}",
+        text(&o.stderr)
+    );
+    assert!(
+        !text(&o.stdout).contains(line),
+        "the note line leaked onto stdout: {}",
+        text(&o.stdout)
+    );
+}
+
+/// A 3xx is no redirect to follow: Turso's pipeline never answers one, so the token and
+/// the host stay where they were configured -- the stub (which answers a 3xx with a
+/// `Location` back at itself) sees exactly one request, and the answer is the one line
+/// `Turso answered HTTP <code>`.
+#[test]
+fn a_redirect_is_not_followed_and_is_the_http_error() {
+    let s = serve(302, |_| json!({"results": []}));
+    let o = run(&s, &["fleet", "push"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    let err = text(&o.stderr);
+    assert!(err.contains("Turso answered HTTP 302"), "{err}");
+    assert!(!err.contains("TOPSECRET"), "{err}");
+    assert_eq!(
+        s.requests.lock().unwrap().len(),
+        1,
+        "a redirect was followed: the stub saw more than the one configured request"
+    );
+}
+
+/// A statement the database refuses, and a failed batch step, each with a message that
+/// echoes the token back: the whole error text is replaced by our fixed sentence
+/// (`Turso statement failed`, the kind kept), so stderr shows no token and no part of
+/// the database's message.
+#[test]
+fn a_statement_or_batch_error_echoing_the_token_shows_no_token_on_stderr() {
+    for reply in [
+        json!({"results":[
+            {"type":"error","error":{"message":"refused for TOPSECRET-TOKEN here"}},
+            {"type":"ok","response":{"type":"close"}}
+        ]}),
+        json!({"results":[
+            {"type":"ok","response":{"type":"batch","result":{
+                "step_results":[null],
+                "step_errors":[{"message":"step refused for TOPSECRET-TOKEN"}]}}},
+            {"type":"ok","response":{"type":"close"}}
+        ]}),
+    ] {
+        let s = serve(200, move |_| reply.clone());
+        let o = run(&s, &["fleet"]);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+        let err = text(&o.stderr);
+        assert!(!err.contains("TOPSECRET"), "{err}");
+        assert_eq!(err.trim(), "fleet: Turso statement failed", "{err}");
+    }
+}
+
+/// A token holding a newline is refused before any request, naming only where it came
+/// from: the one stderr line holds no part of the token (and no raw newline of its own).
+#[test]
+fn a_token_with_a_newline_is_refused_without_showing_it() {
+    let s = stub(vec![], 200);
+    let o = run_vars(
+        &s,
+        &[("CLAUDECAT_FLEET_TOKEN", Some("BAD\nMARKER-TOKEN"))],
+        &["fleet"],
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    let err = text(&o.stderr);
+    assert_eq!(err.trim().lines().count(), 1, "{err:?}");
+    assert!(err.contains("CLAUDECAT_FLEET_TOKEN"), "{err}");
+    assert!(!err.contains("BAD"), "{err}");
+    assert!(!err.contains("MARKER"), "{err}");
+    assert!(s.requests.lock().unwrap().is_empty(), "no request was sent");
+}
+
+/// `--json` on a machine with no row of its own in the list: the JSON has nowhere to put
+/// `push_failed`, so no row carries it -- and the note is still said, on stderr, keeping
+/// stdout the clean document it was.
+#[test]
+fn fleet_json_without_this_hosts_row_says_the_note_on_stderr() {
+    let home = tempfile::tempdir().unwrap();
+    let data_dir = home.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(
+        data_dir.join("fleet-push-failed"),
+        "1795169472\n3\nhttp\n500\n",
+    )
+    .unwrap();
+    let line = "last automatic fleet push failed at 2026-11-20T10:11:12Z (3 in a row): \
+                Turso answered HTTP 500; run `claudecat fleet push` to see the whole error";
+    let me = this_host();
+    let other = if me == "some-other-host" {
+        "another-host"
+    } else {
+        "some-other-host"
+    };
+    let s = stub(vec![db_row(other, 10, Ok(status(5000, 0.5, 1)))], 200);
+    let o = run_home(home.path(), &s, &["fleet", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    for row in v.as_array().unwrap() {
+        assert!(row.get("push_failed").is_none(), "{row}");
+    }
+    assert!(
+        text(&o.stderr).contains(line),
+        "the note line is not on stderr: {}",
+        text(&o.stderr)
+    );
+    assert!(!text(&o.stdout).contains(line), "{}", text(&o.stdout));
+}
+
+/// `fleet ensure` pushes from inside its own process, which is not the automatic push: when
+/// that push fails, ensure says so and goes on (its keys step still runs), and no note is
+/// written -- the automatic mark is on the detached child only, never on ensure. The stub
+/// serves ensure's reads whole but answers the push's own upsert with an error, and the
+/// request log proves the push really was attempted before the note's absence is asserted.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_push_of_fleet_ensure_writes_no_note() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let Some(shell) = ["/bin/sh", "/bin/bash"]
+        .into_iter()
+        .find(|s| std::fs::metadata(s).is_ok())
+    else {
+        eprintln!("SKIP: no shell for the rig's server");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::start(&rig, shell);
+    let failing_push = serve(200, move |body| {
+        let empty =
+            || json!({"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":[]}}});
+        let results: Vec<Value> = body["requests"]
+            .as_array()
+            .map(|requests| {
+                requests
+                    .iter()
+                    .map(|r| {
+                        if r["type"] == "close" {
+                            json!({"type":"ok","response":{"type":"close"}})
+                        } else if r["stmt"]["sql"]
+                            .as_str()
+                            .is_some_and(|sql| sql.starts_with("INSERT INTO claudecat_fleet ("))
+                        {
+                            json!({"type":"error","error":{"message":"forced push failure"}})
+                        } else {
+                            empty()
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        json!({"results": results})
+    });
+    let mut c = claudecat_command(rig.home.path());
+    c.args(["fleet", "ensure"]);
+    rig.env(&mut c);
+    c.env("CLAUDECAT_FLEET_URL", &failing_push.url)
+        .env_remove("CLAUDECAT_PUSH_IS_AUTOMATIC");
+    let out = c.output().unwrap();
+    let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert!(
+        said.contains("the push after ensure did not succeed"),
+        "ensure's push did not fail as arranged: {said}"
+    );
+    let attempted = failing_push
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, body)| body.to_string().contains("INSERT INTO claudecat_fleet ("));
+    assert!(attempted, "no push upsert reached the stub");
+    assert!(
+        !rig.path_of("data/fleet-push-failed").exists(),
+        "ensure's failed push wrote a note"
+    );
+}
+
+/// An unwritable data directory changes nothing: the gate still runs at its own speed, says
+/// nothing about the fleet, and exits as it would -- the failing push's note simply is not
+/// written (its parent here is a plain file, so no note path can be created at all).
+#[test]
+fn an_unwritable_data_dir_leaves_the_gate_unchanged_when_the_autopush_fails() {
+    let failing = stub(vec![], 500);
+    let data = tempfile::tempdir().unwrap();
+    let blocker = data.path().join("not-a-dir");
+    std::fs::write(&blocker, "x").unwrap();
+    let mut cmd = autopush_command(&failing, data.path());
+    cmd.args(["gate", "run", "--kind", "other", "--", "true"])
+        .env("CLAUDECAT_DATA_DIR", &blocker)
+        .env("CLAUDECAT_MIN_AVAILABLE_MB", "1")
+        .env("CLAUDECAT_MAX_LOAD", "100000")
+        .env("CLAUDECAT_MAX_MEM_PRESSURE", "100")
+        .env_remove("CLAUDECAT_PROC_ROOT");
+    let (o, took) = run_to_the_end(cmd, PUSH_LIMIT);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    assert!(!text(&o.stderr).contains("fleet"), "{}", text(&o.stderr));
+    // the push really was attempted -- the stub took its one failing request (and
+    // `run_to_the_end` waited for the detached child to end) -- so the unwritable note path
+    // was really tried, not merely never reached because no push ran
+    assert_eq!(wait_for(&failing, 1), 1, "the stub saw no push attempt");
+    assert_eq!(std::fs::read_to_string(&blocker).unwrap(), "x");
 }
 
 #[test]

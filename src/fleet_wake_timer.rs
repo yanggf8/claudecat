@@ -1948,7 +1948,7 @@ fn record_bounded(
     let record = record.clone();
     match crate::fleet_cmd::run_phase(phase, stage_total, budget, move || record_wake(&record)) {
         Ok(result) => result,
-        Err(e) => Err(e),
+        Err(e) => Err(e.text),
     }
 }
 
@@ -4538,6 +4538,7 @@ mod tests {
             nick: None,
             sleep: None,
             wake_timer: None,
+            push_failed: None,
         };
         let mut rows = vec![one.clone(), {
             one.host = "gamma".to_owned();

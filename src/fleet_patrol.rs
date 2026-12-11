@@ -2395,7 +2395,7 @@ mod tests {
             Store {
                 config: Config {
                     url: "turso://db.example.io".into(),
-                    token: "T".into(),
+                    token: "SECRET-TOKEN".into(),
                 },
                 http: self,
                 timeout: Duration::from_secs(2),
