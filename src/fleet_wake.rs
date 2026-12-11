@@ -17,8 +17,24 @@
 //!
 //! A row with `wake_on` has its idle claude woken for the board messages addressed to it
 //! (`board_round`): the board is read from a cursor kept in the state file, history is never
-//! woken for, and the nudge says only the board, the first id and the row's `to`. A board wake
-//! never changes ensure's exit code.
+//! woken for, and the nudge says only the board, the first id and the row's `to`. Every read
+//! ensure makes carries `--reader claudecat-ensure`, a receipt of its own nobody uses, so a
+//! read marks the board read for `claudecat-ensure` only, never for a real name (removing
+//! `AIB_NAME` from ensure's environment would not be enough: llm4cc falls back to
+//! `~/.secrets`). Where the board tells how far the claude itself has read (its receipt,
+//! from a `pending` that marks nothing read), only the unread messages are woken for; the
+//! nudge ends with the command that moves that receipt, naming the reader and exactly the
+//! names of the claude's `AIB_NAME` (`--since <receipt> --reader <reader> --to <names>`: a
+//! receipt moves only where the read is contiguous from it, and the `--to` list filters on
+//! the claude's side, after the page) — but only where every name of the row's `to` is
+//! among those `AIB_NAME` names: a `to` name outside them (an alias this claude was not
+//! started with) is judged by the cursor alone, for another read of that claude (its own
+//! `aib read --to-me`, a background `aib wait`) would move the same receipt without having
+//! shown the alias's mail, and the wake would be lost. A confirmed nudge is remembered
+//! (`told`) so one it did not act on is reminded of, a few times, and then given up on. A
+//! claude whose unread history reaches back to at or below the cursor
+//! is behind: it is woken by the cursor alone, as before, until it has caught up by itself.
+//! A board wake never changes ensure's exit code.
 //!
 //! A `--boot` run also wakes each restored session once, to say that its background work is gone,
 //! and looks whether it moved (`boot_wake`).
@@ -33,7 +49,8 @@ use crate::fleet_ensure::{append_log, Env, RowOutcome, StateFile};
 use crate::fleet_proc::ProcSnapshot;
 use crate::fleet_report::{BootWake, Check, Verdict, Woke};
 use crate::fleet_sessions::{
-    parse_notify, parse_wake_on, printable, Listed, SessionRow, DEFAULT_NUDGE, NUDGE_MAX_CHARS,
+    exported_aib_name, parse_notify, parse_wake_on, printable, Listed, SessionRow, DEFAULT_NUDGE,
+    NUDGE_MAX_CHARS,
 };
 use crate::fleet_tmux::{Guard, Keys, Pane, Sent};
 use serde::{Deserialize, Serialize};
@@ -119,13 +136,40 @@ const CHANGED_MID_WAKE: &str = "skip:changed-mid-wake";
 /// again — and nothing is posted. A constant, not an env var: nobody asked for the knob, and a
 /// silent one is worse than none.
 const BOARD_WAKE_MAX: u32 = 3;
+/// How long after a confirmed board nudge the claude may still not have read the messages it
+/// named before it is reminded of them, and how many such reminders at most: then the batch
+/// is given up on (`board-unread`), so nobody is nudged for the same unread messages for
+/// ever — a receipt can stand still while the claude works. Constants beside
+/// `BOARD_WAKE_MAX`, for the same reason: nobody asked for the knobs.
+const BOARD_UNREAD_REMIND_SECS: u64 = 30 * 60;
+const BOARD_UNREAD_REMINDERS_MAX: u32 = 2;
 /// The log actions of the board wake: the cursor set at the first sight of a board; a read
 /// that failed (`: <reason>`); a batch submitted (`:#<first id>`); a batch given up on after
-/// `BOARD_WAKE_MAX` tries (`:#<first id>`).
+/// `BOARD_WAKE_MAX` tries (`:#<first id>`); no receipt told, no reader, a name of the row's
+/// `to` outside its `AIB_NAME`, a name outside `[A-Za-z0-9._@-]` or a receipt nudge past
+/// `NUDGE_MAX_CHARS` (`board-receipt-none`) or a
+/// receipt asked for in vain, the read that tells whether the reader is behind included
+/// (`board-receipt-failed: <reason>`), each once a round in which the board read brought a
+/// message for the row, the round then going by the cursor alone; a reader behind the cursor
+/// (`board-receipt-behind`), the round likewise by the cursor alone; a batch still unread
+/// after its reminders (`:#<first id>`).
 const BOARD_CURSOR_SET: &str = "board-cursor-set";
 const BOARD_READ_FAILED: &str = "board-read-failed";
 const BOARD_WOKEN: &str = "board-woken";
 const BOARD_GAVE_UP: &str = "board-gave-up";
+const BOARD_RECEIPT_NONE: &str = "board-receipt-none";
+const BOARD_RECEIPT_FAILED: &str = "board-receipt-failed";
+const BOARD_RECEIPT_BEHIND: &str = "board-receipt-behind";
+const BOARD_UNREAD: &str = "board-unread";
+/// The reader every `board read` of ensure carries: its receipt is its own and nobody uses
+/// it, so an ensure read marks nothing read for a real name — whatever `AIB_NAME` ensure's
+/// environment or `~/.secrets` would otherwise name (removing the variable is not enough:
+/// llm4cc falls back to the secrets file, and a `--to` list without the reader's own name
+/// carries no reader at all).
+pub(crate) const ENSURE_READER: &str = "claudecat-ensure";
+/// How many messages one `llm4cc board read --since` page holds, oldest first: a full page
+/// is told by a hint to read on with `--since` its last id, and nothing past it is seen.
+const BOARD_PAGE: usize = 200;
 
 /// The waits of the wake: after typing, before the box is read (Claude Code has to have taken the
 /// keys in); between two readings of the screen after an Enter; how many readings that is
@@ -284,26 +328,49 @@ pub struct PendingBoardWake {
     pub first: u64,
     /// Tries that sent keys.
     pub tries: u32,
-    /// The nudge text of the batch, fixed when it started: it is made of the board, `first` and
-    /// the row's `to` alone (never message content), and while the batch waits it is what is
-    /// typed and what a copy in the box is compared with, even if the row's `to` was changed
-    /// meanwhile. A file from before this field has none: the text is built from `first`.
+    /// The nudge text of the batch, fixed when it started: it is made of the board, `first`,
+    /// the row's `to` and, where the batch was judged by a receipt, that receipt with the
+    /// reader and the row's names (never message content), and while the batch waits it is
+    /// what is typed and what a copy in the
+    /// box is compared with, even if the row's `to` was changed meanwhile. Which of the two
+    /// texts a batch carries is the judgement of the round that started it; a copy of either
+    /// text in the box is recognised as ours (`board_round` hands `submit_nudge` the other
+    /// alongside it). A file from before this field has none: the text is built from `first`.
     #[serde(default)]
     pub nudge: String,
 }
 
+/// A board nudge that was confirmed (typed and its Enter taken), kept so that what it named
+/// is watched until the claude has read it: the highest id it was nudged for, when it went,
+/// and how many reminders of the same unread messages have gone since. Set only where the
+/// batch was judged by a receipt (`board_round`); a confirmed nudge under the cursor alone
+/// moves the cursor past its batch as before and sets none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToldBoardWake {
+    /// The highest id nudged for.
+    pub highest: u64,
+    /// When the last nudge or reminder of it was confirmed.
+    pub at: u64,
+    /// Reminders of the same unread messages confirmed since.
+    pub reminders: u32,
+}
+
 /// What the board wake keeps of one row in the ensure state file: the board of the row's
 /// `wake_on` this is the cursor of (another board, after `set` changed the row, starts afresh),
-/// where that board was read to, and a wake that did not take. A file from before `wake_on`
-/// has none, and a row without `wake_on` keeps none.
+/// where that board was read to, a wake that did not take, and a confirmed nudge its messages
+/// have not been read past yet. A file from before `wake_on` has none, and a row without
+/// `wake_on` keeps none; a file from before `told` reads with none, its cursor the baseline.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardState {
     pub board: String,
     /// The last id dealt with; 0 where the board was empty at its first sight. History is
-    /// never woken for.
+    /// never woken for. A batch judged by a receipt does not move it: the messages stay
+    /// readable from it until they are read, reminded of to the limit, or given up on.
     pub cursor: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingBoardWake>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<ToldBoardWake>,
 }
 
 impl WakeState {
@@ -336,16 +403,40 @@ impl WakeState {
 pub trait Board {
     /// `llm4cc board post <board> --to <to> --author <author> --body <body>`.
     fn post(&self, board: &str, to: &str, author: &str, body: &str) -> Result<(), String>;
-    /// `llm4cc board read <board> --since <since> --json`, or `--last 1 --json` where `since`
-    /// is `None` (the first read of a board): its messages, each (id, author, body). `Err`
-    /// says why they cannot be read, in words that are none of their text.
+    /// `llm4cc board read <board> --since <since> --reader claudecat-ensure --json`, or
+    /// `--last 1` where `since` is `None` (the first read of a board), the reader always
+    /// `ENSURE_READER`: its messages, each (id, author, body). `Err` says why they cannot be
+    /// read, in words that are none of their text.
     fn read(&self, board: &str, since: Option<u64>) -> Result<Vec<BoardMessage>, String>;
+    /// `llm4cc board pending <board> --to <reader> --json`: how far the reader `reader` has
+    /// read this board (its receipt; `None` where the server has none, a `null` receipt).
+    /// Only the receipt is kept: of the reply's pending messages nothing is read, for
+    /// whether the reader is behind is told by a `read` from the receipt (`board_round`).
+    /// `Err` says why it cannot be told, in the words `read` uses. Asking marks nothing read.
+    fn pending(&self, board: &str, reader: &str) -> Result<Option<u64>, String>;
 }
 
 /// One message of a board as `Board::read` gives it: (id, author, body). The author and the
 /// body are read for the `To:` match only; of a message nothing but its id is ever written
 /// anywhere (`wake_on`'s rule).
 pub type BoardMessage = (u64, String, String);
+
+/// The messages of a board reply's rows, each (id, author, body) as `Board::read` gives them;
+/// a row of any other shape is `why`, in words that are none of its text.
+fn board_messages(rows: &[serde_json::Value], why: &str) -> Result<Vec<BoardMessage>, String> {
+    let mut messages = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (Some(id), Some(author), Some(body)) = (
+            row["id"].as_u64(),
+            row["author"].as_str(),
+            row["body"].as_str(),
+        ) else {
+            return Err(why.to_owned());
+        };
+        messages.push((id, author.to_owned(), body.to_owned()));
+    }
+    Ok(messages)
+}
 
 /// `llm4cc`, the program that posts and reads (under the PATH of a systemd user unit it is not
 /// on, so `search` is put in front of the PATH: `~/.local/bin` and `~/.cargo/bin`).
@@ -366,7 +457,14 @@ impl Llm4cc {
         command
             .args(args)
             .stdin(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            // ensure's own environment names no reader either — but that alone keeps no
+            // `read` from marking anything read: llm4cc falls back to `~/.secrets` for a
+            // reader, so every read carries `--reader claudecat-ensure` itself (`read`
+            // below). Posts name their author already (`--author`).
+            .env_remove("AIB_NAME")
+            .env_remove("AIB_SELF")
+            .env_remove("AIB_AUTHOR");
         if let Ok(joined) = std::env::join_paths(path) {
             command.env("PATH", joined);
         }
@@ -445,9 +543,30 @@ impl Board for Llm4cc {
 
     fn read(&self, board: &str, since: Option<u64>) -> Result<Vec<BoardMessage>, String> {
         let since = since.map(|id| id.to_string());
+        // `--reader ENSURE_READER` on every read, the first sight's `--last 1` included: an
+        // explicit reader is the only thing that keeps llm4cc from marking the board read
+        // for the machine's default name (its environment, else `~/.secrets`)
         let args: Vec<&str> = match since.as_deref() {
-            Some(id) => vec!["board", "read", board, "--since", id, "--json"],
-            None => vec!["board", "read", board, "--last", "1", "--json"],
+            Some(id) => vec![
+                "board",
+                "read",
+                board,
+                "--since",
+                id,
+                "--reader",
+                ENSURE_READER,
+                "--json",
+            ],
+            None => vec![
+                "board",
+                "read",
+                board,
+                "--last",
+                "1",
+                "--reader",
+                ENSURE_READER,
+                "--json",
+            ],
         };
         let mut command = self.command(&args);
         command.stdout(Stdio::piped());
@@ -459,18 +578,29 @@ impl Board for Llm4cc {
         let rows = reply["messages"]
             .as_array()
             .ok_or_else(|| "llm4cc did not answer its messages".to_owned())?;
-        let mut messages = Vec::with_capacity(rows.len());
-        for row in rows {
-            let (Some(id), Some(author), Some(body)) = (
-                row["id"].as_u64(),
-                row["author"].as_str(),
-                row["body"].as_str(),
-            ) else {
-                return Err("llm4cc did not answer its messages".to_owned());
-            };
-            messages.push((id, author.to_owned(), body.to_owned()));
+        board_messages(rows, "llm4cc did not answer its messages")
+    }
+
+    fn pending(&self, board: &str, reader: &str) -> Result<Option<u64>, String> {
+        let mut command = self.command(&["board", "pending", board, "--to", reader, "--json"]);
+        command.stdout(Stdio::piped());
+        let said = run(command)?;
+        // as `read`: the reply's shape is llm4cc's own; of it only the receipt of the board
+        // asked for is kept — its pending messages are never read here (whether the reader
+        // is behind is told by a `read` from the receipt, `board_round`)
+        let reply: serde_json::Value =
+            serde_json::from_slice(&said).map_err(|_| "llm4cc did not answer JSON".to_owned())?;
+        let wrong = || "llm4cc did not answer its receipt".to_owned();
+        let boards = reply["boards"].as_array().ok_or_else(wrong)?;
+        let entry = boards
+            .iter()
+            .find(|row| row["board"].as_str() == Some(board))
+            .ok_or_else(wrong)?;
+        match entry.get("receipt") {
+            Some(serde_json::Value::Null) => Ok(None),
+            Some(receipt) => receipt.as_u64().ok_or_else(wrong).map(Some),
+            None => Err(wrong()),
         }
-        Ok(messages)
     }
 }
 
@@ -989,6 +1119,7 @@ fn boot_try(env: &Env, state: &mut StateFile, sleeper: &mut Sleeper, booted_at: 
         &target.nudge,
         // nothing of this boot's is in the box before the one boot wake
         &mut None,
+        None,
         &target.guard,
     );
     match sent {
@@ -1463,6 +1594,83 @@ fn fresh_target(
     Ok((pane.pane_id.clone(), pane.pane_pid, comm))
 }
 
+/// The board nudge of a batch starting at `first`, for the row's `to` on `board`, under the
+/// wake prefix and the supervisor's sentence (`wake_text`):
+/// `看 <board> 板 #<first> 起給 <to> 的新訊息`. Judged by a receipt `r` (`receipt` is
+/// `(r, reader, names)`) it ends with the command that moves that receipt —
+/// `（aib read <board> --since <r> --reader <reader> --to <names>；有下一頁的提示就帶同樣的 --reader、--to 接著讀完）`
+/// — because a receipt moves only where the read is contiguous from it: reading from
+/// `first - 1` would skip whoever's messages stand between `r` and `first`, the receipt
+/// would stand still, and the claude would be reminded of what it has read and never be
+/// clean again. `--since <r>` reads contiguously from the receipt itself; `--reader` names
+/// the one reader whose receipt it is; and `--to <names>` — exactly the names of the
+/// claude's `AIB_NAME`, itself named rather than `--to-me` — filters on the claude's side,
+/// after the page, so messages to others in between still count toward moving it. A
+/// continued read after a further-page hint carries the same `--reader` and `--to`, and
+/// the text says so. Without a receipt the
+/// text is the plain one. Made of the board, the row's `to`, the reader, the names and ids
+/// alone, never of a message's text or author. `board_round` holds a text past
+/// `NUDGE_MAX_CHARS` out of receipt mode altogether (`wake_text` drops only the appended
+/// sentence, never the row's words), so the limit holds for the longest names the rules
+/// allow too.
+fn board_nudge_text(
+    board: &str,
+    to: &str,
+    first: u64,
+    receipt: Option<(u64, &str, &str)>,
+    supervisor: &Supervisor,
+) -> String {
+    let base = match receipt {
+        Some((read_to, reader, names)) => format!(
+            "看 {board} 板 #{first} 起給 {to} 的新訊息\
+             （aib read {board} --since {read_to} --reader {reader} --to {names}；\
+             有下一頁的提示就帶同樣的 --reader、--to 接著讀完）"
+        ),
+        None => format!("看 {board} 板 #{first} 起給 {to} 的新訊息"),
+    };
+    wake_text(&base, supervisor)
+}
+
+/// The reader and the names for judging a row by its receipt: the reader is the first
+/// name of the `AIB_NAME` the row's claude would be started with (`exported_aib_name`),
+/// spelled as there — a receipt belongs to that one name, and the group names and aliases
+/// after it are never asked for. The names are exactly all of that `AIB_NAME`'s names
+/// (split at commas, trimmed, empties out, order kept) — the names in the nudge's command
+/// are these, not the row's `to` names added to them. `None` — no receipt mode for the
+/// row, the cursor alone (`board-receipt-none`) — where there is no reader, any name has
+/// a character outside `[A-Za-z0-9._@-]` (such a name cannot be carried by the command
+/// the nudge spells out), or every name of the row's `to` is not among the `AIB_NAME`
+/// names, compared without case: a `to` alias outside `AIB_NAME` could be passed by
+/// another read of that claude (`aib wait --to-me`, its own `aib read --to-me`) moving
+/// the same receipt without having shown the alias's mail, and the wake would be lost —
+/// so such a row is woken although the receipt has already passed the message, by the
+/// cursor alone.
+fn board_receipt_names(row: &SessionRow, to: &str, home: &str) -> Option<(String, Vec<String>)> {
+    let names: Vec<String> = exported_aib_name(row, home)?
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let reader = names.first()?.clone();
+    let to_outside = to
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .any(|name| !names.iter().any(|n| n.eq_ignore_ascii_case(name)));
+    if to_outside {
+        return None;
+    }
+    if names.iter().any(|name| {
+        !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'))
+    }) {
+        return None;
+    }
+    Some((reader, names))
+}
+
 /// Save the state file right after a board wake's outcome is applied, not at the end of the run:
 /// the keys went, and a run killed on a later row must not type again or try past the max. A
 /// save that fails is logged and the run goes on.
@@ -1477,14 +1685,50 @@ fn save_outcome(env: &Env, state: &StateFile, log: &Log) {
 /// session, so that a `set` does not lose it) — the first sight of a board sets the cursor to
 /// its newest message and wakes nothing, for history is never woken for — and the messages for
 /// the row (`is_for_row`) are woken as one batch, through `submit_nudge` with their own nudge.
-/// The nudge text is fixed for a batch: it is made of the board, the batch's first id and the
-/// row's `to` alone, and the first id is the pending wake's while one waits (the board may no
-/// longer return that message, and a copy left in the box by an earlier round must still be
-/// known for ours and get the Enter only); a batch with none pending starts at the lowest new id.
+/// The nudge text is fixed for a batch: it is made of the board, the batch's first id, the
+/// row's `to` and, where the batch is judged by a receipt, that receipt with its reader
+/// and the row's names, and the first
+/// id is the pending wake's while one waits (the board may no longer return that message, and
+/// a copy left in the box by an earlier round must still be known for ours and get the Enter
+/// only — of either text, the plain one or the one with the command, the stored text stays
+/// the one typed and `submit_nudge` is handed the other alongside it); a batch with none
+/// pending starts at the lowest new id.
 ///
-/// The cursor moves to the highest id read. Where the board's reply is `truncated` that is
-/// still right: `--since` gives the OLDEST messages after the id (up to 200), so the newer ones
-/// that may exist are after the highest id and are read by the next round.
+/// Past the first sight the round asks for the claude's receipt (`Board::pending`, for the
+/// reader of `board_receipt_names`) only where the board read brought a message for the
+/// row: a quiet round asks nothing and logs nothing about a receipt. `pending` gives only
+/// the receipt `r`. At or above the cursor the reader is not behind and no further call is
+/// made; below it, one `board read --since r` tells: behind if a message at or below the
+/// cursor is for any name of the row (claudecat's own posts excepted, as `is_for_row`), or
+/// the page is full and does not reach the cursor — what stands past it cannot be told, so
+/// it counts as behind too. A failure of that read is `board-receipt-failed`, the cursor
+/// alone. Where a receipt judges the round, the batch is the messages for the row with an
+/// id above it — what the claude has read itself is never woken for again — the nudge ends
+/// with the command that moves the receipt (`board_nudge_text`), and a confirmed nudge
+/// sets `told` instead of moving the cursor past its batch, so the messages stay readable
+/// from the cursor until they are read. What is then still unread at or below `told` is
+/// reminded of only after `BOARD_UNREAD_REMIND_SECS`, at most
+/// `BOARD_UNREAD_REMINDERS_MAX` times, and then given up on (`board-unread`, the cursor
+/// past `told`); something unread above `told` is nudged when a round reads it, naming the
+/// lowest unread id — `told` holds the cursor, and a read from it is one page of the
+/// oldest 200, so a newer message more than a page past it is seen only in a later round.
+/// Behind, the round goes by the cursor alone, as before: one `board-receipt-behind` line,
+/// the plain nudge text, and no `told` set — unread history it cannot become clean without
+/// reading, and must not be sent to. A kept `told`'s messages stand above the cursor, so
+/// they are not history either. That is also where a row comes back to after
+/// `board-unread`: the given-up messages are at or below the new cursor, so the row goes
+/// by the cursor alone until its claude has caught up by itself. Where no receipt is told,
+/// none can be had (no reader, a name of `to` outside the row's `AIB_NAME`, a name outside
+/// `[A-Za-z0-9._@-]`, or the nudge with its command past `NUDGE_MAX_CHARS`) or asking
+/// fails, the round likewise goes by the cursor
+/// alone, as before — one `board-receipt-none` / `board-receipt-failed` line — except that
+/// what is at or below a kept `told` counts as dealt with, so nothing is nudged twice for
+/// it; it must never stop the waking.
+///
+/// Otherwise the cursor moves to the highest id read once the messages are dealt with. Where
+/// the board's reply is `truncated` that is still right: `--since` gives the OLDEST messages
+/// after the id (up to 200), so the newer ones that may exist are after the highest id and
+/// are read by the next round.
 ///
 /// A try is written down and the file saved before the keys go (as `type_nudge` does for the
 /// stuck wake: a run that stops in between keeps the try, a file that cannot be written means
@@ -1536,6 +1780,7 @@ fn board_round(
                 board: board.to_owned(),
                 cursor: highest.unwrap_or(0),
                 pending: None,
+                told: None,
             },
         );
         log.line(None, BOARD_CURSOR_SET);
@@ -1545,33 +1790,206 @@ fn board_round(
     let cursor = kept.cursor;
     // where the cursor goes once these messages are dealt with
     let past = highest.unwrap_or(cursor).max(cursor);
+    let now = env.clock.now();
     // the ids of the messages for the row: from here a body or an author is never touched again
-    let new: Vec<u64> = messages
+    let addressed: Vec<u64> = messages
         .iter()
         .filter(|m| is_for_row(m, &to))
         .map(|(id, ..)| *id)
         .collect();
-    let set = |state: &mut StateFile, cursor: u64, pending: Option<PendingBoardWake>| {
+    let set = |state: &mut StateFile,
+               cursor: u64,
+               pending: Option<PendingBoardWake>,
+               told: Option<ToldBoardWake>| {
         if let Some(b) = state.boards.get_mut(session) {
             b.cursor = cursor;
             b.pending = pending;
+            b.told = told;
         }
     };
-    let Some(lowest) = new.into_iter().min() else {
-        // nothing for the row: the cursor moves past everything read, the batch behind it is
-        // over, and nothing is said
-        set(state, past, None);
+    // a quiet round asks nothing: no message for the row was brought by this read, so there
+    // is nothing to judge by a receipt and nothing to say about one — the cursor moves past
+    // what was read, as it always has
+    if addressed.is_empty() {
+        set(state, past, None, None);
         return None;
+    }
+    // how far the claude itself has read this board, asked only now that the read brought a
+    // message for the row: `pending` gives only the receipt `r`. `receipt` is the one this
+    // round may judge by — told, not behind, and its nudge within the limit — and
+    // `told_receipt` the one told even where the reader is behind or the telling read
+    // failed (the other nudge text of a pending batch is built from it below). Behind,
+    // none told, none to be had, or asking failed, the round goes by the cursor alone (one
+    // line either way, and never a reason not to wake)
+    let names_of_row = board_receipt_names(row, &to, &env.home);
+    let (told_receipt, mut receipt): (Option<u64>, Option<u64>) = match &names_of_row {
+        None => {
+            log.line(None, BOARD_RECEIPT_NONE);
+            (None, None)
+        }
+        Some((reader, names)) => {
+            let names_csv = names.join(",");
+            match env.board.pending(&board, reader) {
+                Ok(Some(read_to)) if read_to >= cursor => (Some(read_to), Some(read_to)),
+                Ok(Some(read_to)) => match env.board.read(&board, Some(read_to)) {
+                    Ok(page) => {
+                        // behind: unread history, at or below the cursor, for any of the
+                        // `AIB_NAME` names — the reader's or a second one's alike, for the
+                        // nudge's `--to` names exactly those (receipt mode is only had
+                        // where every `to` name is among them); `is_for_row` keeps
+                        // claudecat's own posts out, and a kept `told`'s messages are
+                        // above the cursor. A full page that
+                        // does not reach the cursor cannot tell what stands past it: behind
+                        let history = page
+                            .iter()
+                            .any(|m| m.0 <= cursor && is_for_row(m, &names_csv));
+                        let page_max = page.iter().map(|m| m.0).max();
+                        let cannot_tell =
+                            page.len() >= BOARD_PAGE && page_max.is_none_or(|max| max < cursor);
+                        if history || cannot_tell {
+                            log.line(None, BOARD_RECEIPT_BEHIND);
+                            (Some(read_to), None)
+                        } else {
+                            (Some(read_to), Some(read_to))
+                        }
+                    }
+                    Err(why) => {
+                        log.line(None, &format!("{BOARD_RECEIPT_FAILED}: {why}"));
+                        (Some(read_to), None)
+                    }
+                },
+                Ok(None) => {
+                    log.line(None, BOARD_RECEIPT_NONE);
+                    (None, None)
+                }
+                Err(why) => {
+                    log.line(None, &format!("{BOARD_RECEIPT_FAILED}: {why}"));
+                    (None, None)
+                }
+            }
+        }
     };
+    // a nudge with its command past the limit is no receipt mode either: the plain text,
+    // the cursor alone, one `board-receipt-none` line. The `first` it would name is the
+    // pending batch's while one waits, else the lowest unread above the receipt
+    if let (Some(read_to), Some((reader, names))) = (receipt, &names_of_row) {
+        let names_csv = names.join(",");
+        let tentative = kept
+            .pending
+            .as_ref()
+            .map(|p| p.first)
+            .or_else(|| addressed.iter().copied().filter(|id| *id > read_to).min());
+        if let Some(first) = tentative {
+            let text = board_nudge_text(
+                &board,
+                &to,
+                first,
+                Some((read_to, reader, &names_csv)),
+                &env.supervisor,
+            );
+            if text.chars().count() > NUDGE_MAX_CHARS {
+                log.line(None, BOARD_RECEIPT_NONE);
+                receipt = None;
+            }
+        }
+    }
+    let told = kept.told.clone();
+    // the ids still to wake for, and whether confirming it is a reminder of a kept `told`
+    let (unread, reminder): (Vec<u64>, bool) = if let Some(read_to) = receipt {
+        let unread: Vec<u64> = addressed
+            .iter()
+            .copied()
+            .filter(|id| *id > read_to)
+            .collect();
+        if unread.is_empty() {
+            // nothing unread for the row (read itself, or nothing there): dealt with, and
+            // nothing is said — a kept `told`'s messages were taken and read
+            set(state, past, None, None);
+            return None;
+        }
+        let mut reminder = false;
+        if let Some(kept_told) = &told {
+            if unread.iter().all(|id| id <= &kept_told.highest) {
+                // taken but not read yet: again only after the interval, at most the
+                // reminders, then given up on here — unless a try is already pending, which
+                // goes on by the pending rules below
+                if kept.pending.is_none() {
+                    if now.saturating_sub(kept_told.at) < BOARD_UNREAD_REMIND_SECS {
+                        return None;
+                    }
+                    if kept_told.reminders >= BOARD_UNREAD_REMINDERS_MAX {
+                        let first = *unread.iter().min().expect("not empty");
+                        set(state, cursor.max(kept_told.highest), None, None);
+                        log.line(None, &format!("{BOARD_UNREAD}:#{first}"));
+                        save_outcome(env, state, log);
+                        return Some(format!("unread #{first}"));
+                    }
+                }
+                reminder = true;
+            }
+        }
+        (unread, reminder)
+    } else {
+        // no receipt: by the cursor alone, as before — except that what is at or below a
+        // kept `told` counts as dealt with, so it is not nudged for twice
+        let unread: Vec<u64> = addressed
+            .iter()
+            .copied()
+            .filter(|id| told.as_ref().is_none_or(|t| *id > t.highest))
+            .collect();
+        if unread.is_empty() {
+            set(state, past, None, None);
+            return None;
+        }
+        (unread, false)
+    };
+    let lowest = unread.iter().min().copied()?;
+    let batch_highest = *unread.iter().max().expect("not empty");
     let first = kept.pending.as_ref().map_or(lowest, |p| p.first);
     // a batch that is pending keeps its stored text exactly (it is what was typed, prefix and
-    // any AFK sentence included); a new one is built through `wake_text`
-    let nudge = match kept.pending.as_ref().map(|p| p.nudge.as_str()) {
-        Some(text) if !text.is_empty() => text.to_owned(),
-        _ => wake_text(
-            &format!("看 {board} 板 #{first} 起給 {to} 的新訊息"),
+    // any AFK sentence included), whichever of the two texts it is — plain under the cursor
+    // alone, or with the receipt command where a receipt judged it; a new one is built for
+    // this round's judgement. The other text is built alongside it (`also_own`, handed to
+    // `submit_nudge` below) so a copy of either text an earlier round typed is known for
+    // ours and never read as a person's draft: where the stored text is kept, the other is
+    // this round's; where a file from before the text was kept has none, the stored one is
+    // this round's and the other is the plain text — or, behind, the receipt text built
+    // from the receipt that was told
+    let stored = kept
+        .pending
+        .as_ref()
+        .map(|p| p.nudge.as_str())
+        .filter(|text| !text.is_empty());
+    let names_csv = names_of_row.as_ref().map(|(_, names)| names.join(","));
+    let with_receipt = |read_to: u64| {
+        board_nudge_text(
+            &board,
+            &to,
+            first,
+            names_of_row.as_ref().map(|(reader, _)| {
+                (
+                    read_to,
+                    reader.as_str(),
+                    names_csv.as_deref().unwrap_or_default(),
+                )
+            }),
             &env.supervisor,
-        ),
+        )
+    };
+    let built = match receipt {
+        Some(read_to) => with_receipt(read_to),
+        None => board_nudge_text(&board, &to, first, None, &env.supervisor),
+    };
+    let other = match receipt {
+        Some(_) => Some(board_nudge_text(&board, &to, first, None, &env.supervisor)),
+        None => told_receipt
+            .filter(|_| names_of_row.is_some())
+            .map(with_receipt),
+    };
+    let (nudge, also_own) = match (kept.pending.is_some(), stored) {
+        (true, Some(text)) => (text.to_owned(), (built != text).then_some(built)),
+        (true, None) => (built.clone(), other),
+        (false, _) => (built, None),
     };
     // a batch that used its tries is over, even if a run was killed before it said so: no key
     if kept
@@ -1579,7 +1997,7 @@ fn board_round(
         .as_ref()
         .is_some_and(|p| p.tries >= BOARD_WAKE_MAX)
     {
-        set(state, past, None);
+        set(state, past, None, None);
         log.line(None, &format!("{BOARD_GAVE_UP}:#{first}"));
         save_outcome(env, state, log);
         return Some(format!("gave-up #{first}"));
@@ -1600,9 +2018,10 @@ fn board_round(
             tries: tries_before + 1,
             nudge: nudge.clone(),
         }),
+        told.clone(),
     );
     if state.save(&env.paths.state()).is_err() {
-        set(state, cursor, before);
+        set(state, cursor, before, told.clone());
         let why = "skip:state-unwritable".to_owned();
         log.line(None, &why);
         return Some(why);
@@ -1613,22 +2032,56 @@ fn board_round(
         Err(why) => {
             // the try was saved before this check and no key went: take it back on disk too,
             // or a run killed now leaves a try that never happened
-            set(state, cursor, before);
+            set(state, cursor, before, told.clone());
             log.line(None, &why);
             save_outcome(env, state, log);
             return Some(why);
         }
     };
     let guard = guard_of(env, pane_pid, comm);
-    let sent = submit_over_boot_text(env, state, session, &pane_id, claude, &nudge, &guard);
+    let sent = submit_over_boot_text(
+        env,
+        state,
+        session,
+        &pane_id,
+        claude,
+        &nudge,
+        also_own.as_deref(),
+        &guard,
+    );
     let (action, keys_went, confirmed) = match sent {
         Ok(WOKEN) => (format!("{WOKEN} #{first}"), true, true),
         Ok(_) => (NOT_SUBMITTED.to_owned(), true, false),
         Err(stop) => (stop.action, !stop.revert, false),
     };
     if confirmed {
-        // the batch is told of: the cursor moves past everything read, and no wake waits
-        set(state, past, None);
+        // the batch is told of, and no wake waits. Judged by a receipt it sets `told` and
+        // the cursor stays, so the messages stay readable until they are read (a reminder
+        // of the same unread messages counts up); under the cursor alone the cursor moves
+        // past everything read, as before
+        let (set_cursor, set_told) = if receipt.is_none() {
+            (past, None)
+        } else if reminder {
+            let kept_told = told.clone().expect("a reminder has a told");
+            (
+                cursor,
+                Some(ToldBoardWake {
+                    highest: kept_told.highest,
+                    at: now,
+                    reminders: kept_told.reminders + 1,
+                }),
+            )
+        } else {
+            (
+                cursor,
+                Some(ToldBoardWake {
+                    highest: batch_highest,
+                    at: now,
+                    reminders: 0,
+                }),
+            )
+        };
+        set(state, set_cursor, None, set_told);
         log.line(None, &format!("{BOARD_WOKEN}:#{first}"));
         save_outcome(env, state, log);
         return Some(action);
@@ -1639,7 +2092,7 @@ fn board_round(
     if tried >= BOARD_WAKE_MAX {
         // the max is used: these messages are given up on, the cursor moves past them, and
         // nothing is posted
-        set(state, past, None);
+        set(state, past, None, None);
         log.line(None, &format!("{BOARD_GAVE_UP}:#{first}"));
         save_outcome(env, state, log);
         return Some(format!("gave-up #{first}"));
@@ -1652,6 +2105,7 @@ fn board_round(
             tries: tried,
             nudge,
         }),
+        told,
     );
     save_outcome(env, state, log);
     Some(action)
@@ -1870,6 +2324,7 @@ fn type_nudge(
         &pane.pane_id,
         claude,
         &nudge,
+        None,
         &guard,
     ) {
         Ok(WOKEN) => {
@@ -1930,7 +2385,10 @@ fn same_claude_status(env: &Env, claude: &ClaudeId) -> Option<String> {
 
 /// `submit_nudge` for a wake that comes after the boot wake's: the boot text the state file keeps
 /// of `session` is claudecat's own where it is still in the box, and is forgotten once the box
-/// was seen without it. Saved with the wake's own outcome.
+/// was seen without it. `also_own` is a second text of this wake's own (the board wake's
+/// other nudge text, `board_round`): a single copy of it in the box is claudecat's too.
+/// Saved with the wake's own outcome.
+#[allow(clippy::too_many_arguments)]
 fn submit_over_boot_text(
     env: &Env,
     state: &mut StateFile,
@@ -1938,10 +2396,11 @@ fn submit_over_boot_text(
     pane_id: &str,
     claude: &ClaudeId,
     nudge: &str,
+    also_own: Option<&str>,
     guard: &Guard,
 ) -> Result<&'static str, Stop> {
     let mut left = state.boot_left.get(session).cloned();
-    let sent = submit_nudge(env, pane_id, claude, nudge, &mut left, guard);
+    let sent = submit_nudge(env, pane_id, claude, nudge, &mut left, also_own, guard);
     if left.is_none() {
         state.boot_left.remove(session);
     }
@@ -2188,7 +2647,10 @@ pub(crate) fn parse_screen(capture: &str) -> Screen {
 ///    box of exactly one copy of that text and nothing else is claudecat's own too and is
 ///    cleared the same way (what remains between the presses being the start of it), while
 ///    anything more -- a second copy included -- is a draft. `left`
-///    is set to `None` once the box was seen without it;
+///    is set to `None` once the box was seen without it. `also_own` is the same for one
+///    more text of this wake's own (the board wake's other nudge text): a box of exactly
+///    one copy of it is ours too, cleared the same way — the copy an earlier round typed
+///    under the other judgement is never read as a person's draft;
 /// 2. the nudge is typed alone, `SETTLE` is waited and the box must hold it;
 /// 3. Enter is pressed as a press of its own, and the screen is read every `POLL`, up to
 ///    `CONFIRM_POLLS` times, for the box empty or `esc to interrupt`; if not, Enter again, up to
@@ -2221,6 +2683,7 @@ fn submit_nudge(
     claude: &ClaudeId,
     nudge: &str,
     left: &mut Option<String>,
+    also_own: Option<&str>,
     guard: &Guard,
 ) -> Result<&'static str, Stop> {
     let mut went = false;
@@ -2276,13 +2739,17 @@ fn submit_nudge(
         *left = None;
     }
     let held = first.held(nudge);
-    // the boot wake's text and nothing else: exactly one copy of it is ours, to be cleared as
-    // copies of the nudge are; several copies are a draft (a person's second copy is not
-    // claudecat's to clear), however the copies of this wake's own nudge are treated above
+    // another text of ours and nothing else — the boot wake's left in the box, or this
+    // wake's other text (`also_own`, the board wake's plain text beside the one with the
+    // receipt command and the other way round): exactly one copy of it is ours, to be
+    // cleared as copies of the nudge are; several copies are a draft (a person's second
+    // copy is not claudecat's to clear), however the copies of this wake's own nudge are
+    // treated above
     let boot_text = match held {
-        Some(Held::Draft) => left
-            .clone()
-            .filter(|text| matches!(first.held(text), Some(Held::Nudges(1)))),
+        Some(Held::Draft) => [left.clone(), also_own.map(str::to_owned)]
+            .into_iter()
+            .flatten()
+            .find(|text| matches!(first.held(text), Some(Held::Nudges(1)))),
         _ => None,
     };
     match held {
@@ -2917,16 +3384,20 @@ mod tests {
                 "To: catgpu\nRe #8165".to_owned()
             )]
         );
+        // every read carries `--reader claudecat-ensure`: an explicit reader of its own
+        // that nobody uses is what keeps the read from marking the board read for the
+        // machine's default name (ensure's environment, else `~/.secrets` — removing the
+        // variable alone would not)
         assert_eq!(
             fs::read_to_string(&record).unwrap(),
-            "board\nread\nclaude-code\n--since\n8160\n--json\n---\n"
+            "board\nread\nclaude-code\n--since\n8160\n--reader\nclaudecat-ensure\n--json\n---\n"
         );
-        // the first read asks for the newest message alone
+        // the first read asks for the newest message alone, under the same reader
         fs::remove_file(&record).unwrap();
         llm4cc.read("claude-code", None).unwrap();
         assert_eq!(
             fs::read_to_string(&record).unwrap(),
-            "board\nread\nclaude-code\n--last\n1\n--json\n---\n"
+            "board\nread\nclaude-code\n--last\n1\n--reader\nclaudecat-ensure\n--json\n---\n"
         );
         // `truncated` says newer messages may exist beyond the ones given: the messages are all
         // there is to read, the rest is for the next `--since`
@@ -2983,6 +3454,209 @@ mod tests {
             no_id.read("b", Some(1)).unwrap_err(),
             "llm4cc did not answer its messages"
         );
+    }
+
+    #[test]
+    fn llm4cc_receipt_is_asked_with_pending_and_only_the_receipt_is_kept_of_it() {
+        use crate::fleet_tmux::write_program;
+        let t = tempfile::tempdir().unwrap();
+        let record = t.path().join("argv");
+        let program = crate::fleet_tmux::write_program_to(&record);
+        // the pending reply as llm4cc gives it: messages the reader has not read, and the
+        // receipt — how far it has read. Only the receipt is kept; the pending messages are
+        // not read at all here (whether the reader is behind is told by a `read` from the
+        // receipt), so nothing of them reaches anywhere.
+        let reply = t.path().join("reply");
+        fs::write(
+            &reply,
+            "{\"boards\":[{\"board\":\"claude-code\",\"pending\":[{\"id\":8871,\
+             \"author\":\"a@b\",\"body\":\"SECRET-PENDING-BODY\"}],\"receipt\":8870}],\
+             \"name\":\"bsr\"}\n",
+        )
+        .unwrap();
+        write_program(
+            &program,
+            &format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> {record}; done\n\
+                 printf -- '---\\n' >> {record}\ncat {reply}\n",
+                record = crate::fleet_sessions::quote(&record.to_string_lossy()),
+                reply = crate::fleet_sessions::quote(&reply.to_string_lossy()),
+            ),
+        );
+        let llm4cc = Llm4cc {
+            program,
+            search: vec![],
+        };
+        assert_eq!(
+            llm4cc.pending("claude-code", "bsr"),
+            Ok(Some(8870)),
+            "only the receipt of the board asked for; its pending messages are not kept"
+        );
+        assert_eq!(
+            fs::read_to_string(&record).unwrap(),
+            "board\npending\nclaude-code\n--to\nbsr\n--json\n---\n"
+        );
+        // a `null` receipt is none told, not an error
+        let none = board(
+            t.path(),
+            "#!/bin/sh\nprintf '{\"boards\":[{\"board\":\"b\",\"pending\":[],\"receipt\":null}],\"name\":\"x\"}'\n",
+        );
+        assert_eq!(none.pending("b", "x"), Ok(None));
+        // no pending list at all is fine too: nothing of it is read
+        let bare = board(
+            t.path(),
+            "#!/bin/sh\nprintf '{\"boards\":[{\"board\":\"b\",\"receipt\":9}]}'\n",
+        );
+        assert_eq!(bare.pending("b", "x"), Ok(Some(9)));
+        // failing, not JSON, another board's reply, a missing or a wrong receipt: each the
+        // short reason, never a piece of the reply — a secret in its pending list included
+        let failing = board(t.path(), "#!/bin/sh\nexit 4\n");
+        assert_eq!(failing.pending("b", "x"), Err("llm4cc exited 4".to_owned()));
+        for script in [
+            "#!/bin/sh\nprintf 'not json'\n",
+            "#!/bin/sh\nprintf '{\"boards\":[{\"board\":\"other\",\"pending\":[],\"receipt\":9}]}'\n",
+            "#!/bin/sh\nprintf '{\"boards\":[{\"board\":\"b\",\"pending\":[]}]}'\n",
+            "#!/bin/sh\nprintf '{\"boards\":[{\"board\":\"b\",\"pending\":[{\"id\":1,\"author\":\"SECRET\"}],\"receipt\":\"9\"}]}'\n",
+            "#!/bin/sh\nprintf '{\"name\":\"x\"}'\n",
+        ] {
+            let bad = board(t.path(), script);
+            let why = bad.pending("b", "x").unwrap_err();
+            assert!(
+                why == "llm4cc did not answer JSON" || why == "llm4cc did not answer its receipt",
+                "{script}: {why}"
+            );
+            assert!(!why.contains("SECRET"), "{why}");
+        }
+    }
+
+    #[test]
+    fn the_board_nudge_with_its_receipt_command_at_the_longest_names_and_ids_is_past_nudge_max() {
+        // the longest board, `to` and reader the rules allow (64 each, the names list
+        // reader+to) and the widest ids (20 digits): the text with the command that moves
+        // the receipt — `--since` the receipt, not `first - 1`, `--reader` and `--to` the
+        // row's names — is past `NUDGE_MAX_CHARS`, which is why `board_round` holds a text
+        // past the limit out of receipt mode (tested there) instead of typing it. At the
+        // same longest names with ids of the width a board actually reaches it fits, with
+        // the appended sentence shortened or dropped whole as usual; without a receipt it
+        // is the plain text.
+        let board = "b".repeat(64);
+        let to = "t".repeat(64);
+        let reader = "r".repeat(64);
+        let names = format!("{reader},{to}");
+        let first = u64::MAX;
+        let receipt = u64::MAX - 1;
+        let afk = Supervisor::Afk {
+            since: "2026-01-01T00:00:00Z".to_owned(),
+            until: None,
+            note: None,
+        };
+        for supervisor in [
+            &Supervisor::Present,
+            &afk,
+            &Supervisor::Unknown {
+                reason: "cort not found".to_owned(),
+            },
+        ] {
+            let got = board_nudge_text(
+                &board,
+                &to,
+                first,
+                Some((receipt, &reader, &names)),
+                supervisor,
+            );
+            assert!(
+                got.contains(&format!(
+                    "（aib read {board} --since {receipt} --reader {reader} --to {names}；\
+                     有下一頁的提示就帶同樣的 --reader、--to 接著讀完）"
+                )),
+                "{got}"
+            );
+            assert!(
+                got.chars().count() > NUDGE_MAX_CHARS,
+                "{} chars: {got}",
+                got.chars().count()
+            );
+            let plain = board_nudge_text(&board, &to, first, None, supervisor);
+            assert!(!plain.contains("aib read"), "{plain}");
+            assert!(plain.chars().count() <= NUDGE_MAX_CHARS, "{plain}");
+            // the same longest names at ids of a real width fit under the limit, every
+            // supervisor state (the sentence gives way whole where it would not fit);
+            // seven digits: the command now also says to carry `--reader`/`--to` on, and
+            // at nine digits even the bare text stands past the limit at these names
+            let fits = board_nudge_text(
+                &board,
+                &to,
+                1_234_567,
+                Some((1_234_566, &reader, &names)),
+                supervisor,
+            );
+            assert!(
+                fits.chars().count() <= NUDGE_MAX_CHARS,
+                "{} chars: {fits}",
+                fits.chars().count()
+            );
+        }
+        // and at ordinary names the receipt text is exactly today's plus the command,
+        // prefix and sentence in their places
+        assert_eq!(
+            board_nudge_text(
+                "claude-code",
+                "catgpu",
+                101,
+                Some((100, "bsr", "bsr,catgpu")),
+                &Supervisor::Present
+            ),
+            "[claudecat wake] 看 claude-code 板 #101 起給 catgpu 的新訊息\
+             （aib read claude-code --since 100 --reader bsr --to bsr,catgpu；\
+             有下一頁的提示就帶同樣的 --reader、--to 接著讀完）"
+        );
+        assert_eq!(
+            board_nudge_text("claude-code", "catgpu", 101, None, &Supervisor::Present),
+            "[claudecat wake] 看 claude-code 板 #101 起給 catgpu 的新訊息"
+        );
+    }
+
+    #[test]
+    fn every_llm4cc_command_runs_without_the_aib_names_of_ensures_environment() {
+        // a person or a claude running `fleet ensure` by hand has these set: every llm4cc
+        // command ensure runs — post, read and pending alike — goes without them (a
+        // further guard, not the one a `read` relies on: that carries `--reader
+        // claudecat-ensure` itself, argv-tested with `read` above, since llm4cc falls back
+        // to `~/.secrets` for a reader). Read off the
+        // command itself (`get_envs` says `None` for a removed variable): this test binary
+        // is threaded and other tests run children meanwhile, so it must never `set_var`
+        // them into the shared environment to see it
+        let llm4cc = Llm4cc {
+            program: PathBuf::from("llm4cc"),
+            search: vec![],
+        };
+        for args in [
+            vec![
+                "board", "post", "b", "--to", "t", "--author", "a", "--body", "x",
+            ],
+            vec!["board", "read", "b", "--since", "1", "--json"],
+            vec!["board", "pending", "b", "--to", "bsr", "--json"],
+        ] {
+            let command = llm4cc.command(&args);
+            for key in ["AIB_NAME", "AIB_SELF", "AIB_AUTHOR"] {
+                assert!(
+                    command
+                        .get_envs()
+                        .any(|(name, value)| name == key && value.is_none()),
+                    "{args:?} does not remove {key}: {:?}",
+                    command.get_envs().collect::<Vec<_>>()
+                );
+            }
+        }
+        // and no other variable is removed: the removals are exactly those three
+        let command = llm4cc.command(&["board", "read", "b", "--json"]);
+        let mut removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        removed.sort();
+        assert_eq!(removed, ["AIB_AUTHOR", "AIB_NAME", "AIB_SELF"]);
     }
 
     #[test]
