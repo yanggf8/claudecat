@@ -8216,29 +8216,85 @@ fn ensure_stops_sending_after_two_failures_in_this_boot_until_retry() {
     let dir = rig.path_of("w");
     std::fs::create_dir_all(&dir).unwrap();
     rig.row("bsr", &dir.to_string_lossy(), "claude");
-    // The fake exits at once, so a start is either never confirmed (`failed`, exit 1) or
-    // confirmed for a moment and found dead at the check after ensure (`started`, exit 6,
-    // with the died line). Both are one failed start: the count goes up by one either way,
-    // and the sends stop after two either way.
-    let one_failure = |code: i32, said: &[String], failure: usize, err: &str| {
-        let line = line_of(said, "bsr");
+    // The fake exits at once, but the script itself is called `claude` while it runs. On a
+    // busy machine ensure may see it alive both when it confirms the start and at the check
+    // after ensure: then the run is `started`, exit 0, and nothing is counted. A start is
+    // either never confirmed (`failed`, exit 1), confirmed for a moment and found dead at
+    // the check (`started`, exit 6, with the died line), or seen alive to the end
+    // (`started`, exit 0). All three are kept, without loosening what the test is for: two
+    // COUNTED failures in this boot stop the sending, the next run sends nothing and names
+    // `--retry`, and `--retry` sends once more and no more.
+    //
+    // What the product stores after a seen-alive run decides the counting: `record` writes
+    // a `started` that stayed up with the failures cleared, so such a run does not merely
+    // fail to add one -- it clears an earlier counted failure too (and counts as a start
+    // for flapping). The loop below therefore goes by the state file, not by how many runs
+    // it has made.
+    let mut counted = 0usize;
+    let mut sending = 0usize;
+    let mut seen_alive = 0usize;
+    // The bound on re-running a seen-alive start: the most sending runs two counted
+    // failures can take with at most two seen-alive starts clearing them is six (fail,
+    // seen-alive, fail, seen-alive, fail, fail); a third seen-alive start brings flapping
+    // instead, which the loop names below rather than waits out.
+    const MAX_SENDING_RUNS: usize = 6;
+    // A run seen alive may return while the first half of its line still runs: wait until
+    // the fake is gone and both halves have run (`want` invocations) before counting them,
+    // in the loop and on `--retry` alike.
+    let settled = |pane_pid: u32, want: usize| {
+        wait_until(|| {
+            let s = procs();
+            !s.below(pane_pid)
+                .iter()
+                .any(|p| s.comm(*p) == Some("claude"))
+                && rig.invocations().len() == want
+        })
+    };
+    while counted < 2 {
+        assert!(
+            sending < MAX_SENDING_RUNS,
+            "after {sending} sending runs ({seen_alive} seen alive at the checks) only \
+             {counted} counted failure(s) stand: the two counted failures were never reached"
+        );
+        let (code, said, err) = rig.ensure(&["--confirm-timeout-secs", "1"]);
+        sending += 1;
+        let line = line_of(&said, "bsr");
         if said.iter().any(|l| l.contains("died after it was started")) {
             assert_eq!((code, state_of(&line)), (6, "started"), "{said:?} {err}");
+            counted += 1;
+        } else if (code, state_of(&line)) == (0, "started") {
+            // Seen alive to the end: the line was sent, but nothing was counted, and an
+            // earlier count is cleared in the state file (asserted below).
+            seen_alive += 1;
+            counted = 0;
+            // The fake is still alive as this test goes on, and the next run would judge
+            // a claude already here rather than a start: wait for both halves of the line
+            // to have run and the fake to be gone.
+            let (_, pane_pid) = rig.pane_ids("=bsr");
+            assert!(
+                settled(pane_pid, 2 * sending),
+                "the fake claude seen alive did not go away: {said:?} {err}"
+            );
+        } else if state_of(&line) == "flapping" {
+            panic!(
+                "flapping stopped the sending after {sending} sending runs ({seen_alive} \
+                 seen alive) with only {counted} counted failure(s): {line}"
+            );
         } else {
             assert_eq!((code, state_of(&line)), (1, "failed"), "{said:?} {err}");
-            assert!(line.contains(&format!("(failure {failure})")), "{line}");
+            assert!(
+                line.contains(&format!("(failure {})", counted + 1)),
+                "{line}"
+            );
+            counted += 1;
         }
         let state = std::fs::read_to_string(rig.path_of("data/fleet-ensure-state.json")).unwrap();
         assert!(
-            state.contains(&format!("\"failures\":{failure}")),
-            "failure {failure} is not counted once: {state}"
+            state.contains(&format!("\"failures\":{counted}")),
+            "counted failures {counted} are not what the state file says: {state}"
         );
-    };
-    for failure in [1, 2] {
-        let (code, said, err) = rig.ensure(&["--confirm-timeout-secs", "1"]);
-        one_failure(code, &said, failure, &err);
-        // both halves of the line ran, and neither brought claude up
-        assert_eq!(rig.invocations().len(), 2 * failure, "{said:?}");
+        // both halves of the line ran in every run that sent, however it was counted
+        assert_eq!(rig.invocations().len(), 2 * sending, "{said:?} {err}");
     }
     let (code, said, err) = rig.ensure(&["--confirm-timeout-secs", "1"]);
     let line = line_of(&said, "bsr");
@@ -8247,13 +8303,42 @@ fn ensure_stops_sending_after_two_failures_in_this_boot_until_retry() {
         line.contains("twice") && line.contains("--retry bsr"),
         "{line}"
     );
-    assert_eq!(rig.invocations().len(), 4, "sent a third time: {line}");
+    assert_eq!(
+        rig.invocations().len(),
+        2 * sending,
+        "sent a third time: {line}"
+    );
     let state = std::fs::read_to_string(rig.path_of("data/fleet-ensure-state.json")).unwrap();
     assert!(state.contains("\"failures\":2"), "{state}");
-    // a person says try again: once more, and no more
+    // a person says try again: once more, and no more. The retry run may come out any of
+    // the three ways; counted or seen alive, it sends both halves once and stops there.
     let (code, said, err) = rig.ensure(&["--retry", "bsr", "--confirm-timeout-secs", "1"]);
-    one_failure(code, &said, 1, &err);
-    assert_eq!(rig.invocations().len(), 6, "{said:?} {err}");
+    sending += 1;
+    let line = line_of(&said, "bsr");
+    let retry_counted = if said.iter().any(|l| l.contains("died after it was started")) {
+        assert_eq!((code, state_of(&line)), (6, "started"), "{said:?} {err}");
+        1
+    } else if (code, state_of(&line)) == (0, "started") {
+        // Seen alive on `--retry` too: the first half may still be running, so wait as
+        // the loop does before the count below is read -- after the wait it is exactly
+        // `2 * sending`, which is what stops a second sending.
+        let (_, pane_pid) = rig.pane_ids("=bsr");
+        assert!(
+            settled(pane_pid, 2 * sending),
+            "the fake claude seen alive on --retry did not go away: {said:?} {err}"
+        );
+        0
+    } else {
+        assert_eq!((code, state_of(&line)), (1, "failed"), "{said:?} {err}");
+        assert!(line.contains("(failure 1)"), "{line}");
+        1
+    };
+    let state = std::fs::read_to_string(rig.path_of("data/fleet-ensure-state.json")).unwrap();
+    assert!(
+        state.contains(&format!("\"failures\":{retry_counted}")),
+        "the retry run's counted failures {retry_counted} are not what the state file says: {state}"
+    );
+    assert_eq!(rig.invocations().len(), 2 * sending, "{said:?} {err}");
 }
 
 #[cfg(target_os = "linux")]
