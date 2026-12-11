@@ -113,7 +113,7 @@ pub fn is_own_pid_file(file: &Value, procs: &ProcSnapshot, pid: u32) -> bool {
 /// transcript is looked for under the same one). `None` when no file of that pid is there, it
 /// cannot be read as JSON, or it is not that process's own. The config directory is the
 /// process's own `CLAUDE_CONFIG_DIR` where that can be read and is absolute, else `~/.claude`.
-fn own_pid_file(
+pub(crate) fn own_pid_file(
     tree: &dyn ProcTree,
     procs: &ProcSnapshot,
     home: &str,
@@ -134,7 +134,7 @@ fn own_pid_file(
 /// `<config>/projects/<slug>/<sessionId>.jsonl`, where `slug` is its cwd with every character
 /// that is not ASCII alphanumeric replaced by `-` (`/home/yanggf/a/claudecat` is
 /// `-home-yanggf-a-claudecat`).
-fn transcript_path(config: &Path, cwd: &str, session_id: &str) -> PathBuf {
+pub(crate) fn transcript_path(config: &Path, cwd: &str, session_id: &str) -> PathBuf {
     let slug: String = cwd
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -143,6 +143,14 @@ fn transcript_path(config: &Path, cwd: &str, session_id: &str) -> PathBuf {
         .join("projects")
         .join(slug)
         .join(format!("{session_id}.jsonl"))
+}
+
+/// Where a claude runs: its own pid file's word, else the process tree's.
+pub(crate) fn cwd_of(file: &Value, procs: &ProcSnapshot, pid: u32) -> Option<String> {
+    file.get("cwd")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| procs.procs.get(&pid).and_then(|p| p.cwd.clone()))
 }
 
 /// The last `TRANSCRIPT_TAIL` bytes of a transcript, as lines. A transcript that is not there
@@ -388,12 +396,7 @@ pub fn claude_files(
     let Some((config, file)) = own_pid_file(tree, procs, home, pid) else {
         return ClaudeFiles::default();
     };
-    // where the claude runs: its own file's word, else the process tree's
-    let cwd = file
-        .get("cwd")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| procs.procs.get(&pid).and_then(|p| p.cwd.clone()));
+    let cwd = cwd_of(&file, procs, pid);
     let transcript = file
         .get("sessionId")
         .and_then(Value::as_str)

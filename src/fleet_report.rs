@@ -138,6 +138,24 @@ impl Check {
     }
 }
 
+/// What the boot wake (`fleet_wake::boot_wake`) came to for one session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootWake {
+    /// `session[/window]` of its one row, or the session where it has several; printable.
+    pub who: String,
+    pub woke: Woke,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Woke {
+    /// Its claude was seen at work after the keys.
+    Moved,
+    /// It was not seen to move: why, in fixed words.
+    Still(String),
+    /// Not woken, and nothing is wrong with that: why, in fixed words.
+    Left(&'static str),
+}
+
 /// Everything one report is made of.
 pub struct Report<'a> {
     pub boot: bool,
@@ -157,12 +175,14 @@ pub struct Report<'a> {
     /// The supervisor was AFK when the run read the state (`fleet_afk`): the report, which
     /// needs a person, gains the AFK line at its end. It changes nothing else.
     pub afk: bool,
+    /// Of a `--boot` that checked its rows; `None` elsewhere: no line of it.
+    pub woke: Option<&'a [BootWake]>,
 }
 
 impl Report<'_> {
     /// How a boot went, in the one word of the patrol report's first line: `ok` is no reason of
-    /// its own and no row failed; `failed` is the rows never checked, or none of them ok while
-    /// one failed; anything else is `partial`.
+    /// its own, no row failed and no session left still by the boot wake; `failed` is the rows
+    /// never checked, or none of them ok while one failed; anything else is `partial`.
     fn went(&self) -> &'static str {
         let Some(checks) = self.checks else {
             return "failed";
@@ -170,7 +190,12 @@ impl Report<'_> {
         let one_failed = checks
             .iter()
             .any(|c| matches!(c.verdict, Verdict::Failed(_)));
-        if self.why.is_none() && !one_failed {
+        let one_still = self
+            .woke
+            .into_iter()
+            .flatten()
+            .any(|w| matches!(w.woke, Woke::Still(_)));
+        if self.why.is_none() && !one_failed && !one_still {
             "ok"
         } else if one_failed && !checks.iter().any(|c| c.verdict == Verdict::Ok) {
             "failed"
@@ -220,14 +245,33 @@ impl Report<'_> {
                     .filter(|c| c.verdict == Verdict::Ok)
                     .map(|c| c.who.as_str())
                     .collect();
-                lines.push(format!(
-                    "已恢復：{}",
-                    if restored.is_empty() {
-                        "無".to_owned()
-                    } else {
-                        restored.join(", ")
-                    }
-                ));
+                // a boot says its sessions are back, and then whether they moved
+                let back = if self.boot { "接回" } else { "已恢復" };
+                lines.push(listed(back, &restored));
+                if let Some(woke) = self.woke {
+                    let moved: Vec<&str> = woke
+                        .iter()
+                        .filter(|w| w.woke == Woke::Moved)
+                        .map(|w| w.who.as_str())
+                        .collect();
+                    lines.push(listed("叫醒後有動", &moved));
+                    section(
+                        &mut lines,
+                        "叫醒後沒動",
+                        woke.iter().filter_map(|w| match &w.woke {
+                            Woke::Still(why) => Some(format!("{}: {why}", w.who)),
+                            _ => None,
+                        }),
+                    );
+                    section(
+                        &mut lines,
+                        "沒有叫醒",
+                        woke.iter().filter_map(|w| match w.woke {
+                            Woke::Left(why) => Some(format!("{}: {why}", w.who)),
+                            _ => None,
+                        }),
+                    );
+                }
                 section(
                     &mut lines,
                     "失敗",
@@ -278,6 +322,15 @@ impl Report<'_> {
             lines.push(crate::fleet_afk::AFK_NOTICE_SUFFIX.to_owned());
         }
         lines.join("\n")
+    }
+}
+
+/// `title：a, b` on one line, or `title：無`.
+fn listed(title: &str, names: &[&str]) -> String {
+    if names.is_empty() {
+        format!("{title}：無")
+    } else {
+        format!("{title}：{}", names.join(", "))
     }
 }
 
@@ -588,6 +641,7 @@ mod tests {
             now: Some(&[]),
             wsl: None,
             afk,
+            woke: None,
         }
     }
 
@@ -604,5 +658,59 @@ mod tests {
         );
         let present = report(false).body("gpu");
         assert!(!present.contains("監督 AFK"), "{present}");
+    }
+
+    #[test]
+    fn a_session_that_did_not_move_makes_ok_partial_and_only_a_boot_says_took_back() {
+        let checks = [Check {
+            who: "bsr".to_owned(),
+            verdict: Verdict::Ok,
+        }];
+        let still = [BootWake {
+            who: "bsr".to_owned(),
+            woke: Woke::Still("無法判斷".to_owned()),
+        }];
+        let boot = Report {
+            checks: Some(&checks),
+            woke: Some(&still),
+            ..report(false)
+        };
+        assert_eq!(boot.went(), "partial");
+        assert!(boot.body("gpu").contains("\n接回：bsr\n叫醒後有動：無\n"));
+        let left = [BootWake {
+            who: "bsr".to_owned(),
+            woke: Woke::Left("正在工作"),
+        }];
+        assert_eq!(
+            Report {
+                woke: Some(&left),
+                checks: Some(&checks),
+                ..report(false)
+            }
+            .went(),
+            "ok"
+        );
+        // a claude still at work when the wait ended is listed as not woken, not as not moved
+        let left_body = Report {
+            woke: Some(&left),
+            checks: Some(&checks),
+            ..report(false)
+        }
+        .body("gpu");
+        assert!(
+            left_body.contains("\n沒有叫醒：\n  bsr: 正在工作\n"),
+            "{left_body}"
+        );
+        let regular = Report {
+            boot: false,
+            checks: Some(&checks),
+            ..report(false)
+        }
+        .body("gpu");
+        assert!(regular.contains("\n已恢復：bsr\n"), "{regular}");
+        assert!(
+            !regular.contains("接回") && !regular.contains("叫醒"),
+            "{regular}"
+        );
     }
 }

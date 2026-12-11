@@ -16,7 +16,7 @@ use crate::fleet_tmux::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -45,9 +45,11 @@ pub const BOOT_ATTEMPTS: u32 = 3;
 /// `TimeoutStartSec=` of the boot unit in the README, which a test compares: `lock_wait` for a
 /// regular ensure that is running; three attempts of up to `tmpfiles_wait`, `turso_retry_total`,
 /// `tmux_wait` and `continuum_wait` each, two waits of `boot_retry_every` between them; and
-/// `turso_retry_total` again for the patrol notify at the end (28 minutes in all). Then every row
-/// of every attempt, up to `pane_start` and `confirm_timeout`: 27 minutes for 12 rows. Then, at the
-/// end, the posts, up to `POST_TIMEOUT` each (13 of them, 6.5 minutes, where each of the 12 rows
+/// `turso_retry_total` again for the patrol notify at the end; and the two waits of the boot wake,
+/// `boot_wake_wait` and `boot_moved_wait` (31 minutes in all). Then every row
+/// of every attempt, up to `pane_start` and `confirm_timeout`: 27 minutes for 12 rows. The boot
+/// wake types one session after another, up to about 32 s each (`fleet_wake::submit_nudge`): 6.4
+/// minutes for 12. Then, at the end, the posts, up to `POST_TIMEOUT` each (13 of them, 6.5 minutes, where each of the 12 rows
 /// names another recipient and the patrol watcher is one more), and the push with the keys sync
 /// after it, a few requests of `DEFAULT_TIMEOUT_SECS` each. The rest is slack. A host with more
 /// than 12 rows may need a larger value.
@@ -132,6 +134,11 @@ pub struct Timing {
     /// Seconds after the runtime directory was made in which an ensure that is not `--boot`
     /// does nothing until the boot marker is there.
     pub boot_grace: u64,
+    /// How long the boot wake (`fleet_wake::boot_wake`) waits for the restored claudes to be at
+    /// their prompts: one deadline for all of them.
+    pub boot_wake_wait: Duration,
+    /// How long after its keys the boot wake looks for each claude to move: one deadline for all.
+    pub boot_moved_wait: Duration,
 }
 
 impl Default for Timing {
@@ -154,6 +161,8 @@ impl Default for Timing {
             flapping_starts: 3,
             flapping_window: 60 * 60,
             boot_grace: 15 * 60,
+            boot_wake_wait: Duration::from_secs(60),
+            boot_moved_wait: Duration::from_secs(2 * 60),
         }
     }
 }
@@ -369,6 +378,19 @@ pub struct StateFile {
     /// gone (`drop_orphan_boards`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub boards: BTreeMap<String, crate::fleet_wake::BoardState>,
+    /// The sessions the boot wake typed into in this boot (`fleet_wake::boot_wake`), by name and
+    /// not by `rows`' key, which a `sessions set` changes. A name is written before the keys and
+    /// taken back where none went. Another boot's file is not read at all (`load`), so every
+    /// boot wakes once. A file from before it has none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub boot_woken: BTreeSet<String>,
+    /// The boot wake's text of a session while it may still be in its input box: written with
+    /// `boot_woken` before the keys, kept where it was not submitted or the typing stopped half
+    /// way. The stuck wake and the board wake take exactly this text for claudecat's own, not a
+    /// person's draft (`fleet_wake::submit_nudge`), and it is forgotten once the box was seen
+    /// without it. By session name; a file from before it has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub boot_left: BTreeMap<String, String>,
 }
 
 impl StateFile {
@@ -1859,6 +1881,7 @@ fn gave_up(env: &Env, booted_at: Option<u64>, why: &str, found: Found) -> i32 {
                 now: found.now,
                 wsl: (env.wsl_boot)(),
                 afk: env.supervisor.is_afk(),
+                woke: None,
             },
         );
     }
@@ -2068,6 +2091,18 @@ pub fn run(env: &Env) -> i32 {
     };
     if !env.dry_run {
         finish(env, &ran);
+        // after `finish`, so the boot marker never waits for it; the lock is still held, so a
+        // regular ensure leaves the machine alone meanwhile
+        let woke = match (env.boot, &ran.listed, &last.checks) {
+            (true, Some(listed), Some(checks)) => Some(crate::fleet_wake::boot_wake(
+                env,
+                &mut state,
+                listed,
+                checks,
+                ran.booted_at,
+            )),
+            _ => None,
+        };
         let report = Report {
             boot: env.boot,
             booted_at: Some(ran.booted_at),
@@ -2078,6 +2113,7 @@ pub fn run(env: &Env) -> i32 {
             now: last.seen.as_deref(),
             wsl: env.boot.then(env.wsl_boot).flatten(),
             afk: env.supervisor.is_afk(),
+            woke: woke.as_deref(),
         };
         if env.boot {
             crate::fleet_report::tell_boot(env, ran.listed.as_deref(), &report);
@@ -3417,6 +3453,9 @@ mod tests {
                 guard.comm.clone(),
             ));
             let number = self.0.keys.borrow().len();
+            if self.0.crash.get() {
+                panic!("a run that stopped between a wake's save and its keys");
+            }
             if self.0.refuse_once.replace(false) || self.0.refuse_press.get() == Some(number) {
                 return Ok(Sent::Refused);
             }
@@ -3671,6 +3710,10 @@ mod tests {
         board_replies: RefCell<VecDeque<Result<Vec<crate::fleet_wake::BoardMessage>, String>>>,
         /// What happens to the world while a board read is under way (it takes up to 30 s).
         on_board_read: RefCell<Option<Change>>,
+        /// Whether a `--boot` run is the first of its boot to the boot wake. The harness says no
+        /// unless a test says yes: the rows' sessions are then written down as woken already, so
+        /// that a test of anything else of a boot sees no key and no wait of the wake.
+        boot_wakes: Cell<bool>,
     }
 
     struct FakeBoard<'a>(&'a H);
@@ -3751,6 +3794,7 @@ mod tests {
                 board_reads: RefCell::new(Vec::new()),
                 board_replies: RefCell::new(VecDeque::new()),
                 on_board_read: RefCell::new(None),
+                boot_wakes: Cell::new(false),
             }
         }
 
@@ -3821,6 +3865,20 @@ mod tests {
             self.run_paths(os, o, paths)
         }
 
+        /// The sessions of the rows still to be read, written down as woken in this boot.
+        fn woken_already(&self, paths: &Paths) {
+            let Some(Ok((boot, _))) = paths.runtime_dir.as_deref().map(boot_identity) else {
+                return;
+            };
+            let mut state = StateFile::load(&paths.state(), &boot);
+            for row in self.rows.borrow().iter().flatten().flatten() {
+                state
+                    .boot_woken
+                    .extend(row[1]["value"].as_str().map(str::to_owned));
+            }
+            let _ = state.save(&paths.state());
+        }
+
         /// The run, on paths as they are: nothing is made first.
         fn run_paths(&self, os: &str, o: &Opts, paths: Paths) -> (i32, Vec<String>) {
             *self.w.state_path.borrow_mut() = Some(paths.state());
@@ -3832,6 +3890,9 @@ mod tests {
                     format!("{{\"projects\": {{{me}: {{\"hasTrustDialogAccepted\": true}}}}}}"),
                 )
                 .unwrap();
+            }
+            if o.boot && !o.dry_run && !self.boot_wakes.get() {
+                self.woken_already(&paths);
             }
             self.reads.set(0);
             self.wsl_reads.set(0);
@@ -5395,6 +5456,8 @@ mod tests {
                 .0,
             rows: BTreeMap::new(),
             boards: BTreeMap::new(),
+            boot_woken: BTreeSet::new(),
+            boot_left: BTreeMap::new(),
         };
         state.rows.insert(
             StateFile::key("gone", None, "2026-11-29T00:00:00Z"),
@@ -6127,6 +6190,8 @@ mod tests {
             )]
             .into(),
             boards: BTreeMap::new(),
+            boot_woken: Default::default(),
+            boot_left: Default::default(),
         };
         // the report does not call it ok
         assert_eq!(
@@ -7287,6 +7352,23 @@ mod tests {
         assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
         assert_eq!(wake_actions(&h), ["skip:changed-mid-wake"]);
         // no key had gone: the wake is not counted
+        assert_eq!(wake_state(&h).episode.map_or(0, |e| e.wakes), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_replaced_before_the_text_gets_no_text() {
+        let h = H::new();
+        let pane = stuck_for_submit(&h);
+        let old = h.w.claude_pids()[0];
+        start_is(&h.w, old, 111);
+        // the claude the wake read is gone by its first reading of the box, and another claude
+        // sits at the prompt in the same pane: the stale pid file of the old one still says
+        // idle, and is not the new one's to type into
+        at_capture(&h, 0, replace_claude(&h, &pane, "bsr", old));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
+        assert_eq!(wake_actions(&h), ["skip:changed-mid-wake"]);
         assert_eq!(wake_state(&h).episode.map_or(0, |e| e.wakes), 0);
     }
 
@@ -9370,7 +9452,7 @@ mod tests {
         );
         let body = one_post(&h);
         assert!(body.contains("嘗試次數：1"), "{body}");
-        assert!(body.contains("已恢復：bsr"), "{body}");
+        assert!(body.contains("接回：bsr"), "{body}");
     }
 
     #[cfg(target_os = "linux")]
@@ -9445,7 +9527,7 @@ mod tests {
         assert_eq!(waited(&h), 5 + 60 + 5, "one retry wait between the two");
         let body = one_post(&h);
         assert!(body.contains("嘗試次數：2"), "{body}");
-        assert!(body.contains("已恢復：bsr"), "{body}");
+        assert!(body.contains("接回：bsr"), "{body}");
         assert!(body.contains("失敗：無"), "{body}");
     }
 
@@ -9898,7 +9980,7 @@ mod tests {
         assert_eq!(posts[0].2, posts[1].2);
         let body = &posts[0].2;
         assert!(body.starts_with("claudecat 開機回報：me\n"), "{body}");
-        assert!(body.contains("已恢復：a, b, d"), "{body}");
+        assert!(body.contains("接回：a, b, d"), "{body}");
         assert!(body.contains("  c: disabled"), "{body}");
         let (_, booted_at) = boot_identity(&h.runtime()).unwrap();
         assert!(
@@ -10063,8 +10145,10 @@ mod tests {
             + BOOT_ATTEMPTS
                 * (t.tmpfiles_wait + t.turso_retry_total + t.tmux_wait + t.continuum_wait)
             + (BOOT_ATTEMPTS - 1) * t.boot_retry_every
-            + t.turso_retry_total;
-        assert_eq!(waits, Duration::from_secs(28 * 60), "as the comment says");
+            + t.turso_retry_total
+            + t.boot_wake_wait
+            + t.boot_moved_wait;
+        assert_eq!(waits, Duration::from_secs(31 * 60), "as the comment says");
         let minutes: u64 = BOOT_UNIT_TIMEOUT
             .strip_suffix("min")
             .unwrap()
@@ -10078,6 +10162,13 @@ mod tests {
         let push = Duration::from_secs(crate::fleet_cmd::DEFAULT_TIMEOUT_SECS);
         assert!(
             Duration::from_secs(minutes * 60) >= waits + rows * per_row + 2 * (posts + push),
+            "{BOOT_UNIT_TIMEOUT}"
+        );
+        // the boot wake types one session after another, each up to its submit's longest
+        // (about 32 s); with every row a session of its own it still fits, without the slack
+        let typing = rows * Duration::from_secs(32);
+        assert!(
+            Duration::from_secs(minutes * 60) >= waits + rows * per_row + typing + posts + push,
             "{BOOT_UNIT_TIMEOUT}"
         );
         let row = readme
@@ -10503,7 +10594,7 @@ mod tests {
         let (code, said) = h.run(&booting());
         assert_eq!((code, state(&said, "bsr")), (0, "started"), "{said:?}");
         assert_eq!(waited(&h), 3 + 5, "three polls for the lock, then as ever");
-        assert!(one_post(&h).contains("已恢復：bsr"));
+        assert!(one_post(&h).contains("接回：bsr"));
     }
 
     #[cfg(target_os = "linux")]
@@ -10539,6 +10630,848 @@ mod tests {
             let (code, said) = h.run(&o);
             assert_eq!((code, waited(&h)), (0, 0), "{said:?}");
             assert!(posted(&h).is_empty());
+        }
+    }
+
+    // ---- the boot wake ----
+
+    /// A session whose claude is back after the reboot, at its prompt: its claude's pid and its
+    /// pane's id. The harness lets the boot wake at it.
+    #[cfg(target_os = "linux")]
+    fn restored(h: &H, session: &str) -> (u32, String) {
+        h.w.server.set(true);
+        h.boot_wakes.set(true);
+        let (_, claude, pane) = stuck_session(h, session, "idle", &[]);
+        (claude, pane)
+    }
+
+    /// The pid file of `session`'s claude says `status`; the transcript is left as it is.
+    #[cfg(target_os = "linux")]
+    fn status_is(home: &str, session: &str, pid: u32, status: &str) {
+        fs::write(
+            Path::new(home).join(format!(".claude/sessions/{pid}.json")),
+            json!({"pid": pid, "sessionId": "s1", "cwd": format!("{home}/{session}"),
+                   "status": status})
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// One more line of `session`'s transcript.
+    #[cfg(target_os = "linux")]
+    fn transcript_gains(home: &str, session: &str, line: &Value) {
+        let slug: String = format!("{home}/{session}")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(Path::new(home).join(format!(".claude/projects/{slug}/s1.jsonl")))
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    /// The claude takes the Enter that is press `n` and goes to work.
+    #[cfg(target_os = "linux")]
+    fn works_after(h: &H, n: usize, session: &str, pid: u32) {
+        let (home, session) = (h.home(), session.to_owned());
+        after_press(h, n, move |_| status_is(&home, &session, pid, "busy"));
+    }
+
+    /// Another claude takes the pane of `pane_id`: the claude `old` is gone and a new one runs
+    /// there at its prompt, its own pid file saying so. The world change of a test, run between
+    /// two readings or two presses.
+    #[cfg(target_os = "linux")]
+    fn replace_claude(h: &H, pane_id: &str, session: &str, old: u32) -> impl Fn(&W) + 'static {
+        let (pane_id, home, session) = (pane_id.to_owned(), h.home(), session.to_owned());
+        let dir = format!("{home}/{session}");
+        move |w: &W| {
+            let shell = w.pane_pid(&pane_id);
+            w.kill(old);
+            let new = w.prog(shell, "claude", Some(&dir));
+            if let Some(p) = w.procs.borrow_mut().procs.get_mut(&new) {
+                p.start = Some(222);
+            }
+            status_is(&home, &session, new, "idle");
+        }
+    }
+
+    /// The start time the fake world gives `pid`.
+    #[cfg(target_os = "linux")]
+    fn start_is(w: &W, pid: u32, start: u64) {
+        if let Some(p) = w.procs.borrow_mut().procs.get_mut(&pid) {
+            p.start = Some(start);
+        }
+    }
+
+    /// The text of the boot wake, with `read` as what it asks to be read.
+    #[cfg(target_os = "linux")]
+    fn boot_text(h: &H, read: &str) -> String {
+        let (_, booted_at) = boot_identity(&h.runtime()).unwrap();
+        format!(
+            "[claudecat wake] 開機 {}，機器剛重開：你的背景工作、值守、定時提醒都斷了。{read}、核對沒做完的、重派並掛回",
+            crate::fleet_afk::local_hhmm(&rfc3339_utc(booted_at))
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn boot(h: &H, rows: Vec<Vec<Value>>) -> (i32, Vec<String>) {
+        h.posts.borrow_mut().clear();
+        h.push(rows);
+        h.run(&booting())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn marked(h: &H) -> Vec<String> {
+        StateFile::read(&h.paths(&Opts::default()).state())
+            .map(|s| s.boot_woken.into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn boot_actions(h: &H) -> Vec<String> {
+        wake_actions(h)
+            .into_iter()
+            .filter(|a| a.starts_with("boot-wake:"))
+            .collect()
+    }
+
+    /// The report's wake lines, from `叫醒後有動` to the line before `失敗`.
+    #[cfg(target_os = "linux")]
+    fn wake_lines(body: &str) -> &str {
+        let from = body.find("叫醒後有動").expect(body);
+        let to = body.find("\n失敗").expect(body);
+        &body[from..to]
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restored_row_is_typed_the_boot_text_once_and_a_claude_seen_busy_has_moved() {
+        let h = H::new();
+        watched(&h);
+        let (claude, pane) = restored(&h, "bsr");
+        works_after(&h, 1, "bsr", claude);
+        // as the keys go: the boot is marked done already, and the lock is still held
+        let seen = Rc::new(Cell::new((false, false)));
+        let (at, marker, lock) = (
+            Rc::clone(&seen),
+            h.marker(),
+            h.runtime().join("claudecat").join(LOCK_FILE),
+        );
+        after_press(&h, 0, move |_| {
+            at.set((marker.exists(), take_lock(&lock).unwrap().is_none()));
+        });
+        // the row's own nudge is not what a boot types
+        let (code, said) = boot(&h, vec![wake_cells("bsr", Some("my own"), Some(NOTIFY))]);
+        assert_eq!(code, 0, "{said:?}");
+        let text = boot_text(&h, "請讀板");
+        assert_eq!(h.w.sent(), [(pane, text.clone())]);
+        assert_eq!(h.w.keys(), [format!("type {text}"), "Enter".to_owned()]);
+        assert!(h.w.guards().iter().all(|g| g.3 == "claude"));
+        assert_eq!(seen.get(), (true, true));
+        assert_eq!(marked(&h), ["bsr"]);
+        let body = &posted(&h)[0].2;
+        assert!(
+            body.contains("\n接回：bsr\n叫醒後有動：bsr\n叫醒後沒動：無\n沒有叫醒：無\n失敗："),
+            "{body}"
+        );
+        assert!(!body.contains("已恢復"), "{body}");
+        assert_eq!(watcher_line(&h), first_line(&h, "ok"));
+        assert_eq!(boot_actions(&h), ["boot-wake:woken", "boot-wake:moved"]);
+        // the pane set's stable wait and the two waits of the typing: neither of the wake's own
+        assert_eq!(waited(&h), 5 + 2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_boot_text_names_the_rows_board_and_carries_the_afk_sentence() {
+        let h = H::new();
+        let (claude, pane) = restored(&h, "bsr");
+        works_after(&h, 1, "bsr", claude);
+        let since = rfc3339_utc(h.now.get() - 3600);
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Afk {
+            since: since.clone(),
+            until: None,
+            note: None,
+        };
+        let (code, said) = boot(&h, vec![board_cells("bsr", "aib:claude-code:catgpu")]);
+        assert_eq!(code, 0, "{said:?}");
+        let text = format!(
+            "{} （監督 AFK，自 {}，自己決定，不行就放 cort question，不要停下來等）",
+            boot_text(&h, "請讀 claude-code 板給 catgpu 的訊息"),
+            crate::fleet_afk::local_hhmm(&since)
+        );
+        assert_eq!(h.w.sent(), [(pane, text)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_disabled_a_held_and_a_failed_row_get_no_key() {
+        let off = |row: Vec<Value>| with(row, 8, json!({"type": "integer", "value": "0"}));
+        let h = H::new();
+        restored(&h, "off");
+        restored(&h, "kept");
+        h.w.flag("kept", |p| p.held = true);
+        // `bad` never starts: `never_spawns` is set
+        let rows = || {
+            vec![
+                off(telling("off", NOTIFY)),
+                telling("kept", NOTIFY),
+                telling("bad", NOTIFY),
+            ]
+        };
+        h.push(rows());
+        h.push(rows());
+        let (code, said) = boot(&h, rows());
+        assert_eq!(code, 1, "{said:?}");
+        assert!(h.w.keys().is_empty(), "{:?}", h.w.keys());
+        assert!(marked(&h).is_empty());
+        assert_eq!(
+            wake_lines(&one_post(&h)),
+            "叫醒後有動：無\n叫醒後沒動：無\n沒有叫醒：\n  kept: session 被 --hold"
+        );
+        // a disabled row that ensure was asked to handle is checked, and still not woken
+        let h = H::new();
+        restored(&h, "off");
+        h.push(vec![off(telling("off", NOTIFY))]);
+        let (code, said) = h.run(&Opts {
+            include_disabled: true,
+            ..booting()
+        });
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty(), "{:?}", h.w.keys());
+        assert_eq!(
+            wake_lines(&one_post(&h)),
+            "叫醒後有動：無\n叫醒後沒動：無\n沒有叫醒：\n  off: 列停用中"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_wakes_once_and_the_next_boot_wakes_again() {
+        let h = H::new();
+        watched(&h);
+        let (claude, _) = restored(&h, "bsr");
+        works_after(&h, 1, "bsr", claude);
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(h.w.keys().len(), 2);
+        status_is(&h.home(), "bsr", claude, "idle");
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(h.w.keys().len(), 2, "a second --boot of the same boot");
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            "叫醒後有動：無\n叫醒後沒動：無\n沒有叫醒：\n  bsr: 這次開機已經叫醒過"
+        );
+        assert_eq!(watcher_line(&h), first_line(&h, "ok"));
+        h.push(vec![telling("bsr", NOTIFY)]);
+        h.run(&Opts {
+            new_boot: true,
+            ..booting()
+        });
+        assert_eq!(h.w.sent().len(), 2, "another boot: woken again");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crash_after_the_mark_types_no_second_time_and_an_unwritable_state_types_nothing() {
+        let h = H::new();
+        watched(&h);
+        restored(&h, "bsr");
+        h.push(vec![telling("bsr", NOTIFY)]);
+        let (code, said) = h.run(&Opts {
+            crash: true,
+            ..booting()
+        });
+        assert_eq!(code, CRASHED, "{said:?}");
+        assert_eq!(marked(&h), ["bsr"], "written down before the keys");
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert!(h.w.keys().is_empty(), "{:?}", h.w.keys());
+        // whether it was typed is not known: said so, and not as a session that was woken
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            "叫醒後有動：無\n叫醒後沒動：\n  bsr: 這次開機已經叫醒過，但沒有確認送出；不重打\n沒有叫醒：無"
+        );
+        assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+
+        let h = H::new();
+        restored(&h, "bsr");
+        fs::create_dir_all(h.paths(&Opts::default()).state()).unwrap();
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert!(h.w.keys().is_empty(), "{:?}", h.w.keys());
+        assert_eq!(
+            wake_lines(&one_post(&h)),
+            "叫醒後有動：無\n叫醒後沒動：\n  bsr: 沒有打字：狀態檔寫不進去\n沒有叫醒：無"
+        );
+        assert_eq!(boot_actions(&h), ["boot-wake:skip:state-unwritable"]);
+    }
+
+    #[test]
+    fn a_state_file_from_before_the_boot_wake_reads_and_one_with_no_mark_is_written_as_before() {
+        let old: StateFile = serde_json::from_str(r#"{"boot":"b","rows":{}}"#).unwrap();
+        assert!(old.boot_woken.is_empty() && old.boot_left.is_empty());
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"boot":"b","rows":{}}"#
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_assistant_line_is_movement_and_an_old_or_a_failed_one_is_not() {
+        let h = H::new();
+        watched(&h);
+        restored(&h, "bsr");
+        let home = h.home();
+        after_press(&h, 1, move |_| {
+            transcript_gains(&home, "bsr", &answer_line("new"));
+        });
+        let (code, said) = boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(code, 0, "{said:?}");
+        assert!(posted(&h)[0].2.contains("\n叫醒後有動：bsr\n"), "{said:?}");
+        assert_eq!(watcher_line(&h), first_line(&h, "ok"));
+        // an answer that was there before the keys, and a failed call after them: not movement
+        let h = H::new();
+        watched(&h);
+        restored(&h, "bsr");
+        transcript_gains(&h.home(), "bsr", &answer_line("old"));
+        let home = h.home();
+        after_press(&h, 1, move |_| {
+            transcript_gains(&home, "bsr", &api_error_line("a-1"));
+        });
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert!(posted(&h)[0].2.contains("\n叫醒後有動：無\n"));
+        assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_screen_that_changes_while_status_and_transcript_do_not_has_not_moved() {
+        let h = H::new();
+        watched(&h);
+        restored(&h, "bsr");
+        h.w.enter_works_on_screen.set(true);
+        let (code, said) = boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(code, 0, "the exit code is not changed: {said:?}");
+        let body = &posted(&h)[0].2;
+        assert_eq!(
+            wake_lines(body),
+            "叫醒後有動：無\n叫醒後沒動：\n  bsr: 已送出，2 分鐘內沒有動靜\n沒有叫醒：無"
+        );
+        assert!(!body.contains("esc to interrupt"), "{body}");
+        assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+        assert_eq!(
+            boot_actions(&h),
+            ["boot-wake:woken", "boot-wake:no-movement"]
+        );
+        assert_eq!(waited(&h), 5 + 2 + 120);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_nudge_not_submitted_and_a_claude_gone_after_it_are_said_as_that() {
+        let h = H::new();
+        restored(&h, "bsr");
+        h.w.swallow_enter.set(true);
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(
+            wake_lines(&one_post(&h)),
+            "叫醒後有動：無\n叫醒後沒動：\n  bsr: not-submitted（字打了，Enter 沒被收）\n沒有叫醒：無"
+        );
+        assert_eq!(marked(&h), ["bsr"], "keys went");
+        assert_eq!(boot_actions(&h), ["boot-wake:not-submitted"]);
+
+        let h = H::new();
+        let (claude, _) = restored(&h, "bsr");
+        after_press(&h, 1, move |w| w.kill(claude));
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(
+            wake_lines(&one_post(&h)),
+            "叫醒後有動：無\n叫醒後沒動：\n  bsr: 無法判斷\n沒有叫醒：無"
+        );
+        assert_eq!(waited(&h), 5 + 2, "a claude that is gone is not waited for");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_not_yet_at_its_prompt_is_waited_for() {
+        let h = H::new();
+        let (claude, pane) = restored(&h, "bsr");
+        status_is(&h.home(), "bsr", claude, "busy");
+        // at the prompt at the third reading after the boot was marked done
+        let (home, marker, readings) = (h.home(), h.marker(), Cell::new(0));
+        *h.w.at_snapshot.borrow_mut() = Some(Box::new(move |_| {
+            if marker.exists() {
+                readings.set(readings.get() + 1);
+                if readings.get() == 3 {
+                    status_is(&home, "bsr", claude, "idle");
+                }
+            }
+        }));
+        works_after(&h, 1, "bsr", claude);
+        let (code, said) = boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent(), [(pane, boot_text(&h, "請讀板"))]);
+        assert!(posted(&h)[0].2.contains("\n叫醒後有動：bsr\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claudes_never_at_their_prompts_share_one_wait_and_so_do_the_ones_that_do_not_move() {
+        let names = ["a", "b", "c"];
+        let rows = || names.map(|s| telling(s, NOTIFY)).to_vec();
+        let h = H::new();
+        watched(&h);
+        for s in names {
+            let (claude, _) = restored(&h, s);
+            status_is(&h.home(), s, claude, "waiting");
+        }
+        let (code, said) = boot(&h, rows());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty());
+        assert_eq!(waited(&h), 5 + 60, "not 60 for each");
+        let why = "沒有打字：claude 一直沒回到提示字元";
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            format!(
+                "叫醒後有動：無\n叫醒後沒動：\n  a: {why}\n  b: {why}\n  c: {why}\n沒有叫醒：無"
+            )
+        );
+        assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+        assert!(marked(&h).is_empty());
+
+        let h = H::new();
+        for s in names {
+            restored(&h, s);
+        }
+        boot(&h, rows());
+        assert_eq!(h.w.sent().len(), 3);
+        assert_eq!(waited(&h), 5 + 3 * 2 + 120, "not 120 for each");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_still_busy_at_the_end_of_the_wait_is_working_and_no_problem() {
+        let h = H::new();
+        watched(&h);
+        let (claude, _) = restored(&h, "bsr");
+        status_is(&h.home(), "bsr", claude, "busy");
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert!(h.w.keys().is_empty());
+        assert_eq!(waited(&h), 5 + 60, "it may still come to its prompt");
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            "叫醒後有動：無\n叫醒後沒動：無\n沒有叫醒：\n  bsr: 正在工作"
+        );
+        assert_eq!(watcher_line(&h), first_line(&h, "ok"));
+        assert_eq!(boot_actions(&h), ["boot-wake:skip:not-idle (busy)"]);
+        assert!(marked(&h).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn any_other_status_that_never_came_to_the_prompt_is_a_problem_and_logged() {
+        let why = "叫醒後有動：無\n叫醒後沒動：\n  bsr: 沒有打字：claude 一直沒回到提示字元\n沒有叫醒：無";
+        for (status, logged) in [
+            (Some("waiting"), "waiting"),
+            (Some("frobnicate"), "frobnicate"),
+            // no pid file of its own: it cannot be told
+            (None, "cannot be told"),
+        ] {
+            let h = H::new();
+            watched(&h);
+            let (claude, _) = restored(&h, "bsr");
+            // busy first: the last reading is what counts
+            status_is(&h.home(), "bsr", claude, "busy");
+            let (home, marker, readings) = (h.home(), h.marker(), Cell::new(0));
+            *h.w.at_snapshot.borrow_mut() = Some(Box::new(move |_| {
+                if marker.exists() {
+                    readings.set(readings.get() + 1);
+                    if readings.get() == 3 {
+                        match status {
+                            Some(status) => status_is(&home, "bsr", claude, status),
+                            None => fs::remove_file(
+                                Path::new(&home).join(format!(".claude/sessions/{claude}.json")),
+                            )
+                            .unwrap(),
+                        }
+                    }
+                }
+            }));
+            boot(&h, vec![telling("bsr", NOTIFY)]);
+            assert!(h.w.keys().is_empty());
+            assert_eq!(wake_lines(&posted(&h)[0].2), why, "{logged}");
+            assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+            assert_eq!(
+                boot_actions(&h),
+                [format!("boot-wake:skip:not-idle ({logged})")]
+            );
+        }
+    }
+
+    /// A boot whose text was typed and its Enters not taken: the claude's pid, the text, and
+    /// the box as the boot left it.
+    #[cfg(target_os = "linux")]
+    fn left_in_the_box(h: &H, row: Vec<Value>) -> (u32, String) {
+        let (claude, _) = restored(h, "bsr");
+        h.w.swallow_enter.set(true);
+        boot(h, vec![row]);
+        assert_eq!(boot_actions(h), ["boot-wake:not-submitted"]);
+        let text = h.w.sent()[0].1.clone();
+        assert_eq!(h.w.input.borrow().as_slice(), std::slice::from_ref(&text));
+        h.w.swallow_enter.set(false);
+        (claude, text)
+    }
+
+    /// The claude stops after a compaction: a stuck wake is due.
+    #[cfg(target_os = "linux")]
+    fn stops(h: &H, claude: u32) {
+        claude_files(
+            h,
+            claude,
+            "idle",
+            &format!("{}/bsr", h.home()),
+            &[compact_line(h, "c-1", 60)],
+        );
+    }
+
+    /// Whether the state file still keeps a boot text as maybe in a box.
+    #[cfg(target_os = "linux")]
+    fn keeps_a_boot_text(h: &H) -> bool {
+        fs::read_to_string(h.paths(&Opts::default()).state())
+            .unwrap()
+            .contains("\"boot_left\"")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_text_left_in_the_box_is_cleared_by_a_stuck_wake() {
+        let h = H::new();
+        let row = || wake_cells("bsr", None, Some(NOTIFY));
+        let (claude, _) = left_in_the_box(&h, row());
+        assert!(keeps_a_boot_text(&h));
+        stops(&h, claude);
+        let before = h.w.keys().len();
+        wake_run(&h, row());
+        assert_eq!(
+            h.w.keys()[before..],
+            ["C-u".to_owned(), typed(DEFAULT_NUDGE), "Enter".to_owned()]
+        );
+        assert_eq!(wake_actions(&h).last().map(String::as_str), Some(WOKEN));
+        assert!(!keeps_a_boot_text(&h));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_text_left_in_the_box_is_cleared_by_a_board_wake() {
+        let h = H::new();
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        left_in_the_box(&h, row());
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let before = h.w.keys().len();
+        wake_run(&h, row());
+        assert_eq!(
+            h.w.keys()[before..],
+            [
+                "C-u".to_owned(),
+                typed(&board_nudge(101, "catgpu")),
+                "Enter".to_owned()
+            ]
+        );
+        assert!(!keeps_a_boot_text(&h));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_text_wrapped_over_lines_is_cleared_line_by_line() {
+        let h = H::new();
+        let row = || wake_cells("bsr", None, None);
+        let (claude, text) = left_in_the_box(&h, row());
+        // as a narrow box shows it: C-u takes one line, and what is left is the start of it
+        let at = text.char_indices().nth(30).unwrap().0;
+        *h.w.input.borrow_mut() = vec![text[..at].to_owned(), text[at..].to_owned()];
+        stops(&h, claude);
+        let before = h.w.keys().len();
+        wake_run(&h, row());
+        assert_eq!(
+            h.w.keys()[before..],
+            [
+                "C-u".to_owned(),
+                "C-u".to_owned(),
+                "C-u".to_owned(),
+                typed(DEFAULT_NUDGE),
+                "Enter".to_owned()
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_text_with_a_persons_words_is_a_draft_and_is_kept_in_mind() {
+        let h = H::new();
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        let (claude, text) = left_in_the_box(&h, row());
+        let both = format!("{text} and my words");
+        *h.w.input.borrow_mut() = vec![both.clone()];
+        let before = h.w.keys().len();
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        stops(&h, claude);
+        wake_run(&h, row());
+        assert_eq!(h.w.keys().len(), before, "no key into a person's draft");
+        assert_eq!(*h.w.input.borrow(), [both]);
+        assert_eq!(
+            wake_actions(&h).last().map(String::as_str),
+            Some("skip:input-has-draft")
+        );
+        // the person takes their words out again: the text alone is claudecat's own still
+        *h.w.input.borrow_mut() = vec![text];
+        wake_run(&h, row());
+        assert_eq!(
+            h.w.keys()[before..],
+            ["C-u".to_owned(), typed(DEFAULT_NUDGE), "Enter".to_owned()]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_text_once_seen_gone_from_the_box_is_forgotten() {
+        let h = H::new();
+        let row = || wake_cells("bsr", None, None);
+        let (claude, text) = left_in_the_box(&h, row());
+        draft_appears(&h.w);
+        stops(&h, claude);
+        wake_run(&h, row());
+        assert!(!keeps_a_boot_text(&h));
+        // the same words again are somebody else's by now
+        *h.w.input.borrow_mut() = vec![text];
+        let before = h.w.keys().len();
+        wake_run(&h, row());
+        assert_eq!(h.w.keys().len(), before);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_copies_of_the_boot_text_are_a_persons_draft() {
+        let h = H::new();
+        let row = || wake_cells("bsr", None, None);
+        let (claude, text) = left_in_the_box(&h, row());
+        // the boot text twice: only the exact one copy is claudecat's to clear, the second
+        // copy is not cleared over
+        *h.w.input.borrow_mut() = vec![text.clone(), text.clone()];
+        stops(&h, claude);
+        let before = h.w.keys().len();
+        wake_run(&h, row());
+        assert_eq!(h.w.keys().len(), before, "no key into two copies");
+        assert_eq!(
+            wake_actions(&h).last().map(String::as_str),
+            Some("skip:input-has-draft")
+        );
+        // the exact one copy alone is still cleared by the next wake
+        *h.w.input.borrow_mut() = vec![text];
+        wake_run(&h, row());
+        assert_eq!(
+            h.w.keys()[before..],
+            ["C-u".to_owned(), typed(DEFAULT_NUDGE), "Enter".to_owned()]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_replaced_between_the_boot_text_and_its_enter_gets_no_enter() {
+        let h = H::new();
+        watched(&h);
+        let (claude, pane) = restored(&h, "bsr");
+        start_is(&h.w, claude, 111);
+        // the text is typed (press 0); before its Enter another claude is at the prompt in
+        // the same pane, the old one's stale pid file still idle
+        after_press(&h, 0, replace_claude(&h, &pane, "bsr", claude));
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        let text = boot_text(&h, "請讀板");
+        assert_eq!(
+            h.w.keys(),
+            [format!("type {text}")],
+            "the text, and no Enter"
+        );
+        assert_eq!(
+            boot_actions(&h),
+            ["boot-wake:skip:changed-mid-wake", "boot-wake:cannot-tell"]
+        );
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            "叫醒後有動：無\n叫醒後沒動：\n  bsr: 無法判斷\n沒有叫醒：無"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pid_taken_by_another_claude_gets_no_enter() {
+        let h = H::new();
+        let (claude, _) = restored(&h, "bsr");
+        start_is(&h.w, claude, 111);
+        after_press(&h, 0, move |w| start_is(w, claude, 222));
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        let text = boot_text(&h, "請讀板");
+        assert_eq!(
+            h.w.keys(),
+            [format!("type {text}")],
+            "the text, and no Enter"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_that_moves_and_is_idle_again_while_another_is_waited_for_has_moved() {
+        let h = H::new();
+        watched(&h);
+        let (fast, _) = restored(&h, "fast");
+        let (slow, _) = restored(&h, "slow");
+        status_is(&h.home(), "slow", slow, "waiting");
+        // readings of the tree after the boot was marked done: `fast` goes busy for a few of
+        // them while `slow` is still waited for, then is idle again, and only then does `slow`
+        // come to its prompt -- busy seen only after that wait would see `fast` idle again
+        let (home, marker, readings) = (h.home(), h.marker(), Cell::new(0));
+        *h.w.at_snapshot.borrow_mut() = Some(Box::new(move |_| {
+            if marker.exists() {
+                readings.set(readings.get() + 1);
+                match readings.get() {
+                    12 => status_is(&home, "fast", fast, "busy"),
+                    16 => {
+                        status_is(&home, "fast", fast, "idle");
+                        status_is(&home, "slow", slow, "idle");
+                    }
+                    _ => {}
+                }
+            }
+        }));
+        boot(&h, vec![telling("fast", NOTIFY), telling("slow", NOTIFY)]);
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            "叫醒後有動：fast\n叫醒後沒動：\n  slow: 已送出，2 分鐘內沒有動靜\n沒有叫醒：無"
+        );
+        assert_eq!(
+            boot_actions(&h),
+            [
+                "boot-wake:woken",
+                "boot-wake:moved",
+                "boot-wake:woken",
+                "boot-wake:no-movement"
+            ]
+        );
+        assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_wake_stopped_half_way_keeps_its_text_and_one_submitted_or_untyped_does_not() {
+        // the Enter is refused: the text is in the box
+        let h = H::new();
+        let row = || wake_cells("bsr", None, None);
+        let (claude, _) = restored(&h, "bsr");
+        h.w.refuse_press.set(Some(1));
+        boot(&h, vec![row()]);
+        assert!(keeps_a_boot_text(&h));
+        h.w.refuse_press.set(None);
+        stops(&h, claude);
+        wake_run(&h, row());
+        assert_eq!(h.w.keys().last().map(String::as_str), Some("Enter"));
+        assert_eq!(wake_actions(&h).last().map(String::as_str), Some(WOKEN));
+
+        let h = H::new();
+        let (claude, _) = restored(&h, "bsr");
+        works_after(&h, 1, "bsr", claude);
+        boot(&h, vec![row()]);
+        assert!(!keeps_a_boot_text(&h), "submitted");
+
+        let h = H::new();
+        restored(&h, "bsr");
+        h.w.refuse_press.set(Some(0));
+        boot(&h, vec![row()]);
+        assert!(h.w.keys().is_empty());
+        assert!(!keeps_a_boot_text(&h), "no key went");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_attended_session_is_left_alone_and_a_draft_is_never_typed_over() {
+        let h = H::new();
+        watched(&h);
+        restored(&h, "bsr");
+        h.w.client("bsr", h.now.get());
+        boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert!(h.w.keys().is_empty());
+        assert_eq!(
+            wake_lines(&posted(&h)[0].2),
+            "叫醒後有動：無\n叫醒後沒動：無\n沒有叫醒：\n  bsr: 有人在用"
+        );
+        assert_eq!(watcher_line(&h), first_line(&h, "ok"));
+        assert_eq!(boot_actions(&h), ["boot-wake:skip:attended"]);
+        assert_eq!(waited(&h), 5, "a person at it is not waited for");
+
+        let h = H::new();
+        watched(&h);
+        restored(&h, "bsr");
+        draft_appears(&h.w);
+        let (code, said) = boot(&h, vec![telling("bsr", NOTIFY)]);
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty());
+        let body = &posted(&h)[0].2;
+        assert_eq!(
+            wake_lines(body),
+            "叫醒後有動：無\n叫醒後沒動：\n  bsr: 沒有打字：輸入框裡有沒送出的字\n沒有叫醒：無"
+        );
+        assert_eq!(watcher_line(&h), first_line(&h, "partial"));
+        assert!(marked(&h).is_empty(), "no key went: the mark is taken back");
+        let log = fs::read_to_string(h.paths(&Opts::default()).log()).unwrap();
+        assert!(!log.contains("SECRET") && !body.contains("SECRET"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_whose_claude_cannot_be_told_apart_or_is_in_another_window_is_not_typed() {
+        // a claude in each of two windows: which one is the row's is not guessed
+        let h = H::new();
+        h.w.server.set(true);
+        h.boot_wakes.set(true);
+        for window in ["one", "two"] {
+            let shell = h.w.pane("duo", window, "zsh", None);
+            h.w.prog(shell, "claude", Some(&format!("/{window}")));
+        }
+        boot(&h, vec![with(telling("duo", NOTIFY), 2, text("one"))]);
+        assert!(h.w.keys().is_empty());
+        assert_eq!(
+            wake_lines(&one_post(&h)),
+            "叫醒後有動：無\n叫醒後沒動：\n  duo/one: 沒有打字：session 裡不只一個 claude，分不出是哪一個\n沒有叫醒：無"
+        );
+        // one claude, in a window the row does not name
+        let h = H::new();
+        restored(&h, "bsr");
+        boot(&h, vec![with(telling("bsr", NOTIFY), 2, text("claude"))]);
+        assert!(h.w.keys().is_empty());
+        assert_eq!(
+            wake_lines(&one_post(&h)),
+            "叫醒後有動：無\n叫醒後沒動：\n  bsr/claude: 沒有打字：claude 不在列指定的 window\n沒有叫醒：無"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_regular_ensure_and_a_dry_run_never_boot_wake() {
+        for o in [
+            Opts::default(),
+            Opts {
+                dry_run: true,
+                ..booting()
+            },
+        ] {
+            let h = H::new();
+            restored(&h, "bsr");
+            h.push(vec![telling("bsr", NOTIFY)]);
+            h.run(&o);
+            assert!(h.w.keys().is_empty(), "{:?}", h.w.keys());
+            assert!(marked(&h).is_empty());
+            assert!(boot_actions(&h).is_empty());
         }
     }
 }

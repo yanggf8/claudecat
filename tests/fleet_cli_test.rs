@@ -4680,6 +4680,88 @@ fn write_claude_that_sleeps(path: &std::path::Path) {
     );
 }
 
+/// The rig's claude as one that has what a real one has at its prompt, and `false` where there is
+/// no python3 to stand in for it: a program actually named `claude` (a copy of python3, as
+/// `fleet_tmux`'s private-socket tests use), whose pid file says `idle`, with an input box on
+/// the screen (the cursor in it, so what is typed shows there). A shell script would not do:
+/// `/proc` calls it `claude` but tmux names the foreground program by its `argv[0]`, which is
+/// the interpreter, so the wake's guard would refuse every press. It takes one line (the boot
+/// wake's text, discarded), says `busy`, empties the box and stays there. The wrapper at
+/// `bin/claude` keeps `FAKE_CLAUDE`'s log and `--continue` behaviour and ends as that program,
+/// so the rig's `invocations` still says how the claude was started.
+fn write_claude_at_a_prompt(real: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let python = on_path("python3");
+    if python.is_empty() {
+        return false;
+    }
+    let python = std::fs::canonicalize(&python).unwrap();
+    std::fs::copy(&python, real).unwrap();
+    std::fs::set_permissions(real, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dir = real.parent().unwrap();
+    let behavior = dir.join("claude-at-a-prompt.py");
+    write_program(
+        &behavior,
+        r#"import json
+import os
+import sys
+import time
+
+
+def says(status):
+    where = os.path.join(os.path.expanduser("~"), ".claude", "sessions")
+    os.makedirs(where, exist_ok=True)
+    data = {"pid": os.getpid(), "sessionId": "s1", "cwd": os.getcwd(), "status": status}
+    tmp = os.path.join(where, "%d.new" % os.getpid())
+    with open(tmp, "w") as f:
+        f.write(json.dumps(data) + "\n")
+    os.replace(tmp, os.path.join(where, "%d.json" % os.getpid()))
+
+
+def box():
+    rule = "─" * 40
+    screen = "\033[2J\033[H" + rule + "\n❯ \n\n\n\n\n\n\n\n" + rule + "\n\033[2;3H"
+    sys.stdout.buffer.write(screen.encode())
+    sys.stdout.buffer.flush()
+
+
+box()
+says("idle")
+sys.stdin.readline()
+says("busy")
+box()
+# a `sleep` below it, as the rig's other claude has: whole means the process and what it runs
+if os.fork() == 0:
+    time.sleep(3600)
+    os._exit(0)
+while True:
+    time.sleep(3600)
+"#,
+    );
+    let shown = |p: &std::path::Path| claudecat::fleet_sessions::quote(&p.to_string_lossy());
+    write_program(
+        &dir.parent().unwrap().join("bin/claude"),
+        &format!(
+            r#"#!/bin/sh
+# `FAKE_CLAUDE`'s log and `--continue` exit, ending as the program above instead of `sleep`.
+{{
+    printf 'cwd=%s\n' "$PWD"
+    for a in "$@"; do printf 'arg=%s\n' "$a"; done
+    if {{ [ "$1" = --continue ] && [ -e "$CLAUDECAT_FAKE_NO_HISTORY" ]; }} || [ -e "$CLAUDECAT_FAKE_FAIL" ]; then
+        printf 'exit=1\n---\n'
+        exit 1
+    fi
+    printf 'start\n---\n'
+}} >> "$CLAUDECAT_FAKE_LOG"
+exec {} -u {}
+"#,
+            shown(real),
+            shown(&behavior)
+        ),
+    );
+    true
+}
+
 fn my_uid() -> String {
     // SAFETY: `geteuid` has no preconditions.
     unsafe { libc::geteuid() }.to_string()
@@ -4918,7 +5000,8 @@ impl Rig {
             .env("CLAUDECAT_FAKE_REAL", &self.real_claude)
             .env("CLAUDECAT_FAKE_NO_HISTORY", self.path_of("no-history"))
             .env("CLAUDECAT_FAKE_FAIL", self.path_of("fails"))
-            .env_remove("CLAUDECAT_PROC_ROOT");
+            .env_remove("CLAUDECAT_PROC_ROOT")
+            .env_remove("CLAUDE_CONFIG_DIR");
     }
 
     /// The binary with `args`, on this rig's environment as it is.
@@ -6021,6 +6104,11 @@ fn boot_ensure_starts_the_server_through_systemd_run_and_closes_the_temporary_se
         &rig.db,
         "INSERT INTO claudecat_fleet_settings VALUES ('patrol_notify', 'aib:fleet:watch', 'x')",
     );
+    // the boot wake types into this claude and looks whether it moved
+    if !write_claude_at_a_prompt(&rig.real_claude) {
+        eprintln!("SKIP: python3 is not installed");
+        return;
+    }
     let (board, posted) = (rig.path_of("llm4cc"), rig.path_of("posted"));
     std::fs::write(
         &board,
@@ -6047,6 +6135,7 @@ fn boot_ensure_starts_the_server_through_systemd_run_and_closes_the_temporary_se
         posted.contains(&format!("[boot-recover] {} ", this_host())),
         "{posted}"
     );
+    assert!(posted.contains("叫醒後有動：bsr\n"), "{posted}");
     // behind the gate of the seams no program of Windows is run, on a WSL machine too
     assert!(!posted.contains("Windows"), "{posted}");
     assert!(

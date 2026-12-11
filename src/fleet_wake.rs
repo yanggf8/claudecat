@@ -19,22 +19,26 @@
 //! (`board_round`): the board is read from a cursor kept in the state file, history is never
 //! woken for, and the nudge says only the board, the first id and the row's `to`. A board wake
 //! never changes ensure's exit code.
+//!
+//! A `--boot` run also wakes each restored session once, to say that its background work is gone,
+//! and looks whether it moved (`boot_wake`).
 use crate::fleet::rfc3339_utc;
 use crate::fleet_actual::{
-    at_prompt, claude_files, claudes_below, outermost, stuck_compact_minutes, unknown_status,
-    wakeable_idle, ClaudeFiles, API_ERROR, BUSY, COMPACT_STUCK, DIALOG, IDLE, IDLE_SHELLS,
-    STATUS_BUSY,
+    at_prompt, cap_unknown_status, claude_files, claudes_below, cwd_of, outermost, own_pid_file,
+    stuck_compact_minutes, transcript_path, unknown_status, wakeable_idle, ClaudeFiles, API_ERROR,
+    BUSY, COMPACT_STUCK, DIALOG, IDLE, IDLE_SHELLS, STATUS_BUSY,
 };
 use crate::fleet_afk::Supervisor;
 use crate::fleet_ensure::{append_log, Env, RowOutcome, StateFile};
 use crate::fleet_proc::ProcSnapshot;
+use crate::fleet_report::{BootWake, Check, Verdict, Woke};
 use crate::fleet_sessions::{
-    parse_notify, parse_wake_on, printable, SessionRow, DEFAULT_NUDGE, NUDGE_MAX_CHARS,
+    parse_notify, parse_wake_on, printable, Listed, SessionRow, DEFAULT_NUDGE, NUDGE_MAX_CHARS,
 };
 use crate::fleet_tmux::{Guard, Keys, Pane, Sent};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -555,6 +559,66 @@ fn pane_of<'p>(procs: &ProcSnapshot, panes: &[&'p Pane], pid: u32) -> Option<&'p
     }
 }
 
+/// Whether a client of `session` typed within `attended_window`. `Err`: the skip, as it is
+/// logged.
+fn attended(env: &Env, session: &str) -> Result<bool, String> {
+    let clients = env
+        .tmux
+        .clients()
+        .map_err(|_| "skip:clients-unreadable".to_owned())?;
+    let now = env.clock.now();
+    Ok(clients.iter().any(|c| {
+        c.session == session && now.saturating_sub(c.activity) < env.timing.attended_window
+    }))
+}
+
+/// One reading of a session: the process tree, its panes and its outermost claudes.
+struct Look {
+    procs: ProcSnapshot,
+    panes: Vec<Pane>,
+    claudes: Vec<u32>,
+}
+
+impl Look {
+    fn now(env: &Env, session: &str) -> Look {
+        let procs = env.procs.snapshot();
+        let mut panes = env.tmux.panes().unwrap_or_default();
+        panes.retain(|p| p.session == session);
+        let pane_pids: Vec<u32> = panes.iter().map(|p| p.pane_pid).collect();
+        let claudes = outermost(&procs, &claudes_below(&procs, &pane_pids));
+        Look {
+            procs,
+            panes,
+            claudes,
+        }
+    }
+
+    fn panes(&self) -> Vec<&Pane> {
+        self.panes.iter().collect()
+    }
+}
+
+/// What the claude `pid`'s own files say of it now.
+fn files_of(env: &Env, procs: &ProcSnapshot, pid: u32) -> ClaudeFiles {
+    claude_files(
+        env.procs,
+        procs,
+        &env.home,
+        pid,
+        env.clock.now(),
+        env.wake.stuck_secs,
+    )
+}
+
+/// tmux's guard for keys into the pane of `pane_pid`, whose foreground is `comm`.
+fn guard_of(env: &Env, pane_pid: u32, comm: String) -> Guard {
+    Guard {
+        pane_pid,
+        idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
+        comm,
+    }
+}
+
 /// What stands in the way of typing into `pid`'s pane, from one reading of the machine: `Ok` the
 /// pane and the claude's own name for tmux's guard, `Err` the reason to skip, as it is logged.
 /// Claude is idle at its prompt (its pid file's status), the session is not held, no client typed
@@ -573,18 +637,11 @@ fn can_type<'p>(
     if panes.iter().any(|p| p.held) {
         return Err("skip:held".to_owned());
     }
-    let clients = env
-        .tmux
-        .clients()
-        .map_err(|_| "skip:clients-unreadable".to_owned())?;
-    let now = env.clock.now();
     let session = panes
         .first()
         .map(|p| p.session.as_str())
         .unwrap_or_default();
-    if clients.iter().any(|c| {
-        c.session == session && now.saturating_sub(c.activity) < env.timing.attended_window
-    }) {
+    if attended(env, session)? {
         return Err("skip:attended".to_owned());
     }
     let Some(pane) = pane_of(procs, panes, pid) else {
@@ -712,7 +769,7 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             // the row's board messages, only now that the claude is idle and no episode or
             // dialog is live: the stuck wake acts in its own arms and never in this round
             if row.wake_on.is_some() {
-                board_said = board_round(env, state, row, pid, &log);
+                board_said = board_round(env, state, row, &claude, &log);
             }
         }
         // a claude at work: any dialog is gone; the episode stays, for it may stop again at the
@@ -741,6 +798,569 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             .detail
             .push_str(&printable(&format!("; board: {action}")));
     }
+}
+
+/// Why a session is not typed into, and whether that may pass within the wait: a claude only just
+/// started may not be at its prompt, or have drawn its box, yet.
+fn may_pass(why: &str) -> bool {
+    !matches!(
+        why,
+        "skip:attended" | "skip:held" | "skip:input-has-draft" | "skip:state-unwritable"
+    )
+}
+
+/// A `skip:` reason of the boot wake in the report's words: fixed ones, never an error's text.
+fn plain(why: &str) -> &str {
+    match why.split(" (").next().unwrap_or(why) {
+        "skip:not-idle" => "claude 一直沒回到提示字元",
+        "skip:no-claude" => "找不到 claude",
+        "skip:several-claudes" => "session 裡不只一個 claude，分不出是哪一個",
+        "skip:not-in-row-window" => "claude 不在列指定的 window",
+        "skip:no-single-pane" => "分不出 claude 在哪個 pane",
+        "skip:pane-busy" => "pane 在 copy-mode 之類的模式或已經死了",
+        "skip:claude-not-in-foreground" => "claude 不在 pane 的前景",
+        "skip:clients-unreadable" => "讀不到 tmux 的 client",
+        "skip:state-unwritable" => "狀態檔寫不進去",
+        "skip:input-unreadable" => "輸入框讀不出來",
+        "skip:input-has-draft" => "輸入框裡有沒送出的字",
+        "skip:input-not-cleared" => "輸入框清不掉",
+        "skip:typed-not-seen" => "打了字但輸入框裡看不到",
+        "skip:changed-before-keys" => "打字前機器變了",
+        "skip:changed-mid-wake" => "打字途中狀態或畫面變了",
+        "skip:guard" => "tmux 的 guard 拒絕",
+        "skip:send-failed" => "tmux 指令失敗",
+        _ => why,
+    }
+}
+
+/// The base of the boot wake's text: that the machine started again at `booted_at` and what died
+/// with it, and what to read — the board of the row's `wake_on` where it has one.
+fn boot_base(row: &SessionRow, booted_at: u64) -> String {
+    let read = row
+        .wake_on
+        .as_deref()
+        .and_then(|target| parse_wake_on(target).ok())
+        .map_or_else(
+            || "請讀板".to_owned(),
+            |(board, to)| format!("請讀 {board} 板給 {to} 的訊息"),
+        );
+    format!(
+        "開機 {}，機器剛重開：你的背景工作、值守、定時提醒都斷了。{read}、核對沒做完的、重派並掛回",
+        crate::fleet_afk::local_hhmm(&rfc3339_utc(booted_at))
+    )
+}
+
+/// One session the boot wake is for, by its row (a host has one row per session), enabled and
+/// `ok` at its last check.
+struct Sleeper {
+    row: SessionRow,
+    /// `session[/window]`, as the report names the row.
+    who: String,
+    /// The health of its claude as last read, for the log.
+    health: Option<String>,
+    /// The status in its claude's own pid file as last read.
+    status: Option<String>,
+}
+
+impl Sleeper {
+    fn log<'a, 'e>(&'a self, env: &'a Env<'e>) -> Log<'a, 'e> {
+        Log {
+            env,
+            session: &self.row.session,
+            health: self.health.as_deref().unwrap_or("-"),
+        }
+    }
+}
+
+/// The claude of a session as it can be typed into now.
+struct BootTarget {
+    claude: ClaudeId,
+    pane_id: String,
+    guard: Guard,
+    nudge: String,
+}
+
+/// One reading for the boot wake. The session's claude is its one outermost claude, as for every
+/// wake; where several run (in two windows, say) none is chosen. Where the row names a window the
+/// claude has to be in it. Then `can_type`. `Err` is the skip, as it is logged.
+fn boot_target(env: &Env, sleeper: &mut Sleeper, booted_at: u64) -> Result<BootTarget, String> {
+    let row = &sleeper.row;
+    let look = Look::now(env, &row.session);
+    let panes = look.panes();
+    // asked before the claude's status: a person at it is no reason to wait for its prompt
+    if panes.iter().any(|p| p.held) {
+        return Err("skip:held".to_owned());
+    }
+    if attended(env, &row.session)? {
+        return Err("skip:attended".to_owned());
+    }
+    let pid = match look.claudes.as_slice() {
+        [one] => *one,
+        [] => return Err("skip:no-claude".to_owned()),
+        _ => return Err("skip:several-claudes".to_owned()),
+    };
+    let Some(pane) = pane_of(&look.procs, &panes, pid) else {
+        return Err("skip:no-single-pane".to_owned());
+    };
+    if row.window.as_ref().is_some_and(|w| *w != pane.window) {
+        return Err("skip:not-in-row-window".to_owned());
+    }
+    let nudge = wake_text(&boot_base(row, booted_at), &env.supervisor);
+    let files = files_of(env, &look.procs, pid);
+    sleeper.health = files.health.clone();
+    sleeper.status = files.status.clone();
+    let (pane, comm) = can_type(env, &panes, &look.procs, pid, &files)?;
+    Ok(BootTarget {
+        claude: ClaudeId {
+            pid,
+            start: look.procs.procs.get(&pid).and_then(|p| p.start),
+        },
+        pane_id: pane.pane_id.clone(),
+        guard: guard_of(env, pane.pane_pid, comm),
+        nudge,
+    })
+}
+
+/// What one try at a session's boot wake came to.
+enum Try {
+    /// Not a key went; the skip.
+    NotTyped(String),
+    /// Keys went, and the claude may have taken them: to be watched. `stopped` is the skip that
+    /// ended the typing half way.
+    Typed {
+        watch: Watch,
+        stopped: Option<String>,
+    },
+    /// The text is in the box and no Enter was taken.
+    NotSubmitted,
+}
+
+/// One try: the session written down as woken and the file saved before the keys (a run that
+/// stops in between does not type twice, and a file that cannot be written means no keys), the
+/// machine read once more after that, `submit_nudge`, and the name taken back where no key went.
+fn boot_try(env: &Env, state: &mut StateFile, sleeper: &mut Sleeper, booted_at: u64) -> Try {
+    let first = match boot_target(env, sleeper, booted_at) {
+        Ok(target) => target,
+        Err(why) => return Try::NotTyped(why),
+    };
+    state.boot_woken.insert(sleeper.row.session.clone());
+    // from the first key on the text may be in the box
+    state
+        .boot_left
+        .insert(sleeper.row.session.clone(), first.nudge.clone());
+    if state.save(&env.paths.state()).is_err() {
+        state.boot_woken.remove(&sleeper.row.session);
+        state.boot_left.remove(&sleeper.row.session);
+        return Try::NotTyped("skip:state-unwritable".to_owned());
+    }
+    let save = |state: &StateFile, sleeper: &Sleeper| {
+        if let Err(e) = state.save(&env.paths.state()) {
+            sleeper
+                .log(env)
+                .line(None, &format!("boot-wake:state-unwritable: {e}"));
+        }
+    };
+    let take_back = |state: &mut StateFile, sleeper: &Sleeper| {
+        state.boot_woken.remove(&sleeper.row.session);
+        state.boot_left.remove(&sleeper.row.session);
+        save(state, sleeper);
+    };
+    // the last reading before the keys, after the file was synced (which is slow)
+    let target = match boot_target(env, sleeper, booted_at) {
+        Ok(target) if target.claude == first.claude => target,
+        other => {
+            take_back(state, sleeper);
+            return Try::NotTyped(
+                other
+                    .err()
+                    .unwrap_or_else(|| "skip:changed-before-keys".to_owned()),
+            );
+        }
+    };
+    // where its transcript ends now: what comes after is after the wake
+    let watch = Watch {
+        claude: target.claude,
+        transcript: Transcript::end_of(env, target.claude.pid),
+    };
+    let sent = submit_nudge(
+        env,
+        &target.pane_id,
+        &target.claude,
+        &target.nudge,
+        // nothing of this boot's is in the box before the one boot wake
+        &mut None,
+        &target.guard,
+    );
+    match sent {
+        Ok(WOKEN) => {
+            state.boot_left.remove(&sleeper.row.session);
+            save(state, sleeper);
+            Try::Typed {
+                watch,
+                stopped: None,
+            }
+        }
+        Ok(_) => Try::NotSubmitted,
+        Err(stop) if stop.revert => {
+            take_back(state, sleeper);
+            Try::NotTyped(stop.action)
+        }
+        Err(stop) => Try::Typed {
+            watch,
+            stopped: Some(stop.action),
+        },
+    }
+}
+
+/// A claude's transcript and where its reading of it has got to. Only which kind of line comes
+/// after is read, never its text. The reading goes on in bounded steps (`answered`): the
+/// offset read so far and the file's identity (device and inode) are kept, each step reads on
+/// from there through a fixed-size buffer and judges only complete lines -- a partial last
+/// line waits for its newline, kept in `pending`, and a line over `TRANSCRIPT_LINE_MAX` is
+/// skipped, not held -- so a transcript of any size is never held in memory whole, and nothing
+/// already read is read again. Another file at the path (a replaced or compacted transcript),
+/// or one shorter than the offset, is "cannot be told", never judged from the offset on.
+struct Transcript {
+    path: PathBuf,
+    /// Bytes read so far: the next step reads on from here.
+    offset: u64,
+    /// (device, inode) of the file `offset` is in; `None` where the file was not there yet, and
+    /// the first step then adopts the identity of the file it finds.
+    id: Option<(u64, u64)>,
+    /// The bytes of the line being read, up to `TRANSCRIPT_LINE_MAX`; empty at a line boundary.
+    pending: Vec<u8>,
+    /// The line being read passed `TRANSCRIPT_LINE_MAX`: its rest is dropped at its newline.
+    skipping: bool,
+}
+
+/// How much of a transcript one step of `Transcript::answered` reads at a time.
+const TRANSCRIPT_CHUNK: usize = 8 * 1024;
+/// A line of a transcript longer than this is skipped (never judged, never held): real lines
+/// are far smaller, and one longer than this is not where movement is read from.
+const TRANSCRIPT_LINE_MAX: usize = 1024 * 1024;
+
+/// Whether `line` is an assistant line of the conversation itself. A failed API call is written
+/// as one too and is not one, nor is a line Claude Code writes by itself where it resumes a
+/// conversation that was cut off (model `<synthetic>`): the claude did nothing.
+fn assistant_line(line: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|v| {
+        v["type"] == "assistant"
+            && v["isSidechain"] != true
+            && v["isApiErrorMessage"] != true
+            && v["message"]["model"] != "<synthetic>"
+    })
+}
+
+impl Transcript {
+    /// The transcript the claude `pid`'s own pid file names, where `fleet_actual` finds it. One
+    /// not written yet ends at 0, with no identity adopted yet. `None`: it cannot be told.
+    fn end_of(env: &Env, pid: u32) -> Option<Transcript> {
+        use std::os::unix::fs::MetadataExt;
+        let procs = env.procs.snapshot();
+        let (config, file) = own_pid_file(env.procs, &procs, &env.home, pid)?;
+        let cwd = cwd_of(&file, &procs, pid)?;
+        let path = transcript_path(&config, &cwd, file["sessionId"].as_str()?);
+        let (offset, id) = match std::fs::metadata(&path) {
+            Ok(meta) => (meta.len(), Some((meta.dev(), meta.ino()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (0, None),
+            Err(_) => return None,
+        };
+        Some(Transcript {
+            path,
+            offset,
+            id,
+            pending: Vec::new(),
+            skipping: false,
+        })
+    }
+
+    /// One stretch of the line being read, ended by a newline where `complete` says so.
+    fn feed(&mut self, part: &[u8], complete: bool, found: &mut bool) {
+        if self.skipping {
+            if complete {
+                self.skipping = false;
+            }
+            return;
+        }
+        if self.pending.len() + part.len() > TRANSCRIPT_LINE_MAX {
+            // over the cap: the line is skipped, and its rest dropped until its newline
+            self.pending.clear();
+            self.skipping = !complete;
+            return;
+        }
+        self.pending.extend_from_slice(part);
+        if complete {
+            if assistant_line(&self.pending) {
+                *found = true;
+            }
+            self.pending.clear();
+        }
+    }
+
+    /// Whether an assistant line of the conversation itself came after the offset last time,
+    /// reading on from there to the end of the file as it now is. `None`: it cannot be told --
+    /// the file is another one than the offset is in, or shorter than the offset, or unreadable.
+    fn answered(&mut self) -> Option<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && self.offset == 0
+                    && self.id.is_none() =>
+            {
+                return Some(false)
+            }
+            Err(_) => return None,
+        };
+        let meta = file.metadata().ok()?;
+        let id = (meta.dev(), meta.ino());
+        match self.id {
+            None => self.id = Some(id),
+            Some(kept) if kept != id => return None,
+            Some(_) => {}
+        }
+        if meta.len() < self.offset {
+            return None;
+        }
+        file.seek(SeekFrom::Start(self.offset)).ok()?;
+        let mut found = false;
+        let mut buf = [0u8; TRANSCRIPT_CHUNK];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            self.offset += n as u64;
+            let chunk = &buf[..n];
+            let mut start = 0;
+            while let Some(at) = chunk[start..].iter().position(|&b| b == b'\n') {
+                self.feed(&chunk[start..start + at], true, &mut found);
+                start += at + 1;
+            }
+            self.feed(&chunk[start..], false, &mut found);
+            if found {
+                break;
+            }
+        }
+        Some(found)
+    }
+}
+
+/// A claude that was typed into, to be seen moving.
+struct Watch {
+    claude: ClaudeId,
+    transcript: Option<Transcript>,
+}
+
+enum Seen {
+    Moved,
+    /// Not so far; `told` is whether both its status and its transcript could be read.
+    Still {
+        told: bool,
+    },
+    /// The claude that was woken is not there any more.
+    Gone,
+}
+
+impl Watch {
+    /// By the claude's own files, never by its screen: a spinner or a clock in a status line
+    /// changes that with nothing done.
+    fn look(&mut self, env: &Env) -> Seen {
+        let procs = env.procs.snapshot();
+        let pid = self.claude.pid;
+        let there = procs.comm(pid).is_some_and(crate::fleet::is_claude_comm)
+            && procs.procs.get(&pid).and_then(|p| p.start) == self.claude.start;
+        let status = there.then(|| files_of(env, &procs, pid).status).flatten();
+        let answered = self.transcript.as_mut().and_then(Transcript::answered);
+        if status.as_deref() == Some(STATUS_BUSY) || answered == Some(true) {
+            Seen::Moved
+        } else if !there {
+            Seen::Gone
+        } else {
+            Seen::Still {
+                told: status.is_some() && answered.is_some(),
+            }
+        }
+    }
+}
+
+const CANNOT_TELL: &str = "無法判斷";
+
+/// Look at the claudes already typed into once: one that moved, or is gone, is done and said.
+/// Shared by the two waits of `boot_wake`: while the claudes not yet at their prompts are still
+/// being waited for (`last` false, so a still one simply stays watched), and after that wait
+/// (`last` at the one shared moved deadline, where a still one that could be told is done as
+/// not moved). Watching starts with the typing, not after it: a claude that went busy and idle
+/// again while another was still waited for is seen moving, and is not reported on activity
+/// long after its wake in the second wait alone.
+fn poll_watched(
+    env: &Env,
+    sleepers: &[Sleeper],
+    came_to: &mut [Option<Woke>],
+    watched: &mut Vec<(usize, Watch, Option<String>)>,
+    last: bool,
+) {
+    watched.retain_mut(|(i, watch, stopped)| {
+        let (action, woke) = match watch.look(env) {
+            Seen::Moved => ("moved", Woke::Moved),
+            Seen::Still { .. } if !last => return true,
+            Seen::Still { told: true } => (
+                "no-movement",
+                Woke::Still(match stopped {
+                    Some(why) => format!("打字途中停住：{}", plain(why)),
+                    None => format!(
+                        "已送出，{} 分鐘內沒有動靜",
+                        env.timing.boot_moved_wait.as_secs() / 60
+                    ),
+                }),
+            ),
+            Seen::Still { told: false } | Seen::Gone => {
+                ("cannot-tell", Woke::Still(CANNOT_TELL.to_owned()))
+            }
+        };
+        sleepers[*i]
+            .log(env)
+            .line(None, &format!("boot-wake:{action}"));
+        came_to[*i] = Some(woke);
+        false
+    });
+}
+
+/// The one wake of a `--boot` run, after its last attempt: what ran in the sessions before the
+/// reboot — background jobs, board watches, timers — died with the machine, and a claude brought
+/// back sits at its prompt. The session of each enabled row whose last check was `ok` is typed
+/// one text and submitted, once per boot (`StateFile::boot_woken`), by the path of every wake
+/// (`can_type`, the second reading, tmux's guard, `submit_nudge`); the row's `--nudge` is not used.
+/// Claudes not at their prompts yet are waited for `boot_wake_wait`; the ones typed into are
+/// watched for being at work from their typing on, in those same rounds and then up to
+/// `boot_moved_wait` after that wait: each wait is one deadline for all of them.
+/// Each decision and its outcome is a line of the ensure log. What each session came to,
+/// in the rows' order.
+pub fn boot_wake(
+    env: &Env,
+    state: &mut StateFile,
+    listed: &[Listed],
+    checks: &[Check],
+    booted_at: u64,
+) -> Vec<BootWake> {
+    let mut sleepers: Vec<Sleeper> = Vec::new();
+    // a disabled row that `--include-disabled` had ensure handle is checked, and not woken
+    let mut disabled = Vec::new();
+    for (l, check) in listed.iter().zip(checks) {
+        let (Some(row), Verdict::Ok) = (l.row(), &check.verdict) else {
+            continue;
+        };
+        let who = check.who.clone();
+        if row.enabled {
+            sleepers.push(Sleeper {
+                row,
+                who,
+                health: None,
+                status: None,
+            });
+        } else {
+            disabled.push(BootWake {
+                who,
+                woke: Woke::Left("列停用中"),
+            });
+        }
+    }
+    let mut came_to: Vec<Option<Woke>> = sleepers.iter().map(|_| None).collect();
+    let mut watched: Vec<(usize, Watch, Option<String>)> = Vec::new();
+    // each with why it was last not typed into
+    let mut waiting: Vec<(usize, String)> = Vec::new();
+    for (i, sleeper) in sleepers.iter().enumerate() {
+        if state.boot_woken.contains(&sleeper.row.session) {
+            // its text still kept: that wake was not submitted, or ended half way
+            let confirmed = !state.boot_left.contains_key(&sleeper.row.session);
+            let (action, woke) = if confirmed {
+                ("already-woken", Woke::Left("這次開機已經叫醒過"))
+            } else {
+                (
+                    "earlier-not-confirmed",
+                    Woke::Still("這次開機已經叫醒過，但沒有確認送出；不重打".to_owned()),
+                )
+            };
+            sleeper
+                .log(env)
+                .line(None, &format!("boot-wake:skip:{action}"));
+            came_to[i] = Some(woke);
+        } else {
+            waiting.push((i, String::new()));
+        }
+    }
+    let deadline = env.clock.now() + env.timing.boot_wake_wait.as_secs();
+    loop {
+        // read before the round, so that each one is looked at once more after the deadline
+        let last = env.clock.now() >= deadline;
+        let mut later = Vec::new();
+        for (i, _) in waiting {
+            let tried = boot_try(env, state, &mut sleepers[i], booted_at);
+            let log = sleepers[i].log(env);
+            match tried {
+                Try::NotTyped(why) if may_pass(&why) && !last => later.push((i, why)),
+                Try::NotTyped(why) => {
+                    // which status it was that never came to the prompt
+                    let status = sleepers[i].status.as_deref();
+                    let which = match (why.as_str(), status) {
+                        ("skip:not-idle", Some(status)) => {
+                            format!(" ({})", cap_unknown_status(status))
+                        }
+                        ("skip:not-idle", None) => " (cannot be told)".to_owned(),
+                        _ => String::new(),
+                    };
+                    log.line(None, &format!("boot-wake:{why}{which}"));
+                    came_to[i] = Some(match why.as_str() {
+                        // a claude at work is not one that did not move
+                        "skip:not-idle" if status == Some(STATUS_BUSY) => Woke::Left("正在工作"),
+                        "skip:attended" => Woke::Left("有人在用"),
+                        "skip:held" => Woke::Left("session 被 --hold"),
+                        _ => Woke::Still(format!("沒有打字：{}", plain(&why))),
+                    });
+                }
+                Try::Typed { watch, stopped } => {
+                    let said = stopped.as_deref().unwrap_or(WOKEN);
+                    log.line(None, &format!("boot-wake:{said}"));
+                    watched.push((i, watch, stopped));
+                }
+                Try::NotSubmitted => {
+                    log.line(None, &format!("boot-wake:{NOT_SUBMITTED}"));
+                    came_to[i] = Some(Woke::Still(format!(
+                        "{NOT_SUBMITTED}（字打了，Enter 沒被收）"
+                    )));
+                }
+            }
+            // the ones already typed into are looked at in these rounds too, not only after
+            // this wait: one that moved is done here, while the others are still waited for
+            poll_watched(env, &sleepers, &mut came_to, &mut watched, false);
+        }
+        waiting = later;
+        if waiting.is_empty() {
+            break;
+        }
+        env.clock.sleep(env.timing.poll_every);
+    }
+    let deadline = env.clock.now() + env.timing.boot_moved_wait.as_secs();
+    while !watched.is_empty() {
+        let last = env.clock.now() >= deadline;
+        poll_watched(env, &sleepers, &mut came_to, &mut watched, last);
+        if !watched.is_empty() {
+            env.clock.sleep(env.timing.poll_every);
+        }
+    }
+    let mut woke: Vec<BootWake> = sleepers
+        .into_iter()
+        .zip(came_to)
+        .filter_map(|(sleeper, woke)| {
+            Some(BootWake {
+                who: sleeper.who,
+                woke: woke?,
+            })
+        })
+        .collect();
+    woke.extend(disabled);
+    woke
 }
 
 /// The fixed prefix of every line claudecat types into a claude: the stuck wake's
@@ -824,27 +1444,22 @@ fn is_for_row((_, author, body): &BoardMessage, to: &str) -> bool {
 /// its own and the claude in its foreground). `Err` is the reason to skip, as it is logged.
 /// The board is read in up to `POST_TIMEOUT`, and the state file is synced, which is slow:
 /// what was read before is not what is there now.
-fn fresh_target(env: &Env, row: &SessionRow, pid: u32) -> Result<(String, u32, String), String> {
-    let procs = env.procs.snapshot();
-    let panes = env.tmux.panes().unwrap_or_default();
-    let mine: Vec<&Pane> = panes.iter().filter(|p| p.session == row.session).collect();
-    let again = claude_files(
-        env.procs,
-        &procs,
-        &env.home,
-        pid,
-        env.clock.now(),
-        env.wake.stuck_secs,
-    );
-    let same = outermost(
-        &procs,
-        &claudes_below(&procs, &mine.iter().map(|p| p.pane_pid).collect::<Vec<_>>()),
-    ) == [pid]
+fn fresh_target(
+    env: &Env,
+    row: &SessionRow,
+    claude: &ClaudeId,
+) -> Result<(String, u32, String), String> {
+    let pid = claude.pid;
+    let look = Look::now(env, &row.session);
+    let again = files_of(env, &look.procs, pid);
+    let same = look.claudes == [pid]
+        && look.procs.procs.get(&pid).and_then(|p| p.start) == claude.start
         && wakeable_idle(again.health.as_deref());
     if !same {
         return Err("skip:changed-since-board-read".to_owned());
     }
-    let (pane, comm) = can_type(env, &mine, &procs, pid, &again)?;
+    let mine = look.panes();
+    let (pane, comm) = can_type(env, &mine, &look.procs, pid, &again)?;
     Ok((pane.pane_id.clone(), pane.pane_pid, comm))
 }
 
@@ -885,7 +1500,7 @@ fn board_round(
     env: &Env,
     state: &mut StateFile,
     row: &SessionRow,
-    pid: u32,
+    claude: &ClaudeId,
     log: &Log,
 ) -> Option<String> {
     let target = row.wake_on.as_deref()?;
@@ -970,7 +1585,7 @@ fn board_round(
         return Some(format!("gave-up #{first}"));
     }
     // the machine as it is now, after the read: a skip is no try and the batch waits
-    if let Err(why) = fresh_target(env, row, pid) {
+    if let Err(why) = fresh_target(env, row, claude) {
         log.line(None, &why);
         return Some(why);
     }
@@ -993,7 +1608,7 @@ fn board_round(
         return Some(why);
     }
     // the last reading before the keys, after the file was synced (which is slow)
-    let (pane_id, pane_pid, comm) = match fresh_target(env, row, pid) {
+    let (pane_id, pane_pid, comm) = match fresh_target(env, row, claude) {
         Ok(found) => found,
         Err(why) => {
             // the try was saved before this check and no key went: take it back on disk too,
@@ -1004,12 +1619,9 @@ fn board_round(
             return Some(why);
         }
     };
-    let guard = Guard {
-        pane_pid,
-        idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
-        comm,
-    };
-    let (action, keys_went, confirmed) = match submit_nudge(env, &pane_id, pid, &nudge, &guard) {
+    let guard = guard_of(env, pane_pid, comm);
+    let sent = submit_over_boot_text(env, state, session, &pane_id, claude, &nudge, &guard);
+    let (action, keys_went, confirmed) = match sent {
         Ok(WOKEN) => (format!("{WOKEN} #{first}"), true, true),
         Ok(_) => (NOT_SUBMITTED.to_owned(), true, false),
         Err(stop) => (stop.action, !stop.revert, false),
@@ -1059,7 +1671,6 @@ fn stuck(
     claude: &ClaudeId,
     log: &Log,
 ) -> String {
-    let pid = claude.pid;
     let now = env.clock.now();
     let Some(episode_key) = files.episode.clone() else {
         log.line(None, "skip:no-episode-key");
@@ -1141,7 +1752,7 @@ fn stuck(
         row,
         files,
         session_panes,
-        pid,
+        claude,
         &episode_key,
     );
     // how a wake that was counted ended; one that was not leaves what the last one said
@@ -1175,9 +1786,10 @@ fn type_nudge(
     row: &SessionRow,
     files: &ClaudeFiles,
     session_panes: &[&Pane],
-    pid: u32,
+    claude: &ClaudeId,
     episode_key: &str,
 ) -> Result<&'static str, String> {
+    let pid = claude.pid;
     let now = env.clock.now();
     let procs = env.procs.snapshot();
     can_type(env, session_panes, &procs, pid, files)?;
@@ -1229,32 +1841,15 @@ fn type_nudge(
     }
     // the last reading before the keys, after the file was synced (which is slow): the same
     // claude, in the same state, at the same stop, in a pane that is its own
-    let procs = env.procs.snapshot();
-    let session = &row.session;
-    let fresh_panes = env.tmux.panes().unwrap_or_default();
-    let fresh: Vec<&Pane> = fresh_panes
-        .iter()
-        .filter(|p| &p.session == session)
-        .collect();
-    let again = claude_files(
-        env.procs,
-        &procs,
-        &env.home,
-        pid,
-        env.clock.now(),
-        env.wake.stuck_secs,
-    );
-    let same = outermost(
-        &procs,
-        &claudes_below(
-            &procs,
-            &fresh.iter().map(|p| p.pane_pid).collect::<Vec<_>>(),
-        ),
-    ) == [pid]
+    let look = Look::now(env, &row.session);
+    let again = files_of(env, &look.procs, pid);
+    let same = look.claudes == [pid]
+        && look.procs.procs.get(&pid).and_then(|p| p.start) == claude.start
         && again.health == files.health
         && again.episode.as_deref() == Some(episode_key);
+    let fresh = look.panes();
     let target = if same {
-        can_type(env, &fresh, &procs, pid, &again)
+        can_type(env, &fresh, &look.procs, pid, &again)
     } else {
         Err("skip:changed-before-keys".to_owned())
     };
@@ -1265,14 +1860,18 @@ fn type_nudge(
             return Err(why);
         }
     };
-    let guard = Guard {
-        pane_pid: pane.pane_pid,
-        idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
-        comm,
-    };
+    let guard = guard_of(env, pane.pane_pid, comm);
     // the episode's own text, fixed when the try was saved above -- never rebuilt here,
     // so the box is compared against exactly what an earlier try typed
-    match submit_nudge(env, &pane.pane_id, pid, &nudge, &guard) {
+    match submit_over_boot_text(
+        env,
+        state,
+        &row.session,
+        &pane.pane_id,
+        claude,
+        &nudge,
+        &guard,
+    ) {
         Ok(WOKEN) => {
             // the Enter was confirmed and the box is empty: no copy of this text can
             // still be there, so nothing needs recognising any more -- clear it, and the
@@ -1297,6 +1896,56 @@ fn type_nudge(
             Err(stop.action)
         }
     }
+}
+
+/// The status of the claude `claude` (pid and start) in its own pid file, where it is still
+/// that very process: the pid is there, its start is the one `claude` was read with (where a
+/// start is known), and it is a claude. `None` where it is not that process or its status
+/// cannot be told -- in particular a claude that ended and another that took its pane (or its
+/// pid) is not `claude`, whatever the pid file of the pid now says, so no key of `submit_nudge`
+/// is pressed for it. The pid file itself is still only read through `claude_files`, which
+/// accepts it only where it is the process's own (`fleet_actual::own_pid_file`).
+fn same_claude_status(env: &Env, claude: &ClaudeId) -> Option<String> {
+    let procs = env.procs.snapshot();
+    let proc = procs.procs.get(&claude.pid)?;
+    if claude.start.is_some() && proc.start != claude.start {
+        return None;
+    }
+    if !procs
+        .comm(claude.pid)
+        .is_some_and(crate::fleet::is_claude_comm)
+    {
+        return None;
+    }
+    claude_files(
+        env.procs,
+        &procs,
+        &env.home,
+        claude.pid,
+        env.clock.now(),
+        env.wake.stuck_secs,
+    )
+    .status
+}
+
+/// `submit_nudge` for a wake that comes after the boot wake's: the boot text the state file keeps
+/// of `session` is claudecat's own where it is still in the box, and is forgotten once the box
+/// was seen without it. Saved with the wake's own outcome.
+fn submit_over_boot_text(
+    env: &Env,
+    state: &mut StateFile,
+    session: &str,
+    pane_id: &str,
+    claude: &ClaudeId,
+    nudge: &str,
+    guard: &Guard,
+) -> Result<&'static str, Stop> {
+    let mut left = state.boot_left.get(session).cloned();
+    let sent = submit_nudge(env, pane_id, claude, nudge, &mut left, guard);
+    if left.is_none() {
+        state.boot_left.remove(session);
+    }
+    sent
 }
 
 /// Why `submit_nudge` stopped: the action to log, and whether the wake is not counted (no key
@@ -1327,20 +1976,38 @@ enum Held {
     Draft,
 }
 
+/// The input without its whitespace: a text longer than the box is wide is wrapped on screen.
+fn flat(s: &str) -> String {
+    s.split_whitespace().collect()
+}
+
 impl Screen {
     fn held(&self, nudge: &str) -> Option<Held> {
         let input = self.input.as_ref()?;
         if input.is_empty() {
             return Some(Held::Empty);
         }
-        // a nudge longer than the box is wide is wrapped on screen, so lines are compared with
-        // their whitespace left out
-        let flat = |s: &str| s.split_whitespace().collect::<String>();
+        // lines are compared with their whitespace left out (`flat`)
         let (had, one) = (flat(&input.join(" ")), flat(nudge));
         Some(match had.len().checked_div(one.len()) {
             Some(n) if n > 0 && had == one.repeat(n) => Held::Nudges(n),
             _ => Held::Draft,
         })
+    }
+
+    /// Whether the input, wrapped or not, has `text` anywhere in it.
+    fn contains(&self, text: &str) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(|input| flat(&input.join(" ")).contains(&flat(text)))
+    }
+
+    /// Whether the input is the start of `text` and nothing else: what `C-u`, which takes one
+    /// line, leaves of a text over several.
+    fn begins(&self, text: &str) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(|input| flat(text).starts_with(&flat(&input.join(" "))))
     }
 }
 
@@ -1516,7 +2183,12 @@ pub(crate) fn parse_screen(capture: &str) -> Screen {
 ///    typed and did not submit (Enter only); several copies are cleared with `C-u`, which takes
 ///    the text of the line the cursor is on, and on an empty line joins it to the one above: `n`
 ///    lines take `2n - 1` presses, so at most `2n + 1` are pressed, `SETTLE_KEY` waited and the
-///    box read after each, and the clearing stopped once it is empty; an empty box is typed into;
+///    box read after each, and the clearing stopped once it is empty; an empty box is typed into.
+///    `left` is a text an earlier boot wake may have left in the box (`StateFile::boot_left`): a
+///    box of exactly one copy of that text and nothing else is claudecat's own too and is
+///    cleared the same way (what remains between the presses being the start of it), while
+///    anything more -- a second copy included -- is a draft. `left`
+///    is set to `None` once the box was seen without it;
 /// 2. the nudge is typed alone, `SETTLE` is waited and the box must hold it;
 /// 3. Enter is pressed as a press of its own, and the screen is read every `POLL`, up to
 ///    `CONFIRM_POLLS` times, for the box empty or `esc to interrupt`; if not, Enter again, up to
@@ -1529,28 +2201,52 @@ pub(crate) fn parse_screen(capture: &str) -> Screen {
 /// typing, exactly one copy before an Enter. A draft at any point stops the wake and is never
 /// touched; anything else that changed is `skip:changed-mid-wake`, counted when a key had gone.
 /// `Ok`: `woken`, or `not-submitted`.
+///
+/// The claude of those readings is the one claude it started for, by pid and start time
+/// (`same_claude_status`), and `press` reads it once more immediately before every key -- the
+/// text, each `C-u`, each Enter and the Enter's retries -- and presses nothing where another
+/// claude has taken the pane (or the pid) meanwhile: the tmux guard alone only knows the pane
+/// and the name in front of it, not which claude it is.
+///
+/// Known limit, accepted: a clear that is cut off half way -- some `C-u`s gone, then this wake
+/// stops before the box is empty (a crash, a failed press) -- leaves the start of the boot
+/// text in the box. This call still recognises that remainder as the boot text (`begins`, in
+/// the clearing loop), but the next wake sees a box without the full text, forgets `left`, and
+/// takes the remainder for a person's draft from then on, so that session is not woken over
+/// it. That is accepted rather than recognised across wakes: the start of a text could be a
+/// person's own words, and a person's text is never cleared.
 fn submit_nudge(
     env: &Env,
     pane_id: &str,
-    pid: u32,
+    claude: &ClaudeId,
     nudge: &str,
+    left: &mut Option<String>,
     guard: &Guard,
 ) -> Result<&'static str, Stop> {
     let mut went = false;
-    let press = |keys: Keys, went: &mut bool| match env.tmux.send_keys(pane_id, keys, guard) {
-        Ok(Sent::Typed) => {
-            *went = true;
-            Ok(())
+    let press = |keys: Keys, went: &mut bool| {
+        // immediately before the key: still the same claude, still at its prompt
+        if !at_prompt(same_claude_status(env, claude).as_deref()) {
+            return Err(Stop {
+                action: CHANGED_MID_WAKE.to_owned(),
+                revert: !*went,
+            });
         }
-        Ok(Sent::Refused) => Err(Stop {
-            action: "skip:guard".to_owned(),
-            revert: !*went,
-        }),
-        // whether the keys went is not known: it stays counted
-        Err(e) => Err(Stop {
-            action: format!("skip:send-failed ({e})"),
-            revert: false,
-        }),
+        match env.tmux.send_keys(pane_id, keys, guard) {
+            Ok(Sent::Typed) => {
+                *went = true;
+                Ok(())
+            }
+            Ok(Sent::Refused) => Err(Stop {
+                action: "skip:guard".to_owned(),
+                revert: !*went,
+            }),
+            // whether the keys went is not known: it stays counted
+            Err(e) => Err(Stop {
+                action: format!("skip:send-failed ({e})"),
+                revert: false,
+            }),
+        }
     };
     // the box, and the claude's status in its pid file read at the same moment
     let read = || {
@@ -1562,16 +2258,7 @@ fn submit_nudge(
                 action: format!("skip:send-failed ({e})"),
                 revert: false,
             })?;
-        let procs = env.procs.snapshot();
-        let files = claude_files(
-            env.procs,
-            &procs,
-            &env.home,
-            pid,
-            env.clock.now(),
-            env.wake.stuck_secs,
-        );
-        Ok((screen, files.status))
+        Ok((screen, same_claude_status(env, claude)))
     };
     let stop = |action: &str, went: bool| Stop {
         action: action.to_owned(),
@@ -1584,40 +2271,47 @@ fn submit_nudge(
     };
     // the claude's status at the same moment, the same reader `can_type` uses: this reading is
     // the one before the first press, as every later reading is the one before the press after it
-    let first_status = {
-        let procs = env.procs.snapshot();
-        claude_files(
-            env.procs,
-            &procs,
-            &env.home,
-            pid,
-            env.clock.now(),
-            env.wake.stuck_secs,
-        )
-        .status
+    let first_status = same_claude_status(env, claude);
+    if first.input.is_some() && left.as_ref().is_some_and(|text| !first.contains(text)) {
+        *left = None;
+    }
+    let held = first.held(nudge);
+    // the boot wake's text and nothing else: exactly one copy of it is ours, to be cleared as
+    // copies of the nudge are; several copies are a draft (a person's second copy is not
+    // claudecat's to clear), however the copies of this wake's own nudge are treated above
+    let boot_text = match held {
+        Some(Held::Draft) => left
+            .clone()
+            .filter(|text| matches!(first.held(text), Some(Held::Nudges(1)))),
+        _ => None,
     };
-    match first.held(nudge) {
+    match held {
         None => return Err(stop("skip:input-unreadable", went)),
-        Some(Held::Draft) => return Err(stop("skip:input-has-draft", went)),
+        Some(Held::Draft) if boot_text.is_none() => return Err(stop("skip:input-has-draft", went)),
         // a dialog came up between the reading before the keys and this one: no key has gone
         _ if !at_prompt(first_status.as_deref()) => return Err(stop(CHANGED_MID_WAKE, went)),
         Some(Held::Nudges(1)) => {}
         held => {
-            if let Some(Held::Nudges(_)) = held {
+            if held != Some(Held::Empty) {
+                let ours = boot_text.as_deref().unwrap_or(nudge);
                 let lines = first.input.as_ref().map_or(0, Vec::len);
                 let mut cleared = false;
                 for _ in 0..2 * lines + 1 {
                     press(Keys::ClearLine, &mut went)?;
                     env.clock.sleep(SETTLE_KEY);
                     let (screen, status) = read()?;
-                    match screen.held(nudge) {
+                    let part = boot_text.is_some() && screen.begins(ours);
+                    match screen.held(ours) {
                         None => return Err(stop("skip:input-unreadable", went)),
-                        Some(Held::Draft) => return Err(stop("skip:input-has-draft", went)),
+                        Some(Held::Draft) if !part => {
+                            return Err(stop("skip:input-has-draft", went))
+                        }
                         Some(Held::Empty) if at_prompt(status.as_deref()) => {
+                            *left = None;
                             cleared = true;
                             break;
                         }
-                        Some(Held::Nudges(_)) if at_prompt(status.as_deref()) => {}
+                        Some(Held::Nudges(_) | Held::Draft) if at_prompt(status.as_deref()) => {}
                         Some(_) => return Err(stop(CHANGED_MID_WAKE, went)),
                     }
                 }
@@ -2367,5 +3061,145 @@ mod tests {
         );
         assert_eq!(messages.len(), 1);
         assert_eq!((messages[0].0, messages[0].2.len()), (7, 2_000_000));
+    }
+
+    #[test]
+    fn only_a_line_the_claude_itself_said_is_movement() {
+        let said = |line: &str| assistant_line(line.as_bytes());
+        assert!(said(
+            r#"{"type":"assistant","message":{"model":"claude-x"}}"#
+        ));
+        assert!(said(r#"{"type":"assistant"}"#));
+        for not in [
+            r#"{"type":"assistant","message":{"model":"<synthetic>"}}"#,
+            r#"{"type":"assistant","isApiErrorMessage":true}"#,
+            r#"{"type":"assistant","isSidechain":true}"#,
+            r#"{"type":"user"}"#,
+            "not json",
+        ] {
+            assert!(!said(not), "{not}");
+        }
+    }
+
+    /// A transcript at the end of `path`, as `Transcript::end_of` leaves one there.
+    fn transcript_at(path: &std::path::Path) -> Transcript {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).unwrap();
+        Transcript {
+            path: path.to_owned(),
+            offset: meta.len(),
+            id: Some((meta.dev(), meta.ino())),
+            pending: Vec::new(),
+            skipping: false,
+        }
+    }
+
+    #[test]
+    fn a_transcript_line_arriving_in_two_parts_is_judged_only_when_complete() {
+        use std::io::Write;
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("s1.jsonl");
+        fs::write(&path, "{\"type\":\"user\"}\n").unwrap();
+        let mut tr = transcript_at(&path);
+        // an assistant line whose newline has not arrived yet -- first half of it, then the
+        // whole line with no newline: neither is judged until the newline comes
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{\"type\":\"assistan").unwrap();
+        assert_eq!(tr.answered(), Some(false));
+        file.write_all(b"t\",\"uuid\":\"x\"}").unwrap();
+        assert_eq!(tr.answered(), Some(false));
+        file.write_all(b"\n").unwrap();
+        assert_eq!(tr.answered(), Some(true));
+    }
+
+    #[test]
+    fn a_transcript_line_over_the_cap_is_skipped_not_held() {
+        use std::io::Write;
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("s1.jsonl");
+        fs::write(&path, "").unwrap();
+        let mut tr = transcript_at(&path);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        // an assistant line past the cap: skipped, though it is one, and nothing of it held
+        file.write_all(b"{\"type\":\"assistant\",\"pad\":\"")
+            .unwrap();
+        file.write_all("x".repeat(TRANSCRIPT_LINE_MAX).as_bytes())
+            .unwrap();
+        file.write_all(b"\"}\n").unwrap();
+        assert_eq!(tr.answered(), Some(false));
+        assert!(
+            tr.pending.is_empty() && !tr.skipping,
+            "nothing of the line is held"
+        );
+        // and the reading goes on past it
+        file.write_all(b"{\"type\":\"assistant\",\"uuid\":\"y\"}\n")
+            .unwrap();
+        assert_eq!(tr.answered(), Some(true));
+    }
+
+    #[test]
+    fn a_replaced_transcript_longer_than_the_offset_cannot_be_told() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("s1.jsonl");
+        fs::write(&path, "{\"type\":\"user\"}\n").unwrap();
+        let mut tr = transcript_at(&path);
+        // another file at the path, already longer than the offset, with an assistant line in
+        // it: not movement -- it is not the file the offset is in
+        let other = t.path().join("other.jsonl");
+        fs::write(
+            &other,
+            "{\"type\":\"assistant\",\"uuid\":\"z\"}\n{\"type\":\"user\",\"pad\":\"padding\"}\n",
+        )
+        .unwrap();
+        fs::rename(&other, &path).unwrap();
+        assert_eq!(tr.answered(), None);
+        // and one shorter than the offset is cannot be told as well
+        fs::write(&path, "{\"type\":\"assistant\"}\n").unwrap();
+        assert_eq!(tr.answered(), None);
+    }
+
+    #[test]
+    fn a_large_transcript_tail_is_read_once_and_not_again() {
+        use std::io::{Seek, SeekFrom, Write};
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("s1.jsonl");
+        fs::write(&path, "{\"type\":\"user\"}\n").unwrap();
+        let at = fs::metadata(&path).unwrap().len();
+        let mut tr = transcript_at(&path);
+        // a tail of a few thousand lines: read once, in bounded steps
+        let user = format!("{{\"type\":\"user\",\"pad\":\"{}\"}}\n", "x".repeat(40));
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        for _ in 0..2000 {
+            file.write_all(user.as_bytes()).unwrap();
+        }
+        assert_eq!(tr.answered(), Some(false));
+        assert_eq!(tr.offset, at + 2000 * user.len() as u64);
+        // rewriting a line already read, in place, is not read again
+        let assistant = format!(
+            "{{\"type\":\"assistant\",\"pad\":\"{}\"}}\n",
+            "y".repeat(user.len() - "{\"type\":\"assistant\",\"pad\":\"\"}\n".len())
+        );
+        assert_eq!(assistant.len(), user.len());
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.write_all(assistant.as_bytes()).unwrap();
+        assert_eq!(tr.answered(), Some(false));
+        // but a line really appended after that is seen
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"{\"type\":\"assistant\",\"uuid\":\"w\"}\n")
+            .unwrap();
+        assert_eq!(tr.answered(), Some(true));
     }
 }
