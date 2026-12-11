@@ -3393,6 +3393,7 @@ mod tests {
             since: "2026-01-01T00:00:00Z".to_owned(),
             until: None,
             note: None,
+            maybe_back_at: None,
         };
         let got = wake_text("go on", &afk);
         assert!(
@@ -3422,6 +3423,7 @@ mod tests {
             since: "2026-01-01T00:00:00Z".to_owned(),
             until: None,
             note: None,
+            maybe_back_at: None,
         };
         // a row text that with the prefix fills the limit leaves no room: the sentence is
         // dropped whole and the row text stands complete
@@ -4050,6 +4052,7 @@ mod tests {
             since: "2026-01-01T00:00:00Z".to_owned(),
             until: None,
             note: None,
+            maybe_back_at: None,
         };
         for supervisor in [
             &Supervisor::Present,

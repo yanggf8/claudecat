@@ -2400,6 +2400,7 @@ mod tests {
             since: "2026-01-01T00:00:00Z".to_owned(),
             until: None,
             note: None,
+            maybe_back_at: None,
         };
         h.reply(&machine());
         assert_eq!(h.run(|c| install(c, None, false)), 3, "{}", h.warned());
@@ -2456,6 +2457,7 @@ mod tests {
             since: "2026-01-01T00:00:00Z".to_owned(),
             until: None,
             note: None,
+            maybe_back_at: None,
         };
         h.reply(&machine());
         assert_eq!(h.run(|c| status(c, true)), 3, "{}", h.warned());

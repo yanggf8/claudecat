@@ -7053,6 +7053,7 @@ mod tests {
             since: crate::fleet::rfc3339_utc(h.now.get().saturating_sub(3600)),
             until: None,
             note: None,
+            maybe_back_at: None,
         };
         let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
         let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
@@ -7396,6 +7397,7 @@ mod tests {
             since: crate::fleet::rfc3339_utc(h.now.get().saturating_sub(3600)),
             until: None,
             note: None,
+            maybe_back_at: None,
         };
         h.w.swallow_enter.set(false);
         minutes(&h, 16);
@@ -7442,6 +7444,7 @@ mod tests {
             since: crate::fleet::rfc3339_utc(h.now.get().saturating_sub(3600)),
             until: None,
             note: None,
+            maybe_back_at: None,
         };
         stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
         let (code, said) = wake_run(&h, wake_cells("bsr", None, None));
@@ -8666,6 +8669,7 @@ mod tests {
             since: crate::fleet::rfc3339_utc(h.now.get().saturating_sub(3600)),
             until: None,
             note: None,
+            maybe_back_at: None,
         };
         let row = || wake_cells("bsr", None, Some(NOTIFY));
         wake_run(&h, row());
@@ -9261,6 +9265,7 @@ mod tests {
             since: crate::fleet::rfc3339_utc(h.now.get().saturating_sub(3600)),
             until: None,
             note: None,
+            maybe_back_at: None,
         };
         board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
         let (code, said) = wake_run(&h, row());
@@ -9280,6 +9285,7 @@ mod tests {
             since: crate::fleet::rfc3339_utc(h.now.get().saturating_sub(3600)),
             until: None,
             note: None,
+            maybe_back_at: None,
         };
         board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
         let (code, said) = wake_run(&h, row());
@@ -12869,6 +12875,7 @@ mod tests {
             since: since.clone(),
             until: None,
             note: None,
+            maybe_back_at: None,
         };
         let (code, said) = boot(&h, vec![board_cells("bsr", "aib:claude-code:catgpu")]);
         assert_eq!(code, 0, "{said:?}");

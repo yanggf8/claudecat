@@ -2160,6 +2160,30 @@ fn fleet_shows_the_supervisor_line_and_the_json_keeps_the_array_with_it_in_each_
         rows[0]["supervisor"],
         json!({"state": "afk", "since": since, "until": until, "overdue": false})
     );
+    // maybe_back_at: a hint on the line and in the JSON, but still afk
+    let maybe = rfc3339_utc(now() - 60);
+    let (_t, cort) = cort_answering(&format!(
+        r#"{{"afk":true,"since":"{since}","until":"{until}","note":"away","maybe_back_at":"{maybe}","overdue":false}}"#
+    ));
+    let o = run_vars(&s, &[("CORT_BIN", Some(cort.as_str()))], &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let line = text(&o.stdout).lines().next().unwrap().to_owned();
+    assert!(line.contains("回），"), "{line}");
+    assert!(
+        line.ends_with(" 有訊息，可能回來了（以 cort afk off 為準）"),
+        "{line}"
+    );
+    let o = run_vars(
+        &s,
+        &[("CORT_BIN", Some(cort.as_str()))],
+        &["fleet", "--json"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        v[0]["supervisor"],
+        json!({"state": "afk", "since": since, "until": until, "overdue": false, "maybe_back_at": maybe})
+    );
     // overdue: until already past while cort still says afk -- still afk, marked
     let (_t, cort) = cort_answering(&format!(
         r#"{{"afk":true,"since":"{}","until":"{}"}}"#,
@@ -2229,6 +2253,45 @@ fn fleet_sessions_shows_the_supervisor_line_and_the_json_keeps_the_array_with_it
     let rows = v.as_array().expect("sessions --json is an array");
     assert_eq!(rows.len(), 1, "{v}");
     assert_eq!(rows[0]["supervisor"], json!({"state": "present"}));
+
+    // AFK with a valid `maybe_back_at`: the hint on the supervisor line of the table,
+    // and `maybe_back_at` in each row of the JSON, still `"state":"afk"`
+    use claudecat::fleet::rfc3339_utc;
+    let (since, until) = (rfc3339_utc(now() - 3600), rfc3339_utc(now() + 3600));
+    let maybe = rfc3339_utc(now() - 60);
+    let (_t, cort) = cort_answering(&format!(
+        r#"{{"afk":true,"since":"{since}","until":"{until}","note":"away","maybe_back_at":"{maybe}","overdue":false}}"#
+    ));
+    let o = run_vars(
+        &db.stub,
+        &[("CORT_BIN", Some(cort.as_str()))],
+        &["fleet", "sessions"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let line = text(&o.stdout).lines().next().unwrap().to_owned();
+    assert!(line.starts_with("監督：AFK，自 "), "{line}");
+    assert!(line.contains("回），"), "{line}");
+    assert!(
+        line.ends_with(" 有訊息，可能回來了（以 cort afk off 為準）"),
+        "{line}"
+    );
+    let o = run_vars(
+        &db.stub,
+        &[("CORT_BIN", Some(cort.as_str()))],
+        &["fleet", "sessions", "--json"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    let rows = v.as_array().expect("sessions --json is an array");
+    assert_eq!(rows.len(), 1, "{v}");
+    assert_eq!(
+        rows[0]["supervisor"],
+        json!({"state": "afk", "since": since, "until": until, "overdue": false, "maybe_back_at": maybe})
+    );
+    for row in rows {
+        assert_eq!(row["supervisor"]["state"], "afk");
+        assert_eq!(row["supervisor"]["maybe_back_at"], maybe);
+    }
 }
 
 /// Off WSL, `fleet wsl-keepalive` starts cort only for `install` without `--print`

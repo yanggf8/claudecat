@@ -1,10 +1,15 @@
 //! The supervisor's AFK state, read from cort (`cort afk status --format json`): the one shape cort
-//! answers is `{"afk":bool,"since":"RFC3339","until":"RFC3339"|null,"note":"…"}`. ClaudeCat
+//! answers is `{"afk":bool,"since":"RFC3339"|null,"until":"RFC3339"|null,"note":"…"|null,
+//! "maybe_back_at":"RFC3339"|null,"overdue":bool}`. ClaudeCat
 //! only reads it: it keeps no copy (no table, no cache file) and never writes to cort. A
 //! reading that cannot be had -- cort missing, timed out, a non-zero exit, an answer that is
 //! not that shape -- is `Unknown` with a one-line reason, never a guess of present or absent.
 //! An `until` already past while cort still says afk is still `Afk`, shown as overdue: turning
-//! AFK off is the supervisor's own `cort afk off`, never ours.
+//! AFK off is the supervisor's own `cort afk off`, never ours. `overdue` in cort's answer is
+//! not read; it is computed here from `until` as it always was. `maybe_back_at` (a message
+//! arrived during AFK that no machine sent) is only a hint shown on the supervisor line: the
+//! supervisor may be back, but only their own `cort afk off` counts as back, so a set
+//! `maybe_back_at` changes no state anywhere.
 use crate::fleet_report::local_time;
 use crate::fleet_sessions::printable;
 use crate::fleet_tmux::{run_bounded, BoundedOutcome};
@@ -21,11 +26,14 @@ pub const AFK_NOTICE_SUFFIX: &str = "（監督 AFK，請改放 cort question）"
 /// RFC3339 strings cort gave; they are parsed again where a clock comparison is made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Supervisor {
-    /// The supervisor is away: since when, until when (where one was given), and cort's note.
+    /// The supervisor is away: since when, until when (where one was given), cort's note, and
+    /// where one was given the time a message arrived that may mean the supervisor is back
+    /// (`maybe_back_at`; a hint only, never a state).
     Afk {
         since: String,
         until: Option<String>,
         note: Option<String>,
+        maybe_back_at: Option<String>,
     },
     /// The supervisor is there.
     Present,
@@ -51,10 +59,18 @@ impl Supervisor {
 
     /// The one line above the fleet tables: `監督：AFK，自 HH:MM（預定 HH:MM 回）` (overdue:
     /// `（預定 HH:MM 回，已過）`; no `until`: no parenthesis), `監督：在`, or
-    /// `監督：不知道（<reason>）`. The times are this machine's local ones.
+    /// `監督：不知道（<reason>）`. The times are this machine's local ones. A `maybe_back_at`
+    /// gains `，HH:MM 有訊息，可能回來了（以 cort afk off 為準）` after the parenthesis (the
+    /// date too where it is not today's: `，YYYY-MM-DD HH:MM 有訊息…`); without the field
+    /// the line is byte for byte as it was.
     pub fn line(&self, now: u64) -> String {
         match self {
-            Supervisor::Afk { since, until, .. } => {
+            Supervisor::Afk {
+                since,
+                until,
+                maybe_back_at,
+                ..
+            } => {
                 let mut line = format!("監督：AFK，自 {}", local_hhmm(since));
                 if let Some(until) = until {
                     if self.overdue(now) {
@@ -62,6 +78,12 @@ impl Supervisor {
                     } else {
                         line.push_str(&format!("（預定 {} 回）", local_hhmm(until)));
                     }
+                }
+                if let Some(maybe_back_at) = maybe_back_at {
+                    line.push_str(&format!(
+                        "，{} 有訊息，可能回來了（以 cort afk off 為準）",
+                        local_clock_or_date(maybe_back_at, now)
+                    ));
                 }
                 line
             }
@@ -71,15 +93,23 @@ impl Supervisor {
     }
 
     /// The `supervisor` object of a `--json` listing: `state` always, `since`/`until` where
-    /// cort gave them, `overdue` where an `until` is there to be past, `reason` where unknown.
-    /// Fields that do not apply are omitted, never null.
+    /// cort gave them, `overdue` where an `until` is there to be past, `maybe_back_at` where
+    /// cort gave it, `reason` where unknown. Fields that do not apply are omitted, never null.
     pub fn json(&self, now: u64) -> Value {
         match self {
-            Supervisor::Afk { since, until, .. } => {
+            Supervisor::Afk {
+                since,
+                until,
+                maybe_back_at,
+                ..
+            } => {
                 let mut object = json!({"state": "afk", "since": since});
                 if let Some(until) = until {
                     object["until"] = json!(until);
                     object["overdue"] = json!(self.overdue(now));
+                }
+                if let Some(maybe_back_at) = maybe_back_at {
+                    object["maybe_back_at"] = json!(maybe_back_at);
                 }
                 object
             }
@@ -122,6 +152,24 @@ impl Supervisor {
 pub fn local_hhmm(rfc3339: &str) -> String {
     match parse_rfc3339(rfc3339) {
         Some(secs) => local_time(secs).get(11..16).unwrap_or("-").to_owned(),
+        None => "-".to_owned(),
+    }
+}
+
+/// The local clock of an RFC3339 time cort gave, with its date where it is not the local
+/// date of `now`: `HH:MM` today, `YYYY-MM-DD HH:MM` otherwise (the same slices of
+/// `local_time` as `local_hhmm`, plus the date). A time that does not parse is `-`.
+fn local_clock_or_date(rfc3339: &str, now: u64) -> String {
+    match parse_rfc3339(rfc3339) {
+        Some(secs) => {
+            let shown = local_time(secs);
+            let clock = shown.get(11..16).unwrap_or("-");
+            if shown.get(..10) == local_time(now).get(..10) {
+                clock.to_owned()
+            } else {
+                format!("{} {clock}", shown.get(..10).unwrap_or("-"))
+            }
+        }
         None => "-".to_owned(),
     }
 }
@@ -229,8 +277,12 @@ fn unknown(reason: &str) -> Supervisor {
 
 /// cort's answer as the state: exactly the agreed shape. `afk` missing or not a boolean, and
 /// (while afk) a `since` missing or unparseable, are `Unknown`; so is an `until` that is
-/// there but is not a time. While present, `since`/`until`/`note` are not cort's to be
-/// judged by and are left alone.
+/// there but is not a time, and so is a `maybe_back_at` that is there but is not a time
+/// (judged exactly as a bad `until` is: the answer that carried it is `Unknown`, never a
+/// guessed instant; missing or null is `None`, as an older cort answers). `overdue` in the
+/// answer is never read -- it is computed from `until`. While present,
+/// `since`/`until`/`note`/`maybe_back_at` are not cort's to be judged by and are left alone:
+/// a `maybe_back_at` while not afk is ignored, the supervisor is there.
 pub fn parse_answer(out: &str, _now: u64) -> Supervisor {
     let value: Value = match serde_json::from_str(out) {
         Ok(v) => v,
@@ -260,10 +312,16 @@ pub fn parse_answer(out: &str, _now: u64) -> Supervisor {
         .get("note")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
+    let maybe_back_at = match object.get("maybe_back_at") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if parse_rfc3339(text).is_some() => Some(text.clone()),
+        Some(_) => return unknown("`maybe_back_at` is not a valid time"),
+    };
     Supervisor::Afk {
         since: since.to_owned(),
         until,
         note,
+        maybe_back_at,
     }
 }
 
@@ -316,6 +374,7 @@ mod tests {
                 since: at(NOW - 3600),
                 until: Some(at(NOW + 3600)),
                 note: Some("lunch".to_owned()),
+                maybe_back_at: None,
             }
         );
         let v = got.json(NOW);
@@ -338,6 +397,165 @@ mod tests {
             got.install_refusal_line().unwrap(),
             "wsl-keepalive install: 監督 AFK，需要人按 UAC 的事請改放 cort question；監督本人回來後 cort afk off 再裝"
         );
+    }
+
+    #[test]
+    fn maybe_back_at_is_shown_as_a_hint_and_changes_no_state() {
+        let plain_out = format!(
+            r#"{{"afk":true,"since":"{}","until":"{}","note":"lunch"}}"#,
+            at(NOW - 3600),
+            at(NOW + 3600)
+        );
+        let plain = parse_answer(&plain_out, NOW);
+        // without the field (an older cort) and with it null, the line is byte for byte the
+        // same as before the field existed, and the JSON omits it
+        let plain_line = format!(
+            "監督：AFK，自 {}（預定 {} 回）",
+            local_hhmm(&at(NOW - 3600)),
+            local_hhmm(&at(NOW + 3600))
+        );
+        assert_eq!(plain.line(NOW), plain_line);
+        assert!(
+            plain.json(NOW).get("maybe_back_at").is_none(),
+            "{}",
+            plain.json(NOW)
+        );
+        let null_out = format!(
+            r#"{{"afk":true,"since":"{}","until":"{}","note":"lunch","maybe_back_at":null,"overdue":false}}"#,
+            at(NOW - 3600),
+            at(NOW + 3600)
+        );
+        assert_eq!(parse_answer(&null_out, NOW), plain);
+
+        // with the field (today, so no date): the hint after the parenthesis, and the field
+        // in the JSON where cort gave it
+        let hint_out = format!(
+            r#"{{"afk":true,"since":"{}","until":"{}","note":"lunch","maybe_back_at":"{}","overdue":false}}"#,
+            at(NOW - 3600),
+            at(NOW + 3600),
+            at(NOW)
+        );
+        let got = parse_answer(&hint_out, NOW);
+        assert_eq!(
+            got,
+            Supervisor::Afk {
+                since: at(NOW - 3600),
+                until: Some(at(NOW + 3600)),
+                note: Some("lunch".to_owned()),
+                maybe_back_at: Some(at(NOW)),
+            }
+        );
+        assert_eq!(
+            got.line(NOW),
+            format!(
+                "{plain_line}，{} 有訊息，可能回來了（以 cort afk off 為準）",
+                local_hhmm(&at(NOW))
+            )
+        );
+        assert_eq!(got.json(NOW)["maybe_back_at"], at(NOW));
+
+        // a hint only: still AFK for everything that asks -- is_afk, the notice suffix, the
+        // install refusal, overdue, and the text a wake types
+        assert!(got.is_afk(), "{got:?}");
+        assert_eq!(got.notice_suffix(), plain.notice_suffix());
+        assert_eq!(got.notice_suffix(), "（監督 AFK，請改放 cort question）");
+        assert_eq!(got.install_refusal_line(), plain.install_refusal_line());
+        assert_eq!(got.overdue(NOW), plain.overdue(NOW));
+        assert_eq!(
+            crate::fleet_wake::wake_text("go on", &got),
+            crate::fleet_wake::wake_text("go on", &plain)
+        );
+        // and with the planned return already past, the hint does not un-overdue it either
+        let past_out = format!(
+            r#"{{"afk":true,"since":"{}","until":"{}","maybe_back_at":"{}"}}"#,
+            at(NOW - 7200),
+            at(NOW - 60),
+            at(NOW)
+        );
+        let past = parse_answer(&past_out, NOW);
+        assert!(past.is_afk(), "{past:?}");
+        assert!(past.overdue(NOW), "{past:?}");
+        assert!(
+            past.line(NOW).contains("回，已過），"),
+            "{}",
+            past.line(NOW)
+        );
+        assert_eq!(past.json(NOW)["overdue"], true);
+    }
+
+    #[test]
+    fn maybe_back_at_not_today_carries_its_date_and_without_until_still_shows() {
+        // 24 hours before `now` is never today's local date
+        let yesterday = NOW - 86_400;
+        let shown = crate::fleet_report::local_time(yesterday);
+        let with_until = format!(
+            r#"{{"afk":true,"since":"{}","until":"{}","maybe_back_at":"{}"}}"#,
+            at(NOW - 90_000),
+            at(NOW + 3600),
+            at(yesterday)
+        );
+        let got = parse_answer(&with_until, NOW);
+        assert_eq!(
+            got.line(NOW),
+            format!(
+                "監督：AFK，自 {}（預定 {} 回），{} {} 有訊息，可能回來了（以 cort afk off 為準）",
+                local_hhmm(&at(NOW - 90_000)),
+                local_hhmm(&at(NOW + 3600)),
+                shown.get(..10).unwrap(),
+                shown.get(11..16).unwrap()
+            )
+        );
+        // no until: no parenthesis, the hint stands on its own after `自 HH:MM`
+        let no_until = format!(
+            r#"{{"afk":true,"since":"{}","until":null,"maybe_back_at":"{}"}}"#,
+            at(NOW - 3600),
+            at(NOW)
+        );
+        let got = parse_answer(&no_until, NOW);
+        assert_eq!(
+            got.line(NOW),
+            format!(
+                "監督：AFK，自 {}，{} 有訊息，可能回來了（以 cort afk off 為準）",
+                local_hhmm(&at(NOW - 3600)),
+                local_hhmm(&at(NOW))
+            )
+        );
+        let v = got.json(NOW);
+        assert_eq!(v["maybe_back_at"], at(NOW));
+        assert!(v.get("until").is_none(), "{v}");
+        assert!(v.get("overdue").is_none(), "{v}");
+    }
+
+    #[test]
+    fn maybe_back_at_while_present_is_ignored_and_a_bad_one_while_afk_is_unknown() {
+        // while present the field is not cort's to be judged by: valid or bad, the
+        // supervisor is there, and nothing of it reaches the line or the JSON
+        for maybe in [at(NOW).as_str(), "soon", "2026-02-31T00:00:00Z"] {
+            let out = format!(r#"{{"afk":false,"maybe_back_at":"{maybe}"}}"#);
+            let got = parse_answer(&out, NOW);
+            assert_eq!(got, Supervisor::Present, "{out}");
+            assert_eq!(got.line(NOW), "監督：在");
+            assert_eq!(got.json(NOW), json!({"state": "present"}));
+            assert!(!got.is_afk(), "{got:?}");
+        }
+        let out = r#"{"afk":false,"maybe_back_at":5}"#;
+        assert_eq!(parse_answer(out, NOW), Supervisor::Present);
+
+        // while afk, a maybe_back_at that is there but is not a time is judged as a bad
+        // until is: the whole answer is Unknown, never a guessed instant
+        for bad in [
+            r#"{"afk":true,"since":"2026-01-01T00:00:00Z","maybe_back_at":"soon"}"#,
+            r#"{"afk":true,"since":"2026-01-01T00:00:00Z","maybe_back_at":"2026-02-31T00:00:00Z"}"#,
+            r#"{"afk":true,"since":"2026-01-01T00:00:00Z","maybe_back_at":5}"#,
+            r#"{"afk":true,"since":"2026-01-01T00:00:00Z","maybe_back_at":true}"#,
+            r#"{"afk":true,"since":"2026-01-01T00:00:00Z","maybe_back_at":[]}"#,
+        ] {
+            let reason = unknown_reason(bad);
+            assert!(
+                reason.contains("`maybe_back_at` is not a valid time"),
+                "{bad}: {reason}"
+            );
+        }
     }
 
     #[test]
@@ -376,6 +594,54 @@ mod tests {
         assert!(got.overdue(NOW));
         assert!(got.line(NOW).contains("回，已過）"), "{}", got.line(NOW));
         assert_eq!(got.json(NOW)["overdue"], true);
+    }
+
+    #[test]
+    fn corts_own_overdue_contradicting_until_is_ignored_both_ways() {
+        // `until` already past but cort says `"overdue":false`: computed from `until`
+        // here, so the line says 已過 and the JSON says true
+        let past = parse_answer(
+            &format!(
+                r#"{{"afk":true,"since":"{}","until":"{}","overdue":false}}"#,
+                at(NOW - 7200),
+                at(NOW - 60)
+            ),
+            NOW,
+        );
+        assert!(past.is_afk(), "{past:?}");
+        assert!(past.overdue(NOW), "{past:?}");
+        assert_eq!(
+            past.line(NOW),
+            format!(
+                "監督：AFK，自 {}（預定 {} 回，已過）",
+                local_hhmm(&at(NOW - 7200)),
+                local_hhmm(&at(NOW - 60))
+            )
+        );
+        assert_eq!(past.json(NOW)["overdue"], true);
+
+        // `until` ahead but cort says `"overdue":true`: computed from `until` here,
+        // so no 已過 and the JSON says false
+        let ahead = parse_answer(
+            &format!(
+                r#"{{"afk":true,"since":"{}","until":"{}","overdue":true}}"#,
+                at(NOW - 3600),
+                at(NOW + 3600)
+            ),
+            NOW,
+        );
+        assert!(ahead.is_afk(), "{ahead:?}");
+        assert!(!ahead.overdue(NOW), "{ahead:?}");
+        assert_eq!(
+            ahead.line(NOW),
+            format!(
+                "監督：AFK，自 {}（預定 {} 回）",
+                local_hhmm(&at(NOW - 3600)),
+                local_hhmm(&at(NOW + 3600))
+            )
+        );
+        assert!(!ahead.line(NOW).contains("已過"), "{}", ahead.line(NOW));
+        assert_eq!(ahead.json(NOW)["overdue"], false);
     }
 
     #[test]

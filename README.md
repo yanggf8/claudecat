@@ -304,9 +304,9 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 ### 監督在不在：claudecat 只讀 cort 的 AFK 狀態
 
-需要人按一次（UAC、對話框選項）的事，得先知道監督在不在。claudecat **只讀** `cort afk status --format json`（沿用 `CORT_BIN` 的找法：`CORT_BIN`，否則 PATH 上的 `cort`，否則 `~/.cargo/bin/cort`，否則舊的 `~/.local/share/cortexyoung/cort`；systemd／launchd 跑的 ensure 預設的 PATH 沒有 `~/.cargo/bin`，靠的就是第三個；`claudecat memory` 轉給 cort 時用同一個找法。5 秒限時），不另存一份（沒有表、沒有快存檔），也**絕不寫 cort**——`cort afk on/off` 與問題袋都由人或被叫醒的 agent 自己決定。cort 回的形狀是 `{"afk":true|false,"since":"RFC3339"|null,"until":"RFC3339"|null,"note":"…"|null}`（cort 另帶的 `maybe_back_at`、`overdue` 不讀）；每一次讀只認三種結果：
+需要人按一次（UAC、對話框選項）的事，得先知道監督在不在。claudecat **只讀** `cort afk status --format json`（沿用 `CORT_BIN` 的找法：`CORT_BIN`，否則 PATH 上的 `cort`，否則 `~/.cargo/bin/cort`，否則舊的 `~/.local/share/cortexyoung/cort`；systemd／launchd 跑的 ensure 預設的 PATH 沒有 `~/.cargo/bin`，靠的就是第三個；`claudecat memory` 轉給 cort 時用同一個找法。5 秒限時），不另存一份（沒有表、沒有快存檔），也**絕不寫 cort**——`cort afk on/off` 與問題袋都由人或被叫醒的 agent 自己決定。cort 回的形狀是 `{"afk":true|false,"since":"RFC3339"|null,"until":"RFC3339"|null,"note":"…"|null,"maybe_back_at":"RFC3339"|null,"overdue":bool}`（`overdue` 不讀，照舊自己用 `until` 算；`maybe_back_at` 只當提示顯示，見下）；每一次讀只認三種結果：
 
-- **AFK**：`afk` 是 `true`，`since` 是可解析的時間（`until` 有給時也得可解析，否則算讀不到）。`until` 已過但監督還沒 `cort afk off`，照 cort 的回答算 AFK，只標「已過」，絕不自動 off。
+- **AFK**：`afk` 是 `true`，`since` 是可解析的時間（`until` 與 `maybe_back_at` 有給時也得可解析，否則算讀不到）。`until` 已過但監督還沒 `cort afk off`，照 cort 的回答算 AFK，只標「已過」，絕不自動 off。AFK 期間有非機器來的訊息時 cort 給 `maybe_back_at`：監督**可能**回來了，但只有監督本人 `cort afk off` 才算回來，所以這只是行上的提示，狀態、`is_afk`、通知尾巴、`wsl-keepalive install` 的拒絕與叫醒字句都不變。
 - **在**：`afk` 是 `false`（這時 `since`/`until` 不用看）。
 - **不知道**：cort 找不到、逾時、結束碼不是 0、回的不是那個形狀（`afk` 缺或不是 bool、AFK 時 `since` 缺或不是時間）——每種都帶一行原因。不知道就是不知道，不當成在，也不當成不在。
 
@@ -314,11 +314,12 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 ```
 監督：AFK，自 18:12（預定 20:00 回）        # until 已過：監督：AFK，自 18:12（預定 20:00 回，已過）；沒有 until 就沒有括號那段
+監督：AFK，自 18:12（預定 20:00 回），19:03 有訊息，可能回來了（以 cort afk off 為準）   # 有 maybe_back_at 時多這段；不是今天就帶日期「，2026-12-09 19:03 有訊息…」；沒有這個欄位時整行跟以前一字不差
 監督：在
 監督：不知道（cort not found）
 ```
 
-`--json` 兩處照舊是**陣列**（`fleet --json` 每台一個物件、`fleet sessions --json` 每列一個物件）——把陣列包成物件會讓所有照陣列解析的讀者（協調者用程式讀的那條路徑包括在內）直接壞掉，所以頂層的 `supervisor` 物件改放**每一列裡**，欄位是 `state`（`afk`／`present`／`unknown`），有 `since`／`until` 時給原文（RFC3339）、有 `until` 時給 `overdue`（bool，是否已過）、不知道時給 `reason`；不適用的欄位省略，不寫 `null`。清單是空的時沒有列可放，就沒有這個欄位（表格那一行照印）。
+`--json` 兩處照舊是**陣列**（`fleet --json` 每台一個物件、`fleet sessions --json` 每列一個物件）——把陣列包成物件會讓所有照陣列解析的讀者（協調者用程式讀的那條路徑包括在內）直接壞掉，所以頂層的 `supervisor` 物件改放**每一列裡**，欄位是 `state`（`afk`／`present`／`unknown`），有 `since`／`until` 時給原文（RFC3339）、有 `until` 時給 `overdue`（bool，是否已過，自己用 `until` 算，不讀 cort 的 `overdue`）、cort 有給 `maybe_back_at` 時給原文（RFC3339，沒給就省略）、不知道時給 `reason`；不適用的欄位省略，不寫 `null`。清單是空的時沒有列可放，就沒有這個欄位（表格那一行照印）。
 
 **install 先讀狀態**：`claudecat fleet wsl-keepalive install`（不帶 `--print` 時）在寫檔與提權之前先讀一次——AFK 或不知道時 exit 3、一行說明後停手，什麼都不寫、不提權，也沒有任何旗標可以繞過；`--print` 的 install 與 `rm` 完全不啟動 cort，`status` 只在報告要人看時讀一次來接 AFK 尾巴（見下「要人的通知」），不需要人時不啟動 cort：
 
