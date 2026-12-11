@@ -7303,6 +7303,10 @@ impl PatrolRig {
     }
 
     /// The binary on `url`, with everything of this rig and no tmux socket of any test.
+    /// One host may take 20 s: generous, so a host that merely starts slowly (a new program
+    /// scanned at its first start, as macOS does) is not past its bound, and an ordinary test
+    /// fails for what it tests, not for a slow start. A test of the bound itself sets its own
+    /// small one.
     fn command(&self, url: &str, args: &[&str]) -> Command {
         let mut c = claudecat_command(self.home.path());
         c.args(args)
@@ -7315,7 +7319,7 @@ impl PatrolRig {
             .env("CLAUDECAT_TEST_SEAMS", "1")
             .env("CLAUDECAT_RUNTIME_ROOT", self.path_of("run"))
             .env("CLAUDECAT_SSH_PROGRAM", self.path_of("bin/ssh"))
-            .env("CLAUDECAT_PATROL_HOST_TIMEOUT_MS", "1500")
+            .env("CLAUDECAT_PATROL_HOST_TIMEOUT_MS", "20000")
             .env(
                 "CLAUDECAT_SYSTEMD_UNIT_DIR",
                 self.path_of(".config/systemd/user"),
@@ -9064,8 +9068,11 @@ fn a_host_past_its_timeout_is_killed_with_its_process_group_and_reported() {
         &rig.db,
         "UPDATE claudecat_fleet_patrol SET effective_at = '2000-01-01T00:00:00Z'",
     );
+    // this test is of the bound itself, so it sets its own small one (4 s) instead of the
+    // rig's generous one; the host sleeps far longer than that (30 s, and its group 40 s)
     let began = std::time::Instant::now();
-    let o = rig.run(&["fleet", "patrol"]);
+    let mut round = rig.spawn(&["fleet", "patrol"], 4000);
+    let o = ended(&mut round, 30);
     assert_eq!(code(&o), 1);
     assert!(
         began.elapsed() < std::time::Duration::from_secs(20),
@@ -9102,6 +9109,34 @@ fn a_host_past_its_timeout_is_killed_with_its_process_group_and_reported() {
             "{p} was left running"
         );
     }
+}
+
+#[test]
+fn a_round_reaches_a_host_that_takes_3_s_to_answer() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("nuc", "u@nuc");
+    rig.host("gpu", "u@gpu");
+    rig.session("nuc", "bsrnuc", 1);
+    // the ssh of the tests takes 3 s to answer for nuc: past a small bound, well within
+    // the rig's generous one, so an ordinary round reaches it as `ok`
+    std::fs::write(rig.ssh.join("sleep/u@nuc"), "3\n").unwrap();
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let began = std::time::Instant::now();
+    let o = rig.run(&["fleet", "patrol"]);
+    assert!(
+        began.elapsed() >= std::time::Duration::from_secs(3),
+        "the host was not slowed: {:?}",
+        began.elapsed()
+    );
+    assert_eq!(code(&o), 0, "{}{}", text(&o.stdout), text(&o.stderr));
+    assert_eq!(rig.ssh_calls().len(), 1);
+    assert_eq!(
+        said_of(&rig.result(), "nuc"),
+        Some((json!("ok"), "ensure answered exit 0".to_owned()))
+    );
 }
 
 #[test]
@@ -9722,10 +9757,7 @@ fn a_round_stops_starting_hosts_once_its_budget_is_spent_and_the_rest_are_skippe
         rig.command_in(
             &data,
             None,
-            &[
-                ("CLAUDECAT_PATROL_ROUND_BUDGET_MS", budget),
-                ("CLAUDECAT_PATROL_HOST_TIMEOUT_MS", "20000"),
-            ],
+            &[("CLAUDECAT_PATROL_ROUND_BUDGET_MS", budget)],
             &["fleet", "patrol"],
         )
         .output()
