@@ -38,6 +38,20 @@ pub struct FleetSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_error: Option<String>,
     pub sessions: Vec<Session>,
+    /// Whether what is needed to say `no` -- this session runs no claude -- was read whole:
+    /// `true` only where the pane list was read whole (a server with no panes is an empty list
+    /// it told; a list cut at the runner's cap is not whole, at a line end as much as inside a
+    /// session name) and every claude found was walked to a pane or to the top of its chain,
+    /// on macOS also only where the process listings themselves were whole. `false` where any
+    /// of that could not be told (tmux not found, a run that failed or timed out, a line that
+    /// did not parse, a chain that broke), so a `tmux: None` in `sessions` is told apart from
+    /// a claude in no pane, and `false` is never read as "in no pane". `None` in a row of a
+    /// build before it was told, which is not `false`; and on Linux where no claude was
+    /// found, where tmux is not asked at all (as before this field) and the field is not
+    /// written. On macOS it is always written, a claude found or not: there it is what says
+    /// `no`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panes_told: Option<bool>,
     /// True where session scanning is not implemented (anything but Linux and macOS).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sessions_unsupported: bool,
@@ -115,24 +129,73 @@ pub fn cpu_percent(delta_ticks: u64, secs: f64) -> f64 {
     delta_ticks as f64 / CLK_TCK / secs * 100.0
 }
 
-/// The tmux session whose pane process is `pid` or one of its ancestors.
+/// How the walk from a process up its parents ended: at a pane (that pane's tmux session),
+/// at the top (pid 1 or 0 reached: in no pane, and told so), or broken (a parent could not
+/// be read, or the depth cap passed -- a cycle, or a chain longer than any pane sits below).
+/// `Broken` says nothing about a pane: the process may be below one the walk never reached.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TmuxWalk {
+    Pane(String),
+    Top,
+    Broken,
+}
+
+/// Walk from `pid` up `ppids` to a pane of `panes`, saying which of the three it was. The one
+/// walk, on Linux and macOS alike: both tag their sessions with it (`tag_tmux_sessions`), so
+/// what `panes_told: true` means is the same reading on both.
+pub(crate) fn tmux_walk(pid: u32, ppids: &BTreeMap<u32, u32>, panes: &[(u32, String)]) -> TmuxWalk {
+    let mut cur = pid;
+    // The depth cap also ends a ppid cycle in a corrupt table.
+    for _ in 0..64 {
+        if let Some((_, name)) = panes.iter().find(|(p, _)| *p == cur) {
+            return TmuxWalk::Pane(name.clone());
+        }
+        if cur <= 1 {
+            return TmuxWalk::Top;
+        }
+        match ppids.get(&cur) {
+            Some(&parent) => cur = parent,
+            None => return TmuxWalk::Broken,
+        }
+    }
+    TmuxWalk::Broken
+}
+
+/// The tmux session whose pane process is `pid` or one of its ancestors; `None` where the
+/// walk (`tmux_walk`) ended at the top or broke, which this form does not tell apart.
 pub fn tmux_session_for(
     pid: u32,
     ppids: &BTreeMap<u32, u32>,
     panes: &[(u32, String)],
 ) -> Option<String> {
-    let mut cur = pid;
-    // The depth cap also ends a ppid cycle in a corrupt table.
-    for _ in 0..64 {
-        if let Some((_, name)) = panes.iter().find(|(p, _)| *p == cur) {
-            return Some(name.clone());
-        }
-        cur = *ppids.get(&cur)?;
-        if cur == 0 {
-            return None;
+    match tmux_walk(pid, ppids, panes) {
+        TmuxWalk::Pane(name) => Some(name),
+        TmuxWalk::Top | TmuxWalk::Broken => None,
+    }
+}
+
+/// Tag each session with the tmux session its walk (`tmux_walk`) reached: a pane names it,
+/// the top and a broken chain alike leave `tmux: None`, as they always did. Returns whether
+/// any chain broke, which `panes_told` must then be `false` for: a claude whose walk broke
+/// may run below a pane, so "no claude below this session" was not read whole. A pid reused
+/// within the sample is walked as its new owner and not told apart; that race is not checked.
+fn tag_tmux_sessions(
+    sessions: &mut [Session],
+    ppids: &BTreeMap<u32, u32>,
+    panes: &[(u32, String)],
+) -> bool {
+    let mut broken = false;
+    for session in sessions.iter_mut() {
+        match tmux_walk(session.pid, ppids, panes) {
+            TmuxWalk::Pane(name) => session.tmux = Some(name),
+            TmuxWalk::Top => session.tmux = None,
+            TmuxWalk::Broken => {
+                session.tmux = None;
+                broken = true;
+            }
         }
     }
-    None
+    broken
 }
 
 /// Fields of /proc/<pid>/stat after the `(comm)` part: state, ppid, ... utime, stime, ... starttime.
@@ -278,6 +341,22 @@ pub fn is_claude_executable(name: &str, exe: &str) -> bool {
         })
 }
 
+/// Whether a process whose file could not be read may be a Claude Code all the same: one named
+/// by a version (`2.1.334`), as a native install is. macOS cannot tell the path of a file that
+/// was deleted under a running process, which an update does to the old version. Any other name
+/// is not one, so a process that is never readable does not keep every answer open.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn named_like_a_version(name: &str) -> bool {
+    let mut parts = 0;
+    for part in name.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        parts += 1;
+    }
+    parts >= 2
+}
+
 /// Whole seconds a process has run, from its start to `now`, each in microseconds since the
 /// epoch (a macOS start is seconds times 1e6 plus microseconds). Never below 0: a clock that
 /// stepped back is not a process from the future.
@@ -303,18 +382,34 @@ fn unix_now_micros() -> u64 {
 /// environ.
 #[cfg(target_os = "macos")]
 pub fn scan_sessions_native(uid: u32, sample_ms: u64) -> Vec<Session> {
+    scan_sessions_native_whole(uid, sample_ms).0
+}
+
+/// `scan_sessions_native`, and whether it can have missed no claude: the pid list was read
+/// whole (`host_macos`: `all_pids_whole`: this process itself is in it, and the filling call
+/// did not return a bufferful), every own process named by a version told its file
+/// (`named_like_a_version`), and every claude found told its CPU time. Otherwise it cannot say
+/// that no claude runs below a pane, however whole the pane list was. A claude that exits
+/// during the sample is still listed, as one that exits just after it is.
+#[cfg(target_os = "macos")]
+fn scan_sessions_native_whole(uid: u32, sample_ms: u64) -> (Vec<Session>, bool) {
     use crate::host_macos as mac;
     let mut found: Vec<(u32, String, u64, u64)> = Vec::new(); // pid, cwd, ticks, start
-    for pid in mac::all_pids() {
+    let (pids, mut whole) = mac::all_pids_whole();
+    for pid in pids {
         // Another user's process is not read beyond this: neither the file it ran nor its cwd.
         let Some(info) = mac::proc_info(pid).filter(|p| p.uid == uid) else {
             continue;
         };
         let exe = mac::exe_path(pid).unwrap_or_default();
+        if exe.is_empty() && named_like_a_version(&info.name) {
+            whole = false;
+        }
         if !is_claude_executable(&info.name, &exe) {
             continue;
         }
         let Some((ticks, start)) = mac::cpu_sample(pid) else {
+            whole = false;
             continue;
         };
         let cwd = mac::cwd(pid).unwrap_or_else(|| "?".into());
@@ -327,7 +422,7 @@ pub fn scan_sessions_native(uid: u32, sample_ms: u64) -> Vec<Session> {
     let wall = started.elapsed().as_secs_f64();
     let now = unix_now_micros();
     found.sort_by_key(|f| f.0);
-    found
+    let sessions = found
         .into_iter()
         .map(|(pid, cwd, ticks, start)| {
             // A pid that exited or was reused during the sample reports 0%.
@@ -344,7 +439,8 @@ pub fn scan_sessions_native(uid: u32, sample_ms: u64) -> Vec<Session> {
                 tmux: None,
             }
         })
-        .collect()
+        .collect();
+    (sessions, whole)
 }
 
 /// This machine's Claude sessions, each told of its tmux session, as `collect` reads them on
@@ -353,28 +449,34 @@ pub fn scan_sessions_native(uid: u32, sample_ms: u64) -> Vec<Session> {
 /// `native_sessions_within` with its caller's deadline instead.
 #[cfg(target_os = "macos")]
 pub fn native_sessions() -> Vec<Session> {
-    native_sessions_within(&CollectBudget(None), "tmux")
+    native_sessions_within(&CollectBudget(None), &tmux_program()).0
 }
 
 /// `native_sessions` under a caller's deadline: the pane list gets at most what of the deadline
 /// is left (its own bound lowered, never raised); the sample is always `SESSION_SAMPLE` whole
-/// (see there).
+/// (see there). The `bool` is `panes_told`: `true` only where what is needed to say `no` was
+/// read whole -- the pane list read whole, both process listings whole (the scan's pid list
+/// and the parent map: this process in each, and no filling call that may have missed
+/// processes), and no claude's parent chain broken (`tag_tmux_sessions`). A claude found
+/// below a pane is tagged wherever the pane list was read, whole listings or not: a `yes`
+/// needs no wholeness, only a `no` does.
 #[cfg(target_os = "macos")]
-fn native_sessions_within(budget: &CollectBudget, tmux_program: &str) -> Vec<Session> {
+fn native_sessions_within(budget: &CollectBudget, tmux_program: &str) -> (Vec<Session>, bool) {
     use crate::host_macos as mac;
     let uid = crate::gate::own_uid().unwrap_or(u32::MAX);
     let sample_ms = u64::try_from(SESSION_SAMPLE.as_millis()).unwrap_or(u64::MAX);
-    let mut sessions = scan_sessions_native(uid, sample_ms);
-    if !sessions.is_empty() {
-        let (ppids, panes) = (
-            mac::ppid_map(),
-            tmux_panes_with(tmux_program, budget.allow(TMUX_PANES_BUDGET)),
-        );
-        for s in &mut sessions {
-            s.tmux = tmux_session_for(s.pid, &ppids, &panes);
-        }
+    let (mut sessions, scan_whole) = scan_sessions_native_whole(uid, sample_ms);
+    // The pane list is read however many claudes were found: whether it could be read whole
+    // (`panes_told`) is part of what the snapshot tells, and a list that could not be read
+    // must not read as every claude being in no pane.
+    let (panes, panes_told) = tmux_panes_with(tmux_program, budget.allow(TMUX_PANES_BUDGET));
+    let mut told = panes_told && scan_whole;
+    if panes_told {
+        let (ppids, map_whole) = mac::ppid_map_whole();
+        let broken = tag_tmux_sessions(&mut sessions, &ppids, &panes);
+        told = told && map_whole && !broken;
     }
-    sessions
+    (sessions, told)
 }
 
 /// pid -> parent pid for every process under `root`.
@@ -491,6 +593,7 @@ pub fn assemble(
         status_error,
         sessions_unsupported: sessions.is_none(),
         sessions: sessions.unwrap_or_default(),
+        panes_told: None,
         desired_sessions: None,
         undesired_sessions: None,
         desired_sessions_error: None,
@@ -499,29 +602,107 @@ pub fn assemble(
     }
 }
 
-/// tmux's pane pid -> session name table; empty when tmux is absent or has no server.
+/// The tmux program a collect runs: the one `fleet_tools::tmux_program` finds on the `PATH` in
+/// effect, then (macOS only) Homebrew's places, which a push, an ssh command or a launchd
+/// service's `PATH` often has not -- see there, whose lookup this is. A test names its own
+/// program instead (`collect_inner`'s argument), so it never asks the host's tmux.
+fn tmux_program() -> String {
+    #[cfg(target_os = "macos")]
+    let fallback: [&Path; 2] = [Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")];
+    #[cfg(not(target_os = "macos"))]
+    let fallback: [&Path; 0] = [];
+    crate::fleet_tools::tmux_program(std::env::var_os("PATH").as_deref(), &fallback)
+}
+
+/// tmux's pane pid -> session name table, and whether the list could be read at all.
 ///
-/// Through `fleet_tmux::run_bounded`, not a runner of its own: the child runs in a process
-/// group of its own and is killed and reaped past `budget` (its own bound, lowered to what a
-/// deadline caller has left), so a tmux that hangs cannot outlive the collect that asked it.
-/// What times out tells no panes -- the sessions keep `tmux: None`, "cannot be told" -- and
-/// is never read as tmux having no sessions.
-fn tmux_panes_with(program: &str, budget: Duration) -> Vec<(u32, String)> {
-    use crate::fleet_tmux::BoundedOutcome;
-    let out = match crate::fleet_tmux::run_bounded(
+/// `told` is `false` wherever the list is not told whole -- tmux not found, a run that failed
+/// for any other reason or timed out, a line that does not parse, or stdout cut at the
+/// runner's cap (`run_bounded_with_stderr` says so: a list cut at a line end parses clean and
+/// a list cut inside a session name parses as a shorter name, both lying) -- and `true` where
+/// it was read, including a server with no panes, which tmux says in its own words (`no server
+/// running on …`, `error connecting to … (No such file or directory)`) and which is an empty
+/// list it told, never a failure. Keeping the two apart is the point: an empty list from a
+/// read list says every claude is in no pane, and `told: false` says nothing of the kind.
+///
+/// Run through `fleet_tmux::run_bounded_with_stderr`: `fleet_tmux::run_bounded` drops stderr,
+/// and the no-server words above are on stderr, so told apart from a failure they cannot be
+/// read from it. The child runs in a process group of its own and the group is killed and
+/// reaped past `budget` (its own bound, lowered to what a deadline caller has left), so a tmux
+/// that hangs cannot outlive the collect that asked it, and a pipe a grandchild holds open
+/// past the deadline is not read as a whole list. No socket is named: the program asks tmux's
+/// default server, in `$TMUX_TMPDIR` where the collecting process has one, exactly as it did
+/// before.
+fn tmux_panes_with(program: &str, budget: Duration) -> (Vec<(u32, String)>, bool) {
+    let Some((status, stdout, stderr, cut)) = crate::fleet_tmux::run_bounded_with_stderr(
         program,
         &["list-panes", "-a", "-F", "#{pane_pid} #{session_name}"],
         budget,
-    ) {
-        BoundedOutcome::Ran(status, out) if status.success() => out,
-        _ => return Vec::new(),
+    ) else {
+        return (Vec::new(), false);
     };
-    out.lines()
-        .filter_map(|l| {
-            let (pid, name) = l.split_once(' ')?;
-            Some((pid.parse().ok()?, name.to_owned()))
-        })
-        .collect()
+    if cut {
+        return (Vec::new(), false);
+    }
+    match panes_from(status.success(), &stdout, &stderr) {
+        Some(panes) => (panes, true),
+        None => (Vec::new(), false),
+    }
+}
+
+/// What a `list-panes` run told, apart: its exit success, its stdout and its stderr. `Some`
+/// where the list was read -- a successful run whose every line parses, or a failed one in
+/// tmux's own no-server words, an empty list a server with no panes is told by -- and `None`
+/// where it was not told (failed otherwise, or a line that does not parse: a half-read list is
+/// not read at all).
+fn panes_from(success: bool, stdout: &str, stderr: &str) -> Option<Vec<(u32, String)>> {
+    if success {
+        let mut panes = Vec::new();
+        for line in stdout.lines() {
+            let (pid, name) = line.split_once(' ')?;
+            if name.is_empty() {
+                return None;
+            }
+            panes.push((pid.parse().ok()?, name.to_owned()));
+        }
+        return Some(panes);
+    }
+    // tmux's own words for a socket nothing listens on (3.x), as `fleet_tmux`'s listing reads
+    // them: a server with no panes, told.
+    if stderr.contains("no server running on")
+        || (stderr.contains("error connecting to ")
+            && stderr.contains("(No such file or directory)"))
+    {
+        return Some(Vec::new());
+    }
+    None
+}
+
+/// Linux's sessions, tagged with their tmux sessions, and the `panes_told` to write for them:
+/// `None` where no claude was found, where tmux is not asked at all -- Linux spends nothing
+/// new for the field, as before it had one, and its `no` is told by the desired report. Where
+/// claudes were found the pane list is asked as it always was, and `Some(told)` says whether
+/// it was read whole and no chain broke (`tag_tmux_sessions`), within the caller's deadline.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn linux_sessions_within(
+    root: &Path,
+    uid: u32,
+    budget: &CollectBudget,
+    program: &str,
+) -> (Vec<Session>, Option<bool>) {
+    // Always the whole sample, never what is left of the deadline (see `SESSION_SAMPLE`).
+    let sample_ms = u64::try_from(SESSION_SAMPLE.as_millis()).unwrap_or(u64::MAX);
+    let mut sessions = scan_sessions(root, uid, sample_ms);
+    if sessions.is_empty() {
+        return (sessions, None);
+    }
+    let (panes, told) = tmux_panes_with(program, budget.allow(TMUX_PANES_BUDGET));
+    if !told {
+        return (sessions, Some(false));
+    }
+    let ppids = ppid_map(root);
+    let broken = tag_tmux_sessions(&mut sessions, &ppids, &panes);
+    (sessions, Some(!broken))
 }
 
 /// First-level checkouts under the three workspace directories, in sorted order.
@@ -562,7 +743,7 @@ pub fn scan_checkouts(home: &Path) -> Option<Vec<String>> {
 pub fn collect() -> FleetSnapshot {
     // A caller with no row of its own to write keeps today's output: a host name that cannot
     // be told is the placeholder "unknown", as it always was.
-    collect_inner(None, Path::new("/proc"), "tmux", false)
+    collect_inner(None, Path::new("/proc"), &tmux_program(), false)
         .expect("without require_host, collect_inner always collects")
 }
 
@@ -581,7 +762,7 @@ pub fn collect() -> FleetSnapshot {
 /// put this machine's snapshot under a name no machine has. The caller writes nothing then.
 pub fn collect_within(budget: Duration) -> Result<FleetSnapshot, String> {
     let deadline = Instant::now().checked_add(budget);
-    collect_inner(deadline, Path::new("/proc"), "tmux", true)
+    collect_inner(deadline, Path::new("/proc"), &tmux_program(), true)
 }
 
 /// `collect` with its machine readings named for a test: the `/proc` root the session scan
@@ -602,27 +783,23 @@ fn collect_inner(
         None => "unknown".into(),
     };
     let status = crate::gate::status_value().map_err(|e| e.to_string());
+    // On macOS the pane list is read however many claudes were found, and whether what is
+    // needed to say `no` was read whole goes in the snapshot (`panes_told`): there it is
+    // what says `no`. On Linux tmux is asked only where a claude was found, and with none
+    // found nothing is written (`linux_sessions_within`); a build that reads no sessions at
+    // all (another OS) tells neither.
     #[cfg(target_os = "macos")]
-    let sessions = Some(native_sessions_within(&budget, tmux_program));
+    let (sessions, panes_told) = {
+        let (sessions, told) = native_sessions_within(&budget, tmux_program);
+        (Some(sessions), Some(told))
+    };
     #[cfg(not(target_os = "macos"))]
-    let sessions = if cfg!(target_os = "linux") {
-        let root = _proc_root;
+    let (sessions, panes_told) = if cfg!(target_os = "linux") {
         let uid = crate::gate::own_uid().unwrap_or(u32::MAX);
-        // Always the whole sample, never what is left of the deadline (see `SESSION_SAMPLE`).
-        let sample_ms = u64::try_from(SESSION_SAMPLE.as_millis()).unwrap_or(u64::MAX);
-        let mut sessions = scan_sessions(root, uid, sample_ms);
-        if !sessions.is_empty() {
-            let (ppids, panes) = (
-                ppid_map(root),
-                tmux_panes_with(tmux_program, budget.allow(TMUX_PANES_BUDGET)),
-            );
-            for s in &mut sessions {
-                s.tmux = tmux_session_for(s.pid, &ppids, &panes);
-            }
-        }
-        Some(sessions)
+        let (sessions, panes_told) = linux_sessions_within(_proc_root, uid, &budget, tmux_program);
+        (Some(sessions), panes_told)
     } else {
-        None
+        (None, None)
     };
     let (desired_sessions, undesired_sessions, desired_sessions_error) = desired(&budget);
     // A fixture's `/proc` describes no machine, so its tools -- the developer's own binaries and
@@ -634,6 +811,7 @@ fn collect_inner(
         crate::fleet_tools::collect_tools_within(budget.allow(crate::fleet_tools::TOTAL_BUDGET))
     };
     Ok(FleetSnapshot {
+        panes_told,
         desired_sessions,
         undesired_sessions,
         desired_sessions_error,
@@ -943,8 +1121,11 @@ mod tests {
         let began = Instant::now();
         // two seconds for a loaded machine to start the fake and have it write its pid; far
         // below the 30 s it would sleep
-        let panes = tmux_panes_with(program.to_str().unwrap(), Duration::from_secs(2));
-        assert!(panes.is_empty(), "timed out tells no panes, not none");
+        let (panes, told) = tmux_panes_with(program.to_str().unwrap(), Duration::from_secs(2));
+        assert!(
+            panes.is_empty() && !told,
+            "timed out tells no panes, not none"
+        );
         assert!(
             began.elapsed() < Duration::from_secs(10),
             "{:?}",
@@ -956,6 +1137,132 @@ mod tests {
             .parse()
             .unwrap();
         assert_pid_gone(pid);
+    }
+
+    /// A fake tmux by `script` under `t`, asked for its pane list: what it told and whether the
+    /// list could be read at all.
+    fn panes_from_fake(t: &Path, script: &str) -> (Vec<(u32, String)>, bool) {
+        let program = t.join("tmux");
+        crate::fleet_tmux::write_program(&program, script);
+        tmux_panes_with(program.to_str().unwrap(), Duration::from_secs(5))
+    }
+
+    #[test]
+    fn the_pane_list_read_tells_its_panes_and_a_name_with_a_space() {
+        let t = tempfile::tempdir().unwrap();
+        let (panes, told) =
+            panes_from_fake(t.path(), "#!/bin/sh\nprintf '10 bsr\\n20 wf gpu\\n'\n");
+        assert!(told);
+        assert_eq!(
+            panes,
+            vec![(10, "bsr".to_owned()), (20, "wf gpu".to_owned())]
+        );
+        // a server with panes told none of: a successful empty list is told, and empty
+        let (panes, told) = panes_from_fake(t.path(), "#!/bin/sh\nexit 0\n");
+        assert!(told && panes.is_empty());
+    }
+
+    #[test]
+    fn no_server_in_tmuxs_own_words_is_told_and_empty() {
+        let t = tempfile::tempdir().unwrap();
+        for words in [
+            "no server running on /tmp/tmux-1000/default",
+            "error connecting to /tmp/tmux-1000/default (No such file or directory)",
+        ] {
+            let script = format!("#!/bin/sh\nprintf '%s\\n' '{words}' >&2\nexit 1\n");
+            let (panes, told) = panes_from_fake(t.path(), &script);
+            assert!(told && panes.is_empty(), "{words}: told empty, not failed");
+        }
+    }
+
+    #[test]
+    fn a_pane_list_that_cannot_be_told_is_not_told() {
+        let t = tempfile::tempdir().unwrap();
+        // failed otherwise
+        let (panes, told) = panes_from_fake(
+            t.path(),
+            "#!/bin/sh\nprintf 'bogus failure\\n' >&2\nexit 1\n",
+        );
+        assert!(!told && panes.is_empty());
+        // a line that does not parse: a half-read list is not read at all
+        let (panes, told) =
+            panes_from_fake(t.path(), "#!/bin/sh\nprintf '10 bsr\\nnotapid work\\n'\n");
+        assert!(!told && panes.is_empty());
+        let (panes, told) = panes_from_fake(t.path(), "#!/bin/sh\nprintf '10\\n'\n");
+        assert!(!told && panes.is_empty());
+        // not found at all
+        let (panes, told) = tmux_panes_with(
+            t.path().join("no-such-tmux").to_str().unwrap(),
+            Duration::from_secs(5),
+        );
+        assert!(!told && panes.is_empty());
+    }
+
+    /// A pane list cut at the runner's cap is not told, though every kept line parses: at a
+    /// line end, where the kept text is a whole prefix list; and inside a session name, where
+    /// the kept text ends in a shorter name that is another row's session. The lines are
+    /// 1024 bytes each, so 64 of them are exactly the 64 KiB cap.
+    #[test]
+    fn a_pane_list_cut_at_the_cap_is_not_told_at_a_line_end_or_inside_a_name() {
+        let t = tempfile::tempdir().unwrap();
+        // cut at a line end: 64 whole lines fill the cap, a 65th pane is dropped whole
+        let script = "#!/bin/sh\ni=0\nwhile [ $i -lt 64 ]; do printf '10 %01020d\\n' 0; i=$((i+1)); done\nprintf '11 cut\\n'\n";
+        let (panes, told) = panes_from_fake(t.path(), script);
+        assert!(
+            !told && panes.is_empty(),
+            "cut at a line end told {panes:?}"
+        );
+        // cut inside a name: the kept tail is `20 alpha`, the first 8 bytes of a pane whose
+        // session is `alpha-long-session` -- `alpha` being the kept first row's session, so
+        // the cut line parses as a pane of that other session
+        let script = "#!/bin/sh\nprintf '10 alpha\\n'\ni=0\nwhile [ $i -lt 62 ]; do printf '10 %01020d\\n' 0; i=$((i+1)); done\nprintf '99 %02027d\\n' 0\nprintf '20 alpha-long-session\\n'\n";
+        let (panes, told) = panes_from_fake(t.path(), script);
+        assert!(
+            !told && panes.is_empty(),
+            "cut inside a name told {panes:?}"
+        );
+        // and the same bytes, short enough to be whole, are told
+        let (panes, told) = panes_from_fake(
+            t.path(),
+            "#!/bin/sh\nprintf '10 alpha\\n20 alpha-long-session\\n'\n",
+        );
+        assert!(told, "whole, the same names are told");
+        assert_eq!(
+            panes,
+            vec![
+                (10, "alpha".to_owned()),
+                (20, "alpha-long-session".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn panes_told_round_trips_and_an_older_row_has_none() {
+        let payload = r#"{"host":"h","os":"linux","collected_at":"2026-11-20T10:11:12Z","claudecat_version":"2.1.0","sessions":[]}"#;
+        let snap: FleetSnapshot = serde_json::from_str(payload).unwrap();
+        assert!(
+            snap.panes_told.is_none(),
+            "a row of an older build has none"
+        );
+        let told_none = serde_json::to_value(&snap).unwrap();
+        assert!(told_none.get("panes_told").is_none(), "{told_none}");
+        for told in [true, false] {
+            let snap = FleetSnapshot {
+                panes_told: Some(told),
+                ..snap.clone()
+            };
+            let v = serde_json::to_value(&snap).unwrap();
+            assert_eq!(
+                v["panes_told"],
+                serde_json::json!(told),
+                "not told is written, not absent"
+            );
+            let back: FleetSnapshot = serde_json::from_value(v).unwrap();
+            assert_eq!(back.panes_told, Some(told));
+        }
+        // and as stored JSON, without the field, still reads
+        let back: FleetSnapshot = serde_json::from_str(payload).unwrap();
+        assert_eq!(back.panes_told, None);
     }
 
     #[cfg(target_os = "linux")]
@@ -1001,6 +1308,80 @@ mod tests {
             Some("bsrnuc")
         );
         assert_eq!(tmux_session_for(1, &ppids, &panes), None);
+    }
+
+    #[test]
+    fn the_walk_to_a_pane_says_pane_top_or_broken_on_every_system() {
+        let panes = vec![(10, "bsrnuc".to_owned()), (99, "other".to_owned())];
+        // a pane at the claude itself and above it are both `Pane`
+        let ppids: BTreeMap<u32, u32> = [(30, 20), (20, 10), (10, 1)].into();
+        assert_eq!(
+            tmux_walk(30, &ppids, &panes),
+            TmuxWalk::Pane("bsrnuc".to_owned())
+        );
+        assert_eq!(
+            tmux_walk(10, &ppids, &panes),
+            TmuxWalk::Pane("bsrnuc".to_owned())
+        );
+        // and `tmux_session_for` is the pane arm of the same walk
+        assert_eq!(
+            tmux_session_for(30, &ppids, &panes).as_deref(),
+            Some("bsrnuc")
+        );
+        // the top: pid 1 reached with no map entry of its own, pid 1 itself, and a parent of 0
+        let to_one: BTreeMap<u32, u32> = [(42, 1)].into();
+        assert_eq!(tmux_walk(42, &to_one, &panes), TmuxWalk::Top);
+        assert_eq!(tmux_walk(1, &to_one, &panes), TmuxWalk::Top);
+        let to_zero: BTreeMap<u32, u32> = [(43, 0)].into();
+        assert_eq!(tmux_walk(43, &to_zero, &panes), TmuxWalk::Top);
+        assert_eq!(tmux_session_for(42, &to_one, &panes), None);
+        // a pane at pid 1 is a pane, not the top
+        let init_pane = vec![(1, "initpane".to_owned())];
+        assert_eq!(
+            tmux_walk(42, &to_one, &init_pane),
+            TmuxWalk::Pane("initpane".to_owned())
+        );
+        // broken: the claude itself unread, a parent unread, and a cycle the cap ends
+        assert_eq!(tmux_walk(44, &to_one, &panes), TmuxWalk::Broken);
+        let half: BTreeMap<u32, u32> = [(45, 46)].into();
+        assert_eq!(tmux_walk(45, &half, &panes), TmuxWalk::Broken);
+        let cycle: BTreeMap<u32, u32> = [(47, 48), (48, 47)].into();
+        assert_eq!(tmux_walk(47, &cycle, &panes), TmuxWalk::Broken);
+        let self_loop: BTreeMap<u32, u32> = [(5, 5)].into();
+        assert_eq!(tmux_walk(5, &self_loop, &panes), TmuxWalk::Broken);
+        assert_eq!(tmux_session_for(44, &to_one, &panes), None);
+        // tagging leaves a broken chain untagged, as a top one, and says one broke
+        let mut sessions = vec![
+            Session {
+                pid: 30,
+                cwd: "/w".to_owned(),
+                cpu_percent: 0.0,
+                elapsed_secs: 0,
+                tmux: None,
+            },
+            Session {
+                pid: 42,
+                cwd: "/w".to_owned(),
+                cpu_percent: 0.0,
+                elapsed_secs: 0,
+                tmux: None,
+            },
+            Session {
+                pid: 44,
+                cwd: "/w".to_owned(),
+                cpu_percent: 0.0,
+                elapsed_secs: 0,
+                tmux: None,
+            },
+        ];
+        let all: BTreeMap<u32, u32> = [(30, 20), (20, 10), (42, 1)].into();
+        assert!(tag_tmux_sessions(&mut sessions, &all, &panes), "44 broke");
+        assert_eq!(sessions[0].tmux.as_deref(), Some("bsrnuc"));
+        assert_eq!(sessions[1].tmux, None);
+        assert_eq!(
+            sessions[2].tmux, None,
+            "a broken chain is left untagged, as today"
+        );
     }
 
     #[test]
@@ -1116,6 +1497,22 @@ mod tests {
 
     #[test]
     fn claude_is_told_by_its_comm_and_by_nothing_else() {
+        for version in ["2.1.334", "2.1", "10.0.0.1"] {
+            assert!(named_like_a_version(version), "{version:?}");
+        }
+        for other in [
+            "claude",
+            "",
+            "2",
+            ".",
+            "2.",
+            ".1",
+            "2..1",
+            "2.1.x",
+            "python3.12",
+        ] {
+            assert!(!named_like_a_version(other), "{other:?}");
+        }
         assert!(is_claude_comm("claude"));
         for other in [
             "claude-code",
@@ -1252,6 +1649,70 @@ mod tests {
         fs::write(root.join("uptime"), "1000.00 500.00\n").unwrap();
         proc_entry(&root, 100, "claude", &["claude"], t.path(), 50_000);
         assert!(scan_sessions(&root, u32::MAX, 0).is_empty());
+    }
+
+    /// A /proc fixture root with one entry of `comm` on pid 100, and its owner's uid.
+    #[cfg(target_os = "linux")]
+    fn fixture_proc(t: &Path, comm: &str) -> (std::path::PathBuf, u32) {
+        let root = t.join("proc");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("uptime"), "1000.00 500.00\n").unwrap();
+        proc_entry(&root, 100, comm, &[comm], t, 50_000);
+        let uid = fs::metadata(root.join("100")).unwrap().uid();
+        (root, uid)
+    }
+
+    /// A fake tmux by `script` under `t`, recording every run to `record`.
+    #[cfg(target_os = "linux")]
+    fn recording_tmux(t: &Path, script: &str) -> (String, std::path::PathBuf) {
+        let record = t.join("tmux.ran");
+        let program = t.join("tmux");
+        crate::fleet_tmux::write_program(
+            &program,
+            &format!(
+                "#!/bin/sh\nprintf 'ran\\n' >> {}\n{script}",
+                crate::fleet_sessions::quote(&record.to_string_lossy())
+            ),
+        );
+        (program.to_string_lossy().into_owned(), record)
+    }
+
+    /// No claude found on Linux: the tmux program is not started at all, and no `panes_told`
+    /// is written (`None`) -- Linux spends nothing new for the field.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_no_claude_found_on_linux_tmux_is_not_started_and_nothing_is_written() {
+        let t = tempfile::tempdir().unwrap();
+        let (root, uid) = fixture_proc(t.path(), "node");
+        let (program, record) = recording_tmux(t.path(), "printf '100 bsr\\n'\n");
+        let (sessions, told) = linux_sessions_within(&root, uid, &CollectBudget(None), &program);
+        assert!(sessions.is_empty(), "{sessions:?}");
+        assert_eq!(told, None, "no claude found writes no panes_told");
+        assert!(!record.exists(), "tmux was started with no claude to tag");
+    }
+
+    /// A claude found on Linux is tagged through its pane, and `panes_told` is written: `true`
+    /// where its chain reaches the pane (pid 1, its fixture parent, here a pane's process),
+    /// `false` where the chain breaks (its parent pid 9999 is in no fixture entry), the
+    /// session untagged either way it was not reached.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_found_on_linux_is_tagged_and_its_broken_chain_is_not_told() {
+        let t = tempfile::tempdir().unwrap();
+        let (root, uid) = fixture_proc(t.path(), "claude");
+        let (program, record) = recording_tmux(t.path(), "printf '1 bsr\\n'\n");
+        let (sessions, told) = linux_sessions_within(&root, uid, &CollectBudget(None), &program);
+        assert_eq!(told, Some(true), "{sessions:?}");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].tmux.as_deref(), Some("bsr"));
+        assert!(record.exists(), "tmux was not asked for a claude found");
+        // the same claude, its parent now unread: untagged, and not told
+        let stat = root.join("100/stat");
+        let was = fs::read_to_string(&stat).unwrap();
+        fs::write(&stat, was.replacen(") S 1 ", ") S 9999 ", 1)).unwrap();
+        let (sessions, told) = linux_sessions_within(&root, uid, &CollectBudget(None), &program);
+        assert_eq!(told, Some(false), "{sessions:?}");
+        assert_eq!(sessions[0].tmux, None, "a broken chain stays untagged");
     }
 
     #[test]

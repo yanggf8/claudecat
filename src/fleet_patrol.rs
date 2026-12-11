@@ -3917,6 +3917,7 @@ mod tests {
                 status: None,
                 status_error: None,
                 sessions: vec![],
+                panes_told: None,
                 sessions_unsupported: false,
                 desired_sessions: None,
                 undesired_sessions: None,

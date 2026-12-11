@@ -4143,6 +4143,104 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
     assert_eq!(v[0]["session"], "bsrnuc");
 }
 
+/// A Mac host's rows in `fleet sessions`: a claude below the row's tmux session is `yes` with
+/// its pid (HEALTH, ACTIVE, WAKE and FLAG `-`), none below it where the pane list was read is
+/// `no`, none where it was not is `-`/`not_told`, and a snapshot of a build that told no
+/// `panes_told` is `n/a` with the legend under the table. No `running-not-desired` line is
+/// ever a Mac's.
+#[test]
+fn sessions_listing_says_whether_a_mac_claude_runs_below_the_session() {
+    use claudecat::fleet::{rfc3339_utc, Session};
+    let db = sqlited();
+    let at = now();
+    for host in ["mac-in", "mac-out", "mac-mute", "mac-old"] {
+        let o = run(
+            &db.stub,
+            &[
+                "fleet", "sessions", "set", host, "bsr", "--dir", "~/work", "--name", "Bsr",
+            ],
+        );
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    }
+    let mac = |host: &str, told: Option<bool>, sessions: Vec<Session>| {
+        let mut snap = assemble(
+            host,
+            "macos",
+            at - 60,
+            Err("no /proc".to_owned()),
+            Some(sessions),
+        );
+        snap.panes_told = told;
+        snap.desired_sessions_error = Some("no process tree to read on this OS".to_owned());
+        snap
+    };
+    let session = |pid: u32, tmux: &str| Session {
+        pid,
+        cwd: "/Users/u/work".to_owned(),
+        cpu_percent: 0.0,
+        elapsed_secs: 0,
+        tmux: Some(tmux.to_owned()),
+    };
+    push_snapshot(&db, &mac("mac-in", Some(true), vec![session(777, "bsr")]));
+    push_snapshot(&db, &mac("mac-out", Some(true), vec![]));
+    push_snapshot(&db, &mac("mac-mute", Some(false), vec![]));
+    push_snapshot(&db, &mac("mac-old", None, vec![session(777, "bsr")]));
+
+    let o = run(&db.stub, &["fleet", "sessions"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    let shown = |host: &str| {
+        squeeze(
+            out.lines()
+                .find(|l| l.contains(host))
+                .unwrap_or_else(|| panic!("{out}")),
+        )
+    };
+    assert!(shown("mac-in").contains(" yes 777 "), "{out}");
+    assert!(
+        shown("mac-out").split_whitespace().any(|w| w == "no"),
+        "{out}"
+    );
+    assert!(
+        shown("mac-mute").split_whitespace().any(|w| w == "-"),
+        "{out}"
+    );
+    assert!(
+        shown("mac-old").split_whitespace().any(|w| w == "n/a"),
+        "{out}"
+    );
+    assert_eq!(
+        out.matches("n/a: the reporting build does not report sessions yet")
+            .count(),
+        1,
+        "{out}"
+    );
+    assert!(!out.contains("running-not-desired"), "{out}");
+
+    let o = run(&db.stub, &["fleet", "sessions", "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v.len(), 4, "{v:?}: no line beyond the Mac rows");
+    let of = |host: &str| v.iter().find(|r| r["host"] == host).unwrap().clone();
+    assert_eq!(
+        of("mac-in")["actual"],
+        json!({"running": true, "pid": 777, "snapshot_at": rfc3339_utc(at - 60)})
+    );
+    assert_eq!(of("mac-in")["run_state"], "running");
+    assert_eq!(
+        of("mac-out")["actual"],
+        json!({"running": false, "snapshot_at": rfc3339_utc(at - 60)})
+    );
+    assert_eq!(of("mac-out")["run_state"], "not_running");
+    assert_eq!(of("mac-mute")["run_state"], "not_told");
+    assert_eq!(
+        of("mac-mute")["run_reason"],
+        "the snapshot does not say whether it runs"
+    );
+    assert_eq!(of("mac-old")["run_state"], "platform_not_reported");
+    assert_eq!(of("mac-old")["actual"], Value::Null);
+}
+
 /// Put a snapshot row into the stub's `claudecat_fleet`, as that host pushed it.
 fn push_snapshot(db: &Sqlited, snap: &claudecat::fleet::FleetSnapshot) {
     let payload = serde_json::to_string(snap).unwrap();

@@ -432,15 +432,39 @@ pub enum BoundedOutcome {
 /// only the first read of the pipe (a `wsl-keepalive status` answer was cut at 4864 bytes).
 pub const BOUNDED_STDOUT_CAP: usize = 64 * 1024;
 
-/// Run `program` with `args` (an argv array, never a shell), taking at most `budget`. Stdin and
-/// stderr are null, stdout is piped and capped at 64 KiB (more is drained and dropped, so the
-/// child is never blocked on a full pipe). The child runs in a process group of its own and the
-/// whole group is killed past the budget, as the patrol kills its children, so nothing it started
-/// is left behind.
-pub fn run_bounded(program: &str, args: &[&str], budget: Duration) -> BoundedOutcome {
+/// The most of a bounded run's stderr that is kept, where a caller asks for it: 8 KiB, named
+/// apart from the stdout cap. Kept stderr is a message, not a list -- a few KiB of it is the
+/// whole of tmux's no-server words -- and more than the cap is drained and dropped, as stdout
+/// is, so the child is never blocked on a full pipe.
+pub const BOUNDED_STDERR_CAP: usize = 8 * 1024;
+
+/// How the one bounded runner ended, before a caller shapes it into its own outcome: the
+/// program ran (its exit status, stdout and, where it was asked for, stderr, and whether
+/// stdout was cut at its cap), was not found, or failed, timed out, or could not be waited
+/// for.
+enum BoundedInner {
+    Ran(std::process::ExitStatus, String, String, bool),
+    NotFound,
+    Failed,
+}
+
+/// The one bounded runner behind `run_bounded` and `run_bounded_with_stderr`: run `program`
+/// with `args` (an argv array, never a shell), taking at most `budget`. Stdin is null and
+/// stdout is piped and capped at [`BOUNDED_STDOUT_CAP`] (more is drained and dropped, so the
+/// child is never blocked on a full pipe); stderr is null, unless `keep_stderr`, where it is
+/// piped and capped at [`BOUNDED_STDERR_CAP`] the same way. The child runs in a process group
+/// of its own and the whole group is killed past the budget, as the patrol kills its children,
+/// so nothing it started is left behind, and every pipe there is has to have come to its end
+/// by the deadline, or the run is `Failed` and nothing it wrote is used.
+fn run_bounded_inner(
+    program: &str,
+    args: &[&str],
+    budget: Duration,
+    keep_stderr: bool,
+) -> BoundedInner {
     use std::os::unix::process::CommandExt;
     if budget.is_zero() {
-        return BoundedOutcome::Failed;
+        return BoundedInner::Failed;
     }
     let began = Instant::now();
     let mut command = Command::new(program);
@@ -448,34 +472,58 @@ pub fn run_bounded(program: &str, args: &[&str], budget: Duration) -> BoundedOut
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if keep_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .process_group(0);
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BoundedOutcome::NotFound,
-        Err(_) => return BoundedOutcome::Failed,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BoundedInner::NotFound,
+        Err(_) => return BoundedInner::Failed,
     };
-    // A capped pump on a thread of its own: a grandchild that inherited stdout would hold a plain
-    // read open past the child's death, so the read, like the wait, is bounded by the budget.
-    let buffer = Arc::new(Mutex::new(Vec::new()));
-    let mine = Arc::clone(&buffer);
-    let (done, told) = std::sync::mpsc::channel();
-    if let Some(mut pipe) = child.stdout.take() {
+    // A capped pump on a thread of its own, per pipe there is: a grandchild that inherited a
+    // pipe would hold a plain read open past the child's death, so the reads, like the wait,
+    // are bounded by the budget. What is past a pipe's cap is drained and dropped.
+    let pump = |pipe: Box<dyn Read + Send>, cap: usize| {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let mine = Arc::clone(&buffer);
+        let (done, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
+            let mut pipe = pipe;
             let mut chunk = [0u8; 8192];
+            // told as soon as any byte is dropped at the cap: what was kept is then a
+            // prefix of what was written, whole nowhere past it
+            let mut cut = false;
             loop {
                 match pipe.read(&mut chunk) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let mut kept = mine.lock().unwrap();
-                        let room = BOUNDED_STDOUT_CAP.saturating_sub(kept.len());
-                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                        let room = cap.saturating_sub(kept.len());
+                        let taken = n.min(room);
+                        kept.extend_from_slice(&chunk[..taken]);
+                        cut |= taken < n;
                     }
                 }
             }
-            let _ = done.send(());
+            let _ = done.send(cut);
         });
-    }
+        (buffer, told)
+    };
+    let out_pump = child
+        .stdout
+        .take()
+        .map(|pipe| pump(Box::new(pipe), BOUNDED_STDOUT_CAP));
+    let err_pump = if keep_stderr {
+        child
+            .stderr
+            .take()
+            .map(|pipe| pump(Box::new(pipe), BOUNDED_STDERR_CAP))
+    } else {
+        None
+    };
     let kill_group = |child: &mut Child| {
         if let Ok(pid) = i32::try_from(child.id()) {
             if pid > 0 {
@@ -495,34 +543,86 @@ pub fn run_bounded(program: &str, args: &[&str], budget: Duration) -> BoundedOut
             Ok(None) => {}
             Err(_) => {
                 kill_group(&mut child);
-                return BoundedOutcome::Failed;
+                return BoundedInner::Failed;
             }
         }
         if began.elapsed() >= budget {
             kill_group(&mut child);
-            return BoundedOutcome::Failed;
+            return BoundedInner::Failed;
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    // The pipes have to have come to their end by the deadline, as in `within`: what a child of
-    // the child's wrote is not known to be whole until the pipe closes, so none of it is used.
-    if told
-        .recv_timeout(budget.saturating_sub(began.elapsed()))
-        .is_err()
-    {
-        if let Ok(pid) = i32::try_from(child.id()) {
-            if pid > 0 {
-                // SAFETY: as above; the group is the child's own, and a grandchild still holding
-                // its stdout is still in it.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
+    // Every pipe there is has to have come to its end by the deadline, as in `within`: what a
+    // child of the child's wrote is not known to be whole until the pipe closes, so none of it
+    // is used. A pipe that could not be taken is one that never came to an end.
+    let read = |buffer: &Arc<Mutex<Vec<u8>>>| {
+        String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned()
+    };
+    let (out, out_cut) = match &out_pump {
+        Some((buffer, done)) => match done.recv_timeout(budget.saturating_sub(began.elapsed())) {
+            Ok(cut) => (read(buffer), cut),
+            Err(_) => {
+                kill_group(&mut child);
+                return BoundedInner::Failed;
+            }
+        },
+        _ => {
+            kill_group(&mut child);
+            return BoundedInner::Failed;
+        }
+    };
+    let err = if keep_stderr {
+        match &err_pump {
+            Some((buffer, done))
+                if done
+                    .recv_timeout(budget.saturating_sub(began.elapsed()))
+                    .is_ok() =>
+            {
+                read(buffer)
+            }
+            _ => {
+                kill_group(&mut child);
+                return BoundedInner::Failed;
             }
         }
-        return BoundedOutcome::Failed;
+    } else {
+        String::new()
+    };
+    BoundedInner::Ran(status, out, err, out_cut)
+}
+
+/// Run `program` with `args` (an argv array, never a shell), taking at most `budget`. Stdin and
+/// stderr are null, stdout is piped and capped at 64 KiB (more is drained and dropped, so the
+/// child is never blocked on a full pipe). The child runs in a process group of its own and the
+/// whole group is killed past the budget, as the patrol kills its children, so nothing it started
+/// is left behind.
+pub fn run_bounded(program: &str, args: &[&str], budget: Duration) -> BoundedOutcome {
+    match run_bounded_inner(program, args, budget, false) {
+        BoundedInner::Ran(status, out, _, _) => BoundedOutcome::Ran(status, out),
+        BoundedInner::NotFound => BoundedOutcome::NotFound,
+        BoundedInner::Failed => BoundedOutcome::Failed,
     }
-    let read = buffer.lock().unwrap().clone();
-    BoundedOutcome::Ran(status, String::from_utf8_lossy(&read).into_owned())
+}
+
+/// Run `program` with `args` within `budget`, keeping stderr as well as stdout: stdout capped
+/// at [`BOUNDED_STDOUT_CAP`] and stderr at [`BOUNDED_STDERR_CAP`] (more on either is drained
+/// and dropped, so the child is never blocked on a full pipe). `Some((status, stdout, stderr,
+/// cut))` where the program ran and both pipes came to an end within the budget, `None` where
+/// it could not be found or started, timed out, or a pipe was still open at the deadline -- in
+/// every such case nothing it wrote is used. `cut` is told where stdout lost bytes past its
+/// cap: what was kept is then a prefix, never the whole of what was written, at a line end as
+/// much as inside a line. The pane list runs this way: tmux's no-server words are on stderr,
+/// and dropped stderr cannot tell them from a failure -- and a pane list cut at the cap must
+/// not be read as the whole list.
+pub fn run_bounded_with_stderr(
+    program: &str,
+    args: &[&str],
+    budget: Duration,
+) -> Option<(std::process::ExitStatus, String, String, bool)> {
+    match run_bounded_inner(program, args, budget, true) {
+        BoundedInner::Ran(status, out, err, cut) => Some((status, out, err, cut)),
+        _ => None,
+    }
 }
 
 /// The pid of the tmux child a listing waits for, so that a report past its deadline kills it.
@@ -1138,6 +1238,136 @@ mod tests {
             run_bounded("sleep", &["30"], Duration::ZERO),
             BoundedOutcome::Failed
         ));
+    }
+
+    /// `run_bounded_with_stderr` keeps stderr apart from stdout, capped as stdout is, and a
+    /// grandchild that holds only stderr open past the budget is not told: the run is `None`,
+    /// promptly, with its whole group killed.
+    #[test]
+    fn a_run_with_stderr_keeps_it_capped_and_a_grandchild_holding_only_stderr_is_not_told() {
+        // kept, apart from stdout, with the exit status
+        match run_bounded_with_stderr(
+            "sh",
+            &[
+                "-c",
+                "printf 'out-line\\nsecond\\n'; printf err >&2; exit 3",
+            ],
+            Duration::from_secs(5),
+        ) {
+            Some((status, out, err, cut)) => {
+                assert_eq!(status.code(), Some(3));
+                assert_eq!(out, "out-line\nsecond\n");
+                assert_eq!(err, "err");
+                assert!(!cut, "stdout under the cap was not cut");
+            }
+            other => panic!("ran: {other:?}"),
+        }
+        // capped: written in many pieces, kept whole up to the cap and cut there, the rest
+        // drained so the writer is never blocked on a full pipe
+        for (written, kept) in [(4_000usize, 4_000usize), (20_000, BOUNDED_STDERR_CAP)] {
+            let script = format!(
+                "i=0; while [ $i -lt {} ]; do printf '%0999d\\n' 0; i=$((i+1)); done >&2",
+                written / 1000
+            );
+            match run_bounded_with_stderr("sh", &["-c", &script], Duration::from_secs(20)) {
+                Some((status, out, err, _)) => {
+                    assert!(status.success());
+                    assert!(out.is_empty(), "{out:?}");
+                    assert_eq!(err.len(), kept, "{written} bytes written");
+                }
+                other => panic!("ran: {other:?}"),
+            }
+        }
+        // a grandchild holding only stderr open (`sleep`'s stdout is /dev/null): the child's
+        // own stdout comes to its end, stderr does not by the deadline, so nothing is told
+        // and the group, grandchild included, is killed
+        let t = tempfile::tempdir().unwrap();
+        let pid_file = t.path().join("grandchild.pid");
+        // a guard for the grandchild, killed on every exit path, panic included: until the
+        // run has been told `None` its pid is not known, and the read below names it
+        struct GrandchildGuard(Option<u32>);
+
+        impl Drop for GrandchildGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    // SAFETY: `kill(2)` takes a pid and a signal; it has no other precondition.
+                    unsafe {
+                        libc::kill(i32::try_from(pid).unwrap_or(-1), libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        let mut guard = GrandchildGuard(None);
+        let script = format!(
+            "sleep 30 >/dev/null 2>&2 & echo $! > {}; printf 'out\\n'; printf 'err\\n' >&2",
+            crate::fleet_sessions::quote(&pid_file.to_string_lossy())
+        );
+        let began = Instant::now();
+        let not_told = run_bounded_with_stderr("sh", &["-c", &script], Duration::from_secs(2));
+        // the guard learns the grandchild's pid first, so no assertion below can leave it
+        // running on a panic path with nobody knowing its pid
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap_or_else(|e| panic!("the grandchild wrote no pid file: {e}"))
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("the grandchild's pid file holds no pid"));
+        guard.0 = Some(pid);
+        assert!(
+            not_told.is_none(),
+            "a pipe still open at the deadline is not told: {not_told:?}"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            began.elapsed()
+        );
+        // the grandchild is gone: `kill(pid, 0)` answers nothing on either system once
+        // the group is killed, where a `/proc` check would say nothing on macOS
+        for _ in 0..40 {
+            // SAFETY: `kill(2)` takes a pid and a signal; 0 only asks whether it is there.
+            let there = unsafe { libc::kill(i32::try_from(pid).unwrap_or(-1), 0) == 0 };
+            if !there {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("the grandchild ({pid}) is still running after the timeout");
+    }
+
+    /// `run_bounded_with_stderr` says where stdout was cut at its cap: exactly the cap is
+    /// whole, one byte past it is cut there -- at a line end, which kept text alone cannot
+    /// tell from a whole list.
+    #[test]
+    fn a_run_with_stderr_says_when_its_stdout_was_cut_at_the_cap() {
+        // lines of 1024 bytes: 64 of them are exactly the cap
+        let lines = |count: usize, extra: &str| {
+            format!(
+                "i=0; while [ $i -lt {count} ]; do printf '%01023d\\n' 0; i=$((i+1)); done; printf '{extra}'"
+            )
+        };
+        for (script, want_cut, want_kept) in [
+            (lines(63, ""), false, 63 * 1024),
+            (lines(64, ""), false, BOUNDED_STDOUT_CAP),
+            (lines(64, "extra\\n"), true, BOUNDED_STDOUT_CAP),
+            (lines(65, ""), true, BOUNDED_STDOUT_CAP),
+        ] {
+            match run_bounded_with_stderr("sh", &["-c", &script], Duration::from_secs(20)) {
+                Some((status, out, err, cut)) => {
+                    assert!(status.success(), "{script}");
+                    assert!(err.is_empty(), "{err:?}");
+                    assert_eq!(out.len(), want_kept, "{script}");
+                    assert_eq!(cut, want_cut, "{script}");
+                    if want_cut {
+                        assert!(
+                            out.ends_with('\n'),
+                            "cut at the cap after a whole line: {:?}…",
+                            &out[out.len().saturating_sub(8)..]
+                        );
+                    }
+                }
+                other => panic!("ran: {other:?}"),
+            }
+        }
     }
 
     fn lines(expected: &[&[&str]]) -> Vec<String> {

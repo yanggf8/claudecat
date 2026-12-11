@@ -174,6 +174,31 @@ fn agy_program(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> String {
     "agy".to_owned()
 }
 
+/// Where `tmux` is run from, given the `PATH` in effect and the directories to fall back on: an
+/// executable named `tmux` on that `PATH` first, else an executable in one of `fallback_dirs` in
+/// their order. The lookup is `gate::find_executable_on_path` -- the one `agy_program` above and
+/// the cort lookup (`gate::cort_program`, as `fleet_afk` runs it) already share -- asked a second
+/// time with the fallback directories as its `PATH`, so no second lookup is invented here. A
+/// push, an ssh command or a launchd service on macOS often has no Homebrew directory on its
+/// `PATH` (where a terminal does), so there the fallback directories are the Homebrew ones and
+/// tmux is still found; on Linux there are none. Nowhere at all, the bare name is run, and the
+/// runner's not-found is told as not told by its caller. No socket is named anywhere here: the
+/// program, found wherever it is, asks tmux's default server (in `$TMUX_TMPDIR` where the
+/// collecting process has one) exactly as the bare name on the `PATH` did.
+pub(crate) fn tmux_program(path: Option<&std::ffi::OsStr>, fallback_dirs: &[&Path]) -> String {
+    if let Some(found) = crate::gate::find_executable_on_path("tmux", path) {
+        return found.to_string_lossy().into_owned();
+    }
+    if let Ok(fallback) = std::env::join_paths(fallback_dirs.iter().map(|d| d.to_path_buf())) {
+        if let Some(found) =
+            crate::gate::find_executable_on_path("tmux", Some(fallback.as_os_str()))
+        {
+            return found.to_string_lossy().into_owned();
+        }
+    }
+    "tmux".to_owned()
+}
+
 /// The tools report, with the runner and the home injected so a test decides what the probes see
 /// without touching the PATH, the developer's real binaries, or its real config files.
 ///
@@ -1119,6 +1144,52 @@ mod tests {
         assert_eq!(
             tools.agy.unwrap().unwrap().version.as_deref(),
             Some("1.5.28")
+        );
+    }
+
+    #[test]
+    fn tmux_is_found_on_the_path_first_then_in_the_fallback_directories() {
+        let on_path = tempfile::tempdir().unwrap();
+        let fallback = tempfile::tempdir().unwrap();
+        let later = tempfile::tempdir().unwrap();
+        let path_tmux = on_path.path().join("tmux");
+        let fallback_tmux = fallback.path().join("tmux");
+        executable(&path_tmux, "#!/bin/sh\nexit 0\n");
+        executable(&fallback_tmux, "#!/bin/sh\nexit 0\n");
+        executable(&later.path().join("tmux"), "#!/bin/sh\nexit 0\n");
+        let dirs: [&Path; 2] = [fallback.path(), later.path()];
+        // PATH first, ahead of every fallback directory
+        assert_eq!(
+            tmux_program(Some(on_path.path().as_os_str()), &dirs),
+            path_tmux.to_string_lossy().into_owned()
+        );
+        // a PATH with no tmux: the fallback directories in their order
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            tmux_program(Some(empty.path().as_os_str()), &dirs),
+            fallback_tmux.to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            tmux_program(
+                Some(empty.path().as_os_str()),
+                &[later.path(), fallback.path()]
+            ),
+            later.path().join("tmux").to_string_lossy().into_owned()
+        );
+        // nowhere: the bare name, whose not-found the caller tells as not told
+        assert_eq!(
+            tmux_program(Some(empty.path().as_os_str()), &[empty.path()]),
+            "tmux"
+        );
+        assert_eq!(tmux_program(None, &[]), "tmux");
+        // a file that is there but cannot run is not found in any of the places
+        let unrun = tempfile::tempdir().unwrap();
+        let dead = unrun.path().join("tmux");
+        fs::create_dir_all(dead.parent().unwrap()).unwrap();
+        fs::write(&dead, "#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            tmux_program(Some(unrun.path().as_os_str()), &[unrun.path()]),
+            "tmux"
         );
     }
 

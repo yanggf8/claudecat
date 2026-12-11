@@ -270,20 +270,36 @@ pub fn proc_info(pid: u32) -> Option<Proc> {
 }
 
 pub fn all_pids() -> Vec<u32> {
+    all_pids_whole().0
+}
+
+/// 全部 pid 與它讀沒讀全：第一次問數量、第二次把清單寫進多留了 64 格的緩衝；第二次填滿了整塊緩衝，
+/// 程式可能在第一次之後多出來、被截在外面，加上自己都不在清單裡的，都不算讀全。`false` 只說「名單
+/// 可能少了程序」，不說少了哪一個。
+pub fn all_pids_whole() -> (Vec<u32>, bool) {
     // SAFETY: 先用空緩衝問數量，再配置多一點空間；回傳值是實際寫入的 pid 數。
     let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
     if n <= 0 {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let cap = usize::try_from(n).unwrap_or(0) + 64;
     let mut buf = vec![0 as libc::pid_t; cap];
     let bytes = libc::c_int::try_from(cap * size_of::<libc::pid_t>()).unwrap_or(libc::c_int::MAX);
     let got = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast::<c_void>(), bytes) };
-    buf.truncate(usize::try_from(got).unwrap_or(0).min(cap));
-    buf.into_iter()
+    let got = usize::try_from(got).unwrap_or(0);
+    buf.truncate(got.min(cap));
+    let pids: Vec<u32> = buf
+        .into_iter()
         .filter_map(|p| u32::try_from(p).ok())
         .filter(|p| *p > 0)
-        .collect()
+        .collect();
+    let whole = pid_list_whole(got >= cap, &pids, std::process::id());
+    (pids, whole)
+}
+
+/// 一份 pid 清單讀沒讀全：緩衝沒被填滿，而且自己的 pid 還在裡面。
+fn pid_list_whole(filled: bool, pids: &[u32], self_pid: u32) -> bool {
+    !filled && pids.contains(&self_pid)
 }
 
 /// 程序的執行檔路徑（`proc_pidpath`：核心依 vnode 組出的真實路徑，符號連結已解析）；
@@ -297,12 +313,28 @@ pub fn exe_path(pid: u32) -> Option<String> {
     (n > 0).then(|| c_chars(&buf)).filter(|s| !s.is_empty())
 }
 
-/// pid → 父 pid，全機的程序都有（同 Linux 逐欄讀 `/proc/<pid>/stat` 的 ppid）；已結束、讀不到的不列。
+/// 父 pid。用 `PROC_PIDT_SHORTBSDINFO`：`proc_info` 的 `PROC_PIDTBSDINFO` 讀不到別的使用者的程序
+/// （EPERM），終端機的 `login` 就是 root 的，鏈會斷在那裡；短版不限使用者。已結束 ⇒ None。
+fn parent_pid(pid: u32) -> Option<u32> {
+    let short: libc::proc_bsdshortinfo = pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO)?;
+    Some(short.pbsi_ppid)
+}
+
+/// pid → 父 pid，全機的程序都有（同 Linux 逐欄讀 `/proc/<pid>/stat` 的 ppid）；已結束的不列。
 pub fn ppid_map() -> BTreeMap<u32, u32> {
-    all_pids()
+    ppid_map_whole().0
+}
+
+/// `ppid_map` 與它讀沒讀全：pid 清單讀全了（`all_pids_whole`）、而自己的 pid 也讀得到自己的父 pid，
+/// 才算讀全；清單少了程序、或自己的那一列讀不到，沿著父 pid 的鏈就走不到底。
+pub fn ppid_map_whole() -> (BTreeMap<u32, u32>, bool) {
+    let (pids, listed_whole) = all_pids_whole();
+    let map: BTreeMap<u32, u32> = pids
         .into_iter()
-        .filter_map(|pid| Some((pid, proc_info(pid)?.ppid)))
-        .collect()
+        .filter_map(|pid| Some((pid, parent_pid(pid)?)))
+        .collect();
+    let whole = listed_whole && map.contains_key(&std::process::id());
+    (map, whole)
 }
 
 /// 工作目錄；別人的程序或已結束 ⇒ None。
@@ -595,11 +627,29 @@ mod tests {
         assert_eq!(exe_path(std::process::id()), expected);
     }
 
+    // 一份 pid 清單讀全了沒：緩衝填滿了、或自己不在裡面，都還差幾格的餘裕、差一個自己，都不算讀全。
+    #[test]
+    fn a_pid_list_is_whole_only_unfilled_and_holding_this_process() {
+        assert!(pid_list_whole(false, &[10, 42, 99], 42));
+        assert!(!pid_list_whole(true, &[10, 42, 99], 42), "填滿整塊的清單");
+        assert!(!pid_list_whole(false, &[10, 99], 42), "自己不在的清單");
+        assert!(!pid_list_whole(false, &[], 42));
+        // 在這台機器上真的讀：清單裡有自己，而且名單讀全了。
+        let (pids, whole) = all_pids_whole();
+        assert!(pids.contains(&std::process::id()), "自己不在 pid 清單裡");
+        assert!(whole, "緩衝填滿了");
+        let (map, whole) = ppid_map_whole();
+        assert!(map.contains_key(&std::process::id()), "自己的父 pid 讀不到");
+        assert!(whole, "父 pid 名單讀不全");
+    }
+
     #[test]
     fn ppid_map_tells_this_process_its_parent() {
         // SAFETY: getppid 不會失敗、沒有參數。
         let ppid = unsafe { libc::getppid() };
         assert_eq!(ppid_map().get(&std::process::id()), Some(&(ppid as u32)));
+        // pid 1 是 root 的：別的使用者的程序也讀得到父 pid，鏈才走得過 root 的 `login`
+        assert_eq!(ppid_map().get(&1), Some(&0));
     }
 
     // `task_sample` 與 `cpu_sample` 同源：自己的程序 RSS 大於 0，開始時間與 CPU tick 單位一致。

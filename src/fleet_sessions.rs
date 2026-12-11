@@ -1922,8 +1922,9 @@ pub struct ActualState {
 /// What a line's host report says of whether its claude runs now. `running` and `not_running`
 /// are a fresh report's word; `stale` is an old report's, kept in `SessionsLine::last_seen`
 /// where no reader can take it for now; `platform_not_reported` is a platform that never tells
-/// (`fleet::desired` on macOS), however old its report; `not_told` is everything else that
-/// cannot be said, with `run_reason` saying why.
+/// its desired sessions (`fleet::desired` on macOS) and whose reporting build told no
+/// `panes_told` either, however old its report; `not_told` is everything else that cannot be
+/// said, with `run_reason` saying why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
@@ -2007,9 +2008,99 @@ fn report_is_stale(updated_at: &str, now: u64, stale_secs: u64) -> bool {
 
 /// Whether this snapshot's platform never tells its desired sessions: macOS, where `desired`
 /// reads no process tree and tells `desired_sessions: None` with that error. A snapshot that
-/// does tell them (a later build) is read as any other host's.
+/// does tell them (a later build) is read as any other host's. Such a snapshot is read for
+/// whether a claude runs below the row's tmux session from its `sessions` and `panes_told`
+/// instead (below), where a build that told neither is `PlatformNotReported` as it always was.
 fn platform_never_tells(snapshot: &crate::fleet::FleetSnapshot) -> bool {
     snapshot.os == "macos" && snapshot.desired_sessions.is_none()
+}
+
+/// Whether claude `cwd` is in the directory a row names, compared in text as the other-host
+/// side compares (`normalized_key`: expanded and tidied, never canonicalized on a machine that
+/// is not this one). The snapshot does not tell its host's home, so a `~/…` row is compared by
+/// the path below the home -- the trailing components of `cwd` -- and an absolute row by the
+/// whole tidied path; a cwd that could not be read (`?`) is in no directory that can be told.
+/// The home-relative comparison is component by component: `~/a/x` ends at a component
+/// boundary of `/Users/u/a/x`, where the `a/x` tail of `/Users/u/ba/x` is only the tail of the
+/// `ba` component and is not it. This only picks among several claudes below one tmux
+/// session, so a path below a same-named directory elsewhere can at worst pick the other
+/// claude, never invent one.
+fn cwd_matches_dir(cwd: &str, dir: &str) -> bool {
+    if cwd.is_empty() || cwd == "?" {
+        return false;
+    }
+    let cwd = tidy(cwd);
+    match dir.strip_prefix("~/") {
+        Some(rest) if !rest.is_empty() => {
+            let rest = tidy(rest);
+            let suffix: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+            let parts: Vec<&str> = cwd.split('/').filter(|p| !p.is_empty()).collect();
+            !suffix.is_empty()
+                && parts.len() >= suffix.len()
+                && parts[parts.len() - suffix.len()..] == suffix[..]
+        }
+        _ => cwd == tidy(dir),
+    }
+}
+
+/// What a platform that never tells its desired sessions (macOS) says of a row, from the
+/// `sessions` its snapshot told with `panes_told` present: the claude below a pane of the
+/// row's tmux session, where several run below it the one whose cwd is the row's directory,
+/// else the lowest pid; no such claude where the pane list was read (`panes_told: true`); and
+/// a state that says nothing (`running: None`, as a snapshot that told of a session but not
+/// whether it runs does) where the pane list could not be read (`false`). `None` where the
+/// snapshot told no `panes_told` at all -- a build before it had the field, read as the
+/// platform that never tells, however its `sessions` read. HEALTH, ACTIVE, WAKE and FLAG stay
+/// untold: nothing here knows them.
+fn mac_actual(
+    snapshot: &crate::fleet::FleetSnapshot,
+    session: &str,
+    dir: Option<&str>,
+    at: &str,
+) -> Option<ActualState> {
+    let unknown = || ActualState {
+        running: None,
+        pid: None,
+        pid_start: None,
+        activity_at: None,
+        health: None,
+        health_unknown: None,
+        wake: None,
+        flag: None,
+        snapshot_at: at.to_owned(),
+    };
+    let told = snapshot.panes_told?;
+    let below: Vec<&crate::fleet::Session> = snapshot
+        .sessions
+        .iter()
+        .filter(|s| s.tmux.as_deref() == Some(session))
+        .collect();
+    // the one in the row's directory where one can be told, else the lowest pid
+    let pick = below
+        .iter()
+        .filter(|s| dir.is_some_and(|d| cwd_matches_dir(&s.cwd, d)))
+        .min_by_key(|s| s.pid)
+        .or_else(|| below.iter().min_by_key(|s| s.pid));
+    if let Some(picked) = pick {
+        return Some(ActualState {
+            running: Some(true),
+            pid: Some(picked.pid),
+            pid_start: None,
+            activity_at: None,
+            health: None,
+            health_unknown: None,
+            wake: None,
+            flag: None,
+            snapshot_at: at.to_owned(),
+        });
+    }
+    if told {
+        return Some(ActualState {
+            running: Some(false),
+            ..unknown()
+        });
+    }
+    Some(unknown())
 }
 
 /// Join each desired row with its host's latest snapshot (`claudecat_fleet`, the same read
@@ -2020,9 +2111,11 @@ fn platform_never_tells(snapshot: &crate::fleet::FleetSnapshot) -> bool {
 ///
 /// A snapshot older than `stale_secs` at `now` (or with an `updated_at` that cannot be read) is
 /// stale: its word goes to `last_seen`, `actual` is `None`, and `run_state` is `Stale` — except
-/// on a platform that never tells, which is `PlatformNotReported` however old it is. A fresh
-/// snapshot that says whether the claude runs is `Running`/`NotRunning`; everything else that
-/// cannot be said is `NotTold`, with the reason in `run_reason`.
+/// on a platform that never tells and told no `panes_told` (a build before it), which is
+/// `PlatformNotReported` however old it is. A snapshot of such a platform that does tell
+/// `panes_told` is read from its `sessions` (`mac_actual`) and goes stale as any other host's.
+/// A fresh snapshot that says whether the claude runs is `Running`/`NotRunning`; everything else
+/// that cannot be said is `NotTold`, with the reason in `run_reason`.
 pub fn sessions_lines(
     rows: &[Listed],
     snapshots: Option<&[Row]>,
@@ -2076,12 +2169,43 @@ pub fn sessions_lines(
                 .find(|d| d.session == r.session && d.window.as_deref() == r.window.as_deref())
                 .map(|d| told(d, &at));
             if platform_never_tells(&row.snapshot) {
+                // a build that told no `panes_told` reports no sessions, as it always did,
+                // however old its report is; one that did is read from its `sessions`, stale
+                // as any other host's
+                let Some(mac) = mac_actual(&row.snapshot, &r.session, r.dir.as_deref(), &at) else {
+                    return SessionsLine::from_row(
+                        r.clone(),
+                        None,
+                        None,
+                        RunState::PlatformNotReported,
+                        None,
+                        Some(at),
+                    );
+                };
+                if report_is_stale(&at, now, stale_secs) {
+                    return SessionsLine::from_row(
+                        r.clone(),
+                        None,
+                        Some(mac),
+                        RunState::Stale,
+                        None,
+                        Some(at),
+                    );
+                }
+                let (run_state, run_reason) = match mac.running {
+                    Some(true) => (RunState::Running, None),
+                    Some(false) => (RunState::NotRunning, None),
+                    None => (
+                        RunState::NotTold,
+                        Some("the snapshot does not say whether it runs".to_owned()),
+                    ),
+                };
                 return SessionsLine::from_row(
                     r.clone(),
+                    Some(mac),
                     None,
-                    None,
-                    RunState::PlatformNotReported,
-                    None,
+                    run_state,
+                    run_reason,
                     Some(at),
                 );
             }
@@ -2230,12 +2354,15 @@ pub const RESTART_TO_APPLY: &str = "restart-to-apply";
 /// for none; AIB_NAME is what the row would export. FLAG is the snapshot's, with
 /// `restart-to-apply` added (`note_aib`). RUN is `yes` or `no` where a fresh report said so,
 /// `? (yes 3h ago)`/`? (no 3h ago)` where a stale one did then (`?` where it did not say),
-/// `n/a` where the platform never reports sessions, and `-` where it was not told; a stale
+/// `n/a` where the reporting build does not report it yet (a platform that never tells its
+/// desired sessions, told of no `panes_told`), and `-` where it was not told; a stale
 /// line's PID, ACTIVE, HEALTH, WAKE and FLAG are `-`, its `last_seen` being not now. ACTIVE and
 /// SNAP are ages, SNAP wherever the host has a snapshot, said of this line or not; HEALTH is
 /// `?<status>` where the health cannot be told because the reporting build did
-/// not know the claude's pid-file status (`health_unknown`); everything not told is `-`. Under
-/// the table, one line says a platform does not report sessions where one was shown, and a
+/// not know the claude's pid-file status (`health_unknown`); everything not told is `-`. On a
+/// Mac RUN says only that a claude is below a pane of that tmux session, not that it is in the
+/// foreground. Under
+/// the table, one line says a reporting build does not report it yet where one was shown, and a
 /// legend for `?` where a stale line was. Every
 /// cell goes through `printable`, `args` and `env` (masked, `shown_env`) as JSON included: JSON
 /// escapes C0 itself, and would let DEL and C1 through as they are.
@@ -2390,7 +2517,7 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
         .iter()
         .any(|l| l.run_state == RunState::PlatformNotReported)
     {
-        out.push_str("n/a: this platform does not report sessions\n");
+        out.push_str("n/a: the reporting build does not report sessions yet\n");
     }
     if lines.iter().any(|l| l.run_state == RunState::Stale) {
         out.push_str(
@@ -5032,13 +5159,38 @@ mod tests {
         );
     }
 
-    /// A snapshot as a macOS host pushes it: the desired report cannot be told there, fresh or old.
+    /// A snapshot as an older macOS build pushes it: the desired report cannot be told there
+    /// and no `panes_told` either, fresh or old.
     fn a_mac_snapshot(host: &str, age: u64) -> Row {
         let mut row = a_snapshot(host, age, vec![], vec![]);
         row.snapshot.os = "macos".into();
         row.snapshot.desired_sessions = None;
         row.snapshot.undesired_sessions = None;
         row.snapshot.desired_sessions_error = Some("no process tree to read on this OS".to_owned());
+        row
+    }
+
+    /// One claude a macOS snapshot told of, in tmux session `tmux` at `cwd`.
+    fn mac_session(pid: u32, cwd: &str, tmux: Option<&str>) -> crate::fleet::Session {
+        crate::fleet::Session {
+            pid,
+            cwd: cwd.to_owned(),
+            cpu_percent: 0.0,
+            elapsed_secs: 0,
+            tmux: tmux.map(str::to_owned),
+        }
+    }
+
+    /// A macOS snapshot told by the new build: `told` of its pane list and its `sessions`.
+    fn a_mac_snapshot_told(
+        host: &str,
+        age: u64,
+        told: Option<bool>,
+        sessions: Vec<crate::fleet::Session>,
+    ) -> Row {
+        let mut row = a_mac_snapshot(host, age);
+        row.snapshot.panes_told = told;
+        row.snapshot.sessions = sessions;
         row
     }
 
@@ -5119,7 +5271,7 @@ mod tests {
             "{out}"
         );
         assert_eq!(
-            out.matches("this platform does not report sessions")
+            out.matches("reporting build does not report sessions")
                 .count(),
             0,
             "{out}"
@@ -5212,7 +5364,8 @@ mod tests {
         assert!(!out.contains("ago"), "{out}");
     }
 
-    /// macOS tells nothing of its desired sessions, fresh or three hours old: both are
+    /// macOS by a build that told nothing of its desired sessions and no `panes_told` (as
+    /// `a_mac_snapshot` reads), fresh or three hours old: both are
     /// `platform_not_reported` and `n/a`, with one line under the table saying so.
     #[test]
     fn macos_is_platform_not_reported_fresh_and_old() {
@@ -5237,7 +5390,7 @@ mod tests {
         assert!(lines.iter().all(|l| l.snapshot_at.is_some()));
         let out = render_sessions_table(&lines, LISTING_NOW);
         assert_eq!(
-            out.matches("n/a: this platform does not report sessions")
+            out.matches("n/a: the reporting build does not report sessions yet")
                 .count(),
             1,
             "{out}"
@@ -5255,6 +5408,282 @@ mod tests {
         assert!(v
             .iter()
             .all(|l| l["actual"] == Value::Null && l["last_seen"] == Value::Null));
+    }
+
+    /// A macOS snapshot that told its `panes_told`: a claude below the row's tmux session is
+    /// `running` (its pid, nothing else known), none below it where the pane list was read is
+    /// `not_running`, and none where it was not is `not_told` with the reason the other
+    /// not-told rows use. RUN on a Mac means a claude below a pane of that tmux session, not
+    /// that it is in the foreground.
+    #[test]
+    fn macos_with_panes_told_says_whether_a_claude_runs_below_the_session() {
+        let rows = || {
+            vec![
+                a_row("mac-run", "bsr", None),
+                a_row("mac-stop", "bsr", None),
+                a_row("mac-mute", "bsr", None),
+                a_row("mac-old", "bsr", None),
+            ]
+        };
+        let snapshots = vec![
+            // a claude below a pane of the row's tmux session; another below a session whose
+            // name only starts the same is not it, and a tmux-less one is not either
+            a_mac_snapshot_told(
+                "mac-run",
+                60,
+                Some(true),
+                vec![
+                    mac_session(99, "/Users/u/bsr2", Some("bsr2")),
+                    mac_session(4242, "/Users/u/elsewhere", Some("bsr")),
+                    mac_session(55, "/Users/u/nowhere", None),
+                ],
+            ),
+            a_mac_snapshot_told(
+                "mac-stop",
+                60,
+                Some(true),
+                vec![mac_session(99, "/Users/u/bsr2", Some("bsr2"))],
+            ),
+            a_mac_snapshot_told("mac-mute", 60, Some(false), vec![]),
+            // an older build: no `panes_told`, and a matching claude changes nothing
+            a_mac_snapshot_told(
+                "mac-old",
+                60,
+                None,
+                vec![mac_session(4242, "/Users/u/x", Some("bsr"))],
+            ),
+        ];
+        let (lines, undesired) = sessions_lines(&rows(), Some(&snapshots), LISTING_NOW, 30 * 60);
+        let line = |host: &str| lines.iter().find(|l| l.host == host).unwrap();
+        let run = line("mac-run");
+        assert_eq!(run.run_state, RunState::Running);
+        assert_eq!(
+            (
+                run.actual.as_ref().and_then(|a| a.running),
+                run.actual.as_ref().and_then(|a| a.pid),
+                run.actual.as_ref().and_then(|a| a.activity_at.as_deref()),
+                run.actual.as_ref().and_then(|a| a.health.as_deref()),
+                run.actual.as_ref().and_then(|a| a.wake.as_deref()),
+                run.actual.as_ref().and_then(|a| a.flag.as_deref()),
+            ),
+            (Some(true), Some(4242), None, None, None, None),
+            "HEALTH, ACTIVE, WAKE and FLAG stay untold on a Mac"
+        );
+        assert!(run.last_seen.is_none());
+        let stop = line("mac-stop");
+        assert_eq!(stop.run_state, RunState::NotRunning);
+        assert_eq!(
+            (
+                stop.actual.as_ref().and_then(|a| a.running),
+                stop.actual.as_ref().and_then(|a| a.pid),
+            ),
+            (Some(false), None)
+        );
+        let mute = line("mac-mute");
+        assert_eq!(mute.run_state, RunState::NotTold);
+        assert_eq!(
+            mute.run_reason.as_deref(),
+            Some("the snapshot does not say whether it runs")
+        );
+        assert_eq!(mute.actual.as_ref().and_then(|a| a.running), None);
+        let old = line("mac-old");
+        assert_eq!(old.run_state, RunState::PlatformNotReported);
+        assert!(old.actual.is_none() && old.last_seen.is_none());
+        // no claude beyond the list is ever a Mac line: its snapshot tells no undesired ones
+        assert!(undesired.is_empty(), "{undesired:?}");
+
+        let out = render_sessions_table(&lines, LISTING_NOW);
+        let shown = |host: &str| squeeze(out.lines().find(|l| l.contains(host)).unwrap());
+        assert!(shown("mac-run").contains(" yes 4242 "), "{out}");
+        assert!(
+            shown("mac-stop").split_whitespace().any(|w| w == "no"),
+            "{out}"
+        );
+        assert!(
+            shown("mac-mute").split_whitespace().any(|w| w == "-"),
+            "{out}"
+        );
+        assert!(
+            shown("mac-old").split_whitespace().any(|w| w == "n/a"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("n/a: the reporting build does not report sessions yet")
+                .count(),
+            1,
+            "{out}"
+        );
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        let of = |host: &str| v.iter().find(|l| l["host"] == host).unwrap().clone();
+        // `actual` has a Linux row's keys, null (absent) where not known
+        assert_eq!(
+            of("mac-run")["actual"],
+            json!({"running": true, "pid": 4242, "snapshot_at": "2026-11-20T10:10:12Z"})
+        );
+        assert_eq!(of("mac-run")["run_state"], "running");
+        assert_eq!(of("mac-run")["run_reason"], Value::Null);
+        assert_eq!(
+            of("mac-stop")["actual"],
+            json!({"running": false, "snapshot_at": "2026-11-20T10:10:12Z"})
+        );
+        assert_eq!(of("mac-stop")["run_state"], "not_running");
+        assert_eq!(of("mac-mute")["run_state"], "not_told");
+        assert_eq!(
+            of("mac-mute")["run_reason"],
+            "the snapshot does not say whether it runs"
+        );
+        assert_eq!(
+            of("mac-mute")["actual"]["snapshot_at"],
+            "2026-11-20T10:10:12Z"
+        );
+        assert!(of("mac-mute")["actual"].get("running").is_none(), "{v:?}");
+        assert_eq!(of("mac-old")["run_state"], "platform_not_reported");
+        assert_eq!(of("mac-old")["actual"], Value::Null);
+    }
+
+    /// Several claudes below one Mac tmux session: the one in the row's directory is the row's,
+    /// else the lowest pid -- and a matching claude is running even where the pane list is
+    /// told not told (its `tmux` was told by a read list to be there at all).
+    #[test]
+    fn macos_picks_the_claude_in_the_rows_directory_else_the_lowest_pid() {
+        // `a_row`'s directory as stored is `~/c/agent-portal-tpm`
+        let mut row = a_row("mac", "bsr", None);
+        row.dir = Some("~/work".into());
+        let pick = |sessions: Vec<crate::fleet::Session>| {
+            sessions_lines(
+                std::slice::from_ref(&row),
+                Some(&[a_mac_snapshot_told("mac", 60, Some(false), sessions)]),
+                LISTING_NOW,
+                30 * 60,
+            )
+            .0[0]
+                .actual
+                .as_ref()
+                .and_then(|a| a.pid)
+        };
+        assert_eq!(
+            pick(vec![
+                mac_session(200, "/Users/u/other", Some("bsr")),
+                mac_session(300, "/Users/u/work", Some("bsr")),
+            ]),
+            Some(300),
+            "the one in the row's directory, as stored under `~/`"
+        );
+        assert_eq!(
+            pick(vec![
+                mac_session(300, "/Users/u/other", Some("bsr")),
+                mac_session(200, "?", Some("bsr")),
+            ]),
+            Some(200),
+            "no directory told: the lowest pid"
+        );
+        assert_eq!(
+            pick(vec![
+                mac_session(300, "/Users/u/work/deep", Some("bsr")),
+                mac_session(200, "/Users/u/work", Some("bsr")),
+            ]),
+            Some(200),
+            "a directory below the row's is not the row's directory"
+        );
+        // an absolute row directory is compared whole, tidied
+        let mut abs = a_row("mac", "bsr", None);
+        abs.dir = Some("/Users/u/work/".into());
+        let (lines, _) = sessions_lines(
+            &[abs],
+            Some(&[a_mac_snapshot_told(
+                "mac",
+                60,
+                Some(true),
+                vec![
+                    mac_session(200, "/Users/u/other", Some("bsr")),
+                    mac_session(300, "/Users/u/work", Some("bsr")),
+                ],
+            )]),
+            LISTING_NOW,
+            30 * 60,
+        );
+        assert_eq!(lines[0].actual.as_ref().and_then(|a| a.pid), Some(300));
+    }
+
+    /// `cwd_matches_dir` on a `~/…` row: the path below the home matches only at a path
+    /// boundary -- `~/a/x` is `/Users/u/a/x`, not `/Users/u/ba/x` (where `a/x` is only the
+    /// tail of the `ba` component) and not a directory below it.
+    #[test]
+    fn cwd_matches_dir_matches_a_home_relative_dir_only_at_a_path_boundary() {
+        assert!(cwd_matches_dir("/Users/u/a/x", "~/a/x"));
+        assert!(cwd_matches_dir("/a/x", "~/a/x"));
+        assert!(!cwd_matches_dir("/Users/u/ba/x", "~/a/x"));
+        assert!(!cwd_matches_dir("/Users/u/a/x2", "~/a/x"));
+        assert!(!cwd_matches_dir("/Users/u/a/x/deep", "~/a/x"));
+        assert!(!cwd_matches_dir("?", "~/a/x"));
+        assert!(!cwd_matches_dir("", "~/a/x"));
+        assert!(cwd_matches_dir("/Users/u/a/x/", "/Users/u/a/x"));
+        assert!(!cwd_matches_dir("/Users/u/ba/x", "/Users/u/a/x"));
+    }
+
+    /// A stale Mac report is stale as any host's: RUN says what it said then, `actual` is null
+    /// and the old word is in `last_seen` -- for the yes, the no and the not-told alike. Only
+    /// the older build's `n/a` is stale-proof, as it always was.
+    #[test]
+    fn a_stale_mac_report_is_shown_as_then_not_now() {
+        let rows = vec![
+            a_row("mac-yes", "bsr", None),
+            a_row("mac-no", "bsr", None),
+            a_row("mac-mute", "bsr", None),
+            a_row("mac-old", "bsr", None),
+        ];
+        let snapshots = vec![
+            a_mac_snapshot_told(
+                "mac-yes",
+                10_800,
+                Some(true),
+                vec![mac_session(4242, "/Users/u/x", Some("bsr"))],
+            ),
+            a_mac_snapshot_told("mac-no", 10_800, Some(true), vec![]),
+            a_mac_snapshot_told("mac-mute", 10_800, Some(false), vec![]),
+            a_mac_snapshot_told(
+                "mac-old",
+                10_800,
+                None,
+                vec![mac_session(4242, "/Users/u/x", Some("bsr"))],
+            ),
+        ];
+        let (lines, _) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
+        let line = |host: &str| lines.iter().find(|l| l.host == host).unwrap();
+        assert_eq!(line("mac-yes").run_state, RunState::Stale);
+        assert!(line("mac-yes").actual.is_none());
+        assert_eq!(
+            (
+                line("mac-yes").last_seen.as_ref().and_then(|a| a.running),
+                line("mac-yes").last_seen.as_ref().and_then(|a| a.pid),
+            ),
+            (Some(true), Some(4242))
+        );
+        assert_eq!(line("mac-no").run_state, RunState::Stale);
+        assert_eq!(
+            line("mac-no").last_seen.as_ref().and_then(|a| a.running),
+            Some(false)
+        );
+        assert_eq!(line("mac-mute").run_state, RunState::Stale);
+        assert_eq!(
+            line("mac-mute").last_seen.as_ref().and_then(|a| a.running),
+            None
+        );
+        assert_eq!(line("mac-old").run_state, RunState::PlatformNotReported);
+        assert!(line("mac-old").last_seen.is_none());
+
+        let out = render_sessions_table(&lines, LISTING_NOW);
+        assert!(out.contains("? (yes 3h ago)"), "{out}");
+        assert!(out.contains("? (no 3h ago)"), "{out}");
+        let mute_line = out.lines().find(|l| l.contains("mac-mute")).unwrap();
+        assert!(squeeze(mute_line).contains(" ? "), "{out}");
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        let yes = v.iter().find(|l| l["host"] == "mac-yes").unwrap();
+        assert_eq!(yes["run_state"], "stale");
+        assert_eq!(yes["actual"], Value::Null);
+        assert_eq!(yes["last_seen"]["running"], json!(true));
+        assert_eq!(yes["last_seen"]["pid"], json!(4242));
+        assert_eq!(yes["run_reason"], Value::Null);
     }
 
     /// What `not_told` says and why: no snapshot for the host, the snapshots unreadable, the
