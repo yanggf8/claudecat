@@ -1,12 +1,18 @@
-//! Per-machine tool reporting: the version first line of `codex`, `turso` and `wrangler`, and
-//! whether each is logged in. Report-only: drift and login problems are detected and shown, never
-//! repaired from here.
+//! Per-machine tool reporting: the version first line of `codex`, `turso`, `wrangler` and `agy`,
+//! and whether the first three are logged in. Report-only: drift and login problems are detected
+//! and shown, never repaired from here. `agy` has no login probe at all -- there is no known one
+//! that costs no quota (`agy -p` runs a model), so its `logged_in` is never told.
 //!
 //! The triple state is the point. At the snapshot level `tools: None` is a row of a build that told
 //! nothing. At the tool level `codex: None` is the binary not being found on that host. Below that,
 //! `Some(ToolInfo { version: None, .. })` is the binary being there but its probe failing or timing
 //! out, and `logged_in: None` is the login state being unknown. Nothing here is guessed into a
 //! value the probe did not produce.
+//!
+//! `agy` has one state more: `agy: None` at the `Tools` level is a row of a build before `agy`
+//! was told, which is not the same as `agy: Some(None)`, the binary not being found. The key is
+//! absent for the first and `null` for the second, so a row of either kind reads back the same
+//! through `fleet --json` and `fleet tools --json`; a build before `agy` ignores the key.
 //!
 //! Nothing secret leaves this module: the version probes keep a first line of stdout only, the
 //! codex login probe discards all output and keeps only whether it succeeded, and the turso and
@@ -40,15 +46,85 @@ pub struct ToolInfo {
 
 /// The tools every machine depends on, as one machine reports them. A tool that is `None` here is
 /// the binary not being found on that host, which is not the same as a probe that failed.
+///
+/// `agy` is one level deeper: the outer `None` is a row of a build before `agy` was told (the
+/// key is absent), `Some(None)` the binary not being found (the key is `null`), and
+/// `Some(Some(..))` what its version probe told. A row of a build before this one has no `agy`
+/// key at all, and reading one back writes none.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Tools {
     pub codex: Option<ToolInfo>,
     pub turso: Option<ToolInfo>,
     pub wrangler: Option<ToolInfo>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_agy_field",
+        serialize_with = "serialize_agy_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agy: Option<Option<ToolInfo>>,
 }
 
-/// The whole of the subprocess probes together: version probes first, then the codex login probe,
-/// each with what of the four seconds is left. This is these probes' own bound: a caller with a
+/// Writes the `agy` field as its three states are told: an untold agy is skipped by the field's
+/// `skip_serializing_if`, an absent one is `null`, and a present one is its `ToolInfo` object.
+fn serialize_agy_field<S>(
+    field: &Option<Option<ToolInfo>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match field {
+        Some(Some(info)) => info.serialize(serializer),
+        // untold never reaches here (the field is skipped); absent is null
+        _ => serializer.serialize_none(),
+    }
+}
+
+/// Reads the `agy` field as its three states are told. A plain `Option<Option<ToolInfo>>` cannot:
+/// serde_json answers both a missing key (the field's default) and an explicit `null` with the
+/// outer `None`, so absent would read back as untold. Here a missing key still defaults to the
+/// outer `None`, an explicit `null` is `Some(None)`, and an object is `Some(Some(..))`.
+fn deserialize_agy_field<'de, D>(deserializer: D) -> Result<Option<Option<ToolInfo>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct AgyField;
+    impl<'de> serde::de::Visitor<'de> for AgyField {
+        type Value = Option<Option<ToolInfo>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("null, or an agy report object")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(None))
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(Some(None))
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            Ok(Some(Some(ToolInfo::deserialize(deserializer)?)))
+        }
+    }
+    deserializer.deserialize_option(AgyField)
+}
+
+/// The whole of the subprocess probes together: the codex, turso and wrangler version probes,
+/// then the codex login probe, and the `agy` version probe last, each with what of the four
+/// seconds is left. `agy` goes last so a probe of it that hangs eats only its own remaining
+/// share, never the codex login probe's. This is these probes' own bound: a caller with a
 /// deadline of its own (`fleet::collect_within`) lowers it to what is left, never raises it.
 pub(crate) const TOTAL_BUDGET: Duration = Duration::from_secs(4);
 /// How much of a version's first line is kept, in characters, as `short_build` in `fleet_view`
@@ -70,25 +146,61 @@ pub(crate) fn collect_tools_within(budget: Duration) -> Option<Tools> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
-    Some(collect_tools_with(
+    Some(collect_tools_with_program_path(
         &|program, args, budget| run_bounded(program, args, budget),
         home.as_deref(),
+        std::env::var_os("PATH"),
         crate::gate::unix_now(),
         budget.min(TOTAL_BUDGET),
     ))
+}
+
+/// Where `agy` is run from, given the `PATH` in effect and this machine's home: the executable
+/// named `agy` on that `PATH` first, else a file at `~/.local/bin/agy` -- the place it installs
+/// itself, which a systemd service's or an ssh command's `PATH` has not (the trap `gate`'s cort
+/// lookup, `find_executable_on_path`/`find_under_home`, already answers). The fallback file is
+/// taken as it stands, executable or not: one that is there but cannot run is a probe that
+/// failed, where a file in neither place is absent. Nowhere at all, the bare name is run, and
+/// the runner's not-found is the absent above.
+fn agy_program(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> String {
+    if let Some(found) = crate::gate::find_executable_on_path("agy", path) {
+        return found.to_string_lossy().into_owned();
+    }
+    if let Some(home) = home {
+        if let Some(found) = crate::gate::find_under_home(home, &[".local/bin/agy"], false) {
+            return found.to_string_lossy().into_owned();
+        }
+    }
+    "agy".to_owned()
 }
 
 /// The tools report, with the runner and the home injected so a test decides what the probes see
 /// without touching the PATH, the developer's real binaries, or its real config files.
 ///
 /// Every subprocess takes at most what is left of `budget`, shared over all of them together: the
-/// three version probes in order (codex, turso, wrangler), then the codex login probe. A probe
+/// codex, turso and wrangler version probes in order, then the codex login probe, and `agy`'s
+/// version probe last of all -- so a hung `agy` cannot use up the budget the codex login probe
+/// needs and turn a codex cell that is right today into `?`. A probe
 /// past its share fails as `None` where it stands; no probe's failure stops the rest. A login probe
 /// runs only where that tool's version probe produced a version: a binary whose version could not
-/// be read is not asked about its login either.
+/// be read is not asked about its login either. No `PATH` is consulted for `agy` here: only
+/// `~/.local/bin/agy` under `home`, else the bare name -- the runner decides what that finds.
 pub fn collect_tools_with(
     runner: &dyn Fn(&str, &[&str], Duration) -> BoundedOutcome,
     home: Option<&Path>,
+    now: u64,
+    budget: Duration,
+) -> Tools {
+    collect_tools_with_program_path(runner, home, None, now, budget)
+}
+
+/// `collect_tools_with` with the `PATH` in effect given, for the one tool looked for on it
+/// (`agy`, see `agy_program`): where that `PATH` names an executable `agy`, it is the program
+/// run, ahead of `~/.local/bin/agy`.
+pub(crate) fn collect_tools_with_program_path(
+    runner: &dyn Fn(&str, &[&str], Duration) -> BoundedOutcome,
+    home: Option<&Path>,
+    path: Option<std::ffi::OsString>,
     now: u64,
     budget: Duration,
 ) -> Tools {
@@ -97,18 +209,19 @@ pub fn collect_tools_with(
     let codex_version = version_of(runner, "codex", remaining());
     let turso_version = version_of(runner, "turso", remaining());
     let wrangler_version = version_of(runner, "wrangler", remaining());
+    // The codex login probe runs before `agy`'s version probe: `agy` is last, so a probe of it
+    // that hangs eats only what is left after every other tool's answer is already told.
+    let codex_logged_in = if codex_version.as_ref().is_some_and(Option::is_some) {
+        codex_logged_in(runner, remaining())
+    } else {
+        None
+    };
+    let agy_version = version_of(runner, &agy_program(path.as_deref(), home), remaining());
 
-    let codex = codex_version.map(|version| {
-        let logged_in = if version.is_some() {
-            codex_logged_in(runner, remaining())
-        } else {
-            None
-        };
-        ToolInfo {
-            version,
-            logged_in,
-            login_expires_at: None,
-        }
+    let codex = codex_version.map(|version| ToolInfo {
+        version,
+        logged_in: codex_logged_in,
+        login_expires_at: None,
     });
     let turso = turso_version.map(|version| {
         let (logged_in, login_expires_at) = if version.is_some() {
@@ -134,10 +247,17 @@ pub fn collect_tools_with(
             login_expires_at,
         }
     });
+    // `agy` has no login probe to ask after its version: `logged_in` stays untold, never a guess.
+    let agy = agy_version.map(|version| ToolInfo {
+        version,
+        logged_in: None,
+        login_expires_at: None,
+    });
     Tools {
         codex,
         turso,
         wrangler,
+        agy: Some(agy),
     }
 }
 
@@ -436,6 +556,11 @@ mod tests {
         );
         assert_eq!(tools.turso, None);
         assert_eq!(tools.wrangler, None);
+        assert_eq!(
+            tools.agy,
+            Some(None),
+            "agy told, and not there: the inner None, where a build before it told nothing"
+        );
 
         let mut map = HashMap::new();
         map.insert("codex --version", Fake::Failed);
@@ -444,6 +569,7 @@ mod tests {
             Fake::Ran(false, "turso version v9\n".into()),
         );
         map.insert("wrangler --version", Fake::Ran(true, "\n".into()));
+        map.insert("agy --version", Fake::Failed);
         let tools = tools_with(map, None);
         for tool in [&tools.codex, &tools.turso, &tools.wrangler] {
             let info = tool.as_ref().expect("present");
@@ -451,6 +577,14 @@ mod tests {
             assert_eq!(info.logged_in, None, "and no login is asked of it");
             assert_eq!(info.login_expires_at, None);
         }
+        let agy = tools
+            .agy
+            .clone()
+            .expect("agy told by this build")
+            .expect("present");
+        assert_eq!(agy.version, None, "a failed agy probe is not absent");
+        assert_eq!(agy.logged_in, None);
+        assert_eq!(agy.login_expires_at, None);
     }
 
     #[test]
@@ -546,6 +680,15 @@ mod tests {
                 "not probed is unknown, not absent"
             );
         }
+        assert_eq!(
+            tools.agy,
+            Some(Some(ToolInfo {
+                version: None,
+                logged_in: None,
+                login_expires_at: None,
+            })),
+            "agy too is told, and unknown rather than absent"
+        );
     }
 
     #[test]
@@ -554,6 +697,14 @@ mod tests {
         // nothing was asked, so nothing can be told absent -- every tool is present with
         // everything unknown, exactly as a timed-out probe is told.
         let tools = collect_tools_within(Duration::ZERO).unwrap();
+        assert_eq!(
+            tools.agy,
+            Some(Some(ToolInfo {
+                version: None,
+                logged_in: None,
+                login_expires_at: None,
+            }))
+        );
         for tool in [tools.codex, tools.turso, tools.wrangler] {
             assert_eq!(
                 tool,
@@ -734,13 +885,467 @@ mod tests {
                 logged_in: Some(true),
                 login_expires_at: Some("2027-01-02T03:04:05Z".into()),
             }),
+            agy: Some(None),
         };
         let v = serde_json::to_value(&tools).unwrap();
         assert_eq!(v["codex"], serde_json::json!({}));
         assert!(v["turso"].is_null(), "{v}");
         assert_eq!(v["wrangler"]["version"], "4.131.2");
         assert_eq!(v["wrangler"]["logged_in"], true);
+        assert!(v["agy"].is_null(), "agy told and absent is null: {v}");
         // and it all reads back
         assert_eq!(serde_json::from_value::<Tools>(v).unwrap(), tools);
+
+        // agy not told at all (a build before it): no key here, and none read back
+        let untold = Tools {
+            agy: None,
+            ..tools.clone()
+        };
+        let v = serde_json::to_value(&untold).unwrap();
+        assert!(v.get("agy").is_none(), "{v}");
+        assert_eq!(serde_json::from_value::<Tools>(v.clone()).unwrap(), untold);
+        // a row a build before `agy` wrote reads with agy untold, and writes back untold
+        let old: Tools =
+            serde_json::from_str(r#"{"codex":null,"turso":null,"wrangler":{"version":"4.131.2"}}"#)
+                .unwrap();
+        assert_eq!(old.agy, None);
+        assert!(serde_json::to_value(&old).unwrap().get("agy").is_none());
+
+        // a build before `agy` reads a row of this build: the key is simply not its field
+        #[derive(Deserialize)]
+        struct ToolsBeforeAgy {
+            #[allow(dead_code)]
+            codex: Option<ToolInfo>,
+            #[allow(dead_code)]
+            turso: Option<ToolInfo>,
+            wrangler: Option<ToolInfo>,
+        }
+        let told = Tools {
+            agy: Some(Some(ToolInfo {
+                version: Some("1.5.28".into()),
+                logged_in: None,
+                login_expires_at: None,
+            })),
+            ..tools
+        };
+        let v = serde_json::to_value(&told).unwrap();
+        assert_eq!(v["agy"], serde_json::json!({"version": "1.5.28"}));
+        let before: ToolsBeforeAgy = serde_json::from_value(v).unwrap();
+        assert_eq!(before.wrangler.unwrap().version.as_deref(), Some("4.131.2"));
+    }
+
+    /// A runner that records every call as `"<program> <args…>"` and answers from `map` by that
+    /// string: what a probe ran is what the test decides, without a real binary.
+    fn recording_runner(
+        map: HashMap<String, Fake>,
+        calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    ) -> impl Fn(&str, &[&str], Duration) -> BoundedOutcome {
+        move |program, args, _budget| {
+            let key = format!("{program} {}", args.join(" "));
+            calls.borrow_mut().push(key.clone());
+            match map.get(&key) {
+                Some(Fake::Ran(success, out)) => {
+                    BoundedOutcome::Ran(status_of(*success), out.clone())
+                }
+                Some(Fake::Failed) => BoundedOutcome::Failed,
+                None => BoundedOutcome::NotFound,
+            }
+        }
+    }
+
+    fn executable(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn agy_is_probed_last_after_the_codex_login_probe_and_no_login_probe_runs_for_it() {
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut map: HashMap<String, Fake> = HashMap::new();
+        for (key, out) in [
+            ("codex --version", "codex-cli 0.174.0\n"),
+            ("turso --version", "turso version v1.0.32\n"),
+            ("wrangler --version", "4.131.2\n"),
+            ("agy --version", "1.5.28\nSECRET-OUTPUT\n"),
+            ("codex login status", ""),
+        ] {
+            let success = key != "codex login status";
+            map.insert(key.to_owned(), Fake::Ran(success, out.into()));
+        }
+        let tools = collect_tools_with(
+            &recording_runner(map, std::rc::Rc::clone(&calls)),
+            None,
+            NOW,
+            Duration::from_secs(4),
+        );
+        assert_eq!(
+            *calls.borrow(),
+            [
+                "codex --version",
+                "turso --version",
+                "wrangler --version",
+                "codex login status",
+                "agy --version",
+            ],
+            "agy's version probe is last of all, after the codex login probe, and the only agy \
+             call there is: no login probe is ever run for it (agy -p runs a model)"
+        );
+        let agy = tools.agy.clone().unwrap().unwrap();
+        assert_eq!(agy.version.as_deref(), Some("1.5.28"));
+        assert_eq!(
+            agy.logged_in, None,
+            "agy's login is left out, never guessed"
+        );
+        let v = serde_json::to_value(&tools).unwrap();
+        assert_eq!(v["agy"], serde_json::json!({"version": "1.5.28"}), "{v}");
+        assert!(!serde_json::to_string(&tools)
+            .unwrap()
+            .contains("SECRET-OUTPUT"));
+    }
+
+    #[test]
+    fn an_agy_found_in_the_local_bin_is_run_from_there() {
+        let home = tempfile::tempdir().unwrap();
+        let local = home.path().join(".local/bin/agy");
+        executable(&local, "#!/bin/sh\necho 1.5.28\n");
+        // Answered by the recording fake, as the PATH-first test below: no real binary is
+        // run, so no other test forking meanwhile can make the script `Text file busy`.
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut map: HashMap<String, Fake> = HashMap::new();
+        map.insert(
+            format!("{} --version", local.to_string_lossy()),
+            Fake::Ran(true, "1.5.28\n".into()),
+        );
+        let tools = collect_tools_with(
+            &recording_runner(map, std::rc::Rc::clone(&calls)),
+            Some(home.path()),
+            NOW,
+            Duration::from_secs(4),
+        );
+        assert_eq!(
+            *calls.borrow(),
+            [
+                "codex --version".to_owned(),
+                "turso --version".to_owned(),
+                "wrangler --version".to_owned(),
+                format!("{} --version", local.to_string_lossy()),
+            ],
+            "no PATH at all here, so ~/.local/bin/agy is the program run, last"
+        );
+        assert_eq!(
+            tools.agy.unwrap().unwrap().version.as_deref(),
+            Some("1.5.28")
+        );
+    }
+
+    #[test]
+    fn an_agy_on_the_path_wins_over_the_one_in_the_local_bin() {
+        let home = tempfile::tempdir().unwrap();
+        let local = home.path().join(".local/bin/agy");
+        executable(&local, "#!/bin/sh\necho 0.0.0-local\n");
+        let bin = tempfile::tempdir().unwrap();
+        let on_path = bin.path().join("agy");
+        executable(&on_path, "#!/bin/sh\necho 1.5.28\n");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut map: HashMap<String, Fake> = HashMap::new();
+        map.insert(
+            format!("{} --version", on_path.to_string_lossy()),
+            Fake::Ran(true, "1.5.28\n".into()),
+        );
+        map.insert(
+            format!("{} --version", local.to_string_lossy()),
+            Fake::Ran(true, "0.0.0-local\n".into()),
+        );
+        let tools = collect_tools_with_program_path(
+            &recording_runner(map, std::rc::Rc::clone(&calls)),
+            Some(home.path()),
+            Some(bin.path().as_os_str().to_owned()),
+            NOW,
+            Duration::from_secs(4),
+        );
+        assert!(
+            calls
+                .borrow()
+                .iter()
+                .any(|c| c == &format!("{} --version", on_path.to_string_lossy())),
+            "the PATH agy is probed: {:?}",
+            calls.borrow()
+        );
+        assert!(
+            !calls
+                .borrow()
+                .iter()
+                .any(|c| c.starts_with(local.to_string_lossy().as_ref())),
+            "the ~/.local/bin agy is not reached: {:?}",
+            calls.borrow()
+        );
+        assert_eq!(
+            tools.agy.unwrap().unwrap().version.as_deref(),
+            Some("1.5.28"),
+            "the PATH version, not the local bin's"
+        );
+    }
+
+    #[test]
+    fn the_local_bin_agy_is_the_fallback_when_the_path_has_none() {
+        let home = tempfile::tempdir().unwrap();
+        let local = home.path().join(".local/bin/agy");
+        executable(&local, "#!/bin/sh\necho 1.5.28\n");
+        // a PATH that is there, and holds no `agy`: the fallback under home is still the one run
+        let bin = tempfile::tempdir().unwrap();
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut map: HashMap<String, Fake> = HashMap::new();
+        map.insert(
+            format!("{} --version", local.to_string_lossy()),
+            Fake::Ran(true, "1.5.28\n".into()),
+        );
+        let tools = collect_tools_with_program_path(
+            &recording_runner(map, std::rc::Rc::clone(&calls)),
+            Some(home.path()),
+            Some(bin.path().as_os_str().to_owned()),
+            NOW,
+            Duration::from_secs(4),
+        );
+        assert!(
+            calls
+                .borrow()
+                .iter()
+                .any(|c| c == &format!("{} --version", local.to_string_lossy())),
+            "the ~/.local/bin agy is probed: {:?}",
+            calls.borrow()
+        );
+        assert_eq!(
+            tools.agy.unwrap().unwrap().version.as_deref(),
+            Some("1.5.28")
+        );
+    }
+
+    const WITHIN_PATH_HELPER_ENV: &str = "CLAUDECAT_FLEET_TOOLS_WITHIN_PATH_HELPER";
+    const WITHIN_PATH_REPORT_PREFIX: &str = "fleet-tools-within-path-helper:";
+
+    /// The `collect_tools_within` half of `collect_tools_within_really_passes_the_path_on`,
+    /// run in a process of its own: it does nothing unless the outer test re-executes this
+    /// test binary with the helper env var set (see there for why), and then reports the
+    /// `agy` version `collect_tools_within` told.
+    #[test]
+    fn collect_tools_within_passes_the_path_on_helper() {
+        if std::env::var_os(WITHIN_PATH_HELPER_ENV).is_none() {
+            return;
+        }
+        let tools = collect_tools_within(Duration::from_secs(4)).expect("tools are told");
+        let version = match &tools.agy {
+            Some(Some(info)) => info.version.clone().unwrap_or_default(),
+            Some(None) => "absent".to_owned(),
+            None => "untold".to_owned(),
+        };
+        println!("{WITHIN_PATH_REPORT_PREFIX}agy_version={version}");
+    }
+
+    #[test]
+    fn collect_tools_within_really_passes_the_path_on() {
+        // `collect_tools_within` reads this process's PATH and HOME, which a parallel test
+        // must not be asked to share, so re-execute this test binary with --exact on the
+        // helper above (single-threaded, by env var told to measure): that process's PATH
+        // names an `agy` of its own ahead of the `~/.local/bin` one under its HOME, so the
+        // version it reports is the PATH one's only if the PATH really was passed on --
+        // passing none would fall back to the local bin's version instead.
+        let home = tempfile::tempdir().unwrap();
+        executable(
+            &home.path().join(".local/bin/agy"),
+            "#!/bin/sh\necho 0.0.0-local\n",
+        );
+        let bin = tempfile::tempdir().unwrap();
+        crate::fleet_tmux::write_program(&bin.path().join("agy"), "#!/bin/sh\necho 9.9.9-path\n");
+        let path = std::env::join_paths(std::iter::once(bin.path().to_path_buf()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                "fleet_tools::tests::collect_tools_within_passes_the_path_on_helper",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(WITHIN_PATH_HELPER_ENV, "1")
+            .env("PATH", path)
+            .env("HOME", home.path())
+            .output()
+            .expect("run the helper test binary");
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "the helper failed:\n{text}");
+        let version = text
+            .lines()
+            .find_map(|line| {
+                line.split_once(WITHIN_PATH_REPORT_PREFIX)
+                    .and_then(|(_, rest)| rest.strip_prefix("agy_version="))
+            })
+            .unwrap_or_else(|| panic!("no helper report in:\n{text}"));
+        assert_eq!(
+            version, "9.9.9-path",
+            "the PATH agy, not the ~/.local/bin one under HOME: {text}"
+        );
+    }
+
+    /// Collect with a sleeping `agy` really run, up to five tries: a start that fails at once
+    /// -- `Text file busy` when another test forks meanwhile, however the script was written --
+    /// leaves `elapsed` far below `budget`, which proves neither that the bound was used up
+    /// nor that it was not. Only a try that really spent the bound counts; the caller asserts
+    /// on the `elapsed` that comes back, so such a start can neither pass nor fail the test.
+    fn collect_with_a_sleeping_agy(
+        runner: &dyn Fn(&str, &[&str], Duration) -> BoundedOutcome,
+        home: &Path,
+        budget: Duration,
+    ) -> (Tools, Duration) {
+        let mut last = None;
+        for _ in 0..5 {
+            let began = Instant::now();
+            let tools = collect_tools_with(runner, Some(home), NOW, budget);
+            let elapsed = began.elapsed();
+            if elapsed >= budget.saturating_sub(Duration::from_millis(100)) {
+                return (tools, elapsed);
+            }
+            last = Some((tools, elapsed));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        last.expect("at least one try")
+    }
+
+    #[test]
+    fn an_agy_that_times_out_is_probe_failed_not_absent() {
+        let home = tempfile::tempdir().unwrap();
+        let local = home.path().join(".local/bin/agy");
+        // Written by a child process, never by this one: see `fleet_tmux::write_program`
+        // (`Text file busy` when a parallel test forks a writer).
+        fs::create_dir_all(local.parent().unwrap()).unwrap();
+        crate::fleet_tmux::write_program(&local, "#!/bin/sh\nexec sleep 30\n");
+        // the other tools are answered absent at once; agy really runs, and really times out
+        // inside the shared budget, its child killed and reaped by `run_bounded`
+        let budget = Duration::from_millis(300);
+        let (tools, elapsed) = collect_with_a_sleeping_agy(
+            &|program, args, budget| {
+                if program == local.to_string_lossy() {
+                    run_bounded(program, args, budget)
+                } else {
+                    BoundedOutcome::NotFound
+                }
+            },
+            home.path(),
+            budget,
+        );
+        assert!(
+            elapsed >= budget.saturating_sub(Duration::from_millis(100)),
+            "the bound was really used up, not a start that failed at once: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the timeout ended the probe: {elapsed:?}"
+        );
+        let agy = tools.agy.clone().unwrap().expect("present, not absent");
+        assert_eq!(agy.version, None, "timed out is told as a failed probe");
+        let v = serde_json::to_value(&tools).unwrap();
+        assert_eq!(
+            v["agy"],
+            serde_json::json!({}),
+            "probe failed, in the JSON: {v}"
+        );
+    }
+
+    #[test]
+    fn a_hung_agy_leaves_every_other_tools_answer_as_without_it() {
+        let home = tempfile::tempdir().unwrap();
+        let local = home.path().join(".local/bin/agy");
+        fs::create_dir_all(local.parent().unwrap()).unwrap();
+        crate::fleet_tmux::write_program(&local, "#!/bin/sh\nexec sleep 30\n");
+        let mut map = HashMap::new();
+        map.insert(
+            "codex --version",
+            Fake::Ran(true, "codex-cli 0.174.0\n".into()),
+        );
+        map.insert("codex login status", Fake::Ran(true, String::new()));
+        map.insert(
+            "turso --version",
+            Fake::Ran(true, "turso version v1.0.32\n".into()),
+        );
+        map.insert("wrangler --version", Fake::Ran(true, "4.131.2\n".into()));
+        // without `agy` at all: the other three as they are told at once
+        let without = collect_tools_with(
+            &fake_runner(map.clone()),
+            Some(home.path()),
+            NOW,
+            Duration::from_secs(4),
+        );
+        assert_eq!(
+            without.agy,
+            Some(None),
+            "the baseline has no agy: {without:?}"
+        );
+        // with `agy` hung: it really runs and really eats the whole shared budget
+        let others = fake_runner(map);
+        let budget = Duration::from_millis(500);
+        let (hung, elapsed) = collect_with_a_sleeping_agy(
+            &|program, args, budget| {
+                if program == local.to_string_lossy() {
+                    run_bounded(program, args, budget)
+                } else {
+                    others(program, args, budget)
+                }
+            },
+            home.path(),
+            budget,
+        );
+        assert!(
+            elapsed >= budget.saturating_sub(Duration::from_millis(100)),
+            "agy really hung on the budget, not a start that failed at once: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        assert_eq!(
+            hung.agy,
+            Some(Some(ToolInfo {
+                version: None,
+                logged_in: None,
+                login_expires_at: None,
+            })),
+            "the hung agy itself is a probe that failed, not absent"
+        );
+        // every other tool's answer is exactly as without it, codex's `logged_in` included:
+        // probed before `agy`, it cannot be turned to `?` by the budget `agy` ate
+        assert_eq!(hung.codex, without.codex);
+        assert_eq!(
+            hung.codex.clone().unwrap().logged_in,
+            Some(true),
+            "codex logged in is told, not lost to the hung agy"
+        );
+        assert_eq!(hung.turso, without.turso);
+        assert_eq!(hung.wrangler, without.wrangler);
+    }
+
+    #[test]
+    fn an_agy_in_the_local_bin_that_cannot_run_is_probe_failed_not_absent() {
+        let home = tempfile::tempdir().unwrap();
+        let local = home.path().join(".local/bin/agy");
+        // a file that is there, with no execute bit: running it fails, which is not absent
+        fs::create_dir_all(local.parent().unwrap()).unwrap();
+        fs::write(&local, "#!/bin/sh\necho 1.5.28\n").unwrap();
+        let tools = collect_tools_with(
+            &|program, args, budget| {
+                if program == local.to_string_lossy() {
+                    run_bounded(program, args, budget)
+                } else {
+                    BoundedOutcome::NotFound
+                }
+            },
+            Some(home.path()),
+            NOW,
+            Duration::from_secs(4),
+        );
+        assert_eq!(
+            tools.agy.unwrap().expect("present, not absent").version,
+            None
+        );
     }
 }

@@ -216,7 +216,7 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 | `claudecat fleet pick [--need-mb N] [--need-load X] [--routable] [--fresh] [--checkout DIR]... [--cap NAME]... [--json]` | 依適合度列出放得下的機器：非 UNKNOWN、沒被擋（`blocked` 為空）、記憶體餘裕 ≥ N MB、負載餘裕 ≥ X 核（兩個旗標預設 0，也就是不要求）。組內負載餘裕最大者優先，同值看記憶體餘裕，再同值照主機名；組的順序是「連得到且報告新鮮 → 連得到但報告過舊 → 連不到（新鮮的在過舊前面）」，預設不丟掉任何主機。連得到指本機或在 `claudecat_fleet_hosts` 有可用列，其餘是 `no-route`；報告超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘（正整數，預設 120，其他值一行錯誤、exit 2）是 `stale`。hosts 表讀不到時每台的 route 都是 unknown（JSON `null`），stderr 印一行警告；`--routable` 去掉 no-route 的主機（表讀不到時無法奉行，exit 1），`--fresh` 去掉 stale 的。沒有任何機器合適時 exit 1 |
 | `claudecat fleet pick --checkout DIR --cap NAME` | 可重複指定，每個 checkout 與 capability 都必須符合；checkout 使用 `~/…` 或本機 HOME 下的絕對路徑。未回報 checkout 或沒有可用 hosts 列的主機不符合；要求 capability 時 hosts 表讀不到則 exit 1。路徑不合法則 exit 2 |
 | `claudecat fleet pick --kind gradle\|other` | **已棄用，保留一個版本。** 等於 `--need-mb 3072 --need-load 1`（gradle）或 `--need-mb 1024 --need-load 0`（other）；明寫的 `--need-mb`／`--need-load` 蓋過對應的預設，並在 stderr 印一行提示改用哪兩個旗標。提示裡的是這次實際的需求值：被蓋過的那一個照旗標的值印，照著提示改寫不會改變需求 |
-| `claudecat fleet tools [--host H] [--json]` | 每台的 codex／turso／wrangler 版本與登入狀態一張表（只需回報；偵測到版本不一致只標 `*`，登入失效只顯示，不會自動升級或重新登入）。`--host .` 是本機；沒這台主機或還沒有機器回報過時 exit 1 |
+| `claudecat fleet tools [--host H] [--json]` | 每台的 codex／turso／wrangler／agy 版本（前三者加登入狀態）一張表（只需回報；偵測到版本不一致只標 `*`，登入失效只顯示，不會自動升級或重新登入）。agy 只回報版本，不探測登入（沒有不花額度的探測法，`agy -p` 會跑模型），它的格子只有版本、沒有登入後綴。`--host .` 是本機；沒這台主機或還沒有機器回報過時 exit 1 |
 
 表的欄位：
 
@@ -243,7 +243,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 `updated_at`、`age_secs`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、`load_headroom`、`mem_available_mb`、
 `mem_headroom_mb`、`blocked`、`warming`、`holders`、`compiling`、`sessions_busy`、`sessions_total`、`sessions_unsupported`，
 有小名時另有 `nick`；有回報期望清單時另有 `desired_missing`、`desired_no_rc`（MISS、NORC）；`build` 是 BUILD 的完整值，舊版的列是 `null`。
-有回報工具時另有 `tools`，裡面是 `codex`、`turso`、`wrangler` 三項，各有 `version`（原始第一行）、`logged_in`、`login_expires_at`，回報不到的欄位省略、找不到該工具的機器是 `null`；`fleet tools --json` 的陣列與 `fleet --json` 相同，只是這一欄的用法一樣。每台另有 `supervisor`（監督的 AFK 狀態，讀 cort 的那一份，欄位見下面「監督在不在」一節；同一個值抄進每一列，不包在頂層，以免破壞照陣列解析的讀者）；`fleet sessions --json` 每列同理。`sleep` 只出現在常開名單讀得到、且該台在名單上時：會睡是 `{"state":"will_sleep","idle_secs":<秒>,"which":"sleep"|"hibernate"}`（取兩個逾時裡短的那個，平手是 `sleep`），兩個逾時都是從不（`0`／`0`）是 `{"state":"never"}`，設定讀不到（沒有讀數、或有逾時不知道）是 `{"state":"unknown"}`，絕不當成 `never`；名單沒設或讀不到時整欄省略。
+有回報工具時另有 `tools`，裡面是 `codex`、`turso`、`wrangler`、`agy` 四項，各有 `version`（原始第一行）、`logged_in`、`login_expires_at`，回報不到的欄位省略、找不到該工具的機器是 `null`；agy 只有 `version`，不回報登入（探測不到、也不探測）。agy 另分三態：舊版（還沒回報 agy 的 build）寫的列沒有 `agy` 這個鍵（表格是 `-`，`fleet --json`/`fleet tools --json` 也不寫出這個鍵）、本機沒裝是 `null`（表格 `absent`）、有裝但探測失敗或逾時是 `{}`（表格 `?`）；`fleet tools` 表格裡 `-` 表示那台那個工具沒回報：整列沒有 `tools` 時四欄都是 `-`；有回報三個舊工具、但還沒回報 agy 的那版 build 的列只有 agy 欄是 `-`；本版 build 的列 agy 欄永遠不會是 `-`（沒裝是 `absent`、探測失敗是 `?`）。`fleet tools --json` 的陣列與 `fleet --json` 相同，只是這一欄的用法一樣。每台另有 `supervisor`（監督的 AFK 狀態，讀 cort 的那一份，欄位見下面「監督在不在」一節；同一個值抄進每一列，不包在頂層，以免破壞照陣列解析的讀者）；`fleet sessions --json` 每列同理。`sleep` 只出現在常開名單讀得到、且該台在名單上時：會睡是 `{"state":"will_sleep","idle_secs":<秒>,"which":"sleep"|"hibernate"}`（取兩個逾時裡短的那個，平手是 `sleep`），兩個逾時都是從不（`0`／`0`）是 `{"state":"never"}`，設定讀不到（沒有讀數、或有逾時不知道）是 `{"state":"unknown"}`，絕不當成 `never`；名單沒設或讀不到時整欄省略。
 `holders`、`compiling` 是上面 RUN、COMP 的兩個數；說不上來時是 `null`（`IDLE` 的列、沒有該欄位的舊版列），不是 0。
 `fleet pick --json` 每筆有 `host`、`load_headroom`、`mem_headroom_mb`、`cpus`、`mem_total_mb`、`load_1m`、`max_load`、
 `blocked`（列得出來的主機一律是 `[]`）、`idle`、`age_secs`（報告年齡，秒）、`stale`（是否超過 `CLAUDECAT_FLEET_STALE_MIN` 分鐘）
@@ -262,7 +262,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 | `load_ratio`（`fleet pick --json`） | `load_headroom`（還能再加幾核；排序改依它）。要比值用 `load_1m` 除以 `max_load` |
 
 - **快照內容：**`status --json` 的同一份資料，加上本機執行中的 `claude` 程序（pid、cwd、CPU%、已執行秒數，抓得到時加 tmux session 名）。
-  還有 codex／turso／wrangler 的版本第一行與登入狀態（布林與到期日），不含憑證值：`fleet tools` 的 `-` 是舊版未回報、`absent` 是那台沒有該工具、`?` 是探測失敗或登入狀態不明。
+  還有 codex／turso／wrangler／agy 的版本第一行與登入狀態（布林與到期日；agy 不探測登入，只回報版本，找的地方是 PATH、再到 `~/.local/bin/agy`），不含憑證值：`fleet tools` 的 `-` 是舊版未回報、`absent` 是那台沒有該工具、`?` 是探測失敗或登入狀態不明。
   不含環境變數、指令列參數、檔案內容——唯一的例外在「Fleet sessions」段的實際狀態回報：它讀每個 claude 程序自己的 `CLAUDE_CONFIG_DIR`（Linux 從 `/proc/<pid>/environ` 只找這一個變數，用來找它自己的檔案；值本身不外送）。session 掃描支援 Linux 與 macOS（macOS 把原生安裝的程序命名成版號，所以認執行檔路徑 `…/claude/versions/`，或核心名稱正好是 `claude`）；其他系統回報 `sessions_unsupported: true` 與空清單。
 - **容量（`status --json` 的 `capacity`，也是 `fleet push` 上傳的內容）：**`cpus`、`mem_total_mb`、`max_load`、`load_1m`、
   `reserved_load`、`held_load`、`load_headroom`、`mem_available_mb`、`reserved_mb`、`mem_headroom_mb`、`mem_pressure`、`blocked`、`warming`、

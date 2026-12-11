@@ -53,8 +53,10 @@ pub struct FleetSnapshot {
     /// Why `desired_sessions` is None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_sessions_error: Option<String>,
-    /// The tools this machine depends on (codex, turso, wrangler): their version first-lines and
-    /// login bool/expiry dates, never credential values. None in a row of a build before it told.
+    /// The tools this machine depends on (codex, turso, wrangler, agy): their version
+    /// first-lines and -- where probed, never for agy -- login bool/expiry dates, never
+    /// credential values. None in a row of a build before it told. Within them `agy` is `None`
+    /// in a row of a build before agy was told, apart from `Some(None)`, not installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<crate::fleet_tools::Tools>,
     /// Checkout names reported by this machine; None when scanning cannot be completed.
@@ -1057,6 +1059,11 @@ mod tests {
                     logged_in: None,
                     login_expires_at: None,
                 }),
+                agy: Some(Some(ToolInfo {
+                    version: Some("1.5.28".into()),
+                    logged_in: None,
+                    login_expires_at: None,
+                })),
             }),
             ..snap
         };
@@ -1067,9 +1074,44 @@ mod tests {
         assert!(v["tools"]["turso"].is_null(), "{v}");
         // a tool that is there but whose probe failed is told as an empty object, not as absent
         assert_eq!(v["tools"]["wrangler"], serde_json::json!({}));
+        assert_eq!(v["tools"]["agy"]["version"], "1.5.28");
+        assert!(v["tools"]["agy"].get("logged_in").is_none(), "{v}");
         let back: FleetSnapshot =
             serde_json::from_str(&serde_json::to_string(&told).unwrap()).unwrap();
         assert_eq!(back.tools, told.tools);
+    }
+
+    #[test]
+    fn a_row_before_agy_told_no_agy_and_reads_back_with_no_agy_key() {
+        // a row of a build before `agy`: its tools have no `agy` key, which is not told -- not
+        // the `null` of a machine agy is not installed on -- and writing it back writes none
+        for (tools_json, agy) in [
+            (r#"{"codex":null,"turso":null,"wrangler":null}"#, None),
+            (
+                r#"{"codex":null,"turso":null,"wrangler":null,"agy":null}"#,
+                Some(None),
+            ),
+            (
+                r#"{"codex":null,"turso":null,"wrangler":null,"agy":{}}"#,
+                Some(Some(crate::fleet_tools::ToolInfo {
+                    version: None,
+                    logged_in: None,
+                    login_expires_at: None,
+                })),
+            ),
+        ] {
+            let payload = format!(
+                r#"{{"host":"h","os":"linux","collected_at":"2026-11-20T10:11:12Z","claudecat_version":"2.1.0","sessions":[],"tools":{tools_json}}}"#
+            );
+            let snap: FleetSnapshot = serde_json::from_str(&payload).unwrap();
+            assert_eq!(snap.tools.as_ref().unwrap().agy, agy, "{payload}");
+            let v = serde_json::to_value(&snap).unwrap();
+            match agy {
+                None => assert!(v["tools"].get("agy").is_none(), "{v}"),
+                Some(None) => assert!(v["tools"]["agy"].is_null(), "{v}"),
+                Some(Some(_)) => assert_eq!(v["tools"]["agy"], serde_json::json!({}), "{v}"),
+            }
+        }
     }
 
     #[test]

@@ -3009,26 +3009,56 @@ fn cort_program_in(
 /// `~/.cargo/bin` on its PATH, so without the first of them cort was "not found" there
 /// (catred #8701: the boot ensure read the supervisor as unknown).
 fn cort_path_in(path: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let executable = |p: &PathBuf| {
-        p.is_file()
-            && fs::metadata(p)
-                .ok()
-                .is_some_and(|m| m.permissions().mode() & 0o111 != 0)
-    };
-    if let Some(path) = path {
-        for dir in env::split_paths(&path) {
-            let candidate = dir.join("cort");
-            if executable(&candidate) {
-                return Some(candidate);
-            }
-        }
+    if let Some(found) = find_executable_on_path("cort", path.as_deref()) {
+        return Some(found);
     }
     let home = PathBuf::from(home?);
-    [".cargo/bin/cort", ".local/share/cortexyoung/cort"]
-        .into_iter()
-        .map(|rel| home.join(rel))
-        .find(executable)
+    find_under_home(
+        &home,
+        &[".cargo/bin/cort", ".local/share/cortexyoung/cort"],
+        true,
+    )
+}
+
+/// Whether `path` is a file any execute bit is set on.
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.is_file()
+        && fs::metadata(path)
+            .ok()
+            .is_some_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+
+/// The first executable file named `name` on `path` (a `PATH` value): a program a unit run by
+/// systemd or launchd, or a command run over ssh, is looked for this way, where bare-name
+/// execution would search only that same `PATH`. Shared by the cort lookup above and by the
+/// `agy` probe of `fleet_tools`, whose `PATH` likewise has no `~/.local/bin` there.
+pub(crate) fn find_executable_on_path(
+    name: &str,
+    path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let path = path?;
+    env::split_paths(path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| is_executable(candidate))
+}
+
+/// The first of `rels` under `home` that is a file -- an executable one where
+/// `executable_only`, any file otherwise (the `agy` probe: a file that is there but cannot be
+/// run is a probe that failed, not a binary that is absent). `None` where `home` has none of
+/// them, as where a named place is a directory.
+pub(crate) fn find_under_home(
+    home: &Path,
+    rels: &[&str],
+    executable_only: bool,
+) -> Option<PathBuf> {
+    rels.iter().map(|rel| home.join(rel)).find(|candidate| {
+        if executable_only {
+            is_executable(candidate)
+        } else {
+            candidate.is_file()
+        }
+    })
 }
 
 pub fn install(install: bool) -> i32 {
@@ -3502,6 +3532,36 @@ mod cort_path_tests {
             cort_path_in(None, Some(home.clone().into())),
             Some(home.join(".local/share/cortexyoung/cort"))
         );
+    }
+
+    #[test]
+    fn a_program_under_home_may_be_a_mere_file_where_executability_is_not_required() {
+        // the `agy` probe's fallback: a file that is there but cannot be run is found (and then
+        // fails to run, which is a failed probe), where cort's places are taken only executable
+        let t = tempfile::tempdir().unwrap();
+        let plain = t.path().join(".local/bin/agy");
+        fs::create_dir_all(plain.parent().unwrap()).unwrap();
+        fs::write(&plain, "").unwrap();
+        assert_eq!(find_under_home(t.path(), &[".local/bin/agy"], true), None);
+        assert_eq!(
+            find_under_home(t.path(), &[".local/bin/agy"], false),
+            Some(plain.clone())
+        );
+        program(&plain);
+        assert_eq!(
+            find_under_home(t.path(), &[".local/bin/agy"], true),
+            Some(plain)
+        );
+        // and on a PATH the executable named there comes first, as for cort
+        let bin = t.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        program(&bin.join("agy"));
+        assert_eq!(
+            find_executable_on_path("agy", Some(bin.clone().into_os_string().as_os_str())),
+            Some(bin.join("agy"))
+        );
+        assert_eq!(find_executable_on_path("agy", None), None);
+        assert_eq!(find_under_home(t.path(), &[".local/bin/nope"], false), None);
     }
 }
 
