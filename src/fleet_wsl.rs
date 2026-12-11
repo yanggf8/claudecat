@@ -61,14 +61,15 @@ pub struct BootFacts {
     pub wsl_boots: Option<u32>,
 }
 
-/// How long after going idle this WSL's Windows falls asleep on mains power, and how long
-/// until it hibernates: the active power scheme's AC timeouts in seconds (`0` is never).
-/// `None` in a field: it could not be read -- never 0 for that. On a machine that is no WSL
-/// there is no reading at all.
+/// How long after going idle this WSL's Windows falls asleep on mains power, how long
+/// until it hibernates, and how long until it sleeps unattended: the active power
+/// scheme's AC timeouts in seconds (`0` is never). `None` in a field: it could not be
+/// read -- never 0 for that. On a machine that is no WSL there is no reading at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SleepTimeouts {
     pub sleep_secs: Option<u64>,
     pub hibernate_secs: Option<u64>,
+    pub unattended_sleep_secs: Option<u64>,
 }
 
 /// The automatic sleep setting (`STANDBYIDLE`) and the hibernate setting (`HIBERNATEIDLE`),
@@ -76,6 +77,9 @@ pub struct SleepTimeouts {
 /// code page, so nothing here is read by a translated word.
 const SLEEP_SETTING: &str = "29f6c1db-86da-48c5-9fdb-f2b67b1f44da";
 const HIBERNATE_SETTING: &str = "9d7815a6-7ee4-497e-8888-515a05f02364";
+/// The unattended sleep timeout setting (hidden in `powercfg` without `/qh`), read by
+/// GUID like the other two.
+const UNATTENDED_SLEEP_SETTING: &str = "7bc4a2f9-d8fc-4469-b07b-33eb785aaca0";
 /// How long one reading of the timeouts may take: finding `powershell.exe` and asking it,
 /// together. Measured at under a second; this bound only ends a reading that hangs.
 pub const SLEEP_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -235,16 +239,17 @@ const QUERY_BOOT: &str = concat!(
 const QUERY_SLEEP: &str = r"$scheme = $null
 $props = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' -ErrorAction SilentlyContinue
 if ($props -and $props.ActivePowerScheme) { $scheme = [string]$props.ActivePowerScheme }
-$sleep = $null; $hibernate = $null
+$sleep = $null; $hibernate = $null; $unattended = $null
 if ($scheme) {
     $rows = Get-CimInstance -Namespace 'root\cimv2\power' -ClassName Win32_PowerSettingDataIndex -ErrorAction SilentlyContinue
     foreach ($r in @($rows)) {
         $id = [string]$r.InstanceID
         if ($id -eq ('Microsoft:PowerSettingDataIndex\{' + $scheme + '}\AC\{@SLEEP@}')) { $sleep = $r.SettingIndexValue }
         if ($id -eq ('Microsoft:PowerSettingDataIndex\{' + $scheme + '}\AC\{@HIBERNATE@}')) { $hibernate = $r.SettingIndexValue }
+        if ($id -eq ('Microsoft:PowerSettingDataIndex\{' + $scheme + '}\AC\{@UNATTENDED@}')) { $unattended = $r.SettingIndexValue }
     }
 }
-$answer = @{ sleep_secs = $sleep; hibernate_secs = $hibernate }
+$answer = @{ sleep_secs = $sleep; hibernate_secs = $hibernate; unattended_sleep_secs = $unattended }
 ";
 
 /// The whole state, read without elevation. No double quote in it: it goes as one argument of
@@ -337,6 +342,8 @@ struct SleepAnswer {
     sleep_secs: Option<u64>,
     #[serde(default)]
     hibernate_secs: Option<u64>,
+    #[serde(default)]
+    unattended_sleep_secs: Option<u64>,
 }
 
 /// What an elevated script left.
@@ -752,12 +759,14 @@ pub fn read_sleep_within(win: &dyn Windows, budget: Duration) -> Option<SleepTim
     }
     let body = QUERY_SLEEP
         .replace("@SLEEP@", SLEEP_SETTING)
-        .replace("@HIBERNATE@", HIBERNATE_SETTING);
+        .replace("@HIBERNATE@", HIBERNATE_SETTING)
+        .replace("@UNATTENDED@", UNATTENDED_SLEEP_SETTING);
     query::<SleepAnswer>(win, &body, budget)
         .ok()
         .map(|a| SleepTimeouts {
             sleep_secs: a.sleep_secs,
             hibernate_secs: a.hibernate_secs,
+            unattended_sleep_secs: a.unattended_sleep_secs,
         })
 }
 
@@ -1332,7 +1341,10 @@ pub fn status(ctx: &Ctx, json: bool) -> i32 {
 /// The Windows of this machine, through WSL's interop.
 pub struct Interop;
 
-/// One bounded run of a program of this machine: its stdout when it ended well.
+/// One bounded run of a program of this machine: its stdout when it ended well. Its
+/// stdin is null there (`run_bounded`): a Windows program started from a script that
+/// itself came in on stdin (`ssh host bash -s`) would otherwise eat the rest of the
+/// script, which is nobody's input to read.
 fn output(program: &str, args: &[&str], budget: Duration) -> Result<String, String> {
     match run_bounded(program, args, budget) {
         BoundedOutcome::Ran(status, out) if status.success() => Ok(out),
@@ -2208,13 +2220,14 @@ mod tests {
     #[test]
     fn the_sleep_reading_takes_the_active_schemes_ac_values_by_guid() {
         let h = H::new();
-        h.reply(&json!({"sleep_secs": 900, "hibernate_secs": 0}));
+        h.reply(&json!({"sleep_secs": 900, "hibernate_secs": 0, "unattended_sleep_secs": 120}));
         let read = read_sleep_within(&h.win, Duration::from_secs(5));
         assert_eq!(
             read,
             Some(SleepTimeouts {
                 sleep_secs: Some(900),
                 hibernate_secs: Some(0),
+                unattended_sleep_secs: Some(120),
             })
         );
         let calls = h.win.calls.borrow();
@@ -2226,6 +2239,10 @@ mod tests {
         );
         assert!(
             script.contains("9d7815a6-7ee4-497e-8888-515a05f02364"),
+            "{script}"
+        );
+        assert!(
+            script.contains("7bc4a2f9-d8fc-4469-b07b-33eb785aaca0"),
             "{script}"
         );
         assert!(script.contains("ActivePowerScheme"), "{script}");
@@ -2245,6 +2262,7 @@ mod tests {
             Some(SleepTimeouts {
                 sleep_secs: None,
                 hibernate_secs: Some(1800),
+                unattended_sleep_secs: None,
             })
         );
         // 0/0: never sleeps, never hibernates -- both read, both zero
@@ -2254,6 +2272,7 @@ mod tests {
             Some(SleepTimeouts {
                 sleep_secs: Some(0),
                 hibernate_secs: Some(0),
+                unattended_sleep_secs: None,
             })
         );
         // no scheme / no rows: both unknown, and the reading itself still answers
@@ -2263,8 +2282,30 @@ mod tests {
             Some(SleepTimeouts {
                 sleep_secs: None,
                 hibernate_secs: None,
+                unattended_sleep_secs: None,
             })
         );
+    }
+
+    #[test]
+    fn a_windows_program_gets_a_null_stdin_so_it_cannot_eat_a_script_fed_on_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        // the fake program copies whatever is on its stdin to a file: with a null
+        // stdin that is nothing, and the run answers at once instead of reading on --
+        // as it would eat the rest of a script fed to the caller on stdin. This is the
+        // path every Windows program here takes (`output` -> `run_bounded`).
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("powershell.exe");
+        let eaten = dir.path().join("stdin.txt");
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\ncat > {}\necho answered\n", eaten.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = output(program.to_str().unwrap(), &[], Duration::from_secs(10)).unwrap();
+        assert_eq!(out, "answered\n", "{out:?}");
+        assert_eq!(std::fs::read_to_string(&eaten).unwrap(), "");
     }
 
     #[test]

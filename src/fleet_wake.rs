@@ -1650,7 +1650,7 @@ fn too_late_to_wake(started_at: u64, booted_at: u64, max_age_secs: u64) -> bool 
 /// begins: a run that started more than `boot_wake_max_age_secs` after the boot types
 /// nothing, writes no mark and lists its sessions under 沒有叫醒 -- its text says the machine
 /// has just restarted. A run that itself started in time but was slow (its attempts took it
-/// past the limit by the time this begins, up to the unit's 75 minutes) still wakes: it is
+/// past the limit by the time this begins, up to the unit's 85 minutes) still wakes: it is
 /// told apart by its start, which the boot's own remaining time cannot show.
 pub fn boot_wake(
     env: &Env,

@@ -48,11 +48,19 @@ pub const WAKE_SENDS_FILE: &str = "fleet-wake-sends.log";
 /// How often a `--boot` run tries the whole ensure, the first time included, before it gives up
 /// and tells so; the regular ensure goes on from there.
 pub const BOOT_ATTEMPTS: u32 = 3;
+/// How long a `--boot` ensure waits for another ensure to let go of the lock: a scheduled
+/// round's ensure (`fleet_wake_timer`'s transient unit) may hold it for `ROUND_TOTAL`
+/// (15 minutes), so the boot's wait is longer than that by a 5-minute margin -- derived
+/// from `ROUND_TOTAL` here, so the two cannot part again (a boot that gave up waiting
+/// lost that boot's recovery). Only a boot waits at all; an ensure started by anything
+/// else is unchanged.
+pub const BOOT_LOCK_WAIT: Duration =
+    Duration::from_secs(crate::fleet_wake_timer::ROUND_TOTAL.as_secs() + 5 * 60);
 /// `TimeoutStartSec=` of the boot unit in the README, which a test compares: `lock_wait` for a
 /// regular ensure that is running; three attempts of up to `tmpfiles_wait`, `turso_retry_total`,
 /// `tmux_wait` and `continuum_wait` each, two waits of `boot_retry_every` between them; and
 /// `turso_retry_total` again for the patrol notify at the end; and the two waits of the boot wake,
-/// `boot_wake_wait` and `boot_moved_wait` (31 minutes in all; `boot_moved_wait` is now per
+/// `boot_wake_wait` and `boot_moved_wait` (41 minutes in all; `boot_moved_wait` is now per
 /// session from its own submission, and those windows overlap in parallel polling, so the run
 /// still ends at most one window after the last submission). Then every row
 /// of every attempt, up to `pane_start` and `confirm_timeout`: 27 minutes for 12 rows. The boot
@@ -64,10 +72,10 @@ pub const BOOT_ATTEMPTS: u32 = 3;
 /// says: the stuck and board wakes of each attempt reading the board (up to `POST_TIMEOUT`
 /// per row) and typing, the WSL boot facts at the end (up to 30 s), and the wake-send record
 /// (`fleet_wake`): one local append per sending, with an at-most-1 MiB file rewritten whole
-/// when it passes the limit. That slack is why 75 minutes still fits the 12-row model the
+/// when it passes the limit. That slack is why 85 minutes still fits the 12-row model the
 /// test checks (which doubles the posts and the push): the costs added since were seconds
 /// per wake, not minutes.
-pub const BOOT_UNIT_TIMEOUT: &str = "75min";
+pub const BOOT_UNIT_TIMEOUT: &str = "85min";
 /// The session that keeps a server up while continuum restores, closed last.
 pub const BOOT_SESSION: &str = "claudecat-boot";
 
@@ -128,8 +136,9 @@ pub struct Timing {
     pub tmux_wait: Duration,
     /// Between two attempts of a `--boot` run (`BOOT_ATTEMPTS`).
     pub boot_retry_every: Duration,
-    /// How long a `--boot` ensure waits for another ensure to let go of the lock: one regular
-    /// ensure's longest run, which the patrol ends after 10 minutes (`fleet_patrol`).
+    /// How long a `--boot` ensure waits for another ensure to let go of the lock: longer
+    /// than a scheduled round's longest run (`BOOT_LOCK_WAIT`, derived from
+    /// `fleet_wake_timer::ROUND_TOTAL`).
     pub lock_wait: Duration,
     /// The pane set has to stay the same this long for continuum to be done.
     pub continuum_stable: Duration,
@@ -168,7 +177,7 @@ impl Default for Timing {
             tmpfiles_wait: Duration::from_secs(60),
             tmux_wait: Duration::from_secs(120),
             boot_retry_every: Duration::from_secs(60),
-            lock_wait: Duration::from_secs(10 * 60),
+            lock_wait: BOOT_LOCK_WAIT,
             continuum_stable: Duration::from_secs(5),
             continuum_wait: Duration::from_secs(60),
             confirm_timeout: Duration::from_secs(30),
@@ -2034,24 +2043,25 @@ pub fn run(env: &Env) -> i32 {
     // at that would tell nobody
     let waits = env.boot && !env.dry_run;
     let marker = dir.join(MARKER_FILE);
-    let asked = env.clock.now();
+    // The wait counts the time it has slept, never the wall clock: a correction of
+    // the clock during a boot (either way) neither stretches it past the unit timeout
+    // nor cuts it short.
+    let mut waited_for = Duration::ZERO;
     if waits && matches!(taken, Ok(None)) {
         say(format!(
             "fleet ensure: another ensure holds the lock: waiting up to {} s.",
             env.timing.lock_wait.as_secs()
         ));
-        while matches!(taken, Ok(None))
-            && env.clock.now().saturating_sub(asked) < env.timing.lock_wait.as_secs()
-        {
+        while matches!(taken, Ok(None)) && waited_for < env.timing.lock_wait {
             env.clock.sleep(env.timing.poll_every);
+            waited_for += env.timing.poll_every;
             taken = take_lock(&lock);
         }
     }
     let _lock = match taken {
         Ok(Some(lock)) => Some(lock),
         Ok(None) if waits => {
-            let waited = env.clock.now().saturating_sub(asked);
-            return lock_held(env, runtime, &marker, waited);
+            return lock_held(env, runtime, &marker, waited_for.as_secs());
         }
         Ok(None) if !skipped => {
             say("fleet ensure: another ensure holds the lock; nothing was done.".to_owned());
@@ -3664,6 +3674,10 @@ mod tests {
         Rc<Cell<u64>>,
         RefCell<Vec<Duration>>,
         RefCell<Option<(usize, Lock)>>,
+        // Wall-clock steps applied one per sleep, in seconds (a correction of the
+        // clock by the machine, either way): what `now` says jumps, what was slept
+        // stands in the second field untouched.
+        RefCell<std::collections::VecDeque<i64>>,
     );
 
     impl Clock for FakeClock {
@@ -3674,6 +3688,9 @@ mod tests {
         fn sleep(&self, d: Duration) {
             self.1.borrow_mut().push(d);
             self.0.set(self.0.get() + d.as_secs().max(1));
+            if let Some(step) = self.3.borrow_mut().pop_front() {
+                self.0.set(self.0.get().saturating_add_signed(step));
+            }
             let mut held = self.2.borrow_mut();
             if let Some((waits, _)) = held.as_mut() {
                 *waits -= 1;
@@ -3947,6 +3964,7 @@ mod tests {
                     Rc::new(Cell::new(0)),
                     RefCell::new(Vec::new()),
                     RefCell::new(None),
+                    RefCell::new(std::collections::VecDeque::new()),
                 ),
                 wsl: Cell::new(None),
                 wsl_reads: Cell::new(0),
@@ -12096,7 +12114,18 @@ mod tests {
             + t.turso_retry_total
             + t.boot_wake_wait
             + t.boot_moved_wait;
-        assert_eq!(waits, Duration::from_secs(31 * 60), "as the comment says");
+        assert_eq!(waits, Duration::from_secs(41 * 60), "as the comment says");
+        // the boot's lock wait is longer than a scheduled round's longest hold of
+        // the lock by a margin, derived from ROUND_TOTAL so they cannot part again
+        assert_eq!(t.lock_wait, BOOT_LOCK_WAIT);
+        assert_eq!(
+            BOOT_LOCK_WAIT,
+            crate::fleet_wake_timer::ROUND_TOTAL + Duration::from_secs(5 * 60)
+        );
+        assert!(
+            BOOT_LOCK_WAIT > crate::fleet_wake_timer::ROUND_TOTAL,
+            "a scheduled round holding the lock for ROUND_TOTAL cannot outlast a boot's wait"
+        );
         let minutes: u64 = BOOT_UNIT_TIMEOUT
             .strip_suffix("min")
             .unwrap()
@@ -12555,14 +12584,17 @@ mod tests {
         h.push(vec![telling("bsr", NOTIFY)]);
         let (code, said) = h.run(&booting());
         assert_eq!(code, 1, "{said:?}");
-        assert_eq!(waited(&h), 10 * 60);
+        assert_eq!(waited(&h), BOOT_LOCK_WAIT.as_secs());
         assert!(h.marker().exists());
         assert!(h.w.sent().is_empty() && h.pushes.get() == 0, "{said:?}");
         let posts = posted(&h);
         assert_eq!(posts.len(), 2, "{posts:?}");
         for post in &posts {
             assert!(
-                post.2.contains("lock held by another ensure for 600 s"),
+                post.2.contains(&format!(
+                    "lock held by another ensure for {} s",
+                    BOOT_LOCK_WAIT.as_secs()
+                )),
                 "{posts:?}"
             );
         }
@@ -12579,6 +12611,47 @@ mod tests {
             let (code, said) = h.run(&o);
             assert_eq!((code, waited(&h)), (0, 0), "{said:?}");
             assert!(posted(&h).is_empty());
+        }
+    }
+
+    /// The boot's lock wait counts what it slept, not the wall clock: a step of the
+    /// clock an hour back stretches nothing past the wait, a step an hour forward
+    /// cuts nothing from it -- the slept polls add up to `BOOT_LOCK_WAIT` either way,
+    /// and so does the wait the report is told of.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_lock_wait_counts_what_it_slept_not_the_wall_clock() {
+        for step in [-3600i64, 3600] {
+            let h = booted_machine();
+            watched(&h);
+            hold_the_lock(&h, usize::MAX);
+            h.push(vec![telling("bsr", NOTIFY)]);
+            h.clock.3.borrow_mut().push_back(step);
+            let (code, said) = h.run(&booting());
+            assert_eq!(code, 1, "step {step}: {said:?}");
+            let slept: u64 = h.clock.1.borrow().iter().map(|d| d.as_secs()).sum();
+            assert_eq!(
+                slept,
+                BOOT_LOCK_WAIT.as_secs(),
+                "step {step}: the polls slept add up to the wait, whatever the wall clock did"
+            );
+            assert_eq!(
+                h.clock.0.get() as i64 - h.now.get() as i64,
+                BOOT_LOCK_WAIT.as_secs() as i64 + step,
+                "step {step}: the clock really stepped in the wait"
+            );
+            assert!(h.marker().exists(), "step {step}");
+            let posts = posted(&h);
+            assert_eq!(posts.len(), 2, "step {step}: {posts:?}");
+            for post in &posts {
+                assert!(
+                    post.2.contains(&format!(
+                        "lock held by another ensure for {} s",
+                        BOOT_LOCK_WAIT.as_secs()
+                    )),
+                    "step {step}: {posts:?}"
+                );
+            }
         }
     }
 

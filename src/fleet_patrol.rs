@@ -7,7 +7,7 @@ use crate::fleet_cmd::{fail, home, host_arg, open_store, with_store};
 use crate::fleet_sessions::{check_key, check_ssh, parse_notify, printable, split_ssh, ListedHost};
 use crate::fleet_store::{
     execute, idle_text, int_arg, sleep_state, text_arg, Http, Row, SleepReading, SleepState,
-    SleepTold, Store,
+    SleepTold, Store, WakeRecord, WakeTold,
 };
 use crate::fleet_view::{align, parse_rfc3339_utc};
 use serde::{Deserialize, Serialize};
@@ -81,6 +81,19 @@ const ROUND_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// begins. Well inside `ROUND_MARGIN`: once this much of the step is used no further post is
 /// started, and what is left is told by the next round.
 pub(crate) const SLEEP_POST_BUDGET: Duration = Duration::from_secs(60);
+/// The margin past a post's own timeout for its kill and reap: what the end step's outer
+/// deadline (`sleep_post_outer_timeout`) adds beyond `bound` + the post timeout.
+pub(crate) const SLEEP_POST_KILL_MARGIN: Duration = Duration::from_secs(5);
+/// The outer deadline of the end step for a given inner `bound`: the bound, plus the
+/// whole timeout of one board post (a post started just before the bound is used up
+/// still ends inside its own timeout, kill and reap included), plus
+/// `SLEEP_POST_KILL_MARGIN`. Past it only a hung database call or DNS resolution can
+/// hold the step, there being no bound of their own; the thread is then given up at
+/// the outer deadline, never while a post is running. For a real round's bound it
+/// stays well inside `ROUND_MARGIN`, with the push step before it (asserted).
+fn sleep_post_outer_timeout(bound: Duration) -> Duration {
+    bound + crate::fleet_wake::POST_TIMEOUT + SLEEP_POST_KILL_MARGIN
+}
 /// What the unit's `TimeoutStartSec=` says (README): the budget, then the whole `HOST_TIMEOUT` of
 /// the last host (started just before the budget was spent), then the margin. Without a timeout
 /// of its own the unit has systemd's default, 90 s, and a longer round is killed before it writes
@@ -1181,6 +1194,12 @@ fn sync_sleep_told_bounded<H: Http>(
     clock: &dyn Clock,
     bound: Duration,
 ) -> Result<SleepSync, String> {
+    // Nothing is begun once `bound` is used -- not even the read of the told rows.
+    // No further host is begun either.
+    let spent = || clock.elapsed() >= bound;
+    if spent() {
+        return Ok(SleepSync::OutOfTime);
+    }
     let told_rows = store.list_sleep_told()?;
     let mut told: std::collections::HashMap<String, ToldState> = std::collections::HashMap::new();
     for row in &told_rows {
@@ -1188,8 +1207,6 @@ fn sync_sleep_told_bounded<H: Http>(
             told.insert(row.host.clone(), state);
         }
     }
-    // No further host is begun once `bound` of the step is used.
-    let spent = || clock.elapsed() >= bound;
     // Off the list, forgotten: told rows of hosts no longer always-on go away, so being put
     // back on the list starts from nothing told (a first reading again). This includes a
     // row whose state is not one of ours: its host is readable, so it is forgotten too.
@@ -1200,8 +1217,9 @@ fn sync_sleep_told_bounded<H: Http>(
             }
             if let Err(e) = store.delete_sleep_told(host) {
                 eprintln!(
-                    "fleet patrol: the last-told sleep state of {} could not be forgotten: {e}",
-                    printable(host)
+                    "fleet patrol: the last-told sleep state of {} could not be forgotten: {}",
+                    printable(host),
+                    printable(&e)
                 );
             }
         }
@@ -1227,8 +1245,9 @@ fn sync_sleep_told_bounded<H: Http>(
                 }
                 if let Err(e) = write(store) {
                     eprintln!(
-                        "fleet patrol: the sleep state of {} could not be recorded: {e}",
-                        printable(host)
+                        "fleet patrol: the sleep state of {} could not be recorded: {}",
+                        printable(host),
+                        printable(&e)
                     );
                 }
             }
@@ -1242,20 +1261,239 @@ fn sync_sleep_told_bounded<H: Http>(
                     Ok(()) => {
                         if let Err(e) = write(store) {
                             eprintln!(
-                                "fleet patrol: the sleep state of {} was told but could not be recorded: {e}",
-                                printable(host)
+                                "fleet patrol: the sleep state of {} was told but could not be recorded: {}",
+                                printable(host),
+                                printable(&e)
                             );
                         }
                     }
                     Err(e) => eprintln!(
-                        "fleet patrol: the sleep state of {} could not be told to the patrol watcher: {e}",
-                        printable(host)
+                        "fleet patrol: the sleep state of {} could not be told to the patrol watcher: {}",
+                        printable(host),
+                        printable(&e)
                     ),
                 }
             }
         }
     }
     Ok(SleepSync::Done)
+}
+
+/// One wake-timer setting as the scheduled-wake tellings read it: the host, the
+/// setting, and the moment it was stored (`None` where that cannot be read).
+type WakeTimerSettingRow = (
+    String,
+    crate::fleet_wake_timer::WakeTimerSetting,
+    Option<String>,
+);
+/// Every wake-timer setting as the scheduled-wake tellings read them.
+type WakeTimerSettings = Vec<WakeTimerSettingRow>;
+
+/// The kinds of `claudecat_fleet_wake_told` (see `fleet_store`): `first` -- the first
+/// wake by the host's own task ever told (`value` is `woke`); `missed` -- the missed
+/// start last told (its epoch second, as text). Both patrol hosts read the same table,
+/// so a takeover does not tell either again; the older build, which deletes sleep-told
+/// rows of hosts off the always-on list, never names this table, so it cannot forget
+/// these rows and make them be told again while two builds take turns.
+const WAKE_TOLD_FIRST: &str = "first";
+const WAKE_TOLD_MISSED: &str = "missed";
+
+/// The stderr line for a scheduled-wake told row that could not be forgotten. The host
+/// and the error both go through `printable`, like every line around it: a statement
+/// error can carry server-supplied control characters.
+fn wake_told_forgotten_line(host: &str, e: &str) -> String {
+    format!(
+        "fleet patrol: the last-told scheduled wake of {} could not be forgotten: {}",
+        printable(host),
+        printable(e)
+    )
+}
+
+/// The stderr line for a scheduled wake that was told but whose told row could not be
+/// recorded (see `wake_told_forgotten_line` for the escaping).
+fn wake_told_recorded_line(host: &str, e: &str) -> String {
+    format!(
+        "fleet patrol: the scheduled wake of {} was told but could not be recorded: {}",
+        printable(host),
+        printable(e)
+    )
+}
+
+/// The stderr line for a first scheduled wake that could not be told to the watcher
+/// (see `wake_told_forgotten_line` for the escaping).
+fn wake_first_post_line(host: &str, e: &str) -> String {
+    format!(
+        "fleet patrol: the first scheduled wake of {} could not be told to the patrol watcher: {}",
+        printable(host),
+        printable(e)
+    )
+}
+
+/// The stderr line for a missed scheduled start that could not be told to the watcher
+/// (see `wake_told_forgotten_line` for the escaping).
+fn wake_missed_post_line(host: &str, e: &str) -> String {
+    format!(
+        "fleet patrol: the missing scheduled wake of {} could not be told to the patrol watcher: {}",
+        printable(host),
+        printable(e)
+    )
+}
+
+/// Tell the patrol watcher, once each, of (a) the first wake by a host's own
+/// scheduled task and (b) a host with a wake-timer setting that has had no report one
+/// whole repetition interval after a scheduled start was due (`missed_start_due`:
+/// inside the setting's window, on its days -- never outside either, never a start at
+/// or before the moment the setting was stored, and nothing told where that moment
+/// cannot be read; a report stamped up to `MISSED_REPORT_GRACE_SECS` before the start
+/// counts as that start's report) -- through the
+/// same notice path as the sleep states (the watcher board post, the told rows in
+/// Turso, a failed post written nowhere and tried again next round, nothing begun
+/// once `bound` of the step is used). A missed start is told once per silence: while
+/// the last report stands earlier than the told start less `MISSED_REPORT_GRACE_SECS`,
+/// later missed starts of the same silence tell nothing; a report from there on -- the
+/// same grace a report before a start counts under -- re-arms the telling for the next
+/// silence. A host
+/// with no setting any more has its wake told rows forgotten, as a host off the
+/// always-on list has its sleep row forgotten. `now` is the epoch second the due
+/// starts are counted at.
+#[allow(clippy::too_many_arguments)]
+fn sync_wake_told_bounded<H: Http>(
+    store: &Store<'_, H>,
+    board: &dyn crate::fleet_wake::Board,
+    me: &str,
+    watcher: &(String, String),
+    settings: &[WakeTimerSettingRow],
+    records: &[WakeRecord],
+    now: u64,
+    clock: &dyn Clock,
+    bound: Duration,
+) -> Result<SleepSync, String> {
+    // Nothing is begun once `bound` is used -- not even the read of the told rows.
+    let spent = || clock.elapsed() >= bound;
+    if spent() {
+        return Ok(SleepSync::OutOfTime);
+    }
+    let told_rows = store.list_wake_told()?;
+    let mut first_told: Vec<String> = Vec::new();
+    let mut missed_told: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for row in &told_rows {
+        if row.kind == WAKE_TOLD_FIRST {
+            first_told.push(row.host.clone());
+        } else if row.kind == WAKE_TOLD_MISSED {
+            if let Ok(at) = row.value.parse::<u64>() {
+                missed_told.insert(row.host.clone(), at);
+            }
+        }
+    }
+    // No setting any more, forgotten: told rows of hosts with no wake-timer setting.
+    for row in &told_rows {
+        if !settings.iter().any(|(h, _, _)| h == &row.host) {
+            if spent() {
+                return Ok(SleepSync::OutOfTime);
+            }
+            if let Err(e) = store.delete_wake_told(&row.host, &row.kind) {
+                eprintln!("{}", wake_told_forgotten_line(&row.host, &e));
+            }
+        }
+    }
+    let author = format!("claudecat@{}", printable(me));
+    let updated_at = crate::fleet::rfc3339_utc(now);
+    let write = |store: &Store<'_, H>, host: &str, kind: &str, value: &str| {
+        if let Err(e) = store.upsert_wake_told(&WakeTold {
+            host: host.to_owned(),
+            kind: kind.to_owned(),
+            value: value.to_owned(),
+            updated_at: updated_at.clone(),
+        }) {
+            eprintln!("{}", wake_told_recorded_line(host, &e));
+        }
+    };
+    for (host, setting, stored_text) in settings {
+        let record = records.iter().find(|r| &r.host == host);
+        // (a) the first wake by our own task, told once
+        if record.is_some_and(|r| r.own_task_wake_seen) && !first_told.iter().any(|h| h == host) {
+            if spent() {
+                return Ok(SleepSync::OutOfTime);
+            }
+            let body = format!(
+                "[wake-timer] {} 睡眠喚醒已實測：第一次由 claudecat 的排程喚醒",
+                printable(host)
+            );
+            match board.post(&watcher.0, &watcher.1, &author, &body) {
+                Ok(()) => write(store, host, WAKE_TOLD_FIRST, "woke"),
+                Err(e) => eprintln!("{}", wake_first_post_line(host, &e)),
+            }
+        }
+        // (b) no report one whole interval after a start was due, told once a silence.
+        // The stored moment is read from the same request (`always_on_sleep_wake`):
+        // unreadable (not text, or no date in it) tells nothing.
+        let stored_at = stored_text
+            .as_deref()
+            .and_then(crate::fleet_view::parse_rfc3339_utc);
+        let last_report: Option<Option<u64>> =
+            record.map(|r| crate::fleet_view::parse_rfc3339_utc(&r.recorded_at));
+        if let Some(due) = crate::fleet_wake_timer::missed_start_due(setting, now, stored_at) {
+            // a report stamped up to the grace before the start counts as its report
+            // (the host's clock a little behind; see `MISSED_REPORT_GRACE_SECS`)
+            let no_report = match last_report {
+                None => true,
+                Some(Some(at)) => {
+                    at < due.saturating_sub(crate::fleet_wake_timer::MISSED_REPORT_GRACE_SECS)
+                }
+                Some(None) => false,
+            };
+            // Told for this silence while the last report stands earlier than the told
+            // start less the grace a report before its start counts under: a report
+            // stamped from there on (still before the told start itself) arrived for
+            // that start, late, and re-arms the telling for the next silence.
+            let already_told = missed_told.get(host).is_some_and(|told| match last_report {
+                None => true,
+                Some(Some(at)) => {
+                    at < told.saturating_sub(crate::fleet_wake_timer::MISSED_REPORT_GRACE_SECS)
+                }
+                Some(None) => true,
+            });
+            if no_report && !already_told {
+                if spent() {
+                    return Ok(SleepSync::OutOfTime);
+                }
+                let body = format!(
+                    "[wake-timer] {} {} 的排程開始沒有回報（已過一個間隔）",
+                    printable(host),
+                    crate::fleet_wake_timer::taipei_md_hm(due)
+                );
+                match board.post(&watcher.0, &watcher.1, &author, &body) {
+                    Ok(()) => write(store, host, WAKE_TOLD_MISSED, &due.to_string()),
+                    Err(e) => eprintln!("{}", wake_missed_post_line(host, &e)),
+                }
+            }
+        }
+    }
+    Ok(SleepSync::Done)
+}
+
+/// `sync_wake_told_bounded` with the bound of a real round, for the tests of what is told.
+#[cfg(test)]
+fn sync_wake_told<H: Http>(
+    store: &Store<'_, H>,
+    board: &dyn crate::fleet_wake::Board,
+    me: &str,
+    watcher: &(String, String),
+    settings: &[WakeTimerSettingRow],
+    records: &[WakeRecord],
+    now: u64,
+) -> Result<SleepSync, String> {
+    sync_wake_told_bounded(
+        store,
+        board,
+        me,
+        watcher,
+        settings,
+        records,
+        now,
+        &SystemClock(std::time::Instant::now()),
+        SLEEP_POST_BUDGET,
+    )
 }
 
 /// The sleep-state posting at the very end of a round, after the result, the history and
@@ -1265,11 +1503,18 @@ fn sync_sleep_told_bounded<H: Http>(
 /// It does not use the readings and the list read before the round (a round can take
 /// hours; another patrol host may have told newer states meanwhile): it reads both again
 /// with `always_on_sleep_wake()` (one request), then the watcher, then the told rows (in
-/// `sync_sleep_told`). Each table of that request is judged on its own result: the
-/// scheduled-wake tables are not read here at all, so their failure costs one line on
-/// stderr and takes nothing from the sleep posting, while a sleep table (or the list)
-/// that cannot be read posts, records and forgets nothing, as before, and says one line
-/// on stderr. While no watcher is set it likewise posts, records and forgets nothing.
+/// `sync_sleep_told`), and after the sleep posting in the same step, the scheduled
+/// wakes (`sync_wake_told_bounded`). The two kinds of notices are independent, both
+/// inside the one bound, sleep first: the sleep half needs the list, the sleep
+/// readings and the sleep-told rows; the scheduled-wake half needs the watcher, the
+/// wake settings, the wake records and the wake-told rows. A sleep table, the list or
+/// the sleep-told rows that cannot be read (or a list that is not set) posts, records
+/// and forgets nothing of the sleep half, says its line, and does not keep the wake
+/// notices back; a wake table that cannot be read likewise takes nothing from the
+/// sleep posting. A sleep half that runs out of time may leave the wake half to the
+/// next round -- the bound is used either way -- but an error may not. While no
+/// watcher is set (both halves need it) it likewise posts, records and forgets
+/// nothing.
 /// Once `bound` of the step is used no further post is started; what is left is told by
 /// the next round, said in one line.
 fn post_sleep_changes<H: Http>(
@@ -1285,6 +1530,13 @@ fn post_sleep_changes<H: Http>(
             bound.as_secs()
         )
     };
+    // Nothing is begun once the step's bound is used -- no column check either: the
+    // request below is sent as it is, and a table missing a column has that column
+    // made sure of and its select resent inside `always_on_sleep_wake` (`fleet_settings`).
+    if clock.elapsed() >= bound {
+        out_of_time(bound);
+        return;
+    }
     let got = match store.always_on_sleep_wake() {
         Ok(got) => got,
         Err(e) => {
@@ -1316,38 +1568,57 @@ fn post_sleep_changes<H: Http>(
             printable(&wake_problems.join("; "))
         );
     }
-    let (always_on, readings) = match (always_on_value, sleep) {
-        (Ok(value), Ok(readings)) => {
-            let always_on = match value {
-                None => Vec::new(),
-                Some(v) => match crate::fleet_settings::parse_always_on(&v) {
-                    Ok(hosts) => hosts,
-                    Err(e) => {
-                        eprintln!(
-                            "fleet patrol: the sleep states could not be told: {}",
-                            printable(&e)
-                        );
-                        return;
-                    }
-                },
-            };
-            (always_on, readings)
-        }
-        (Err(e), _) => {
+    // The sleep half stands only where both its tables were read and the list parses
+    // (an unset list is an empty list). Where it does not stand, its line is said and
+    // the scheduled-wake half below is not kept back by it.
+    let sleep_half: Option<(Vec<String>, Vec<SleepReading>)> = match (always_on_value, sleep) {
+        (Ok(value), Ok(readings)) => match value {
+            None => Some((Vec::new(), readings)),
+            Some(v) => match crate::fleet_settings::parse_always_on(&v) {
+                Ok(hosts) => Some((hosts, readings)),
+                Err(e) => {
+                    eprintln!(
+                        "fleet patrol: the sleep states could not be told: {}",
+                        printable(&e)
+                    );
+                    None
+                }
+            },
+        },
+        (always_on, sleep) => {
+            let mut problems: Vec<String> = Vec::new();
+            if let Err(e) = always_on {
+                problems.push(e);
+            }
+            if let Err(e) = sleep {
+                problems.push(e);
+            }
             eprintln!(
                 "fleet patrol: the sleep states could not be told: {}",
-                printable(&e)
+                printable(&problems.join("; "))
             );
-            return;
-        }
-        (_, Err(e)) => {
-            eprintln!(
-                "fleet patrol: the sleep states could not be told: {}",
-                printable(&e)
-            );
-            return;
+            None
         }
     };
+    // The wake half stands only where both its tables were read; a stored setting
+    // that does not parse counts as not set, as every other reader counts it.
+    let wake_half: Option<(WakeTimerSettings, Vec<WakeRecord>)> = match (wake_settings, wakes) {
+        (Ok(raw), Ok(wakes)) => Some((
+            raw.iter()
+                .filter_map(|(key, value, stored_at)| {
+                    let host = key.strip_prefix("wake_timer:")?;
+                    let setting =
+                        crate::fleet_wake_timer::WakeTimerSetting::from_value(value).ok()?;
+                    Some((host.to_owned(), setting, stored_at.clone()))
+                })
+                .collect(),
+            wakes,
+        )),
+        _ => None,
+    };
+    if sleep_half.is_none() && wake_half.is_none() {
+        return;
+    }
     if clock.elapsed() >= bound {
         out_of_time(bound);
         return;
@@ -1378,15 +1649,101 @@ fn post_sleep_changes<H: Http>(
         out_of_time(bound);
         return;
     }
-    match sync_sleep_told_bounded(
-        store, board, me, &watcher, &always_on, &readings, clock, bound,
-    ) {
-        Ok(SleepSync::Done) => {}
-        Ok(SleepSync::OutOfTime) => out_of_time(bound),
-        Err(e) => eprintln!(
-            "fleet patrol: the sleep states could not be told: {}",
-            printable(&e)
-        ),
+    // The sleep half first, under the bound. Its failure is one line; only its
+    // running out of time leaves the wake half to the next round, an error does not.
+    let mut sleep_out_of_time = false;
+    if let Some((always_on, readings)) = &sleep_half {
+        match sync_sleep_told_bounded(
+            store, board, me, &watcher, always_on, readings, clock, bound,
+        ) {
+            Ok(SleepSync::Done) => {}
+            Ok(SleepSync::OutOfTime) => {
+                out_of_time(bound);
+                sleep_out_of_time = true;
+            }
+            Err(e) => {
+                eprintln!(
+                    "fleet patrol: the sleep states could not be told: {}",
+                    printable(&e)
+                );
+            }
+        }
+    }
+    // The scheduled-wake tellings ride the same step, after the sleep ones and under
+    // the same bound: only where both wake tables could be read (their failure was
+    // said above and takes nothing from the sleep posting), and not where the sleep
+    // half used the bound up. What is left is told by the next round.
+    if !sleep_out_of_time {
+        if let Some((settings, wakes)) = &wake_half {
+            match sync_wake_told_bounded(
+                store,
+                board,
+                me,
+                &watcher,
+                settings,
+                wakes,
+                crate::gate::unix_now(),
+                clock,
+                bound,
+            ) {
+                Ok(SleepSync::Done) => {}
+                Ok(SleepSync::OutOfTime) => out_of_time(bound),
+                Err(e) => eprintln!(
+                    "fleet patrol: the scheduled wakes could not be told: {}",
+                    printable(&e)
+                ),
+            }
+        }
+    }
+}
+
+/// The end step of a round (`post_sleep_changes`: the read, the watcher, the posts and
+/// the told rows) run whole on a thread of its own, through `fleet_cmd::run_phase` --
+/// the same thread-and-deadline pattern the pushes run under. Two deadlines govern it:
+/// inside, `bound` is where starting anything new stops (its own checks, between
+/// calls); outside, `outer` is where the thread is given up. The caller derives
+/// `outer` from `bound` (`sleep_post_outer_timeout`: `bound` + one post's whole
+/// timeout, its kill and reap included, + a small margin), so a post started just
+/// before `bound` is used up ends inside the step and is recorded, and its `llm4cc`
+/// is stopped by the post itself -- the thread is never given up while a post is
+/// running, for its child would outlive the round with nobody to stop it. Only a hung
+/// database call or DNS resolution (`fleet_store` has no deadline of its own for it)
+/// can meet `outer`: past it the caller goes on without the step -- the round ends,
+/// its exit code stands and the lock is released, exactly as if the step had said it
+/// ran out of time (the same one line) -- and the abandoned thread is left to its own
+/// bounds, as `run_phase` documents. A step cut off after a post and before its told
+/// row may therefore tell that state once more next round: the post went out but
+/// nothing recorded it, which is the same at-least-once the step already has when
+/// recording a told row fails.
+/// `true` where the step ended within `outer`, `false` where it was cut off.
+fn post_sleep_changes_bounded<H, B>(
+    store: Store<'static, H>,
+    board: B,
+    me: String,
+    bound: Duration,
+    outer: Duration,
+) -> bool
+where
+    H: Http + Send + Sync + 'static,
+    B: crate::fleet_wake::Board + Send + 'static,
+{
+    match crate::fleet_cmd::run_phase("sleep posting", outer, outer, move || {
+        post_sleep_changes(
+            &store,
+            &board,
+            &me,
+            &SystemClock(std::time::Instant::now()),
+            bound,
+        )
+    }) {
+        Ok(()) => true,
+        Err(_) => {
+            eprintln!(
+                "fleet patrol: the sleep states were not all told: {} s of this step are used, the rest is told by the next round",
+                bound.as_secs()
+            );
+            false
+        }
     }
 }
 
@@ -2055,11 +2412,20 @@ pub fn cmd_run() -> i32 {
     // stops nothing, so a binary too old to have written either still patrols exactly as
     // it did. The watcher posting at the end of the round does not use these: it reads
     // both again there (`post_sleep_changes`), so what it tells is fresh at that moment.
-    let (sleep_readings, always_on) = match store.list_sleep_readings().and_then(|readings| {
-        store
-            .setting(crate::fleet_settings::ALWAYS_ON)
-            .map(|value| (readings, value))
-    }) {
+    // This read is the one synchronous database read of this kind before the round's
+    // result is saved, so it makes exactly the one request it made before the sleep
+    // table learnt `unattended_sleep_secs`: the `without_adding_columns` read adds no
+    // column and sends nothing again, where a table missing the column fails this read
+    // as any failed best-effort read does (one line, and the round goes on without sleep
+    // notes). The end step, which has a deadline, adds the column there, and the next
+    // round reads the readings here.
+    let (sleep_readings, always_on) = match store
+        .list_sleep_readings_without_adding_columns()
+        .and_then(|readings| {
+            store
+                .setting(crate::fleet_settings::ALWAYS_ON)
+                .map(|value| (readings, value))
+        }) {
         Ok((readings, value)) => {
             let hosts = match &value {
                 None => Vec::new(),
@@ -2168,12 +2534,18 @@ pub fn cmd_run() -> i32 {
             PathBuf::from(&home).join(".cargo/bin"),
         ],
     };
-    post_sleep_changes(
-        &store,
-        &board,
-        &me,
-        &SystemClock(std::time::Instant::now()),
+    // whole step on its own thread: inside at `SLEEP_POST_BUDGET` (nothing new is begun
+    // past it), outside at `sleep_post_outer_timeout`, so a post started just before the
+    // inner bound still ends and is recorded inside, and only a hung database call or
+    // DNS lookup meets the outer deadline and ends the round instead of holding the
+    // lock (see `post_sleep_changes_bounded`); `code` above is already decided and
+    // never changes.
+    post_sleep_changes_bounded(
+        store,
+        board,
+        me,
         SLEEP_POST_BUDGET,
+        sleep_post_outer_timeout(SLEEP_POST_BUDGET),
     );
     code
 }
@@ -3118,6 +3490,7 @@ mod tests {
             sleep_secs: sleep,
             hibernate_secs: hibernate,
             read_at: "2026-12-10T01:02:03Z".to_owned(),
+            unattended_sleep_secs: Some(0),
         }
     }
 
@@ -3331,12 +3704,67 @@ mod tests {
         }
     }
 
+    /// An Http whose every call blocks until released (or a few seconds pass, so a
+    /// cut-off step's abandoned thread ends by itself): the store call that hangs,
+    /// DNS included, is what the step's thread deadline exists for.
+    static BLOCK_RELEASED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    struct BlockingHttp;
+
+    impl Http for BlockingHttp {
+        fn post(
+            &self,
+            _url: &str,
+            _token: &str,
+            _body: &str,
+            _timeout: Duration,
+        ) -> Result<String, String> {
+            let began = std::time::Instant::now();
+            while !BLOCK_RELEASED.load(std::sync::atomic::Ordering::SeqCst)
+                && began.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err("the call was blocked".to_owned())
+        }
+    }
+
+    struct QuietBoard;
+
+    impl crate::fleet_wake::Board for QuietBoard {
+        fn post(&self, _board: &str, _to: &str, _author: &str, _body: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn read(
+            &self,
+            _board: &str,
+            _since: Option<u64>,
+        ) -> Result<Vec<crate::fleet_wake::BoardMessage>, String> {
+            Err("not used".to_owned())
+        }
+
+        fn pending(&self, _board: &str, _reader: &str) -> Result<Option<u64>, String> {
+            Err("not used".to_owned())
+        }
+    }
+
     fn told_states(db: &Sqlite) -> Vec<(String, String)> {
         db.store()
             .list_sleep_told()
             .unwrap()
             .into_iter()
             .map(|t| (t.host, t.state))
+            .collect()
+    }
+
+    fn wake_told_states(db: &Sqlite) -> Vec<(String, String, String)> {
+        db.store()
+            .list_wake_told()
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.host, t.kind, t.value))
             .collect()
     }
 
@@ -3410,6 +3838,81 @@ mod tests {
             board.bodies()[3].contains("閒置 10 分鐘會睡（sleep）"),
             "{}",
             board.bodies()[3]
+        );
+    }
+
+    /// The told state and the notice for a reading are exactly what sleep and hibernate
+    /// alone say on main, for every combination of the two and whatever the unattended
+    /// value: fresh-host outcomes are identical across unattended `None`/`0`/`120`, and a
+    /// change of the unattended value alone tells nothing.
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn the_unattended_value_changes_no_told_state_or_notice() {
+        let watcher = ("fleet".to_owned(), "watch".to_owned());
+        let on = ["nuc".to_owned()];
+        let at = |sleep: Option<u64>, hibernate: Option<u64>, unattended: Option<u64>| {
+            let mut r = reading("nuc", sleep, hibernate);
+            r.unattended_sleep_secs = unattended;
+            r
+        };
+        for (sleep, hibernate) in [
+            (Some(900), Some(0)),
+            (Some(0), Some(900)),
+            (Some(1800), Some(600)),
+            (Some(0), Some(0)),
+            (Some(0), None),
+            (None, Some(0)),
+            (None, None),
+        ] {
+            let mut want: Option<(Vec<String>, Vec<(String, String)>)> = None;
+            for unattended in [None, Some(0), Some(120)] {
+                let db = Sqlite::new();
+                let board = FakeBoard::new();
+                sync_sleep_told(
+                    &db.store(),
+                    &board,
+                    "gpu",
+                    &watcher,
+                    &on,
+                    &[at(sleep, hibernate, unattended)],
+                )
+                .unwrap();
+                let got = (board.bodies(), told_states(&db));
+                match &want {
+                    None => want = Some(got),
+                    Some(want) => assert_eq!(
+                        &got, want,
+                        "sleep={sleep:?} hibernate={hibernate:?} unattended={unattended:?}"
+                    ),
+                }
+            }
+        }
+        // a change of the unattended value alone is no change of state: `never` stays
+        // `never` (recorded, not posted), and sleep stays sleep with its own words
+        let db = Sqlite::new();
+        let board = FakeBoard::new();
+        let sync = |r: SleepReading| {
+            sync_sleep_told(&db.store(), &board, "gpu", &watcher, &on, &[r]).unwrap();
+        };
+        sync(at(Some(0), Some(0), Some(0)));
+        assert!(board.posts.borrow().is_empty(), "first never posts nothing");
+        sync(at(Some(0), Some(0), Some(120)));
+        sync(at(Some(0), Some(0), None));
+        assert!(
+            board.posts.borrow().is_empty(),
+            "an unattended change alone posts nothing: {:?}",
+            board.bodies()
+        );
+        assert_eq!(
+            told_states(&db),
+            vec![("nuc".to_owned(), "never".to_owned())]
+        );
+        sync(at(Some(900), Some(0), Some(120)));
+        assert_eq!(board.posts.borrow().len(), 1);
+        assert!(
+            board.bodies()[0].contains("閒置 15 分鐘會睡（sleep）"),
+            "{}",
+            board.bodies()[0]
         );
     }
 
@@ -3552,6 +4055,632 @@ mod tests {
         );
     }
 
+    fn wake_record(host: &str, recorded_at: &str, seen: bool) -> WakeRecord {
+        WakeRecord {
+            host: host.to_owned(),
+            woke_at: Some(recorded_at.to_owned()),
+            slept_at: None,
+            source: Some(
+                if seen {
+                    "claudecat 的排程"
+                } else {
+                    "裝置（Example NIC）"
+                }
+                .to_owned(),
+            ),
+            from_state: Some("睡眠".to_owned()),
+            next_at: None,
+            recorded_at: recorded_at.to_owned(),
+            interactive_logged_on: Some(true),
+            own_task_wake_seen: seen,
+        }
+    }
+
+    #[test]
+    fn the_first_wake_by_our_own_task_is_told_once_and_then_forgotten_with_the_setting() {
+        let db = Sqlite::new();
+        let board = FakeBoard::new();
+        let watcher = ("fleet".to_owned(), "watch".to_owned());
+        let setting = crate::fleet_wake_timer::WakeTimerSetting::parse_args(
+            "mon-fri", "09:00", "18:00", "30",
+        )
+        .unwrap();
+        let settings = vec![(
+            "nuc".to_owned(),
+            setting,
+            Some("2026-12-10T00:00:00Z".to_owned()),
+        )];
+        // recorded 09:31 Taipei, just after the 09:30 start: seen, and no missed start
+        let records = vec![wake_record("nuc", "2026-12-11T01:31:00Z", true)];
+        let now = crate::fleet_view::parse_rfc3339_utc("2026-12-11T02:00:00Z").unwrap();
+        sync_wake_told(
+            &db.store(),
+            &board,
+            "gpu",
+            &watcher,
+            &settings,
+            &records,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "{}",
+            board.bodies().join("\n")
+        );
+        assert!(
+            board.bodies()[0].contains("[wake-timer] nuc")
+                && board.bodies()[0].contains("第一次由 claudecat 的排程喚醒"),
+            "{}",
+            board.bodies()[0]
+        );
+        assert_eq!(
+            wake_told_states(&db),
+            vec![("nuc".to_owned(), "first".to_owned(), "woke".to_owned())],
+            "told in its own table, not a synthetic sleep-told row"
+        );
+        assert!(
+            told_states(&db).is_empty(),
+            "no synthetic row in the sleep table"
+        );
+        // again, and a takeover by the other patrol host: nothing more
+        sync_wake_told(
+            &db.store(),
+            &board,
+            "gpu",
+            &watcher,
+            &settings,
+            &records,
+            now,
+        )
+        .unwrap();
+        sync_wake_told(
+            &db.store(),
+            &board,
+            "tp",
+            &watcher,
+            &settings,
+            &records,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "told once, takeover included"
+        );
+        // the sleep sync (any always-on list) leaves the wake told row standing:
+        // it is another table's row, and the sleep sync forgets only its own
+        sync_sleep_told(&db.store(), &board, "gpu", &watcher, &[], &[]).unwrap();
+        assert_eq!(
+            wake_told_states(&db),
+            vec![("nuc".to_owned(), "first".to_owned(), "woke".to_owned())]
+        );
+        // with no setting any more, forgotten
+        sync_wake_told(&db.store(), &board, "gpu", &watcher, &[], &records, now).unwrap();
+        assert!(
+            wake_told_states(&db).is_empty(),
+            "forgotten with the setting"
+        );
+    }
+
+    /// Mixed builds: the new patrol tells a scheduled wake once, in its own table;
+    /// then the OLD build's statements run over the sleep-told table exactly as on
+    /// main (its sync deletes every row whose host is not on the always-on list --
+    /// here nobody is); the new patrol then tells nothing again. The old build read
+    /// synthetic wake keys out of that table and forgot them with its sleep rows,
+    /// so two builds taking turns told them again and again.
+    #[test]
+    fn a_wake_told_row_survives_the_old_builds_sleep_sync_and_tells_nothing_again() {
+        let db = Sqlite::new();
+        let board = FakeBoard::new();
+        let watcher = ("fleet".to_owned(), "watch".to_owned());
+        let setting = crate::fleet_wake_timer::WakeTimerSetting::parse_args(
+            "mon-fri", "09:00", "18:00", "30",
+        )
+        .unwrap();
+        let settings = vec![(
+            "nuc".to_owned(),
+            setting,
+            Some("2026-12-10T00:00:00Z".to_owned()),
+        )];
+        let records = vec![wake_record("nuc", "2026-12-11T01:31:00Z", true)];
+        let now = crate::fleet_view::parse_rfc3339_utc("2026-12-11T02:00:00Z").unwrap();
+        let tell = |db: &Sqlite, board: &FakeBoard| {
+            sync_wake_told(
+                &db.store(),
+                board,
+                "gpu",
+                &watcher,
+                &settings,
+                &records,
+                now,
+            )
+            .unwrap();
+        };
+        tell(&db, &board);
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "the new patrol tells it once"
+        );
+        assert_eq!(
+            wake_told_states(&db),
+            vec![("nuc".to_owned(), "first".to_owned(), "woke".to_owned())]
+        );
+        // the old build, as on main: its told table with one sleep row, and its
+        // forgetting pass over it (always-on list empty here, so every row goes)
+        db.stamp(crate::fleet_store::CREATE_SLEEP_TOLD_SQL);
+        db.stamp("INSERT INTO claudecat_fleet_sleep_told VALUES ('nuc', 'sleep', '2026-12-10T00:00:00Z')");
+        let always_on: Vec<String> = Vec::new();
+        let old_rows = db.store().list_sleep_told().unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            for row in &old_rows {
+                if !always_on.contains(&row.host) {
+                    conn.execute(
+                        crate::fleet_store::DELETE_SLEEP_TOLD_SQL,
+                        rusqlite::params![row.host],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        assert!(
+            told_states(&db).is_empty(),
+            "the old build forgot its sleep row, as it always did"
+        );
+        assert_eq!(
+            wake_told_states(&db),
+            vec![("nuc".to_owned(), "first".to_owned(), "woke".to_owned())],
+            "and could not touch the wake told row: it never names that table"
+        );
+        // the new patrol again (a takeover by the other host): nothing more told
+        tell(&db, &board);
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "told once across the mixed builds"
+        );
+    }
+
+    /// Every error in the new notice paths goes through `printable`: a statement
+    /// error carrying control characters (and an invisible format character) is
+    /// written escaped, never raw, on all four lines.
+    #[test]
+    fn scheduled_wake_error_lines_escape_control_characters() {
+        let evil = "boom\u{7}\u{1b}[31m\u{200b}end";
+        for line in [
+            wake_told_forgotten_line("nuc", evil),
+            wake_told_recorded_line("nuc", evil),
+            wake_first_post_line("nuc", evil),
+            wake_missed_post_line("nuc", evil),
+        ] {
+            assert!(!line.contains('\u{7}'), "raw bell in {line:?}");
+            assert!(!line.contains('\u{1b}'), "raw escape in {line:?}");
+            assert!(!line.contains('\u{200b}'), "raw format char in {line:?}");
+            assert!(line.contains("\\u{7}"), "escaped bell in {line:?}");
+            assert!(line.contains("\\u{1b}"), "escaped escape in {line:?}");
+            assert!(
+                line.contains("\\u{200b}"),
+                "escaped format char in {line:?}"
+            );
+        }
+        // and the host beside the error is escaped the same way
+        assert!(wake_first_post_line("a\u{7}b", "x").contains("a\\u{7}b"));
+    }
+
+    /// The whole end step ends by its outer deadline even where a store call blocks:
+    /// run on its thread through `run_phase`, it returns by the outer deadline plus a
+    /// small margin as cut off (the round then goes on: its exit code was decided
+    /// before the step, and the lock release does not wait for the abandoned thread).
+    /// A real round's outer deadline is derived from its bound
+    /// (`sleep_post_outer_timeout`, asserted below); here it is scaled down with the
+    /// bound, as the blocked call is what meets it either way.
+    #[test]
+    fn the_last_step_ends_by_its_outer_deadline_even_where_a_store_call_blocks() {
+        static BLOCKING: BlockingHttp = BlockingHttp;
+        let store = Store {
+            config: Config {
+                url: "turso://db.example.io".into(),
+                token: "SECRET-TOKEN".into(),
+            },
+            http: &BLOCKING,
+            timeout: Duration::from_secs(2),
+        };
+        let bound = Duration::from_millis(50);
+        let outer = bound + Duration::from_millis(50);
+        let began = std::time::Instant::now();
+        let finished =
+            post_sleep_changes_bounded(store, QuietBoard, "gpu".to_owned(), bound, outer);
+        let elapsed = began.elapsed();
+        BLOCK_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !finished,
+            "the step was cut off at its outer deadline, as out-of-time"
+        );
+        assert!(
+            elapsed < outer + Duration::from_millis(350),
+            "returned by the outer deadline plus a small margin, not by the blocked call: {elapsed:?}"
+        );
+    }
+
+    /// The end step's two deadlines keep their order: the outer one leaves a whole
+    /// post timeout (its kill and reap included) past the inner bound, plus the small
+    /// margin, and together with the push step stays inside the round's margin. A
+    /// post that takes its whole timeout, started inside the bound, ends inside the
+    /// step and is recorded -- the outer deadline is past its end, never across it.
+    #[test]
+    fn a_post_taking_its_whole_timeout_ends_inside_the_step_and_is_recorded() {
+        let outer = sleep_post_outer_timeout(SLEEP_POST_BUDGET);
+        assert_eq!(
+            outer,
+            SLEEP_POST_BUDGET + crate::fleet_wake::POST_TIMEOUT + SLEEP_POST_KILL_MARGIN
+        );
+        assert!(
+            outer > SLEEP_POST_BUDGET + crate::fleet_wake::POST_TIMEOUT,
+            "a post started just before the bound ends before the outer deadline: {outer:?}"
+        );
+        assert!(
+            SLEEP_POST_KILL_MARGIN > Duration::ZERO
+                && SLEEP_POST_KILL_MARGIN < crate::fleet_wake::POST_TIMEOUT,
+            "the margin past the post timeout is small: {SLEEP_POST_KILL_MARGIN:?}"
+        );
+        assert!(
+            PUSH_TIMEOUT + outer < ROUND_MARGIN,
+            "push step and outer deadline together ({:?} + {outer:?}) inside the margin ({ROUND_MARGIN:?})",
+            PUSH_TIMEOUT
+        );
+        // one host, one post taking the whole post timeout of the fake clock,
+        // started at 0 with a 10 s bound: the clock ends past the bound, the post
+        // went, and its told row is written (recorded whatever the time, or the
+        // state would be told again)
+        let db = Sqlite::new();
+        let watcher = ("fleet".to_owned(), "watch".to_owned());
+        let clock = FakeClock::default();
+        let board = SlowBoard {
+            posts: RefCell::new(Vec::new()),
+            clock: &clock,
+            step: crate::fleet_wake::POST_TIMEOUT,
+        };
+        let outcome = sync_sleep_told_bounded(
+            &db.store(),
+            &board,
+            "gpu",
+            &watcher,
+            &["nuc".to_owned()],
+            &[reading("nuc", Some(900), Some(0))],
+            &clock,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(outcome, SleepSync::Done);
+        assert_eq!(board.posts.borrow().len(), 1, "the slow post went inside");
+        assert_eq!(
+            told_states(&db),
+            vec![("nuc".to_owned(), "sleep".to_owned())],
+            "and was recorded although its post used the bound up"
+        );
+        assert_eq!(
+            sleep_post_outer_timeout(Duration::from_secs(10)),
+            Duration::from_secs(10) + crate::fleet_wake::POST_TIMEOUT + SLEEP_POST_KILL_MARGIN,
+            "the outer deadline for the bound above is past this post's end"
+        );
+    }
+
+    #[test]
+    fn a_missed_scheduled_start_is_told_once_a_silence_and_rearmed_by_a_report() {
+        let db = Sqlite::new();
+        let board = FakeBoard::new();
+        let watcher = ("fleet".to_owned(), "watch".to_owned());
+        let setting = crate::fleet_wake_timer::WakeTimerSetting::parse_args(
+            "mon-fri", "09:00", "18:00", "30",
+        )
+        .unwrap();
+        let settings = vec![(
+            "nuc".to_owned(),
+            setting,
+            Some("2026-12-10T00:00:00Z".to_owned()),
+        )];
+        let at = |text: &str| crate::fleet_view::parse_rfc3339_utc(text).unwrap();
+        // last report 09:01 Taipei Friday; at 10:00 the 09:30 start is a whole
+        // interval (30 min) past due with no report after it
+        let records = vec![wake_record("nuc", "2026-12-11T01:01:00Z", false)];
+        sync_wake_told(
+            &db.store(),
+            &board,
+            "gpu",
+            &watcher,
+            &settings,
+            &records,
+            at("2026-12-11T02:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "{}",
+            board.bodies().join("\n")
+        );
+        assert!(
+            board.bodies()[0].contains("[wake-timer] nuc")
+                && board.bodies()[0].contains("12/11 09:30")
+                && board.bodies()[0].contains("沒有回報"),
+            "{}",
+            board.bodies()[0]
+        );
+        // the same start again, and the next start of the same silence: nothing
+        for now in ["2026-12-11T02:00:00Z", "2026-12-11T02:30:00Z"] {
+            sync_wake_told(
+                &db.store(),
+                &board,
+                "gpu",
+                &watcher,
+                &settings,
+                &records,
+                at(now),
+            )
+            .unwrap();
+        }
+        assert_eq!(board.posts.borrow().len(), 1, "once per silence");
+        // a report lands (10:31): the 10:30 start is covered; at noon the 11:30
+        // start has no report a whole interval after it, told again
+        let records = vec![wake_record("nuc", "2026-12-11T02:31:00Z", false)];
+        sync_wake_told(
+            &db.store(),
+            &board,
+            "gpu",
+            &watcher,
+            &settings,
+            &records,
+            at("2026-12-11T03:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(board.posts.borrow().len(), 1);
+        sync_wake_told(
+            &db.store(),
+            &board,
+            "gpu",
+            &watcher,
+            &settings,
+            &records,
+            at("2026-12-11T04:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(
+            board.posts.borrow().len(),
+            2,
+            "{}",
+            board.bodies().join("\n")
+        );
+        assert!(
+            board.bodies()[1].contains("12/11 11:30"),
+            "{}",
+            board.bodies()[1]
+        );
+        // a Monday-only setting owes nothing on Tuesday for a Monday start it
+        // reported (18:01 recorded against the 18:00 start)
+        let monday =
+            crate::fleet_wake_timer::WakeTimerSetting::parse_args("mon", "09:00", "18:00", "30")
+                .unwrap();
+        let settings = vec![(
+            "nuc".to_owned(),
+            monday,
+            Some("2026-12-10T00:00:00Z".to_owned()),
+        )];
+        let records = vec![wake_record("nuc", "2026-12-14T10:01:00Z", false)];
+        sync_wake_told(
+            &db.store(),
+            &board,
+            "gpu",
+            &watcher,
+            &settings,
+            &records,
+            at("2026-12-15T02:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(
+            board.posts.borrow().len(),
+            2,
+            "reported starts tell nothing"
+        );
+    }
+
+    /// Re-arming uses the report grace: a report stamped 30 s before the told start
+    /// arrives after the notice (it counts as that start's report, so nothing more
+    /// is told for it), and the next missed start of the following silence is told
+    /// again -- the told start less `MISSED_REPORT_GRACE_SECS` is what the last
+    /// report is held against, not the told start itself.
+    #[test]
+    fn a_late_report_inside_the_grace_rearms_the_missed_start_notice() {
+        let db = Sqlite::new();
+        let board = FakeBoard::new();
+        let watcher = ("fleet".to_owned(), "watch".to_owned());
+        let setting = crate::fleet_wake_timer::WakeTimerSetting::parse_args(
+            "mon-fri", "09:00", "18:00", "30",
+        )
+        .unwrap();
+        let settings = vec![(
+            "nuc".to_owned(),
+            setting,
+            Some("2026-12-10T00:00:00Z".to_owned()),
+        )];
+        let at = |text: &str| crate::fleet_view::parse_rfc3339_utc(text).unwrap();
+        let tell = |records: &[WakeRecord], now: &str| {
+            sync_wake_told(
+                &db.store(),
+                &board,
+                "gpu",
+                &watcher,
+                &settings,
+                records,
+                at(now),
+            )
+            .unwrap();
+        };
+        // told for the 09:30 Taipei start (01:30Z), nothing reported since 09:01
+        tell(
+            &[wake_record("nuc", "2026-12-11T01:01:00Z", false)],
+            "2026-12-11T02:00:00Z",
+        );
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "{}",
+            board.bodies().join("\n")
+        );
+        assert!(
+            board.bodies()[0].contains("12/11 09:30"),
+            "{}",
+            board.bodies()[0]
+        );
+        // the report for that start arrives late, stamped 30 s before the start
+        // (01:29:30Z): inside the 60 s grace, so that start counts as reported and
+        // nothing is told at 02:15Z either
+        tell(
+            &[wake_record("nuc", "2026-12-11T01:29:30Z", false)],
+            "2026-12-11T02:15:00Z",
+        );
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "the late report covers its start"
+        );
+        // the next silence: at 11:00 Taipei the 10:30 start is a whole interval past
+        // due with no report after the late one -- told again, because that late
+        // report stands at or after the told start less the grace
+        tell(
+            &[wake_record("nuc", "2026-12-11T01:29:30Z", false)],
+            "2026-12-11T03:00:00Z",
+        );
+        assert_eq!(
+            board.posts.borrow().len(),
+            2,
+            "the next missed start is told again: {}",
+            board.bodies().join("\n")
+        );
+        assert!(
+            board.bodies()[1].contains("12/11 10:30"),
+            "{}",
+            board.bodies()[1]
+        );
+    }
+
+    /// A missed start is told only for a start scheduled under the setting as stored:
+    /// a setting stored mid-window owes nothing for the starts before it, a stored
+    /// moment that cannot be read tells nothing, and a report stamped a little before
+    /// the start (the host's clock behind) counts as that start's report.
+    #[test]
+    fn a_missed_start_owes_nothing_before_the_setting_was_stored_or_without_its_moment() {
+        let watcher = ("fleet".to_owned(), "watch".to_owned());
+        let at = |text: &str| crate::fleet_view::parse_rfc3339_utc(text).unwrap();
+        let setting = crate::fleet_wake_timer::WakeTimerSetting::parse_args(
+            "mon-fri", "09:00", "18:00", "30",
+        )
+        .unwrap();
+        // stored Monday 14:00 Taipei mid-window, no report at all: at 14:31 the 13:30
+        // (and 14:00) starts predate the storing -- nothing; at 15:00 the 14:30 start
+        // is owed and told
+        let db = Sqlite::new();
+        let board = FakeBoard::new();
+        let settings = vec![(
+            "nuc".to_owned(),
+            setting.clone(),
+            Some("2026-12-14T06:00:00Z".to_owned()),
+        )];
+        sync_wake_told(
+            &db.store(),
+            &board,
+            "gpu",
+            &watcher,
+            &settings,
+            &[],
+            at("2026-12-14T06:31:00Z"),
+        )
+        .unwrap();
+        assert!(
+            board.posts.borrow().is_empty(),
+            "no start scheduled under the stored setting was due yet: {:?}",
+            board.bodies()
+        );
+        sync_wake_told(
+            &db.store(),
+            &board,
+            "gpu",
+            &watcher,
+            &settings,
+            &[],
+            at("2026-12-14T07:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "{}",
+            board.bodies().join("\n")
+        );
+        assert!(
+            board.bodies()[0].contains("12/14 14:30"),
+            "{}",
+            board.bodies()[0]
+        );
+        // stored moment unreadable -- not carried, or carried as no date: nothing told
+        // even long after a start this setting names
+        for stored in [None, Some("not a date".to_owned())] {
+            let db = Sqlite::new();
+            let board = FakeBoard::new();
+            let settings = vec![("nuc".to_owned(), setting.clone(), stored)];
+            sync_wake_told(
+                &db.store(),
+                &board,
+                "gpu",
+                &watcher,
+                &settings,
+                &[],
+                at("2026-12-14T10:00:00Z"),
+            )
+            .unwrap();
+            assert!(
+                board.posts.borrow().is_empty(),
+                "unreadable stored moment tells nothing: {:?}",
+                board.bodies()
+            );
+        }
+        // the grace: Friday's 09:30 start (01:30Z), due at 10:00 Taipei (02:00Z). A
+        // report 30 s before the start counts as its report; one 90 s before does not
+        let stored = Some("2026-12-10T00:00:00Z".to_owned());
+        for (recorded, want_posts) in [("2026-12-11T01:29:30Z", 0), ("2026-12-11T01:28:30Z", 1)] {
+            let db = Sqlite::new();
+            let board = FakeBoard::new();
+            let settings = vec![("nuc".to_owned(), setting.clone(), stored.clone())];
+            let records = vec![wake_record("nuc", recorded, false)];
+            sync_wake_told(
+                &db.store(),
+                &board,
+                "gpu",
+                &watcher,
+                &settings,
+                &records,
+                at("2026-12-11T02:00:00Z"),
+            )
+            .unwrap();
+            assert_eq!(
+                board.posts.borrow().len(),
+                want_posts,
+                "report at {recorded}: {}",
+                board.bodies().join("\n")
+            );
+            if want_posts == 1 {
+                assert!(
+                    board.bodies()[0].contains("12/11 09:30"),
+                    "{}",
+                    board.bodies()[0]
+                );
+            }
+        }
+    }
+
     /// The database `post_sleep_changes` runs against: the settings, sleep and told tables
     /// made, the always-on list and (with a watcher) the patrol watcher set as given, one
     /// reading of `nuc`, and the told rows given.
@@ -3577,7 +4706,7 @@ mod tests {
         }
         if let Some((sleep, hibernate)) = reading {
             db.stamp(&format!(
-                "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', {sleep}, {hibernate}, '2026-12-10T01:02:03Z')"
+                "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', {sleep}, {hibernate}, '2026-12-10T01:02:03Z', 0)"
             ));
         }
         for (host, state) in told {
@@ -3623,9 +4752,9 @@ mod tests {
     #[test]
     fn a_wake_table_that_cannot_be_read_takes_no_sleep_message_from_the_last_step() {
         // the wake table is another writer's shape, so its SELECT in the one request
-        // fails -- but the step reads no wake table: `nuc` changed from sleeping to
-        // never, so that change is still posted and its told row still forgotten,
-        // exactly as with a readable wake table
+        // fails -- but the wake tellings are simply not made that round: `nuc`
+        // changed from sleeping to never, so that change is still posted and its
+        // told row still forgotten, exactly as with a readable wake table
         let db = sleep_step_db(Some("[\"nuc\"]"), true, Some((0, 0)), &[("nuc", "sleep")]);
         db.stamp("CREATE TABLE claudecat_fleet_wake (host TEXT)");
         let board = FakeBoard::new();
@@ -3658,6 +4787,255 @@ mod tests {
         assert_eq!(
             told_states(&db),
             vec![("nuc".to_owned(), "sleep".to_owned())]
+        );
+    }
+
+    /// The two kinds of notices in the last step do not depend on each other: a sleep
+    /// table that cannot be read, a sleep-told sync that fails, or no always-on list
+    /// at all does not keep a scheduled-wake notice back; and a wake table that
+    /// cannot be read does not keep the sleep notice back.
+    #[test]
+    fn a_sleep_failure_keeps_no_wake_notice_back_and_a_wake_failure_no_sleep_notice() {
+        // a first scheduled wake is owed in every case below: the wake table made,
+        // the setting stored, and a record whose own task woke the host just now
+        let wake_owed = |db: &Sqlite| {
+            db.stamp(crate::fleet_store::CREATE_WAKE_SQL);
+            let setting = crate::fleet_wake_timer::WakeTimerSetting::parse_args(
+                "mon-fri", "09:00", "18:00", "30",
+            )
+            .unwrap();
+            db.stamp(&format!(
+                "INSERT INTO claudecat_fleet_settings VALUES ('wake_timer:nuc', '{}', '2026-12-10T00:00:00Z')",
+                setting.to_json_string()
+            ));
+            let now = crate::fleet::rfc3339_utc(crate::gate::unix_now());
+            db.stamp(&format!(
+                "INSERT INTO claudecat_fleet_wake VALUES ('nuc', '{now}', NULL, 'claudecat 的排程', '睡眠', NULL, '{now}', 1, 1)"
+            ));
+        };
+        let clock = FakeClock::default();
+        let first_woke = vec![("nuc".to_owned(), "first".to_owned(), "woke".to_owned())];
+        // the sleep query refused (a sleep table of another writer's shape): the
+        // wake notice still goes out and is recorded; the sleep told row stands
+        let db = Sqlite::new();
+        db.stamp(crate::fleet_settings::CREATE_SETTINGS_SQL);
+        db.stamp("CREATE TABLE claudecat_fleet_sleep (host TEXT)");
+        db.stamp(crate::fleet_store::CREATE_SLEEP_TOLD_SQL);
+        db.stamp("INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[\"nuc\"]', '2026-12-10T00:00:00Z')");
+        db.stamp("INSERT INTO claudecat_fleet_settings VALUES ('patrol_notify', 'aib:fleet:watch', '2026-12-10T00:00:00Z')");
+        db.stamp("INSERT INTO claudecat_fleet_sleep_told VALUES ('nuc', 'sleep', '2026-12-10T00:00:00Z')");
+        wake_owed(&db);
+        let board = FakeBoard::new();
+        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "the wake notice went out: {:?}",
+            board.bodies()
+        );
+        assert!(
+            board.bodies()[0].contains("[wake-timer] nuc"),
+            "{}",
+            board.bodies()[0]
+        );
+        assert_eq!(wake_told_states(&db), first_woke);
+        assert_eq!(
+            told_states(&db),
+            vec![("nuc".to_owned(), "sleep".to_owned())],
+            "the sleep half recorded and forgot nothing"
+        );
+        // the sleep-told sync fails (its table is another writer's shape) though the
+        // sleep readings read fine and a sleep change is owed: the wake notice goes
+        let db = sleep_step_db(Some("[\"nuc\"]"), true, Some((0, 0)), &[("nuc", "sleep")]);
+        db.stamp("DROP TABLE claudecat_fleet_sleep_told");
+        db.stamp("CREATE TABLE claudecat_fleet_sleep_told (host TEXT)");
+        wake_owed(&db);
+        let board = FakeBoard::new();
+        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "only the wake notice: {:?}",
+            board.bodies()
+        );
+        assert!(
+            board.bodies()[0].contains("[wake-timer] nuc"),
+            "{}",
+            board.bodies()[0]
+        );
+        assert_eq!(wake_told_states(&db), first_woke);
+        // no always-on list at all: the wake notice still goes out
+        let db = sleep_step_db(None, true, Some((900, 0)), &[("nuc", "sleep")]);
+        wake_owed(&db);
+        let board = FakeBoard::new();
+        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "the wake notice went out with no list: {:?}",
+            board.bodies()
+        );
+        assert!(board.bodies()[0].contains("[wake-timer] nuc"));
+        assert_eq!(wake_told_states(&db), first_woke);
+        // the other way round: the wake-told table cannot be read though the wake
+        // settings and records read fine -- the sleep notice still goes out
+        let db = sleep_step_db(Some("[\"nuc\"]"), true, Some((0, 0)), &[("nuc", "sleep")]);
+        wake_owed(&db);
+        db.stamp("CREATE TABLE claudecat_fleet_wake_told (host TEXT)");
+        let board = FakeBoard::new();
+        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "only the sleep notice: {:?}",
+            board.bodies()
+        );
+        assert!(
+            board.bodies()[0].contains("[sleep] nuc"),
+            "{}",
+            board.bodies()[0]
+        );
+        assert_eq!(
+            told_states(&db),
+            vec![("nuc".to_owned(), "never".to_owned())],
+            "the sleep change was told and recorded"
+        );
+    }
+
+    /// On tables that already have the columns the last step makes exactly the calls
+    /// it made before them -- the one request, the watcher, and each half's told
+    /// read and record -- and no column look or ALTER at all.
+    #[test]
+    fn the_last_step_makes_no_extra_call_on_tables_that_have_the_columns() {
+        let db = sleep_step_db(Some("[\"nuc\"]"), true, Some((900, 0)), &[]);
+        db.stamp(crate::fleet_store::CREATE_WAKE_SQL);
+        let setting = crate::fleet_wake_timer::WakeTimerSetting::parse_args(
+            "mon-fri", "09:00", "18:00", "30",
+        )
+        .unwrap();
+        db.stamp(&format!(
+            "INSERT INTO claudecat_fleet_settings VALUES ('wake_timer:nuc', '{}', '2026-12-10T00:00:00Z')",
+            setting.to_json_string()
+        ));
+        let now = crate::fleet::rfc3339_utc(crate::gate::unix_now());
+        db.stamp(&format!(
+            "INSERT INTO claudecat_fleet_wake VALUES ('nuc', '{now}', NULL, 'claudecat 的排程', '睡眠', NULL, '{now}', 1, 1)"
+        ));
+        let board = FakeBoard::new();
+        let clock = FakeClock::default();
+        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        assert_eq!(
+            board.posts.borrow().len(),
+            2,
+            "one sleep notice and one wake notice: {:?}",
+            board.bodies()
+        );
+        assert_eq!(
+            db.posts.get(),
+            6,
+            "one request, the watcher, sleep told read + record, wake told read + record"
+        );
+        let sent = every_statement(&db);
+        assert!(
+            !sent
+                .iter()
+                .any(|s| s.contains("pragma_table_info('claudecat_fleet_sleep')")
+                    || s.contains("pragma_table_info('claudecat_fleet_wake')")
+                    || s.starts_with("ALTER TABLE claudecat_fleet_sleep")
+                    || s.starts_with("ALTER TABLE claudecat_fleet_wake")),
+            "no column look and no ALTER on the normal path: {sent:?}"
+        );
+    }
+
+    /// Tables made by the OLD create statements (no `unattended_sleep_secs` on sleep, no
+    /// `interactive_logged_on`/`own_task_wake_seen` on wake): the last step's one request
+    /// is refused for the missing columns, makes sure of both tables' columns, and
+    /// resends each table's select, so the sleep state is told and recorded instead of
+    /// being refused whole -- and with the bound already used, nothing is begun at all.
+    #[test]
+    fn the_last_step_adds_the_missing_columns_of_old_tables_before_reading_them() {
+        const OLD_SLEEP_SQL: &str = "CREATE TABLE claudecat_fleet_sleep (host TEXT PRIMARY KEY, sleep_secs INTEGER, hibernate_secs INTEGER, read_at TEXT NOT NULL)";
+        const OLD_WAKE_SQL: &str = "CREATE TABLE claudecat_fleet_wake (host TEXT PRIMARY KEY, woke_at TEXT, slept_at TEXT, source TEXT, from_state TEXT, next_at TEXT, recorded_at TEXT NOT NULL)";
+        let old_db = || {
+            let db = Sqlite::new();
+            db.stamp(crate::fleet_settings::CREATE_SETTINGS_SQL);
+            db.stamp(OLD_SLEEP_SQL);
+            db.stamp(OLD_WAKE_SQL);
+            db.stamp(crate::fleet_store::CREATE_SLEEP_TOLD_SQL);
+            db.stamp("INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[\"nuc\"]', '2026-12-10T00:00:00Z')");
+            db.stamp("INSERT INTO claudecat_fleet_settings VALUES ('patrol_notify', 'aib:fleet:watch', '2026-12-10T00:00:00Z')");
+            db.stamp(
+                "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z')",
+            );
+            db.stamp("INSERT INTO claudecat_fleet_sleep_told VALUES ('nuc', 'never', '2026-12-10T00:00:00Z')");
+            db
+        };
+        let columns = |db: &Sqlite, table: &str| -> Vec<String> {
+            let conn = db.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+                .unwrap();
+            let rows = stmt.query([]).unwrap();
+            rows.mapped(|r| r.get::<_, String>(0))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let db = old_db();
+        let board = FakeBoard::new();
+        let clock = FakeClock::default();
+        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "the sleep change on an old sleep table is told, not lost: {:?}",
+            board.bodies()
+        );
+        assert!(
+            board.bodies()[0].contains("閒置 15 分鐘會睡（sleep）"),
+            "{}",
+            board.bodies()[0]
+        );
+        assert_eq!(
+            told_states(&db),
+            vec![("nuc".to_owned(), "sleep".to_owned())]
+        );
+        assert!(
+            columns(&db, "claudecat_fleet_sleep")
+                .iter()
+                .any(|c| c == "unattended_sleep_secs"),
+            "the sleep column was added: {:?}",
+            columns(&db, "claudecat_fleet_sleep")
+        );
+        for column in ["interactive_logged_on", "own_task_wake_seen"] {
+            assert!(
+                columns(&db, "claudecat_fleet_wake")
+                    .iter()
+                    .any(|c| c == column),
+                "the wake column {column} was added: {:?}",
+                columns(&db, "claudecat_fleet_wake")
+            );
+        }
+        // with the bound already used, no ensuring is begun at all
+        let db = old_db();
+        let board = FakeBoard::new();
+        let clock = FakeClock(Cell::new(Duration::from_secs(10)));
+        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(10));
+        assert!(board.posts.borrow().is_empty());
+        let sent = every_statement(&db);
+        assert!(
+            !sent
+                .iter()
+                .any(|s| s.contains("pragma_table_info('claudecat_fleet_sleep')")
+                    || s.contains("pragma_table_info('claudecat_fleet_wake')")
+                    || s.starts_with("ALTER TABLE claudecat_fleet_sleep")
+                    || s.starts_with("ALTER TABLE claudecat_fleet_wake")),
+            "nothing was begun once the bound was used: {sent:?}"
+        );
+        assert!(
+            !columns(&db, "claudecat_fleet_sleep")
+                .iter()
+                .any(|c| c == "unattended_sleep_secs"),
+            "and the old table stands as it was"
         );
     }
 
@@ -3699,6 +5077,39 @@ mod tests {
             "both rows forgotten, the one whose state is not ours included: {:?}",
             told_states(&db)
         );
+    }
+
+    #[test]
+    fn the_last_step_also_tells_the_first_scheduled_wake_once() {
+        // through the existing step: a watcher set, both wake tables readable, the
+        // stored record's own-wake fact set and recorded just now (so no missed
+        // start is owed): one post, and none at the next round
+        let db = sleep_step_db(Some("[]"), true, None, &[]);
+        db.stamp(crate::fleet_store::CREATE_WAKE_SQL);
+        let setting = crate::fleet_wake_timer::WakeTimerSetting::parse_args(
+            "mon-fri", "09:00", "18:00", "30",
+        )
+        .unwrap();
+        db.stamp(&format!(
+            "INSERT INTO claudecat_fleet_settings VALUES ('wake_timer:nuc', '{}', '2026-12-10T00:00:00Z')",
+            setting.to_json_string()
+        ));
+        let now = crate::fleet::rfc3339_utc(crate::gate::unix_now());
+        db.stamp(&format!(
+            "INSERT INTO claudecat_fleet_wake VALUES ('nuc', '{now}', NULL, 'claudecat 的排程', '睡眠', NULL, '{now}', 1, 1)"
+        ));
+        let board = FakeBoard::new();
+        let clock = FakeClock::default();
+        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        assert_eq!(
+            board.posts.borrow().len(),
+            1,
+            "{}",
+            board.bodies().join("\n")
+        );
+        assert!(board.bodies()[0].contains("[wake-timer] nuc"));
+        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        assert_eq!(board.posts.borrow().len(), 1, "told once, through the step");
     }
 
     #[test]
@@ -4492,17 +5903,35 @@ mod tests {
         );
         let began = Instant::now();
         let argv = vec![pids.to_string_lossy().into_owned()];
-        let outcome = SystemRunner.ssh(&lingers, &argv, Duration::from_millis(800));
-        let said = match std::fs::read_to_string(&pids) {
-            Ok(said) => said,
-            Err(e) => panic!(
-                "lingers pids file {pids:?} could not be read: outcome={outcome:?} \
-                 elapsed={:?} read_error_kind={:?} raw_os_error={:?} error={e}",
-                began.elapsed(),
-                e.kind(),
-                e.raw_os_error()
-            ),
-        };
+        // A program may be slow to start (a busy machine, a first-start scan): the
+        // time is given again, longer, until the child has started and written its
+        // pids, as `time_up_leaves_no_systemd_run_child_behind` does in
+        // `fleet_wake_timer`. Each attempt past its timeout kills the child and its
+        // group, so starting again leaves nothing behind.
+        let mut outcome = Outcome::TimedOut;
+        let mut said = String::new();
+        let mut budgets_used = Duration::ZERO;
+        let mut last_budget = Duration::ZERO;
+        for millis in [800, 3_000, 15_000] {
+            let budget = Duration::from_millis(millis);
+            let _ = std::fs::remove_file(&pids);
+            outcome = SystemRunner.ssh(&lingers, &argv, budget);
+            budgets_used += budget;
+            last_budget = budget;
+            if let Ok(s) = std::fs::read_to_string(&pids) {
+                if s.split_whitespace().count() == 2 {
+                    said = s;
+                    break;
+                }
+            }
+        }
+        assert!(
+            !said.is_empty(),
+            "the lingers child never started within its longest time ({last_budget:?}): \
+             lingers pids file {pids:?} could not be read: outcome={outcome:?} \
+             elapsed={:?}",
+            began.elapsed()
+        );
         let own: Vec<u32> = said
             .split(' ')
             .map(|p| {
@@ -4525,9 +5954,9 @@ mod tests {
         );
         let elapsed = began.elapsed();
         assert!(
-            elapsed < Duration::from_secs(20),
-            "the timeout was not kept: elapsed={elapsed:?} outcome={outcome:?} \
-             pids={own:?} ({})",
+            elapsed < budgets_used + Duration::from_secs(10),
+            "the timeout was not kept: elapsed={elapsed:?} budgets={budgets_used:?} \
+             outcome={outcome:?} pids={own:?} ({})",
             describe_pids(&own)
         );
         if let Err(seen) = gone(&own) {
@@ -5716,11 +7145,11 @@ mod tests {
     fn a_round_out_of_budget_asks_no_host_to_push() {
         assert_eq!(PUSH_TIMEOUT, Duration::from_secs(30));
         assert!(
-            PUSH_TIMEOUT + SLEEP_POST_BUDGET < ROUND_MARGIN,
-            "the push step and the sleep posting together ({:?} + {:?}) are well inside \
-             the round's margin ({ROUND_MARGIN:?})",
+            PUSH_TIMEOUT + sleep_post_outer_timeout(SLEEP_POST_BUDGET) < ROUND_MARGIN,
+            "the push step and the sleep posting's outer deadline together ({:?} + {:?}) \
+             are well inside the round's margin ({ROUND_MARGIN:?})",
             PUSH_TIMEOUT,
-            SLEEP_POST_BUDGET
+            sleep_post_outer_timeout(SLEEP_POST_BUDGET)
         );
         let hosts = vec![host_row("mac", "u@mac", true)];
         let mut round = Round::default();
@@ -5881,8 +7310,23 @@ mod tests {
         }
         // generous for a slow first start (macOS scans a new program): what is proved
         // here is that every child is killed at the one limit, and `gone` below that
-        // none of them is left; that they ran together the meeting above proved
-        let outcomes = SystemRunner.ssh_many(&lingers, &calls, Duration::from_secs(5));
+        // none of them is left; that they ran together the meeting above proved. A
+        // child may still not have started within the first limit on a busy machine:
+        // the time is given again, longer, until every child has started and written
+        // its pids, as in `a_child_past_its_timeout_is_killed_with_its_process_group`.
+        // Each attempt past its limit kills every child and its group.
+        let mut outcomes = Vec::new();
+        for secs in [5, 20] {
+            for file in &files {
+                let _ = std::fs::remove_file(file);
+            }
+            outcomes = SystemRunner.ssh_many(&lingers, &calls, Duration::from_secs(secs));
+            if files.iter().all(|f| {
+                std::fs::read_to_string(f).is_ok_and(|s| s.split_whitespace().count() == 2)
+            }) {
+                break;
+            }
+        }
         assert_eq!(outcomes, vec![Outcome::TimedOut; 3], "{outcomes:?}");
         let mut all: Vec<u32> = Vec::new();
         let mut guards: Vec<KillGroup> = Vec::new();

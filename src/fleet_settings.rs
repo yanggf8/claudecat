@@ -16,9 +16,11 @@ pub const CREATE_SETTINGS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_flee
 const UPSERT_SETTING_SQL: &str = "INSERT INTO claudecat_fleet_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at";
 const SELECT_SETTING_SQL: &str = "SELECT value FROM claudecat_fleet_settings WHERE key = ?";
 const DELETE_SETTING_SQL: &str = "DELETE FROM claudecat_fleet_settings WHERE key = ?";
-/// Every scheduled-wake setting: one key per host, `wake_timer:<host>`.
+/// Every scheduled-wake setting: one key per host, `wake_timer:<host>`. The row's
+/// `updated_at` rides along (the patrol's missed-start judgement reads when the setting
+/// was stored, in the same request); a reader that does not need it ignores the column.
 pub const SELECT_WAKE_TIMER_SETTINGS_SQL: &str =
-    "SELECT key, value FROM claudecat_fleet_settings WHERE key LIKE 'wake_timer:%' ORDER BY key";
+    "SELECT key, value, updated_at FROM claudecat_fleet_settings WHERE key LIKE 'wake_timer:%' ORDER BY key";
 
 /// What the one added pipeline request of `claudecat fleet` reads, each table judged on
 /// its own result (`Store::pipeline_results`): the `always_on` value as stored (`None`
@@ -30,7 +32,10 @@ pub const SELECT_WAKE_TIMER_SETTINGS_SQL: &str =
 pub struct SleepWake {
     pub always_on: Result<Option<String>, String>,
     pub sleep: Result<Vec<SleepReading>, String>,
-    pub wake_settings: Result<Vec<(String, String)>, String>,
+    /// Every `wake_timer:<host>` setting as stored: its key, its value, and the moment
+    /// it was stored (`updated_at`), `None` where that could not be read -- the patrol
+    /// then tells no missed start for the host, while every other reader is unchanged.
+    pub wake_settings: Result<Vec<(String, String, Option<String>)>, String>,
     pub wakes: Result<Vec<WakeRecord>, String>,
 }
 
@@ -113,6 +118,12 @@ impl<H: Http> Store<'_, H> {
     /// table's error too, as `setting` holds it -- never another table's failure. A wake
     /// setting row whose cells are not text is skipped, as a wake record row that cannot
     /// be read is. Only a call that could not be made at all fails the whole request.
+    ///
+    /// No column is checked before the request: a table that already has the columns
+    /// costs this one call and no other. Only where a table's own statement is refused
+    /// for a missing column (`missing_column`) are that table's columns made sure of
+    /// and its `CREATE`+`SELECT` sent once more, in that table's results alone -- the
+    /// other tables' results stand as they came back.
     pub fn always_on_sleep_wake(&self) -> Result<SleepWake, String> {
         let select = json!({"type": "execute", "stmt": {
             "sql": SELECT_SETTING_SQL, "args": [text_arg(ALWAYS_ON)],
@@ -120,7 +131,7 @@ impl<H: Http> Store<'_, H> {
         let wake_settings = json!({"type": "execute", "stmt": {
             "sql": SELECT_WAKE_TIMER_SETTINGS_SQL,
         }});
-        let results = self.pipeline_results(vec![
+        let mut results = self.pipeline_results(vec![
             execute(CREATE_SETTINGS_SQL),
             execute(CREATE_SLEEP_SQL),
             execute(CREATE_WAKE_SQL),
@@ -129,6 +140,30 @@ impl<H: Http> Store<'_, H> {
             wake_settings,
             execute(SELECT_WAKE_SQL),
         ])?;
+        // A table made before its new column(s) refuses the select naming them whole:
+        // make sure of that table's columns and send its own pair once more, the
+        // results of every other table standing as they are. The resend's own outcome
+        // (still refused, e.g. a table of another writer's shape) becomes the table's.
+        for (created, selected, create_sql, select_sql) in [
+            (1, 4, CREATE_SLEEP_SQL, SELECT_SLEEP_SQL),
+            (2, 6, CREATE_WAKE_SQL, SELECT_WAKE_SQL),
+        ] {
+            if !matches!(&results[selected], Err(e) if crate::fleet_store::missing_column(e)) {
+                continue;
+            }
+            if created == 1 {
+                let _ = self.ensure_sleep_unattended_column();
+            } else {
+                let _ = self.ensure_wake_columns();
+            }
+            match self.pipeline(vec![execute(create_sql), execute(select_sql)]) {
+                Ok(mut resent) => {
+                    results[created] = Ok(resent.remove(0));
+                    results[selected] = Ok(resent.remove(0));
+                }
+                Err(e) => results[selected] = Err(e),
+            }
+        }
         // One table's result: its CREATE (index `created`) and its SELECT (`select`),
         // each judged on its own. A reply without the rows is that table's error, not
         // an empty table.
@@ -158,7 +193,11 @@ impl<H: Http> Store<'_, H> {
                 .filter_map(|row| {
                     let key = cell(row, 0).text()?.to_owned();
                     let value = cell(row, 1).text()?.to_owned();
-                    Some((key, value))
+                    // `updated_at` unreadable (not text, or not carried) is `None` for
+                    // this row alone: the setting still stands for every other reader,
+                    // only the missed-start judgement below reads it as untold.
+                    let updated_at = cell(row, 2).text().map(str::to_owned);
+                    Some((key, value, updated_at))
                 })
                 .collect::<Vec<_>>()
         });
@@ -254,7 +293,8 @@ mod tests {
                 ]])),
                 ok(json!([[
                     {"type":"text","value":"wake_timer:mgpu"},
-                    {"type":"text","value":"{\"days\":[\"mon\"],\"from\":\"09:00\",\"to\":\"18:00\",\"every\":30}"}
+                    {"type":"text","value":"{\"days\":[\"mon\"],\"from\":\"09:00\",\"to\":\"18:00\",\"every\":30}"},
+                    {"type":"text","value":"2026-12-10T05:00:00Z"}
                 ]])),
                 ok(json!([[
                     {"type":"text","value":"mgpu"},
@@ -285,6 +325,11 @@ mod tests {
         let wake_settings = got.wake_settings.unwrap();
         assert_eq!(wake_settings.len(), 1);
         assert_eq!(wake_settings[0].0, "wake_timer:mgpu");
+        assert_eq!(
+            wake_settings[0].2.as_deref(),
+            Some("2026-12-10T05:00:00Z"),
+            "the stored moment rides along in the same reply, no extra request"
+        );
         let wakes = got.wakes.unwrap();
         assert_eq!(wakes.len(), 1);
         assert_eq!(wakes[0].source.as_deref(), Some("計時器"));
@@ -371,10 +416,12 @@ mod tests {
 
     #[test]
     fn a_refused_statement_is_only_its_own_tables_error() {
-        // the wake CREATE and the wake SELECT are refused, everything else answered:
-        // only the wake fields carry the error, settings and sleep stand whole
+        // the wake CREATE and the wake SELECT are refused (for a reason other than a
+        // missing column, which alone would add the columns and resend), everything
+        // else answered: only the wake fields carry the error, settings and sleep
+        // stand whole, and nothing is sent a second time
         let ok = |rows: Value| json!({"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":rows}}});
-        let refused = json!({"type":"error","error":{"message":"no such column: woke_at"}});
+        let refused = json!({"type":"error","error":{"message":"database is locked"}});
         let mut results = vec![ok(json!([])); 7];
         results[3] = ok(json!([[{"type":"text","value":"[\"mgpu\"]"}]]));
         results[4] = ok(json!([[
@@ -405,11 +452,182 @@ mod tests {
         let got = store.always_on_sleep_wake().unwrap();
         let err = got.wakes.unwrap_err();
         assert!(err.contains("the wake table"), "{err}");
-        assert!(err.contains("no such column: woke_at"), "{err}");
+        assert!(err.contains("database is locked"), "{err}");
         assert_eq!(got.always_on.unwrap().as_deref(), Some("[\"mgpu\"]"));
         assert_eq!(got.sleep.unwrap()[0].sleep_secs, Some(900));
         assert_eq!(got.wake_settings.unwrap()[0].0, "wake_timer:mgpu");
         assert_eq!(m.calls.borrow().len(), 1, "still one pipeline call");
+    }
+
+    /// Turso as a queue of replies, one per pipeline call, recording each request body.
+    struct QueueMock {
+        replies: RefCell<std::collections::VecDeque<Value>>,
+        calls: RefCell<Vec<Value>>,
+    }
+
+    impl Http for QueueMock {
+        fn post(
+            &self,
+            _url: &str,
+            _token: &str,
+            body: &str,
+            _t: Duration,
+        ) -> Result<String, String> {
+            self.calls
+                .borrow_mut()
+                .push(serde_json::from_str(body).unwrap());
+            Ok(self
+                .replies
+                .borrow_mut()
+                .pop_front()
+                .expect("a reply queued for every pipeline call")
+                .to_string())
+        }
+    }
+
+    fn queue_store(replies: Vec<Value>) -> (Store<'static, QueueMock>, &'static QueueMock) {
+        let http: &'static QueueMock = Box::leak(Box::new(QueueMock {
+            replies: RefCell::new(replies.into_iter().collect()),
+            calls: RefCell::default(),
+        }));
+        (
+            Store {
+                config: crate::fleet_store::Config {
+                    url: "turso://db.example.io".into(),
+                    token: "SECRET-TOKEN".into(),
+                },
+                http,
+                timeout: Duration::from_secs(2),
+            },
+            http,
+        )
+    }
+
+    fn queued_reply(results: Vec<Value>) -> Value {
+        let mut results = results;
+        results.push(json!({"type":"ok","response":{"type":"close"}}));
+        json!({"results": results})
+    }
+
+    /// In the one request, a table missing its new column is made sure of and its own
+    /// pair resent once (its results alone); the other tables stand as first answered.
+    /// A refusal for any other reason is that table's error, with nothing resent.
+    #[test]
+    fn a_missing_column_in_the_one_request_resends_only_that_table_once() {
+        let ok = |rows: Value| json!({"type":"ok","response":{"type":"execute","result":{"cols":[],"rows":rows}}});
+        let refused = |message: &str| json!({"type":"error","error":{"message":message}});
+        let base = |sleep_result: Value, wake_result: Value| {
+            queued_reply(vec![
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([[{"type":"text","value":"[\"mgpu\"]"}]])),
+                sleep_result,
+                ok(json!([])),
+                wake_result,
+            ])
+        };
+        let sleep_rows = json!([[
+            {"type":"text","value":"mgpu"},
+            {"type":"integer","value":"900"},
+            {"type":"integer","value":"0"},
+            {"type":"text","value":"2026-12-11T00:00:00Z"},
+            {"type":"integer","value":"120"}
+        ]]);
+        let wake_rows = json!([[
+            {"type":"text","value":"mgpu"},
+            {"type":"null"},{"type":"null"},{"type":"null"},{"type":"null"},{"type":"null"},
+            {"type":"text","value":"2026-12-11T01:01:00Z"},
+            {"type":"null"},{"type":"null"}
+        ]]);
+        // sleep: refused for its missing column, the column look and ALTER, its pair
+        // resent -- and the wake results of the first reply stand untouched
+        let (store, http) = queue_store(vec![
+            base(
+                refused("no such column: unattended_sleep_secs"),
+                ok(json!([])),
+            ),
+            queued_reply(vec![ok(json!([])), ok(json!([]))]),
+            queued_reply(vec![ok(json!([]))]),
+            queued_reply(vec![ok(json!([])), ok(sleep_rows)]),
+        ]);
+        let got = store.always_on_sleep_wake().unwrap();
+        let sleep = got.sleep.unwrap();
+        assert_eq!(sleep.len(), 1);
+        assert_eq!(sleep[0].unattended_sleep_secs, Some(120));
+        assert_eq!(got.always_on.unwrap().as_deref(), Some("[\"mgpu\"]"));
+        assert!(got.wake_settings.is_ok() && got.wakes.is_ok());
+        let calls = http.calls.borrow();
+        assert_eq!(
+            calls.len(),
+            4,
+            "the one request, column look, ALTER, the sleep pair resent"
+        );
+        let resent: Vec<&str> = calls[3]["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["stmt"]["sql"].as_str())
+            .collect();
+        assert_eq!(
+            resent,
+            [
+                crate::fleet_store::CREATE_SLEEP_SQL,
+                crate::fleet_store::SELECT_SLEEP_SQL
+            ],
+            "only the sleep table's pair was resent"
+        );
+        drop(calls);
+        // wake: refused for its missing columns, the column look and both ALTERs, its
+        // pair resent -- and the sleep results of the first reply stand untouched
+        let (store, http) = queue_store(vec![
+            base(
+                ok(json!([])),
+                refused("no such column: interactive_logged_on"),
+            ),
+            queued_reply(vec![ok(json!([])), ok(json!([]))]),
+            queued_reply(vec![ok(json!([]))]),
+            queued_reply(vec![ok(json!([]))]),
+            queued_reply(vec![ok(json!([])), ok(wake_rows)]),
+        ]);
+        let got = store.always_on_sleep_wake().unwrap();
+        let wakes = got.wakes.unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].host, "mgpu");
+        assert!(got.sleep.is_ok() && got.wake_settings.is_ok());
+        let calls = http.calls.borrow();
+        assert_eq!(
+            calls.len(),
+            5,
+            "the one request, column look, two ALTERs, the wake pair resent"
+        );
+        let resent: Vec<&str> = calls[4]["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["stmt"]["sql"].as_str())
+            .collect();
+        assert_eq!(
+            resent,
+            [
+                crate::fleet_store::CREATE_WAKE_SQL,
+                crate::fleet_store::SELECT_WAKE_SQL
+            ],
+            "only the wake table's pair was resent"
+        );
+        drop(calls);
+        // another refusal: that table's error as it is, and no second call at all
+        // (a second call would find the queue empty and panic)
+        let (store, http) = queue_store(vec![base(ok(json!([])), refused("database is locked"))]);
+        let got = store.always_on_sleep_wake().unwrap();
+        let err = got.wakes.unwrap_err();
+        assert!(err.contains("database is locked"), "{err}");
+        assert!(got.sleep.is_ok());
+        assert_eq!(
+            http.calls.borrow().len(),
+            1,
+            "no column look and no resend for another refusal"
+        );
     }
 
     #[test]

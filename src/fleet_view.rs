@@ -131,9 +131,13 @@ pub struct Summary {
 }
 
 /// One always-on host's sleep state, as `fleet --json` writes it in that host's row under
-/// `sleep`: `{"state":"will_sleep","idle_secs":900,"which":"sleep"}` where it will sleep,
-/// `{"state":"never"}` where both timeouts are `never`, and `{"state":"unknown"}` where the
-/// setting cannot be told.
+/// `sleep`: `{"state":"will_sleep","idle_secs":900,"which":"sleep","unattended_secs":120}`
+/// where it will sleep (`which` is `sleep` or `hibernate` -- the shorter of those two
+/// timeouts), `{"state":"never",...}` where both are `never`, and `{"state":"unknown",...}`
+/// where the sleep setting cannot be told. `unattended_secs` is a fact of its own, carried
+/// for every host with a sleep field: the unattended sleep timeout in seconds (`0` where it
+/// was read as `never`), `null` where it is not known. It never decides `state` -- Windows
+/// applies it only after the machine was woken with nobody at it, not when idle.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct SleepInfo {
     pub state: &'static str,
@@ -141,25 +145,29 @@ pub struct SleepInfo {
     pub idle_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub which: Option<&'static str>,
+    pub unattended_secs: Option<u64>,
 }
 
 impl SleepInfo {
-    fn of(state: SleepState) -> SleepInfo {
+    fn of(state: SleepState, unattended_secs: Option<u64>) -> SleepInfo {
         match state {
             SleepState::WillSleep { secs, which } => SleepInfo {
                 state: "will_sleep",
                 idle_secs: Some(secs),
                 which: Some(which),
+                unattended_secs,
             },
             SleepState::Never => SleepInfo {
                 state: "never",
                 idle_secs: None,
                 which: None,
+                unattended_secs,
             },
             SleepState::Unknown => SleepInfo {
                 state: "unknown",
                 idle_secs: None,
                 which: None,
+                unattended_secs,
             },
         }
     }
@@ -570,12 +578,16 @@ pub fn summarize_with_report_stale(row: &Row, now: u64, report_stale_secs: u64) 
 
 /// The `sleep` field of every always-on host's row, from its last reading: a host with no
 /// reading, or a value that is not known, is `unknown`, never `never`. A host off the list
-/// keeps no field.
+/// keeps no field. `unattended_secs` rides along for every such host (its reading's
+/// unattended timeout, `null` where not known), wake-timer setting or not.
 pub fn attach_sleep(rows: &mut [Summary], always_on: &[String], readings: &[SleepReading]) {
     for row in rows {
         if always_on.iter().any(|h| h == &row.host) {
             let reading = readings.iter().find(|r| r.host == row.host);
-            row.sleep = Some(SleepInfo::of(sleep_state(reading)));
+            row.sleep = Some(SleepInfo::of(
+                sleep_state(reading),
+                reading.and_then(|r| r.unattended_sleep_secs),
+            ));
         }
     }
 }
@@ -583,22 +595,42 @@ pub fn attach_sleep(rows: &mut [Summary], always_on: &[String], readings: &[Slee
 /// The line `claudecat fleet` puts above its table: every always-on host whose last reading
 /// is not `never`, each with how long it may idle and which of the two timeouts, and every
 /// always-on host whose setting cannot be told as 「讀不到」 -- never taken as `never`, so the
-/// line is printed for it too. `None` where no host qualifies, and where the list is empty
-/// (not set claims nothing).
-pub fn sleep_line(always_on: &[String], readings: &[SleepReading]) -> Option<String> {
+/// line is printed for it too. Beside that, a host with a wake-timer setting whose unattended
+/// timeout is known and not `0` is said as its own fact -- 「被喚醒後沒人用，閒置 N 分鐘會再睡」
+/// -- shown only for such a host (the timeout applies only after an unattended wake), and
+/// enough on its own to print the line for a host that otherwise never sleeps. `None` where
+/// no host qualifies, and where the list is empty (not set claims nothing).
+pub fn sleep_line(
+    always_on: &[String],
+    readings: &[SleepReading],
+    wake_timer_hosts: &[String],
+) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     for host in always_on {
         let reading = readings.iter().find(|r| r.host == *host);
-        match sleep_state(reading) {
-            SleepState::WillSleep { secs, which } => parts.push(format!(
-                "{} 閒置 {}會睡（{which}）",
-                crate::fleet_sessions::printable(host),
-                idle_text(secs)
-            )),
-            SleepState::Never => {}
-            SleepState::Unknown => {
-                parts.push(format!("{} 讀不到", crate::fleet_sessions::printable(host)))
+        let shown = crate::fleet_sessions::printable(host);
+        let mut part = match sleep_state(reading) {
+            SleepState::WillSleep { secs, which } => {
+                format!("{} 閒置 {}會睡（{which}）", shown, idle_text(secs))
             }
+            SleepState::Never => String::new(),
+            SleepState::Unknown => format!("{} 讀不到", shown),
+        };
+        if wake_timer_hosts.iter().any(|h| h == host) {
+            if let Some(secs) = reading
+                .and_then(|r| r.unattended_sleep_secs)
+                .filter(|s| *s > 0)
+            {
+                let clause = format!("被喚醒後沒人用，閒置 {}會再睡", idle_text(secs));
+                part = if part.is_empty() {
+                    format!("{} {}", shown, clause)
+                } else {
+                    format!("{part}，{clause}")
+                };
+            }
+        }
+        if !part.is_empty() {
+            parts.push(part);
         }
     }
     if parts.is_empty() {
@@ -1105,12 +1137,14 @@ mod tests {
         host: &str,
         sleep: Option<u64>,
         hibernate: Option<u64>,
+        unattended: Option<u64>,
     ) -> crate::fleet_store::SleepReading {
         crate::fleet_store::SleepReading {
             host: host.into(),
             sleep_secs: sleep,
             hibernate_secs: hibernate,
             read_at: "2026-12-11T00:00:00Z".into(),
+            unattended_sleep_secs: unattended,
         }
     }
 
@@ -1119,31 +1153,66 @@ mod tests {
         let always_on = vec!["mgpu".to_owned(), "red".to_owned(), "nuc".to_owned()];
         // mgpu will sleep, red's setting cannot be told (no reading), nuc never sleeps
         let readings = vec![
-            sleep_reading("mgpu", Some(900), Some(0)),
-            sleep_reading("nuc", Some(0), Some(0)),
+            sleep_reading("mgpu", Some(900), Some(0), Some(0)),
+            sleep_reading("nuc", Some(0), Some(0), Some(0)),
         ];
         assert_eq!(
-            sleep_line(&always_on, &readings).as_deref(),
+            sleep_line(&always_on, &readings, &[]).as_deref(),
             Some("常開主機睡眠：mgpu 閒置 15 分鐘會睡（sleep）、red 讀不到")
         );
         // a value that is not known is 讀不到 too, never taken as 0
-        let readings = vec![sleep_reading("mgpu", Some(0), None)];
+        let readings = vec![sleep_reading("mgpu", Some(0), None, None)];
         assert_eq!(
-            sleep_line(&["mgpu".into()], &readings).as_deref(),
+            sleep_line(&["mgpu".into()], &readings, &[]).as_deref(),
             Some("常開主機睡眠：mgpu 讀不到")
         );
         // the shorter of the two, and which
-        let readings = vec![sleep_reading("mgpu", Some(1800), Some(600))];
+        let readings = vec![sleep_reading("mgpu", Some(1800), Some(600), Some(0))];
         assert_eq!(
-            sleep_line(&["mgpu".into()], &readings).as_deref(),
+            sleep_line(&["mgpu".into()], &readings, &[]).as_deref(),
             Some("常開主機睡眠：mgpu 閒置 10 分鐘會睡（hibernate）")
         );
+        // sleep and hibernate never and an unattended timeout set: not a way to fall
+        // asleep when idle, so without a wake-timer setting nothing is said at all --
+        // the machine is awake all day
+        let readings = vec![sleep_reading("mgpu", Some(0), Some(0), Some(120))];
+        assert_eq!(sleep_line(&["mgpu".into()], &readings, &[]), None);
+        // with a wake-timer setting it is said as its own fact, and enough on its own
+        assert_eq!(
+            sleep_line(&["mgpu".into()], &readings, &["mgpu".into()]).as_deref(),
+            Some("常開主機睡眠：mgpu 被喚醒後沒人用，閒置 2 分鐘會再睡")
+        );
+        // beside a will-sleep part it rides along for a wake-timer host only
+        let readings = vec![sleep_reading("mgpu", Some(900), Some(0), Some(120))];
+        assert_eq!(
+            sleep_line(&["mgpu".into()], &readings, &["mgpu".into()]).as_deref(),
+            Some("常開主機睡眠：mgpu 閒置 15 分鐘會睡（sleep），被喚醒後沒人用，閒置 2 分鐘會再睡")
+        );
+        assert_eq!(
+            sleep_line(&["mgpu".into()], &readings, &[]).as_deref(),
+            Some("常開主機睡眠：mgpu 閒置 15 分鐘會睡（sleep）"),
+            "no wake-timer setting: the unattended fact is not shown in the line"
+        );
+        // unattended `0` or unread says nothing extra, wake-timer or not; and sleep and
+        // hibernate both `never` with the unattended value unread is `never`, not 讀不到
+        for unattended in [Some(0), None] {
+            let readings = vec![sleep_reading("mgpu", Some(0), Some(0), unattended)];
+            assert_eq!(
+                sleep_line(&["mgpu".into()], &readings, &["mgpu".into()]),
+                None,
+                "unattended={unattended:?}"
+            );
+        }
         // no host qualifies: no line; an unset (empty) list: nothing either
         assert_eq!(
-            sleep_line(&["nuc".into()], &[sleep_reading("nuc", Some(0), Some(0))]),
+            sleep_line(
+                &["nuc".into()],
+                &[sleep_reading("nuc", Some(0), Some(0), Some(0))],
+                &[]
+            ),
             None
         );
-        assert_eq!(sleep_line(&[], &readings), None);
+        assert_eq!(sleep_line(&[], &readings, &["mgpu".into()]), None);
     }
 
     #[test]
@@ -1154,20 +1223,30 @@ mod tests {
             unreported("nuc", 0, 0.0, 4000),
         ];
         let readings = vec![
-            sleep_reading("mgpu", Some(900), Some(0)),
-            sleep_reading("nuc", Some(0), Some(0)),
+            sleep_reading("mgpu", Some(900), Some(0), Some(120)),
+            sleep_reading("nuc", Some(0), Some(0), Some(0)),
         ];
         attach_sleep(
             &mut rows,
             &["mgpu".into(), "red".into(), "nuc".into()],
             &readings,
         );
+        // `unattended_secs` is carried for every host with a reading (here mgpu's 120 and
+        // nuc's 0 alike, wake-timer setting or not), and is `null` where not known -- red
+        // has no reading at all. It never changes `state`: nuc is `never` on sleep and
+        // hibernate alone.
         assert_eq!(
             json_of(&rows[0])["sleep"],
-            json!({"state": "will_sleep", "idle_secs": 900, "which": "sleep"})
+            json!({"state": "will_sleep", "idle_secs": 900, "which": "sleep", "unattended_secs": 120})
         );
-        assert_eq!(json_of(&rows[1])["sleep"], json!({"state": "unknown"}));
-        assert_eq!(json_of(&rows[2])["sleep"], json!({"state": "never"}));
+        assert_eq!(
+            json_of(&rows[1])["sleep"],
+            json!({"state": "unknown", "unattended_secs": null})
+        );
+        assert_eq!(
+            json_of(&rows[2])["sleep"],
+            json!({"state": "never", "unattended_secs": 0})
+        );
         // off the list: no field at all, as where the list could not be read (no attach)
         let mut rows = vec![unreported("mgpu", 0, 0.0, 4000)];
         attach_sleep(&mut rows, &["red".into()], &readings);

@@ -62,7 +62,8 @@ pub(crate) fn fail(msg: &str) -> i32 {
 
 /// The mark `maybe_push_background` puts on the detached child it spawns, and only there: how
 /// that child tells an automatic push -- whose failure is written down in the note file, its
-/// parent being long gone -- from every other push that reaches `push` through the same door
+/// parent being long gone, and which never retakes the Windows sleep reading
+/// (`effective_refresh`) -- from every other push that reaches `push` through the same door
 /// (an explicit `fleet push`, and `fleet ensure`'s in-process one). An environment variable,
 /// not a flag: the detached `fleet push` command line stays the one a person types, and the
 /// gate that spawns it sets this only on that child. `push` takes it out of the environment at
@@ -108,12 +109,22 @@ pub fn push(timeout_secs: u64) -> i32 {
     push_with(timeout_secs, true)
 }
 
-/// `push`, with the Windows sleep refresh (`refresh_sleep_reading`) on or off. Only the
-/// patrol/ensure path turns it on: `fleet ensure`'s own push at the end of a run, which the
-/// patrol runs on every host with sessions every round. A PowerShell start costs seconds,
-/// so the gate's automatic push (every minute) and a plain `fleet push` never take a
-/// reading; and at most once an hour even there (`refresh_sleep_reading`'s stamp).
-pub fn push_with(timeout_secs: u64, refresh_sleep: bool) -> i32 {
+/// Whether this push may retake the Windows sleep reading: an in-process push from
+/// `fleet ensure` always may (`push`); a `fleet push` command may unless it is the gate's
+/// automatic one (`AUTOMATIC_PUSH_ENV`). The hourly stamp inside `refresh_sleep_reading` is
+/// unchanged either way.
+fn effective_refresh(in_process: bool, automatic: bool) -> bool {
+    in_process || !automatic
+}
+
+/// `push`, with the Windows sleep refresh (`refresh_sleep_reading`) on or off. `true` is
+/// the patrol/ensure path: `fleet ensure`'s own push at the end of a run, which the
+/// patrol runs on every host with sessions every round. `false` is the `fleet push`
+/// command, which retakes the reading when due unless it is the gate's automatic push
+/// (marked at its spawn, `AUTOMATIC_PUSH_ENV`) -- a PowerShell start costs seconds, so that
+/// every-minute push never takes one; and at most once an hour where the reading is taken
+/// at all (`refresh_sleep_reading`'s stamp).
+pub fn push_with(timeout_secs: u64, in_process: bool) -> i32 {
     let automatic = take_automatic_push();
     let config = match config() {
         Ok(c) => c,
@@ -134,6 +145,7 @@ pub fn push_with(timeout_secs: u64, refresh_sleep: bool) -> i32 {
             return fail(&e);
         }
     };
+    let refresh_sleep = effective_refresh(in_process, automatic);
     match push_run(
         timeout_secs,
         config,
@@ -339,10 +351,12 @@ fn refresh_sleep_reading(config: &Config, began: Instant, budget: Duration) -> R
 /// reading is recorded (the store, given what time is left for it). The rules are the
 /// wrapper's: the stamp before PowerShell, no start on too little time or an unwritable
 /// stamp, and a PowerShell that fails or runs out of time is an `Err` (one stderr line at
-/// the caller), never a silent `Ok`. A reading in which neither value could be told
+/// the caller), never a silent `Ok`. A reading in which none of the values could be told
 /// records nothing -- the last reading stands -- and is no failure: PowerShell answered.
 /// A partial reading records what it read; the value it could not tell does not overwrite
-/// the stored one (`fleet_store::UPSERT_SLEEP_SQL`), and `read_at` dates this attempt.
+/// the stored one (`fleet_store::UPSERT_SLEEP_SQL`), and `read_at` moves only where sleep
+/// or hibernate was read -- an unattended-only reading stores that fact without making
+/// the other two look freshly read.
 #[allow(clippy::too_many_arguments)]
 fn refresh_sleep_reading_with(
     wsl: bool,
@@ -380,9 +394,10 @@ fn refresh_sleep_reading_with(
     let Some(t) = crate::fleet_wsl::read_sleep_within(win, ps_budget) else {
         return Err("the Windows sleep timeouts could not be read".into());
     };
-    if t.sleep_secs.is_none() && t.hibernate_secs.is_none() {
-        // PowerShell answered and told neither value: record nothing, as before -- the
-        // last reading stands. The stamp above already bars a retry within the interval.
+    if t.sleep_secs.is_none() && t.hibernate_secs.is_none() && t.unattended_sleep_secs.is_none() {
+        // PowerShell answered and told none of the three values: record nothing, as
+        // before -- the last reading stands. The stamp above already bars a retry
+        // within the interval.
         return Ok(());
     }
     let host = host_name().ok_or_else(|| crate::fleet::HOST_NAME_UNKNOWN.to_owned())?;
@@ -396,6 +411,7 @@ fn refresh_sleep_reading_with(
             sleep_secs: t.sleep_secs,
             hibernate_secs: t.hibernate_secs,
             read_at: crate::fleet::rfc3339_utc(now),
+            unattended_sleep_secs: t.unattended_sleep_secs,
         },
         left,
     )
@@ -658,6 +674,9 @@ fn fleet_sleep_context() -> Option<SleepWakeContext> {
             return None;
         }
     };
+    // No column check before the one request: a sleep or wake table made before its
+    // new column(s) refuses its select whole, and `always_on_sleep_wake` then makes
+    // sure of that table's columns and resends its select once (`fleet_settings`).
     let got = match store.always_on_sleep_wake() {
         Ok(got) => got,
         Err(e) => {
@@ -705,7 +724,9 @@ fn fleet_sleep_context() -> Option<SleepWakeContext> {
     let (wake_settings_out, wakes_out) = match (wake_settings, wakes) {
         (Ok(stored), Ok(records)) => {
             let mut parsed = Vec::new();
-            for (key, value) in &stored {
+            // the stored moment rides along for the patrol's missed-start judgement;
+            // `fleet`'s own showing does not read it, as every other reader but that one
+            for (key, value, _stored_at) in &stored {
                 let Some(host) = key.strip_prefix("wake_timer:") else {
                     continue;
                 };
@@ -844,7 +865,12 @@ pub fn show(json: bool) -> i32 {
         // the always-on hosts that will sleep or cannot be told, just above the table;
         // nothing where no host qualifies, the list is not set, or it could not be read
         if let Some(context) = &sleep_context {
-            if let Some(line) = sleep_line(&context.hosts, &context.readings) {
+            let wake_hosts: Vec<String> = context
+                .wake_settings
+                .iter()
+                .map(|(host, _)| host.clone())
+                .collect();
+            if let Some(line) = sleep_line(&context.hosts, &context.readings, &wake_hosts) {
                 println!("{line}");
             }
             // the scheduled-wake line beside it, just above the table; nothing where no
@@ -1855,6 +1881,7 @@ pub fn maybe_push_background() {
     };
     let spawned = std::process::Command::new(exe)
         // The child itself writes the note if this push fails: this parent may be gone by then.
+        // The same mark keeps it from retaking the Windows sleep reading.
         .env(AUTOMATIC_PUSH_ENV, "1")
         .args([
             "fleet",
@@ -1888,6 +1915,18 @@ mod tests {
     #[test]
     fn a_stamp_in_the_future_is_due() {
         assert!(due(Some(200), 100));
+    }
+
+    #[test]
+    fn a_background_push_never_retakes_the_sleep_reading_and_an_asked_one_does() {
+        // the gate's automatic background push, marked at its spawn: never
+        assert!(!effective_refresh(false, true));
+        // `fleet ensure`'s in-process push: always allowed to (the stamp still gates it)
+        assert!(effective_refresh(true, true));
+        assert!(effective_refresh(true, false));
+        // an explicit `fleet push` -- the patrol asking a host it did not reach to
+        // report, or a person asking -- carries no mark and retakes it when due
+        assert!(effective_refresh(false, false));
     }
 
     #[test]
@@ -2034,7 +2073,11 @@ mod tests {
     }
 
     fn sleep_reply(sleep: Option<u64>, hibernate: Option<u64>) -> Result<String, String> {
-        Ok(serde_json::json!({"sleep_secs": sleep, "hibernate_secs": hibernate}).to_string())
+        Ok(
+            serde_json::json!({"sleep_secs": sleep, "hibernate_secs": hibernate,
+                              "unattended_sleep_secs": null})
+            .to_string(),
+        )
     }
 
     #[test]
@@ -2057,7 +2100,11 @@ mod tests {
         );
         assert_eq!(rig.stamped(), Some(format!("{SLEEP_NOW}\n")));
         let calls = rig.http.calls.borrow();
-        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls.len(),
+            1,
+            "the recording alone: no unattended-column check before it"
+        );
         let stmt = &calls[0]["requests"][1]["stmt"];
         assert_eq!(stmt["sql"], crate::fleet_store::UPSERT_SLEEP_SQL);
         assert_eq!(
@@ -2066,7 +2113,8 @@ mod tests {
                 {"type":"text","value":"mgpu"},
                 {"type":"integer","value":"900"},
                 {"type":"integer","value":"0"},
-                {"type":"text","value": crate::fleet::rfc3339_utc(SLEEP_NOW)}
+                {"type":"text","value": crate::fleet::rfc3339_utc(SLEEP_NOW)},
+                {"type":"null"}
             ])
         );
     }
@@ -2085,7 +2133,7 @@ mod tests {
             Ok(())
         );
         let calls = rig.http.calls.borrow();
-        let stmt = &calls[0]["requests"][1]["stmt"];
+        let stmt = &calls.last().unwrap()["requests"][1]["stmt"];
         assert_eq!(
             stmt["args"][1],
             serde_json::json!({"type":"integer","value":"900"})
@@ -2097,6 +2145,34 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("COALESCE(excluded.hibernate_secs, claudecat_fleet_sleep.hibernate_secs)"));
+    }
+
+    #[test]
+    fn a_sleep_reading_that_tells_only_the_unattended_timeout_records_it() {
+        // sleep and hibernate both unread, unattended read: a partial reading that
+        // records what it read, like any other value on its own
+        let rig = SleepRig::new(Ok(serde_json::json!({
+            "sleep_secs": null, "hibernate_secs": null, "unattended_sleep_secs": 120
+        })
+        .to_string()));
+        assert_eq!(
+            rig.run(
+                true,
+                Instant::now(),
+                SLEEP_NOW,
+                Duration::from_secs(10),
+                Some("mgpu".into()),
+            ),
+            Ok(())
+        );
+        let calls = rig.http.calls.borrow();
+        let stmt = &calls.last().unwrap()["requests"][1]["stmt"];
+        assert_eq!(stmt["args"][1], serde_json::json!({"type": "null"}));
+        assert_eq!(stmt["args"][2], serde_json::json!({"type": "null"}));
+        assert_eq!(
+            stmt["args"][4],
+            serde_json::json!({"type": "integer", "value": "120"})
+        );
     }
 
     #[test]
@@ -2205,7 +2281,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sleep_reading_that_tells_neither_value_writes_nothing() {
+    fn a_sleep_reading_that_tells_no_value_writes_nothing() {
         let rig = SleepRig::new(sleep_reply(None, None));
         assert_eq!(
             rig.run(
@@ -2238,6 +2314,7 @@ mod tests {
             );
         }
         assert_eq!(rig.win.calls.get(), 1, "the second push read nothing");
+        // the recording alone -- then silence within the hour
         assert_eq!(rig.http.calls.borrow().len(), 1);
     }
 

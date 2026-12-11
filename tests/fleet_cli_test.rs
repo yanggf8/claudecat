@@ -512,7 +512,13 @@ fn no_config_prints_the_one_step_fix_and_exits_1() {
 #[test]
 fn push_upserts_this_host_with_a_bearer_token_and_prints_no_secret() {
     let s = stub(vec![], 200);
-    let o = run(&s, &["fleet", "push"]);
+    // behind the tests' seams no Windows reading is taken, so the push under test is
+    // the snapshot write alone, on a WSL test host as anywhere else
+    let o = run_vars(
+        &s,
+        &[("CLAUDECAT_TEST_SEAMS", Some("1"))],
+        &["fleet", "push"],
+    );
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let reqs = s.requests.lock().unwrap();
     assert_eq!(reqs.len(), 1);
@@ -536,14 +542,24 @@ fn push_upserts_this_host_with_a_bearer_token_and_prints_no_secret() {
 }
 
 #[test]
-fn a_plain_fleet_push_never_reads_the_windows_sleep_timeouts() {
-    // Only `fleet ensure`'s closing push refreshes the sleep reading; a plain
-    // `fleet push` -- and the gate's automatic push, which spawns exactly this command
-    // (`maybe_push_background`) -- never starts PowerShell for one: no sleep write in
-    // the requests, and no hourly stamp left behind.
+fn the_gate_background_push_never_reads_the_windows_sleep_timeouts_but_a_plain_one_may() {
+    // `fleet ensure`'s closing push and an explicit `fleet push` (the patrol asking a
+    // host it did not reach to report, or a person asking) retake the sleep reading
+    // when due; the gate's automatic push, which spawns exactly this command
+    // (`maybe_push_background`, marked in its environment), never starts PowerShell
+    // for one: no sleep write in the requests, and no hourly stamp left behind.
     let home = tempfile::tempdir().unwrap();
     let s = stub(vec![], 200);
-    let o = run_home(home.path(), &s, &["fleet", "push"]);
+    let o = claudecat_command(home.path())
+        .args(["fleet", "push"])
+        .env("CLAUDECAT_FLEET_URL", &s.url)
+        .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+        .env("CLAUDECAT_DATA_DIR", home.path().join("data"))
+        .env("CLAUDECAT_GATE_DIR", home.path().join("gate"))
+        .env("HOME", home.path())
+        .env("CLAUDECAT_PUSH_IS_AUTOMATIC", "1")
+        .output()
+        .unwrap();
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(
         s.requests.lock().unwrap().len(),
@@ -552,8 +568,21 @@ fn a_plain_fleet_push_never_reads_the_windows_sleep_timeouts() {
     );
     assert!(
         !home.path().join("data/fleet-sleep-read").exists(),
-        "a plain push leaves no sleep-refresh stamp"
+        "a background push leaves no sleep-refresh stamp"
     );
+    // the unmarked plain push pushes the snapshot the same way (whether it also
+    // retakes the reading depends on this host being a WSL with a PowerShell to ask,
+    // so only the snapshot write, which every host makes, is counted here; the
+    // decision itself is tested in `fleet_cmd`)
+    let s = stub(vec![], 200);
+    let o = run_home(tempfile::tempdir().unwrap().path(), &s, &["fleet", "push"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let reqs = s.requests.lock().unwrap();
+    assert!(!reqs.is_empty(), "the snapshot push happened");
+    assert!(reqs[0].1["requests"][1]["stmt"]["sql"]
+        .as_str()
+        .unwrap()
+        .starts_with("INSERT INTO claudecat_fleet"));
 }
 
 #[test]
@@ -1073,7 +1102,7 @@ fn fleet_names_the_always_on_hosts_that_will_sleep_or_cannot_be_told() {
     );
     exec(
         &db,
-        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z'), ('mac', 0, 0, '2026-12-10T01:02:03Z')",
+        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z', 0), ('mac', 0, 0, '2026-12-10T01:02:03Z', 0)",
     );
     let before = db.stub.requests.lock().unwrap().len();
     let o = run(&db.stub, &["fleet"]);
@@ -1109,6 +1138,22 @@ fn fleet_names_the_always_on_hosts_that_will_sleep_or_cannot_be_told() {
         body.contains("claudecat_fleet_settings") && body.contains("always_on"),
         "the always-on query rode in the same call: {body}"
     );
+    // and no column check rode before it: on tables that have the columns no request
+    // of this run looks at their columns or alters them
+    assert!(
+        fresh[before..].iter().all(|(_, body)| {
+            let body = body.to_string();
+            !body.contains("pragma_table_info('claudecat_fleet_sleep')")
+                && !body.contains("pragma_table_info('claudecat_fleet_wake')")
+                && !body.contains("ALTER TABLE claudecat_fleet_sleep")
+                && !body.contains("ALTER TABLE claudecat_fleet_wake")
+        }),
+        "no column check before the one request: {:?}",
+        fresh[before..]
+            .iter()
+            .map(|(_, body)| body.to_string())
+            .collect::<Vec<_>>()
+    );
     drop(fresh);
     // --json: a `sleep` field on each always-on host's own row, in the documented shape
     let v = json_of(&db.stub, &["fleet", "--json"]);
@@ -1122,10 +1167,16 @@ fn fleet_names_the_always_on_hosts_that_will_sleep_or_cannot_be_told() {
     };
     assert_eq!(
         row("nuc")["sleep"],
-        json!({"state": "will_sleep", "idle_secs": 900, "which": "sleep"})
+        json!({"state": "will_sleep", "idle_secs": 900, "which": "sleep", "unattended_secs": 0})
     );
-    assert_eq!(row("red")["sleep"], json!({"state": "unknown"}));
-    assert_eq!(row("mac")["sleep"], json!({"state": "never"}));
+    assert_eq!(
+        row("red")["sleep"],
+        json!({"state": "unknown", "unattended_secs": null})
+    );
+    assert_eq!(
+        row("mac")["sleep"],
+        json!({"state": "never", "unattended_secs": 0})
+    );
     // the list taken away: no line, no field, nothing claimed
     exec(
         &db,
@@ -1145,6 +1196,81 @@ fn fleet_names_the_always_on_hosts_that_will_sleep_or_cannot_be_told() {
             .iter()
             .all(|r| r.get("sleep").is_none()),
         "{v}"
+    );
+}
+
+/// Tables made by the OLD create statements (no `unattended_sleep_secs` on sleep, no
+/// `interactive_logged_on`/`own_task_wake_seen` on wake): `fleet`'s one added request
+/// is refused for the missing columns, each table's columns are made sure of and its
+/// select resent once, so the sleep line and the `sleep` field stand instead of
+/// being refused whole.
+#[test]
+fn fleet_adds_the_missing_columns_of_old_sleep_and_wake_tables_before_reading_them() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    exec(&db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(
+        &db,
+        "CREATE TABLE claudecat_fleet_sleep (host TEXT PRIMARY KEY, sleep_secs INTEGER, hibernate_secs INTEGER, read_at TEXT NOT NULL)",
+    );
+    exec(
+        &db,
+        "CREATE TABLE claudecat_fleet_wake (host TEXT PRIMARY KEY, woke_at TEXT, slept_at TEXT, source TEXT, from_state TEXT, next_at TEXT, recorded_at TEXT NOT NULL)",
+    );
+    put_row(&db, "nuc", 10, Ok(status(5000, 0.5, 0)));
+    exec(
+        &db,
+        "INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[\"nuc\"]', '2026-12-10T00:00:00Z')",
+    );
+    exec(
+        &db,
+        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z')",
+    );
+    let o = run(&db.stub, &["fleet"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stderr), "", "nothing to say: {}", text(&o.stderr));
+    assert!(
+        text(&o.stdout).contains("常開主機睡眠：nuc 閒置 15 分鐘會睡（sleep）"),
+        "{}",
+        text(&o.stdout)
+    );
+    let columns = |table: &str| -> Vec<String> {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            out.push(row.get::<_, String>(0).unwrap());
+        }
+        out
+    };
+    assert!(
+        columns("claudecat_fleet_sleep")
+            .iter()
+            .any(|c| c == "unattended_sleep_secs"),
+        "the sleep column was added: {:?}",
+        columns("claudecat_fleet_sleep")
+    );
+    for column in ["interactive_logged_on", "own_task_wake_seen"] {
+        assert!(
+            columns("claudecat_fleet_wake").iter().any(|c| c == column),
+            "the wake column {column} was added: {:?}",
+            columns("claudecat_fleet_wake")
+        );
+    }
+    // the row the old table held reads with the unattended value not known: `null`
+    let v = json_of(&db.stub, &["fleet", "--json"]);
+    let row = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["host"] == "nuc")
+        .unwrap();
+    assert_eq!(
+        row["sleep"],
+        json!({"state": "will_sleep", "idle_secs": 900, "which": "sleep", "unattended_secs": null})
     );
 }
 
@@ -1196,7 +1322,7 @@ fn an_always_on_value_that_does_not_parse_leaves_fleet_whole_with_one_stderr_lin
     );
     exec(
         &db,
-        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z')",
+        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z', 0)",
     );
     put_row(&db, "nuc", 10, Ok(status(5000, 0.5, 0)));
     let o = run(&db.stub, &["fleet"]);
@@ -1369,8 +1495,8 @@ fn fleet_shows_the_scheduled_wake_line_and_field_only_for_hosts_with_a_setting()
         &db,
         &format!(
             "INSERT INTO claudecat_fleet_wake VALUES \
-             ('alpha', '{}', '{}', '計時器', '睡眠', '{}', '{}'), \
-             ('beta', '{}', '{}', '其他（代碼 7）', '睡眠', '{}', '{}')",
+             ('alpha', '{}', '{}', '計時器', '睡眠', '{}', '{}', NULL, 0), \
+             ('beta', '{}', '{}', '其他（代碼 7）', '睡眠', '{}', '{}', NULL, 0)",
             at(t - 3600),
             at(t - 7200),
             at(t + 3600),
@@ -1392,7 +1518,7 @@ fn fleet_shows_the_scheduled_wake_line_and_field_only_for_hosts_with_a_setting()
     let stdout = text(&o.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
     let want = format!(
-        "定時喚醒：alpha 上次 {}（計時器）、下次 {}、beta 上次 {}（其他（代碼 7））、下次時間已過，沒有回報",
+        "定時喚醒：alpha 上次 {}（計時器）、下次 {}、尚未實測睡眠喚醒、beta 上次 {}（其他（代碼 7））、下次時間已到，等待回報、尚未實測睡眠喚醒",
         hm(t - 3600),
         hm(t + 3600),
         hm(t - 7200)
@@ -1518,7 +1644,7 @@ fn a_table_that_cannot_be_read_takes_only_its_own_line() {
         );
         exec(
             db,
-            &format!("INSERT INTO claudecat_fleet_sleep VALUES ('alpha', 900, 0, '{at}')"),
+            &format!("INSERT INTO claudecat_fleet_sleep VALUES ('alpha', 900, 0, '{at}', 0)"),
         );
     };
     // wake table unreadable: the sleep line stands, no wake line, one stderr line
@@ -1567,7 +1693,7 @@ fn a_table_that_cannot_be_read_takes_only_its_own_line() {
     exec(
         &db,
         &format!(
-            "INSERT INTO claudecat_fleet_wake VALUES ('alpha', '{}', '{}', '計時器', '睡眠', '{}', '{}')",
+            "INSERT INTO claudecat_fleet_wake VALUES ('alpha', '{}', '{}', '計時器', '睡眠', '{}', '{}', NULL, 0)",
             at(t - 3600),
             at(t - 7200),
             at(t + 3600),
@@ -9545,7 +9671,7 @@ fn the_patrol_says_when_an_always_on_host_will_sleep_and_maybe_has() {
         exec(
             &rig.db,
             &format!(
-                "INSERT INTO claudecat_fleet_sleep VALUES ({host}, 900, 0, '2026-12-10T01:02:03Z')",
+                "INSERT INTO claudecat_fleet_sleep VALUES ({host}, 900, 0, '2026-12-10T01:02:03Z', 0)",
                 host = sql_text(host)
             ),
         );
@@ -9618,7 +9744,7 @@ fn the_patrol_posts_a_sleep_state_change_to_the_watcher_once() {
     exec(&rig.db, claudecat::fleet_store::CREATE_SLEEP_TOLD_SQL);
     exec(
         &rig.db,
-        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z')",
+        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z', 0)",
     );
     // the llm4cc of the tests: each post is a POST marker plus its argv in `posted`
     let (board, posted) = (rig.path_of("llm4cc"), rig.path_of("posted"));
@@ -9731,7 +9857,7 @@ fn a_sleep_post_that_fails_or_whose_told_table_is_broken_loses_nothing_of_the_ro
         exec(&rig.db, claudecat::fleet_store::CREATE_SLEEP_SQL);
         exec(
             &rig.db,
-            "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z')",
+            "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z', 0)",
         );
         if broken_told {
             // a told table another writer left wrong: reading it fails
@@ -9862,7 +9988,7 @@ fn a_reading_and_list_changed_during_the_round_are_what_the_last_step_posts() {
     exec(&rig.db, claudecat::fleet_store::CREATE_SLEEP_TOLD_SQL);
     exec(
         &rig.db,
-        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 0, 0, '2026-12-10T01:02:03Z')",
+        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 0, 0, '2026-12-10T01:02:03Z', 0)",
     );
     let (board, posted) = (rig.path_of("llm4cc"), rig.path_of("posted"));
     write_program(
@@ -9932,7 +10058,7 @@ fn a_silent_host_whose_last_reading_will_sleep_is_said_maybe_asleep() {
     exec(&rig.db, claudecat::fleet_store::CREATE_SLEEP_SQL);
     exec(
         &rig.db,
-        "INSERT INTO claudecat_fleet_sleep VALUES ('old', 900, 0, '2026-12-10T01:02:03Z')",
+        "INSERT INTO claudecat_fleet_sleep VALUES ('old', 900, 0, '2026-12-10T01:02:03Z', 0)",
     );
     let o = rig.assign(".", "gpu");
     assert_eq!(code(&o), 0, "{}", text(&o.stderr));
@@ -9982,6 +10108,139 @@ fn a_sleep_reading_turso_cannot_read_changes_nothing_else_of_the_round() {
     assert_eq!(
         nuc.1, "ensure answered exit 0",
         "no sleep note, and nothing else of the round changed"
+    );
+}
+
+#[test]
+fn a_round_on_an_old_sleep_table_reads_it_once_before_its_result_and_says_nothing_of_it() {
+    // The sleep table is the old one, without `unattended_sleep_secs`, and looking its
+    // columns up or adding the column stalls (the fault sleeps on either): the read before
+    // the round must not wait on that. It sends its one request and fails as any failed
+    // best-effort read does -- one stderr line, the round goes on with no sleep note, its
+    // result is saved and right, and the next round (the lock free again) reads the
+    // readings the end step, which has a deadline, added the column for. Every request
+    // naming the sleep table is recorded with whether the result file was there when it
+    // was served, which is what `before the result` means here.
+    struct SleepRequest {
+        result_was_there: bool,
+        sqls: Vec<String>,
+    }
+    let seen: Arc<Mutex<Vec<SleepRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let result_path: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let (seen_hook, path_hook) = (Arc::clone(&seen), Arc::clone(&result_path));
+    let db = store_full(
+        move |_, body| {
+            let sqls: Vec<String> = body["requests"]
+                .as_array()
+                .map(|requests| {
+                    requests
+                        .iter()
+                        .filter_map(|r| r["stmt"]["sql"].as_str())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if sqls.iter().any(|s| s.contains("claudecat_fleet_sleep")) {
+                let existed = path_hook
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|p| p.exists());
+                seen_hook.lock().unwrap().push(SleepRequest {
+                    result_was_there: existed,
+                    sqls,
+                });
+            }
+        },
+        |_, sql| {
+            // the column look and the ALTER stall; nothing is refused for them
+            if sql.contains("pragma_table_info('claudecat_fleet_sleep')")
+                || sql.starts_with("ALTER TABLE claudecat_fleet_sleep")
+            {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            None
+        },
+    );
+    let rig = PatrolRig::on_store(claudecat::fleet_patrol::CREATE_PATROL_SQL, db);
+    *result_path.lock().unwrap() = Some(rig.result_file());
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    rig.session("nuc", "bsrnuc", 1);
+    exec(&rig.db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_settings VALUES ('always_on', '[\"nuc\"]', '2026-12-10T00:00:00Z')",
+    );
+    exec(
+        &rig.db,
+        "CREATE TABLE claudecat_fleet_sleep (host TEXT PRIMARY KEY, sleep_secs INTEGER, hibernate_secs INTEGER, read_at TEXT NOT NULL)",
+    );
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_sleep VALUES ('nuc', 900, 0, '2026-12-10T01:02:03Z')",
+    );
+    let o = rig.assign(".", "gpu");
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    seen.lock().unwrap().clear();
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert!(
+        text(&o.stderr).contains("the sleep readings cannot be read and say nothing"),
+        "{}",
+        text(&o.stderr)
+    );
+    let v = rig.result();
+    let nuc = said_of(&v, "nuc").unwrap();
+    assert_eq!(nuc.0, json!("ok"));
+    assert_eq!(
+        nuc.1, "ensure answered exit 0",
+        "the round's result is right and carries no sleep note: {v}"
+    );
+    let seen = seen.lock().unwrap();
+    let before_result: Vec<&Vec<String>> = seen
+        .iter()
+        .filter(|r| !r.result_was_there)
+        .map(|r| &r.sqls)
+        .collect();
+    assert_eq!(
+        before_result
+            .iter()
+            .filter(|sqls| sqls
+                .iter()
+                .any(|s| s == claudecat::fleet_store::SELECT_SLEEP_SQL))
+            .count(),
+        1,
+        "exactly one request for the sleep table before the result"
+    );
+    assert!(
+        !before_result.iter().any(|sqls| sqls.iter().any(|s| {
+            s.contains("pragma_table_info('claudecat_fleet_sleep')")
+                || s.starts_with("ALTER TABLE claudecat_fleet_sleep")
+        })),
+        "no column look and no ALTER before the result"
+    );
+    assert!(
+        seen.iter().filter(|r| r.result_was_there).any(|r| r
+            .sqls
+            .iter()
+            .any(|s| s.starts_with("ALTER TABLE claudecat_fleet_sleep"))),
+        "the end step added the column after the result"
+    );
+    drop(seen);
+    // the lock is free: a second round runs, and now reads what the first round's end
+    // step made room for -- the sleep note is there.
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let v = rig.result();
+    let nuc = said_of(&v, "nuc").unwrap();
+    assert_eq!(nuc.0, json!("ok"));
+    assert!(
+        nuc.1.contains("這台閒置 15 分鐘會睡（sleep）"),
+        "the next round reads the readings: {}",
+        nuc.1
     );
 }
 

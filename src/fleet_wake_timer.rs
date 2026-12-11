@@ -3,7 +3,7 @@
 //! written from any machine; `install` on the machine itself registers one Windows task
 //! that wakes it at `from` on the chosen days and repeats every N minutes until `to`, and
 //! runs `claudecat fleet wake-timer round` inside WSL, which records the last wake and
-//! starts one `claudecat-fleet-ensure` round. Nothing keeps the machine awake and no power
+//! starts one `claudecat fleet ensure` round in a transient unit of its own. Nothing keeps the machine awake and no power
 //! setting is changed. Everything of Windows goes through `Windows` (`fleet_wsl`).
 use crate::fleet_ensure::Clock;
 use crate::fleet_report::local_time;
@@ -19,6 +19,22 @@ use std::time::{Duration, Instant};
 
 /// The task `install` registers and `uninstall` removes.
 pub const TASK: &str = "claudecat-wake-timer";
+
+/// The display words for a wake by our own scheduled task, as `last_wake_from_data`
+/// reads it out of the event's `WakeSourceText` and as a stored record keeps it: only
+/// where the text names exactly this task's path.
+pub const OWN_TASK_SOURCE: &str = "claudecat 的排程";
+
+/// Whether a live wake is proof that our own task woke the machine from sleep, and so
+/// may bind or count the `own_task_wake_seen` fact: ALL must hold -- the words are
+/// exactly `OWN_TASK_SOURCE` (which `last_wake_from_data` answers only where the event
+/// text names exactly our task's path, never a name containing it, and never from the
+/// owner/context alone: `計時器` by owner/context is never proof), and the state it
+/// woke from is sleep (`睡眠`), not hibernation and not unknown. For a wake by our task
+/// from hibernation the source still says ours; only the fact is not set.
+fn own_sleep_wake(source: Option<&str>, from_state: Option<&str>) -> bool {
+    source == Some(OWN_TASK_SOURCE) && from_state == Some("睡眠")
+}
 
 /// What a round has the user's manager run, in a transient unit of its own and waited for:
 /// `claudecat fleet ensure`, the one the patrol runs. Not `claudecat-fleet-ensure.service`:
@@ -63,6 +79,9 @@ pub const RECORD_FOR: Duration = Duration::from_secs(60);
 /// the task's execution time limit (`EXECUTION_LIMIT_MINS`, 20 minutes) with room to
 /// spare, so a round runs out its own budgets rather than being cut off by Windows.
 pub const AFTER_ENSURE_FOR: Duration = Duration::from_secs(2 * 60);
+/// How long after a scheduled start `fleet` waits before saying it had no report: a round
+/// may take this long to record (its total with the after-ensure stage, see those two).
+pub const RECORD_GRACE: Duration = Duration::from_secs(15 * 60 + 2 * 60);
 
 /// How far the wall clock must have gone apart from the time that passed, between a round's
 /// two records, to count as set right in between. Less than that cannot put a record before
@@ -311,6 +330,19 @@ impl WakeTimerSetting {
                 "from {} must be before to {}",
                 hhmm(from_min),
                 hhmm(to_min)
+            ));
+        }
+        // Before 08:00 Asia/Taipei the start boundary (`-At` a local time) is stored in
+        // UTC on the day before (01:00 on Monday reads Sunday 17:00Z). Microsoft's
+        // documentation shows a `Z`/offset boundary is used as written regardless of the
+        // local time zone, but does not show on which day's week `DaysOfWeek` is then
+        // evaluated, so a window starting earlier cannot be shown to run on the days
+        // named; refusing it is the only honest reading (at and after 08:00 the UTC day
+        // is the local day, on either reading).
+        if from_min < 8 * 60 {
+            return Err(format!(
+                "from {} is before 08:00 (Asia/Taipei): its start boundary is stored in UTC on the day before, and how Windows evaluates DaysOfWeek there cannot be shown right",
+                hhmm(from_min)
             ));
         }
         let window = u32::from(to_min - from_min);
@@ -595,6 +627,9 @@ pub struct Ctx<'a> {
     pub get_env: &'a dyn Fn(&str) -> Option<String>,
     /// The stored setting value under a key.
     pub read_setting: &'a dyn Fn(&str) -> Result<Option<String>, String>,
+    /// The stored wake record of a host (`status` reads it for whether our own task
+    /// has ever woken this machine; `None` where no record stands).
+    pub read_wake_record: &'a dyn Fn(&str) -> Result<Option<WakeRecord>, String>,
     /// Record one round's wake, shared: a round runs every write on a thread of its
     /// own (`fleet_cmd::run_phase`), so a write stuck in DNS resolution, which no
     /// timeout can interrupt, is abandoned at the stage's deadline instead of keeping
@@ -675,19 +710,31 @@ fn run_script(ctx: &Ctx, what: &str, script: &str) -> Result<ScriptAnswer, i32> 
         Ok(text) => match script_answer(&text) {
             Ok(answer) if answer.ok => Ok(answer),
             Ok(mut answer) => {
-                let why = answer
+                let mut why = answer
                     .error
                     .take()
                     .unwrap_or_else(|| "unknown error".to_owned());
                 if answer.denied {
                     Err(denied_exit(ctx, what, script, &why))
                 } else {
+                    if what == "install" {
+                        why = format!("{why}; {MAY_BE_THERE_NOTE}");
+                    }
                     Err(failed(ctx, what, &why))
                 }
             }
             Err(e) => Err(failed(ctx, what, &e)),
         },
-        Err(e) => Err(failed(ctx, what, &e)),
+        Err(e) => {
+            // a call that itself failed (past its budget, say) may have registered
+            // first and only then not answered: say so where registering was the point
+            let why = if what == "install" {
+                format!("{e}; {MAY_BE_THERE_NOTE}")
+            } else {
+                e
+            };
+            Err(failed(ctx, what, &why))
+        }
     }
 }
 
@@ -1223,15 +1270,19 @@ pub struct PowerInfo {
     #[serde(default)]
     pub wake_timers: Option<u64>,
     #[serde(default)]
+    pub wake_timers_battery: Option<u64>,
+    #[serde(default)]
     pub unattended_sleep_secs: Option<u64>,
 }
 
-/// The active scheme's AC values by GUID, as `QUERY_SLEEP` in `fleet_wsl`: no other
-/// scheme's row counts, and CS/DC rows are never read. No double quote in it.
+/// The active scheme's values by GUID, as `QUERY_SLEEP` in `fleet_wsl`: no other
+/// scheme's row counts. The sleep values are the AC (mains) rows; the battery wake-timers
+/// value is its DC row, read so `install` can print it beside the mains one. No double
+/// quote in it.
 const QUERY_POWER: &str = r"$scheme = $null
 $props = Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes' -ErrorAction SilentlyContinue
 if ($props -and $props.ActivePowerScheme) { $scheme = [string]$props.ActivePowerScheme }
-$sleep = $null; $hibernate = $null; $hybrid = $null; $wakeTimers = $null; $unattended = $null
+$sleep = $null; $hibernate = $null; $hybrid = $null; $wakeTimers = $null; $wakeTimersDc = $null; $unattended = $null
 if ($scheme) {
     $rows = Get-CimInstance -Namespace 'root\cimv2\power' -ClassName Win32_PowerSettingDataIndex -ErrorAction SilentlyContinue
     foreach ($r in @($rows)) {
@@ -1240,10 +1291,11 @@ if ($scheme) {
         if ($id -eq ('Microsoft:PowerSettingDataIndex\{' + $scheme + '}\AC\{@HIBERNATE@}')) { $hibernate = $r.SettingIndexValue }
         if ($id -eq ('Microsoft:PowerSettingDataIndex\{' + $scheme + '}\AC\{@HYBRID@}')) { $hybrid = $r.SettingIndexValue }
         if ($id -eq ('Microsoft:PowerSettingDataIndex\{' + $scheme + '}\AC\{@WAKE@}')) { $wakeTimers = $r.SettingIndexValue }
+        if ($id -eq ('Microsoft:PowerSettingDataIndex\{' + $scheme + '}\DC\{@WAKE@}')) { $wakeTimersDc = $r.SettingIndexValue }
         if ($id -eq ('Microsoft:PowerSettingDataIndex\{' + $scheme + '}\AC\{@UNATTENDED@}')) { $unattended = $r.SettingIndexValue }
     }
 }
-$answer = @{ sleep_secs = $sleep; hibernate_secs = $hibernate; hybrid_sleep = $hybrid; wake_timers = $wakeTimers; unattended_sleep_secs = $unattended }
+$answer = @{ sleep_secs = $sleep; hibernate_secs = $hibernate; hybrid_sleep = $hybrid; wake_timers = $wakeTimers; wake_timers_battery = $wakeTimersDc; unattended_sleep_secs = $unattended }
 ";
 
 fn query_power(win: &dyn Windows) -> Result<PowerInfo, String> {
@@ -1283,10 +1335,10 @@ struct EventRead {
 }
 
 /// The newest System-log Power-Troubleshooter event 1, its `Data` by NAME as a map. No
-/// such event answers `found = $false`: never slept since the log began, not an error --
-/// and only the error whose id begins `NoMatchingEventsFound` means that; any other error
-/// answers `unreadable`, which `query_event` turns into an error ("cannot be read", never
-/// "never slept").
+/// such event answers `found = $false`: no wake event in the log, not an error -- and
+/// only the error whose id begins `NoMatchingEventsFound` means that; any other error
+/// answers `unreadable`, which `query_event` turns into an error ("cannot be read",
+/// never "no wake event").
 const QUERY_EVENT: &str = r"$found = $false
 $data = @{}
 $unreadable = $false
@@ -1370,11 +1422,42 @@ fn shown(text: &str) -> String {
     printable(&text.chars().take(SHOWN_MAX).collect::<String>())
 }
 
+/// The scheduled task a timer wake's `WakeSourceText` names, read out of the one
+/// untranslated part of the sentence: `'NT TASK\<path>'`. The sentence around it is
+/// translated, so no word of it is ever read; the path is taken from exactly that
+/// quoted part -- one match, no control characters, and bounded by `SHOWN_MAX`
+/// characters (a longer or marked-up path is not a path we can vouch for, and the
+/// caller falls back to what the owner/context tell). The path keeps its leading
+/// backslash, as the task's full path is written there.
+fn scheduled_task_path(text: &str) -> Option<String> {
+    const OPENING: &str = "'NT TASK\\";
+    let mut found: Option<String> = None;
+    let mut at = 0;
+    while let Some(rel) = text.get(at..)?.find(OPENING) {
+        let start = at + rel + OPENING.len() - 1;
+        let rest = text.get(start..)?;
+        let close = rest.find('\'')?;
+        if found.is_some() {
+            return None;
+        }
+        found = Some(rest.get(..close)?.to_owned());
+        at = start + close + 1;
+    }
+    let path = found?;
+    if path.len() < 2 || path.chars().count() > SHOWN_MAX || path.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(path)
+}
+
 /// The last wake from one event's `Data` by name (every version has the same names for
-/// what is read here, and a name a version lacks is simply not there): a timer is told
-/// apart by its non-empty owner (versions 1-3), ours only where owner or context holds
-/// this task's name; a device is code 5 with its text; any other code is named by its
-/// code alone, never guessed at. `TargetState` 4 is sleep, 5 hibernation.
+/// what is read here, and a name a version lacks is simply not there): a timer wake
+/// whose text names a scheduled task (`'NT TASK\<path>'`, see `scheduled_task_path`)
+/// says which task -- ours, compared whole, as `claudecat 的排程`, any other as
+/// `排程工作 <path>`; a timer whose text names no task is told apart by its non-empty
+/// owner (versions 1-3) as before, ours only where owner or context holds this task's
+/// name; a device is code 5 with its text; any other code is named by its code alone,
+/// never guessed at. `TargetState` 4 is sleep, 5 hibernation.
 pub fn last_wake_from_data(data: &BTreeMap<String, String>) -> LastWakeInfo {
     let get = |name: &str| data.get(name).map(String::as_str);
     let filled = |name: &str| get(name).filter(|s| !s.trim().is_empty());
@@ -1385,7 +1468,14 @@ pub fn last_wake_from_data(data: &BTreeMap<String, String>) -> LastWakeInfo {
         .into_iter()
         .flatten()
         .any(|s| s.to_ascii_lowercase().contains(TASK));
-    let source = if owner.is_some() || context.is_some() {
+    let task_path = filled("WakeSourceText").and_then(scheduled_task_path);
+    let source = if let Some(path) = task_path {
+        if path.eq_ignore_ascii_case(&format!("\\{TASK}")) {
+            Some(OWN_TASK_SOURCE.to_owned())
+        } else {
+            Some(format!("排程工作 {}", shown(&path)))
+        }
+    } else if owner.is_some() || context.is_some() {
         if ours {
             Some("計時器".to_owned())
         } else {
@@ -1416,6 +1506,122 @@ pub fn last_wake_from_data(data: &BTreeMap<String, String>) -> LastWakeInfo {
         source,
         from_state,
     }
+}
+
+/// The by-hand path to the mains allow-wake-timers setting, as `install` tells it.
+const WAKE_TIMERS_MANUAL: &str =
+    "控制台 > 硬體和音效 > 電源選項 > 變更計畫設定 > 變更進階電源設定 > 睡眠 > 允許喚醒計時器";
+
+/// Said of a mains allow-wake-timers value that is not `1`, in the words `install` uses
+/// them (shared so `status` warns in the same words); `None` where the value is `1`.
+fn wake_timers_warning(what: &str, value: Option<u64>) -> Option<String> {
+    let manual = WAKE_TIMERS_MANUAL;
+    match value {
+        Some(1) => None,
+        Some(0) => Some(format!(
+            "fleet wake-timer {what}: warning: allow wake timers (mains) is off (0): this machine will not be woken. Change it by hand: {manual} -> 「啟用」. claudecat never changes a power setting."
+        )),
+        Some(2) => Some(format!(
+            "fleet wake-timer {what}: warning: allow wake timers (mains) is important-only (2): this machine probably will not be woken. Change it by hand if you want it woken: {manual} -> 「啟用」. claudecat never changes a power setting."
+        )),
+        Some(other) => Some(format!(
+            "fleet wake-timer {what}: warning: allow wake timers (mains) reads {other}, not 0, 1 or 2. Change it by hand if needed: {manual}. claudecat never changes a power setting."
+        )),
+        None => Some(format!(
+            "fleet wake-timer {what}: warning: allow wake timers (mains) cannot be told (讀不到). Check it by hand: {manual} -> 「啟用」. claudecat never changes a power setting."
+        )),
+    }
+}
+
+/// What a failure after registering must add: the task may be there already.
+const MAY_BE_THERE_NOTE: &str =
+    "the task may be there now; run `claudecat fleet wake-timer uninstall` to remove it";
+
+/// Whether the `claudecat-wsl-keepalive` task is there, read without elevation (the
+/// same confirmed-not-found rule as the wake-timer task's own lookup).
+const QUERY_KEEPALIVE: &str = r"$exists = $false; $unreadable = $false; $errorId = $null
+try { $t = Get-ScheduledTask -TaskName 'claudecat-wsl-keepalive' -TaskPath '\' -ErrorAction Stop; if ($t) { $exists = $true } } catch { $errorId = [string]$_.FullyQualifiedErrorId; if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { $exists = $false } else { $unreadable = $true } }
+$answer = @{ exists = $exists; unreadable = $unreadable; error_id = $errorId }
+";
+
+#[derive(Clone, Debug, Deserialize)]
+struct KeepaliveRead {
+    #[serde(default)]
+    exists: bool,
+    #[serde(default)]
+    unreadable: bool,
+    #[serde(default)]
+    error_id: Option<String>,
+}
+
+fn query_keepalive(win: &dyn Windows) -> Result<bool, String> {
+    let read: KeepaliveRead = crate::fleet_wsl::query(win, QUERY_KEEPALIVE, QUERY_TIMEOUT)?;
+    if read.unreadable {
+        return Err(format!(
+            "the claudecat-wsl-keepalive task cannot be told: its lookup failed ({})",
+            printable(read.error_id.as_deref().unwrap_or("讀不到"))
+        ));
+    }
+    Ok(read.exists)
+}
+
+/// Whether anyone is logged on to Windows interactively, read without elevation from
+/// the running `explorer` processes: at least one with `SessionId` above 0 means
+/// someone is logged on (locked screen included), none means nobody is -- but only
+/// where the process list itself could be read (it is not empty); a list that cannot
+/// be read answers `readable = $false` and is "cannot be told", never "nobody".
+///
+/// Not `Win32_LogonSession`: on a machine where nobody is logged on, logon sessions
+/// of type 2 started since boot still stand for Windows' own window manager and font
+/// driver accounts, so that reading says "logged on" always. Measured limits of the
+/// `explorer` reading, for whoever reads the answer: another user's desktop counts
+/// too (the wake-timer task runs only for its own user, so a second desktop can say
+/// "logged on" where this task still would not run), and an `explorer` that has just
+/// crashed counts as nobody logged on for a moment, until it is restarted.
+const QUERY_LOGON: &str = r"$sessions = @(); $readable = $false; $errorId = $null
+try {
+    $all = @(Get-Process -ErrorAction Stop)
+    if ($all.Count -gt 0) {
+        $readable = $true
+        foreach ($p in $all) {
+            if ($p.ProcessName -eq 'explorer') { $sessions += [int]$p.SessionId }
+        }
+    }
+} catch { $errorId = [string]$_.FullyQualifiedErrorId }
+$answer = @{ readable = $readable; explorer_sessions = $sessions; error_id = $errorId }
+";
+
+#[derive(Clone, Debug, Deserialize)]
+struct LogonRead {
+    #[serde(default)]
+    readable: bool,
+    #[serde(default)]
+    explorer_sessions: Vec<i64>,
+    #[serde(default)]
+    error_id: Option<String>,
+}
+
+/// The logon reading from the script's answer, in the measured shapes: a readable
+/// process list with an `explorer` in a session above 0 is logged on, a readable list
+/// with none (or only session 0) is nobody logged on, and a list that could not be
+/// read is an error ("cannot be told"), never either answer.
+fn logged_on_from(read: &LogonRead) -> Result<Option<bool>, String> {
+    if !read.readable {
+        return Err(format!(
+            "whether anyone is logged on to Windows cannot be told ({})",
+            printable(read.error_id.as_deref().unwrap_or("讀不到"))
+        ));
+    }
+    Ok(Some(read.explorer_sessions.iter().any(|id| *id > 0)))
+}
+
+fn query_logon(win: &dyn Windows) -> Result<Option<bool>, String> {
+    query_logon_within(win, QUERY_TIMEOUT)
+}
+
+fn query_logon_within(win: &dyn Windows, budget: Duration) -> Result<Option<bool>, String> {
+    let read: LogonRead = crate::fleet_wsl::query(win, QUERY_LOGON, budget)?;
+    logged_on_from(&read)
 }
 
 // ---- install / uninstall ----
@@ -1465,7 +1671,7 @@ fn install(ctx: &Ctx, print: bool) -> i32 {
         return 0;
     }
     // refused before registering: the zone must be UTC+8 without daylight saving (the
-    // trigger's wall times are Asia/Taipei), and the round's unit must be there
+    // trigger's wall times are Asia/Taipei)
     let tz = match query_timezone(ctx.win) {
         Ok(tz) => tz,
         Err(e) => {
@@ -1489,7 +1695,9 @@ fn install(ctx: &Ctx, print: bool) -> i32 {
             return failed(
                 ctx,
                 what,
-                &format!("the task was registered but cannot be read back ({e})"),
+                &format!(
+                    "the task was registered but cannot be read back ({e}); {MAY_BE_THERE_NOTE}"
+                ),
             )
         }
     };
@@ -1508,6 +1716,7 @@ fn install(ctx: &Ctx, print: bool) -> i32 {
         for diff in &diffs {
             (ctx.warn)(&format!("fleet wake-timer {what}:   {diff}"));
         }
+        (ctx.warn)(&format!("fleet wake-timer {what}: {MAY_BE_THERE_NOTE}"));
         return 1;
     }
     let task = read.task.as_ref().expect("present: no differences");
@@ -1517,23 +1726,27 @@ fn install(ctx: &Ctx, print: bool) -> i32 {
         task.next_run_at
             .map_or_else(|| "讀不到".to_owned(), local_time)
     ));
-    // allow wake timers of the active scheme: told, never changed by us
-    let wake_timers = query_power(ctx.win).ok().and_then(|p| p.wake_timers);
-    let manual =
-        "控制台 > 硬體和音效 > 電源選項 > 變更計畫設定 > 變更進階電源設定 > 睡眠 > 允許喚醒計時器";
-    match wake_timers {
-        Some(1) => (ctx.say)("allow wake timers: on (1)"),
-        Some(0) => (ctx.warn)(&format!(
-            "fleet wake-timer {what}: warning: allow wake timers is off (0): this machine will not be woken. Change it by hand: {manual} -> 「啟用」. claudecat never changes a power setting."
+    // allow wake timers of the active scheme: told (mains and battery), never changed by us
+    let power = query_power(ctx.win).ok();
+    match wake_timers_warning(what, power.and_then(|p| p.wake_timers)) {
+        Some(warning) => (ctx.warn)(&warning),
+        None => (ctx.say)("allow wake timers (mains): on (1)"),
+    }
+    match power.and_then(|p| p.wake_timers_battery) {
+        Some(1) => (ctx.say)("allow wake timers (battery): on (1)"),
+        Some(other) => (ctx.say)(&format!("allow wake timers (battery): {other}")),
+        None => (ctx.say)("allow wake timers (battery): 讀不到"),
+    }
+    // without the keepalive task, this round's own wsl.exe is the only thing holding
+    // WSL up, and the sessions a round brings back end when the round ends: told, by
+    // warning, where the task is not there
+    match query_keepalive(ctx.win) {
+        Ok(true) => {}
+        Ok(false) => (ctx.warn)(&format!(
+            "fleet wake-timer {what}: warning: the claudecat-wsl-keepalive task is not there: without it, this round's own wsl.exe is the only thing holding WSL up, and the sessions a round brings back end when the round ends. Install it with `claudecat fleet wsl-keepalive install`."
         )),
-        Some(2) => (ctx.warn)(&format!(
-            "fleet wake-timer {what}: warning: allow wake timers is important-only (2): this machine probably will not be woken. Change it by hand if you want it woken: {manual} -> 「啟用」. claudecat never changes a power setting."
-        )),
-        Some(other) => (ctx.warn)(&format!(
-            "fleet wake-timer {what}: warning: allow wake timers reads {other}, not 0, 1 or 2. Change it by hand if needed: {manual}. claudecat never changes a power setting."
-        )),
-        None => (ctx.warn)(&format!(
-            "fleet wake-timer {what}: warning: allow wake timers cannot be told (讀不到). Check it by hand: {manual} -> 「啟用」. claudecat never changes a power setting."
+        Err(e) => (ctx.warn)(&format!(
+            "fleet wake-timer {what}: warning: whether the claudecat-wsl-keepalive task is there cannot be told ({e})"
         )),
     }
     (ctx.say)(
@@ -1593,6 +1806,16 @@ struct WakeStatus {
     matches: Option<bool>,
     differences: Vec<String>,
     last_wake: Option<LastWakeInfo>,
+    /// `found`, `none` (no wake event in the log) or `unreadable`: `last_wake: null`
+    /// alone cannot tell `none` from `unreadable`.
+    last_wake_event: &'static str,
+    /// Whether anyone is logged on to Windows interactively; `null` where not told.
+    interactive_logged_on: Option<bool>,
+    /// Whether a wake by our own task has ever been recorded for this host (the
+    /// stored record's monotonic fact; the live event read here, where it is ours,
+    /// counts too, as the round that woke us records it). `null` where the stored
+    /// record could not be read and the live event is not ours.
+    own_task_wake_seen: Option<bool>,
     power: Option<PowerInfo>,
     unreadable: Vec<String>,
 }
@@ -1635,14 +1858,63 @@ fn status(ctx: &Ctx, json: bool) -> i32 {
             None
         }
     };
-    let (last_wake, never_slept) = match query_event(ctx.win) {
-        Ok(ev) if ev.found => (Some(last_wake_from_data(&ev.data)), false),
-        Ok(_) => (None, true),
+    let (last_wake, last_wake_event) = match query_event(ctx.win) {
+        Ok(ev) if ev.found => (Some(last_wake_from_data(&ev.data)), "found"),
+        Ok(_) => (None, "none"),
         Err(e) => {
             unreadable.push(format!("the last wake event ({e})"));
-            (None, false)
+            (None, "unreadable")
         }
     };
+    let interactive_logged_on = match query_logon(ctx.win) {
+        Ok(Some(v)) => Some(v),
+        Ok(None) => {
+            unreadable.push("whether anyone is logged on to Windows".to_owned());
+            None
+        }
+        Err(e) => {
+            unreadable.push(format!("whether anyone is logged on to Windows ({e})"));
+            None
+        }
+    };
+    // Whether our own task has ever woken this machine, from the stored record's
+    // monotonic fact: the live event read here, where it is ours, counts too (the
+    // round that woke us records it, perhaps not yet). A stored record that cannot
+    // be read is unreadable, said as cannot-tell below -- never as "not seen".
+    let live_own_wake = last_wake
+        .as_ref()
+        .is_some_and(|w| own_sleep_wake(w.source.as_deref(), w.from_state.as_deref()));
+    let stored_own_seen: Option<bool> = match &ctx.host {
+        Some(host) => match (ctx.read_wake_record)(host) {
+            Ok(record) => Some(record.as_ref().is_some_and(|r| r.own_task_wake_seen)),
+            Err(e) => {
+                unreadable.push(format!(
+                    "whether our own task has ever woken this machine ({e})"
+                ));
+                None
+            }
+        },
+        None => {
+            unreadable.push("whether our own task has ever woken this machine".to_owned());
+            None
+        }
+    };
+    let own_task_wake_seen = if live_own_wake {
+        Some(true)
+    } else {
+        stored_own_seen
+    };
+    // allow wake timers (mains) not `1`: the same warning `install` gives, and not
+    // exit 0 -- a readable value other than `1` needs a person to change it by hand
+    // (exit 3 below); a value that cannot be read is unreadable (exit 1 there).
+    let wake_timers_value = power.and_then(|p| p.wake_timers);
+    let wake_needs_person = matches!(wake_timers_value, Some(v) if v != 1);
+    if let Some(warning) = wake_timers_warning(what, wake_timers_value) {
+        (ctx.warn)(&warning);
+    }
+    if wake_timers_value.is_none() {
+        unreadable.push("allow wake timers (mains)".to_owned());
+    }
 
     let mut differences: Vec<String> = Vec::new();
     let mut matches: Option<bool> = None;
@@ -1687,6 +1959,9 @@ fn status(ctx: &Ctx, json: bool) -> i32 {
         matches,
         differences,
         last_wake,
+        last_wake_event,
+        interactive_logged_on,
+        own_task_wake_seen,
         power,
         unreadable,
     };
@@ -1742,10 +2017,25 @@ fn status(ctx: &Ctx, json: bool) -> i32 {
             (None, true) => say("task: 讀不到".to_owned()),
             (None, false) => say(format!("task: {TASK} is not installed")),
         }
-        match (&status.last_wake, never_slept) {
+        match status.interactive_logged_on {
+            Some(true) => say("Windows logon: someone is logged on (interactive)".to_owned()),
+            Some(false) => say(
+                "沒有人登入 Windows，不會自己醒來跑 (no interactive logon session: the Interactive task will not run)"
+                    .to_owned(),
+            ),
+            None => say("Windows logon: 讀不到".to_owned()),
+        }
+        // Until our own task has once woken this machine (the stored record's fact,
+        // above), the wake line says so beside it; once seen, never again.
+        let unmeasured = if status.own_task_wake_seen == Some(false) {
+            "、尚未實測睡眠喚醒"
+        } else {
+            ""
+        };
+        match (&status.last_wake, status.last_wake_event) {
             (Some(w), _) => {
                 say(format!(
-                    "last wake: {}{}",
+                    "last wake: {}{}{unmeasured}",
                     w.woke_at.map_or_else(|| "讀不到".to_owned(), local_time),
                     w.source
                         .as_deref()
@@ -1757,10 +2047,10 @@ fn status(ctx: &Ctx, json: bool) -> i32 {
                     w.slept_at.map_or_else(|| "讀不到".to_owned(), local_time)
                 ));
             }
-            (None, true) => say(
-                "last wake: never slept since the log began（系統紀錄開始以來沒有睡過）".to_owned(),
-            ),
-            (None, false) => say("last wake: 讀不到".to_owned()),
+            (None, "none") => say(format!(
+                "last wake: no wake event in the log（系統紀錄裡沒有喚醒事件）{unmeasured}"
+            )),
+            (None, _) => say(format!("last wake: 讀不到{unmeasured}")),
         }
         match &status.power {
             Some(p) => {
@@ -1778,8 +2068,13 @@ fn status(ctx: &Ctx, json: bool) -> i32 {
                         .map_or_else(|| "讀不到".to_owned(), |n| n.to_string())
                 ));
                 say(format!(
-                    "allow wake timers: {}",
+                    "allow wake timers (mains): {}",
                     p.wake_timers
+                        .map_or_else(|| "讀不到".to_owned(), |n| n.to_string())
+                ));
+                say(format!(
+                    "allow wake timers (battery): {}",
+                    p.wake_timers_battery
                         .map_or_else(|| "讀不到".to_owned(), |n| n.to_string())
                 ));
                 say(format!(
@@ -1794,6 +2089,7 @@ fn status(ctx: &Ctx, json: bool) -> i32 {
         }
     }
     if status.matches == Some(false)
+        || wake_needs_person
         || (!status.setting_unreadable && status.setting.is_none() && status.task.is_some())
     {
         NEEDS_PERSON_EXIT
@@ -1839,7 +2135,7 @@ pub fn run_ensure_unit(
         .args(ensure_unit_args(claudecat))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .process_group(0)
         .envs(envs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     let mut child = match command.spawn() {
@@ -1849,6 +2145,31 @@ pub fn run_ensure_unit(
         }
         Err(e) => return Err(format!("{program} cannot be run: {e}")),
     };
+    // The first line of the client's stderr, read on a thread of its own (the pipe is
+    // drained to its end there, so the client is never held by a full pipe; the thread
+    // ends when the client and everything it spawned let go of the pipe).
+    let (first_line_tx, first_line_rx) = std::sync::mpsc::channel::<String>();
+    if let Some(stderr) = child.stderr.take() {
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let mut reader = std::io::BufReader::new(stderr);
+            let mut sent = false;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if !sent {
+                            sent = true;
+                            let _ =
+                                first_line_tx.send(line.trim_end_matches(['\r', '\n']).to_owned());
+                        }
+                    }
+                }
+            }
+        });
+    }
     let kill_group = |child: &mut std::process::Child| {
         if let Ok(pid) = i32::try_from(child.id()) {
             if pid > 0 {
@@ -1867,9 +2188,19 @@ pub fn run_ensure_unit(
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
-                return Err(format!(
-                    "`fleet ensure` in a unit of its own ended with {status}"
-                ))
+                let first = first_line_rx
+                    .recv_timeout(Duration::from_millis(200))
+                    .ok()
+                    .filter(|line| !line.trim().is_empty());
+                return Err(match first {
+                    Some(line) => format!(
+                        "`fleet ensure` in a unit of its own ended with {status}: {}",
+                        printable(&line)
+                    ),
+                    None => {
+                        format!("`fleet ensure` in a unit of its own ended with {status}")
+                    }
+                });
             }
             Ok(None) => {}
             Err(e) => {
@@ -1901,9 +2232,14 @@ struct WakeSnapshot {
     source: Option<String>,
     from_state: Option<String>,
     next_at: Option<String>,
+    interactive_logged_on: Option<bool>,
 }
 
-fn snapshot_of(last_wake: Option<&LastWakeInfo>, next_at: Option<u64>) -> WakeSnapshot {
+fn snapshot_of(
+    last_wake: Option<&LastWakeInfo>,
+    next_at: Option<u64>,
+    interactive_logged_on: Option<bool>,
+) -> WakeSnapshot {
     let rfc = |secs: Option<u64>| secs.map(crate::fleet::rfc3339_utc);
     WakeSnapshot {
         woke_at: rfc(last_wake.and_then(|w| w.woke_at)),
@@ -1911,6 +2247,7 @@ fn snapshot_of(last_wake: Option<&LastWakeInfo>, next_at: Option<u64>) -> WakeSn
         source: last_wake.and_then(|w| w.source.clone()),
         from_state: last_wake.and_then(|w| w.from_state.clone()),
         next_at: rfc(next_at),
+        interactive_logged_on,
     }
 }
 
@@ -1927,6 +2264,15 @@ fn wake_record(host: &str, snapshot: &WakeSnapshot, read_at: u64) -> WakeRecord 
         from_state: snapshot.from_state.clone(),
         next_at: snapshot.next_at.clone(),
         recorded_at: crate::fleet::rfc3339_utc(read_at),
+        interactive_logged_on: snapshot.interactive_logged_on,
+        // bound only where the wake is proof of ours from sleep (`own_sleep_wake`):
+        // the text names exactly our task's path and the state woken from is sleep.
+        // The fact must be bound here or the next record, of another task's wake,
+        // takes it back.
+        own_task_wake_seen: own_sleep_wake(
+            snapshot.source.as_deref(),
+            snapshot.from_state.as_deref(),
+        ),
     }
 }
 
@@ -1996,7 +2342,7 @@ fn round_within(ctx: &Ctx, total: Duration, record_for: Duration, after_for: Dur
             record_for.as_secs()
         )
     };
-    // a wake that cannot be read is not "never slept": nothing is recorded then, so the
+    // a wake that cannot be read is not "no wake event": nothing is recorded then, so the
     // record there was stands until the second reading
     let (last_wake, wake_readable) = if left(ctx).is_zero() {
         (ctx.warn)(&format!(
@@ -2035,7 +2381,25 @@ fn round_within(ctx: &Ctx, total: Duration, record_for: Duration, after_for: Dur
             }
         }
     };
-    let first = snapshot_of(last_wake.as_ref(), next_at);
+    let interactive_logged_on = if left(ctx).is_zero() {
+        (ctx.warn)(&format!(
+            "fleet wake-timer {what}: whether anyone is logged on to Windows cannot be read: {}",
+            spent()
+        ));
+        None
+    } else {
+        match query_logon_within(ctx.win, left(ctx)) {
+            Ok(v) => v,
+            Err(e) => {
+                (ctx.warn)(&format!(
+                    "fleet wake-timer {what}: whether anyone is logged on to Windows cannot be read: {}",
+                    printable(&e)
+                ));
+                None
+            }
+        }
+    };
+    let first = snapshot_of(last_wake.as_ref(), next_at, interactive_logged_on);
     // the record's `recorded_at` is when this reading was taken (now, its retries run
     // under the same record), not when a retry finally writes it
     let (first_at, first_tick) = (ctx.clock.now(), ticks(ctx));
@@ -2129,6 +2493,7 @@ fn round_within(ctx: &Ctx, total: Duration, record_for: Duration, after_for: Dur
                         Ok(read) => Ok(snapshot_of(
                             second_wake.as_ref(),
                             read.task.and_then(|t| t.next_run_at),
+                            interactive_logged_on,
                         )),
                         Err(e) => Err(format!("the task's next start ({e})")),
                     }
@@ -2138,8 +2503,8 @@ fn round_within(ctx: &Ctx, total: Duration, record_for: Duration, after_for: Dur
         }
     };
     // a wall clock set right since the first record: that one carried a time that was hours
-    // behind, and the store may have turned it down as older than what it had
-    // (`UPSERT_WAKE_SQL`) without an error
+    // behind, and the stored record may be newer than it (`UPSERT_WAKE_SQL`), so the
+    // first record was refused and this one, on the right clock, replaces it
     let clock_stepped = ctx
         .clock
         .now()
@@ -2186,6 +2551,13 @@ pub struct WakeTimerInfo {
     pub last_wake_at: Option<String>,
     pub last_source: Option<String>,
     pub next_at: Option<String>,
+    /// Whether anyone was logged on to Windows interactively at the last round's
+    /// reading; `null` where that round could not tell.
+    pub interactive_logged_on: Option<bool>,
+    /// Whether a wake by our own task has ever been recorded for this host: the
+    /// stored record's monotonic fact, kept back even where the last recorded wake
+    /// was another's.
+    pub own_task_wake_seen: bool,
 }
 
 fn info_of(setting: &WakeTimerSetting, record: Option<&WakeRecord>) -> WakeTimerInfo {
@@ -2212,6 +2584,8 @@ fn info_of(setting: &WakeTimerSetting, record: Option<&WakeRecord>) -> WakeTimer
         next_at: record
             .and_then(|r| r.next_at.clone())
             .filter(|t| crate::fleet_view::parse_rfc3339_utc(t).is_some()),
+        interactive_logged_on: record.and_then(|r| r.interactive_logged_on),
+        own_task_wake_seen: record.is_some_and(|r| r.own_task_wake_seen),
     }
 }
 
@@ -2226,6 +2600,64 @@ pub fn taipei_md_hm(secs: u64) -> String {
         within / 3600,
         (within % 3600) / 60
     )
+}
+
+/// How far before a scheduled start a host's report may be stamped and still count as
+/// that start's report when a missed start is judged: a host clock a little behind the
+/// patrol's clock stamps the round it ran for the start up to this long before the
+/// start, and calling that start missed would tell of a start that was reported.
+pub const MISSED_REPORT_GRACE_SECS: u64 = 60;
+
+/// The most recent scheduled start of `setting` that was due at least one whole
+/// repetition interval before `now` (epoch seconds), as an epoch second: a start on
+/// one of the setting's days, at one of its start times (inside the `from`-`to`
+/// window) -- never a time outside the window or on another day, and never a start at
+/// or before `stored_at`, the moment the setting was stored (such a start was never
+/// scheduled under it: a setting stored mid-window, or a window made longer since,
+/// owes nothing for the starts before it). Only the Taipei day `now` falls on is ever
+/// looked at: no start of an earlier day is a missed start under this rule (told after
+/// the window's end on the same day is right: the last start is due one interval
+/// later). `stored_at` is `None` where the stored moment cannot be read, and then
+/// nothing is told. `None` also where today is not one of the setting's days, or no
+/// start of today was due that long ago.
+pub fn missed_start_due(
+    setting: &WakeTimerSetting,
+    now: u64,
+    stored_at: Option<u64>,
+) -> Option<u64> {
+    let stored_at = stored_at?;
+    let interval = u64::from(setting.every) * 60;
+    let due_by = now.checked_sub(interval)?;
+    let shifted = now + 8 * 3600;
+    let today = i64::try_from(shifted / 86400).ok()?;
+    // Monday first, as `Day::ordinal`: epoch day 0 (1970-01-01) was a Thursday.
+    let weekday = (today + 3).rem_euclid(7);
+    let day = [
+        Day::Mon,
+        Day::Tue,
+        Day::Wed,
+        Day::Thu,
+        Day::Fri,
+        Day::Sat,
+        Day::Sun,
+    ]
+    .get(usize::try_from(weekday).ok()?)?;
+    if !setting.days.contains(day) {
+        return None;
+    }
+    let midnight = today * 86400 - 8 * 3600;
+    for start in setting.starts().iter().rev() {
+        let at = midnight + i64::from(*start) * 60;
+        // at or before the moment the setting was stored: never a missed start
+        // (every start before it is earlier still, so none of today's owes either)
+        if u64::try_from(at).ok().is_none_or(|at| at <= stored_at) {
+            continue;
+        }
+        if at <= i64::try_from(due_by).ok()? {
+            return u64::try_from(at).ok();
+        }
+    }
+    None
 }
 
 /// The `wake_timer` field of every host with a setting, from its last wake record.
@@ -2244,10 +2676,15 @@ pub fn attach_wake_timers(
 
 /// The line `claudecat fleet` puts above its table for the hosts with a setting: the last
 /// wake and the next one, where the next is still ahead; a next time already past is said
-/// to have had no report, never shown as the next one. A record without a wake (the
-/// machine never slept) still shows its known next start; 「尚無紀錄」 is only where there
-/// is no record at all. `None` where no host has a setting. The record is looked up by
-/// the host as stored; only the showing host is printable.
+/// to have had no report only once a whole round (`RECORD_GRACE`) has had time to record
+/// it, and until then as waited for, never shown as the next one while it is past. A
+/// record whose reading recorded nobody logged on to Windows says so plainly, in place of
+/// a next time alone: the `Interactive` task does not run then. A record without a wake
+/// time still shows its known next start; 「尚無紀錄」 is only where there is no record
+/// at all. Until a host's stored record has once been a wake by our own task, its part
+/// ends with 「尚未實測睡眠喚醒」 beside the wake words; once seen, never again (the
+/// record's monotonic fact, not its last source). `None` where no host has a setting.
+/// The record is looked up by the host as stored; only the showing host is printable.
 pub fn wake_timer_line(
     settings: &[(String, WakeTimerSetting)],
     records: &[WakeRecord],
@@ -2260,7 +2697,7 @@ pub fn wake_timer_line(
     for (host, _setting) in settings {
         let shown_host = printable(host);
         let Some(record) = records.iter().find(|r| r.host == *host) else {
-            parts.push(format!("{shown_host} 尚無紀錄"));
+            parts.push(format!("{shown_host} 尚無紀錄、尚未實測睡眠喚醒"));
             continue;
         };
         let mut next_suffix = String::new();
@@ -2269,7 +2706,10 @@ pub fn wake_timer_line(
             .as_deref()
             .and_then(crate::fleet_view::parse_rfc3339_utc)
         {
-            Some(next) if next < now => next_suffix.push_str("、下次時間已過，沒有回報"),
+            Some(next) if next < now && now.saturating_sub(next) > RECORD_GRACE.as_secs() => {
+                next_suffix.push_str("、下次時間已過，沒有回報")
+            }
+            Some(next) if next < now => next_suffix.push_str("、下次時間已到，等待回報"),
             Some(next) => next_suffix.push_str(&format!("、下次 {}", taipei_md_hm(next))),
             None => {}
         }
@@ -2286,7 +2726,17 @@ pub fn wake_timer_line(
                 part.push_str(&next_suffix);
                 part
             }
-            None => format!("{shown_host} 沒有睡過的紀錄{next_suffix}"),
+            None => format!("{shown_host} 沒有喚醒時間的紀錄{next_suffix}"),
+        };
+        let part = if record.interactive_logged_on == Some(false) {
+            format!("{part}、沒有人登入 Windows，不會自己醒來跑")
+        } else {
+            part
+        };
+        let part = if record.own_task_wake_seen {
+            part
+        } else {
+            format!("{part}、尚未實測睡眠喚醒")
         };
         parts.push(part);
     }
@@ -2486,6 +2936,10 @@ fn with_ctx(warn: &dyn Fn(&str), f: impl FnOnce(&Ctx) -> i32) -> i32 {
             Some(store) => store.setting(key),
             None => Err(store_error.clone()),
         },
+        read_wake_record: &|host| match &store {
+            Some(store) => store.wake_record(host),
+            None => Err(store_error.clone()),
+        },
         // shared (see `Ctx::record_wake`): the closure owns its store, so a write a
         // round abandons on its thread keeps nothing borrowed from this frame
         record_wake: std::sync::Arc::new({
@@ -2516,20 +2970,25 @@ pub fn cmd_status(json: bool) -> i32 {
 }
 
 /// The scheduled task has no window, and what its round says on stderr is seen by nobody, so
-/// every such line goes to the journal too, and how the round ended:
+/// every such line goes to the journal first and to stderr second, with one `started`
+/// line before the round and one line saying how it ended:
 /// `journalctl -t claudecat-wake-timer`.
 pub fn cmd_round() -> i32 {
-    let journal = Path::new(JOURNAL_SOCKET);
+    cmd_round_at(Path::new(JOURNAL_SOCKET), |warn| with_ctx(warn, round))
+}
+
+fn cmd_round_at(journal: &Path, run: impl FnOnce(&dyn Fn(&str)) -> i32) -> i32 {
+    to_journal(journal, 6, "fleet wake-timer round: started");
     let warn = |line: &str| {
-        on_stderr(line);
         to_journal(journal, 4, line);
+        on_stderr(line);
     };
-    let code = with_ctx(&warn, round);
+    let code = run(&warn);
     if code == 0 {
         to_journal(
             journal,
             6,
-            "fleet wake-timer round: done, the ensure finished",
+            "fleet wake-timer round: ensure ended without failure",
         );
     } else {
         to_journal(
@@ -2542,7 +3001,7 @@ pub fn cmd_round() -> i32 {
 }
 
 fn on_stderr(line: &str) {
-    eprintln!("{line}");
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// Where the journal takes entries in its own protocol, from any user.
@@ -2748,6 +3207,8 @@ mod tests {
         path_env: RefCell<Option<std::ffi::OsString>>,
         xdg: RefCell<Option<String>>,
         setting: RefCell<Result<Option<String>, String>>,
+        /// The stored wake record `status` reads, as a store would answer it.
+        wake_record: RefCell<Result<Option<WakeRecord>, String>>,
         /// Every record attempt made, in order, whatever its outcome. Behind a mutex
         /// with the other record state: a round writes on a thread of its own
         /// (`record_bounded`), so the fake store must be `Send + Sync` like the real one.
@@ -2787,6 +3248,7 @@ mod tests {
                 xdg: RefCell::new(None),
                 record_attempts: std::sync::Arc::default(),
                 setting: RefCell::new(Ok(Some(example_setting().to_json_string()))),
+                wake_record: RefCell::new(Ok(None)),
                 record_failures: std::sync::Arc::new(std::sync::Mutex::new(0)),
                 record_result: std::sync::Arc::new(std::sync::Mutex::new(Ok(()))),
                 record_gate: std::sync::Arc::new(gate),
@@ -2819,6 +3281,10 @@ mod tests {
                 read_setting: &|key| {
                     assert_eq!(key, "wake_timer:alpha");
                     self.setting.borrow().clone()
+                },
+                read_wake_record: &|host| {
+                    assert_eq!(host, "alpha");
+                    self.wake_record.borrow().clone()
                 },
                 record_wake: std::sync::Arc::new({
                     let attempts = std::sync::Arc::clone(&self.record_attempts);
@@ -2894,7 +3360,15 @@ mod tests {
 
     fn power_value(wake: Option<u64>) -> Value {
         json!({"sleep_secs": 900, "hibernate_secs": 0, "hybrid_sleep": 1,
-               "wake_timers": wake, "unattended_sleep_secs": 120})
+               "wake_timers": wake, "wake_timers_battery": wake,
+               "unattended_sleep_secs": 120})
+    }
+
+    /// The measured shape of the logon reading: the `SessionId`s of the running
+    /// `explorer` processes on a readable process list (`[1]` where someone is
+    /// logged on, `[]` where nobody is).
+    fn logon_value(sessions: &[i64]) -> Value {
+        json!({"readable": true, "explorer_sessions": sessions})
     }
 
     fn event_value(data: Value) -> Value {
@@ -2935,8 +3409,8 @@ mod tests {
         );
         let listed = WakeTimerSetting::parse_args("mon,wed,fri", "09:00", "10:00", "5").unwrap();
         assert_eq!(listed.display_days(), "mon,wed,fri");
-        let one = WakeTimerSetting::parse_args("sun", "00:00", "23:59", "1439").unwrap();
-        assert_eq!(*one.starts().last().unwrap(), 1439);
+        let one = WakeTimerSetting::parse_args("sun", "08:00", "23:00", "900").unwrap();
+        assert_eq!(*one.starts().last().unwrap(), 1380);
         let round_trip: WakeTimerSetting =
             WakeTimerSetting::from_value(&s.to_json_string()).unwrap();
         assert_eq!(round_trip, s);
@@ -3019,6 +3493,17 @@ mod tests {
     }
 
     #[test]
+    fn a_from_before_0800_taipei_is_refused_and_0800_is_allowed() {
+        // before 08:00 the boundary is stored in UTC on the day before, and how
+        // Windows evaluates DaysOfWeek there cannot be shown right (see from_parts)
+        for from in ["00:00", "01:00", "07:59"] {
+            let err = WakeTimerSetting::parse_args("mon", from, "10:00", "60").unwrap_err();
+            assert!(err.contains("before 08:00"), "{from}: {err}");
+        }
+        assert!(WakeTimerSetting::parse_args("mon", "08:00", "10:00", "60").is_ok());
+    }
+
+    #[test]
     fn a_stored_value_that_does_not_parse_is_refused_as_unreadable() {
         for bad in [
             "",
@@ -3037,6 +3522,8 @@ mod tests {
             // a stored value whose every does not divide its window is held to the
             // same rule as `set`
             r#"{"days":["mon"],"from":"09:00","to":"10:00","every":40}"#,
+            // and a stored from before 08:00 is refused the same way (see from_parts)
+            r#"{"days":["mon"],"from":"07:59","to":"10:00","every":121}"#,
         ] {
             assert!(WakeTimerSetting::from_value(bad).is_err(), "{bad}");
         }
@@ -3181,6 +3668,8 @@ mod tests {
             QUERY_TIMEZONE,
             power_query.as_str(),
             QUERY_EVENT,
+            QUERY_KEEPALIVE,
+            QUERY_LOGON,
         ] {
             assert!(!body.contains('"'), "{body}");
             assert!(body.is_ascii(), "{body}");
@@ -3283,6 +3772,220 @@ mod tests {
     }
 
     #[test]
+    fn a_timer_wake_names_the_task_in_its_text_not_the_owner() {
+        // the measured shape on a Windows in Chinese: type 6, the owner a bare
+        // `svchost.exe` every scheduled task shares, and the task's path in the one
+        // untranslated part of the sentence
+        let other = last_wake_from_data(&event_data(&[
+            ("WakeSourceType", "6"),
+            (
+                "WakeSourceText",
+                "Windows 將執行 'NT TASK\\Microsoft\\Windows\\UpdateOrchestrator\\Schedule Wake To Work' 排定要求喚醒電腦的工作。",
+            ),
+            (
+                "WakeTimerOwner",
+                "\\Device\\HarddiskVolume4\\Windows\\System32\\svchost.exe",
+            ),
+            ("WakeTimerContext", "SystemEventsBroker"),
+            ("TargetState", "4"),
+        ]));
+        assert_eq!(
+            other.source.as_deref(),
+            Some("排程工作 \\Microsoft\\Windows\\UpdateOrchestrator\\Schedule Wake To Work")
+        );
+        // our own task, compared whole, is ours
+        let ours = last_wake_from_data(&event_data(&[
+            ("WakeSourceType", "6"),
+            (
+                "WakeSourceText",
+                "Windows 將執行 'NT TASK\\claudecat-wake-timer' 排定要求喚醒電腦的工作。",
+            ),
+            (
+                "WakeTimerOwner",
+                "\\Device\\HarddiskVolume4\\Windows\\System32\\svchost.exe",
+            ),
+            ("WakeTimerContext", "SystemEventsBroker"),
+            ("TargetState", "4"),
+        ]));
+        assert_eq!(ours.source.as_deref(), Some(OWN_TASK_SOURCE));
+        // a longer name sharing our prefix is another task whole, never ours
+        let prefixed = last_wake_from_data(&event_data(&[
+            ("WakeSourceType", "6"),
+            (
+                "WakeSourceText",
+                "Windows 將執行 'NT TASK\\claudecat-wake-timer-extra' 排定要求喚醒電腦的工作。",
+            ),
+            ("TargetState", "4"),
+        ]));
+        assert_eq!(
+            prefixed.source.as_deref(),
+            Some("排程工作 \\claudecat-wake-timer-extra")
+        );
+        // a timer whose text names no task is as before: the owner is said
+        let unnamed = last_wake_from_data(&event_data(&[
+            ("WakeSourceType", "6"),
+            ("WakeSourceText", "Windows 排定的喚醒。"),
+            ("WakeTimerOwner", "svchost.exe"),
+            ("TargetState", "4"),
+        ]));
+        assert_eq!(unnamed.source.as_deref(), Some("計時器（svchost.exe）"));
+        // two matches are not one match: nothing is taken from the sentence
+        let twice = last_wake_from_data(&event_data(&[
+            ("WakeSourceType", "6"),
+            (
+                "WakeSourceText",
+                "'NT TASK\\claudecat-wake-timer' 以及 'NT TASK\\Other'。",
+            ),
+            ("WakeTimerOwner", "svchost.exe"),
+            ("TargetState", "4"),
+        ]));
+        assert_eq!(twice.source.as_deref(), Some("計時器（svchost.exe）"));
+        // a control character or an overlong path in the one match: not vouched for
+        for text in [
+            "'NT TASK\\bad\u{7}path' x".to_owned(),
+            format!("'NT TASK\\{}' x", "a".repeat(SHOWN_MAX)),
+        ] {
+            let w = last_wake_from_data(&event_data(&[
+                ("WakeSourceType", "6"),
+                ("WakeSourceText", &text),
+                ("WakeTimerOwner", "svchost.exe"),
+                ("TargetState", "4"),
+            ]));
+            assert_eq!(
+                w.source.as_deref(),
+                Some("計時器（svchost.exe）"),
+                "{text:?}"
+            );
+        }
+        // type 5 names its device and type 1 nothing, as before
+        let acpi = last_wake_from_data(&event_data(&[
+            ("WakeSourceType", "5"),
+            ("WakeSourceText", "ACPI Wake Alarm"),
+            ("TargetState", "4"),
+        ]));
+        assert_eq!(acpi.source.as_deref(), Some("裝置（ACPI Wake Alarm）"));
+        let silent = last_wake_from_data(&event_data(&[
+            ("WakeSourceType", "1"),
+            ("WakeSourceText", ""),
+            ("WakeTimerOwner", ""),
+            ("WakeTimerContext", ""),
+            ("TargetState", "4"),
+        ]));
+        assert_eq!(silent.source.as_deref(), Some("其他（代碼 1）"));
+    }
+
+    #[test]
+    fn the_logon_reading_is_the_explorer_sessions_not_the_logon_sessions() {
+        // the measured shapes: an `explorer` in session 1 where someone is logged on
+        // (locked or not), none where nobody is, and an unreadable process list
+        // that must never read as either
+        for (sessions, want) in [
+            (&[1][..], Some(true)),
+            (&[][..], Some(false)),
+            (&[0][..], Some(false)),
+            (&[0, 2][..], Some(true)),
+        ] {
+            let win = FakeWindows::new();
+            win.reply(&logon_value(sessions));
+            assert_eq!(query_logon(&win).unwrap(), want, "{sessions:?}");
+        }
+        let win = FakeWindows::new();
+        win.reply(&json!({"readable": false, "explorer_sessions": [], "error_id": "x"}));
+        let err = query_logon(&win).unwrap_err();
+        assert!(err.contains("cannot be told"), "{err}");
+        // the script reads the process list, never a logon session or a boot time
+        assert!(QUERY_LOGON.contains("Get-Process"), "{QUERY_LOGON}");
+        assert!(
+            QUERY_LOGON.contains("ProcessName -eq 'explorer'"),
+            "{QUERY_LOGON}"
+        );
+        assert!(QUERY_LOGON.contains("SessionId"), "{QUERY_LOGON}");
+        assert!(!QUERY_LOGON.contains("Win32_LogonSession"), "{QUERY_LOGON}");
+        assert!(!QUERY_LOGON.contains("LastBootUpTime"), "{QUERY_LOGON}");
+    }
+
+    #[test]
+    fn a_missed_start_is_the_latest_due_start_inside_the_window_on_its_days() {
+        let setting = WakeTimerSetting::parse_args("mon", "09:00", "10:00", "30").unwrap();
+        let at = |text: &str| crate::fleet_view::parse_rfc3339_utc(text).unwrap();
+        // stored long before every start in play: the setting as it always was
+        let stored = Some(at("2026-12-01T00:00:00Z"));
+        // Monday 10:00 Taipei: one interval (30 min) after the 09:30 start, due
+        assert_eq!(
+            missed_start_due(&setting, at("2026-12-14T02:00:00Z"), stored),
+            Some(at("2026-12-14T01:30:00Z")),
+            "09:30 Taipei"
+        );
+        // Monday 09:15 Taipei: today's 09:00 start is not a whole interval past, and
+        // no start of an earlier day is ever looked for -- nothing is due
+        assert_eq!(
+            missed_start_due(&setting, at("2026-12-14T01:15:00Z"), stored),
+            None,
+            "last Monday's starts are another day's, never looked for"
+        );
+        // Sunday: today is not a setting day, and Monday's start is not looked for
+        // back a day either
+        assert_eq!(
+            missed_start_due(&setting, at("2026-12-13T02:00:00Z"), stored),
+            None
+        );
+    }
+
+    #[test]
+    fn a_start_at_or_before_the_stored_setting_is_never_missed() {
+        let at = |text: &str| crate::fleet_view::parse_rfc3339_utc(text).unwrap();
+        // a new setting stored Monday 14:00 Taipei, window from 09:00: the 13:30 and
+        // 14:00 starts were never scheduled under it, so at 14:31 nothing is missed --
+        // and at 15:00 the 14:30 start (stored after a whole interval) is
+        let setting = WakeTimerSetting::parse_args("mon", "09:00", "18:00", "30").unwrap();
+        let stored = Some(at("2026-12-14T06:00:00Z")); // 14:00 Taipei
+        assert_eq!(
+            missed_start_due(&setting, at("2026-12-14T06:31:00Z"), stored),
+            None,
+            "13:30 (and 14:00) predate the storing"
+        );
+        assert_eq!(
+            missed_start_due(&setting, at("2026-12-14T07:00:00Z"), stored),
+            Some(at("2026-12-14T06:30:00Z")),
+            "14:30 Taipei, scheduled under the stored setting"
+        );
+        // a window made longer at 20:00 (to 21:00): the 19:30 and 20:00 starts predate
+        // or equal the storing, nothing is missed at 20:31; 20:30 is missed at 21:00
+        let longer = WakeTimerSetting::parse_args("mon", "09:00", "21:00", "30").unwrap();
+        let stored = Some(at("2026-12-14T12:00:00Z")); // 20:00 Taipei
+        assert_eq!(
+            missed_start_due(&longer, at("2026-12-14T12:31:00Z"), stored),
+            None,
+            "19:30 predates the longer window"
+        );
+        assert_eq!(
+            missed_start_due(&longer, at("2026-12-14T13:00:00Z"), stored),
+            Some(at("2026-12-14T12:30:00Z")),
+            "20:30 Taipei"
+        );
+        // a window made shorter at 10:00 (to 11:00): starts before the storing are not
+        // missed at 10:31, the 10:30 start under the shorter window is at 11:00
+        let shorter = WakeTimerSetting::parse_args("mon", "09:00", "11:00", "30").unwrap();
+        let stored = Some(at("2026-12-14T02:00:00Z")); // 10:00 Taipei
+        assert_eq!(
+            missed_start_due(&shorter, at("2026-12-14T02:31:00Z"), stored),
+            None,
+            "09:30 predates the shorter window"
+        );
+        assert_eq!(
+            missed_start_due(&shorter, at("2026-12-14T03:00:00Z"), stored),
+            Some(at("2026-12-14T02:30:00Z")),
+            "10:30 Taipei, under the shorter window"
+        );
+        // stored moment cannot be read: nothing is told, whenever now is
+        assert_eq!(
+            missed_start_due(&setting, at("2026-12-14T10:00:00Z"), None),
+            None
+        );
+        assert_eq!(MISSED_REPORT_GRACE_SECS, 60);
+    }
+
+    #[test]
     fn an_unproven_wake_code_is_named_by_its_code_alone() {
         let w = last_wake_from_data(&event_data(&[
             ("WakeSourceType", "7"),
@@ -3320,6 +4023,7 @@ mod tests {
         h.win.reply_text(r#"{"ok":true,"error":null}"#);
         h.win.reply(&task_value());
         h.win.reply(&power_value(wake_timers));
+        h.win.reply(&json!({"exists": true}));
         h
     }
 
@@ -3328,7 +4032,7 @@ mod tests {
         let h = install_harness(Some(1));
         assert_eq!(h.run(|c| install(c, false)), 0, "{}", h.warned());
         let scripts = h.win.scripts();
-        assert_eq!(scripts.len(), 4, "{scripts:?}");
+        assert_eq!(scripts.len(), 5, "{scripts:?}");
         assert!(scripts.iter().all(|s| !s.contains("RunAs")), "{scripts:?}");
         assert!(
             h.said().contains("registered: claudecat-wake-timer"),
@@ -3337,7 +4041,12 @@ mod tests {
         );
         assert!(h.said().contains("next start: "), "{}", h.said());
         assert!(
-            h.said().contains("allow wake timers: on (1)"),
+            h.said().contains("allow wake timers (mains): on (1)"),
+            "{}",
+            h.said()
+        );
+        assert!(
+            h.said().contains("allow wake timers (battery): on (1)"),
             "{}",
             h.said()
         );
@@ -3364,7 +4073,7 @@ mod tests {
     }
 
     #[test]
-    fn install_is_refused_for_the_wrong_zone_and_for_a_missing_unit() {
+    fn install_is_refused_for_the_wrong_zone() {
         let h = H::new();
         h.win.reply(&tz_value(0, false));
         assert_eq!(h.run(|c| install(c, false)), 1);
@@ -3515,6 +4224,11 @@ mod tests {
             let code = h.run(|c| install(c, false));
             assert_eq!(code, 1, "{want}: {}", h.warned());
             assert!(h.warned().contains(want), "{want}: {}", h.warned());
+            assert!(
+                h.warned().contains("may be there") && h.warned().contains("uninstall"),
+                "{want}: the task may be there and uninstall is named: {}",
+                h.warned()
+            );
         }
         // the task not there at all after registering
         let h = H::new();
@@ -3552,6 +4266,91 @@ mod tests {
             unreadable.warned().contains("讀不到"),
             "{}",
             unreadable.warned()
+        );
+    }
+
+    #[test]
+    fn install_prints_the_battery_value_and_warns_without_the_keepalive() {
+        let power = |battery: Option<u64>| {
+            json!({"sleep_secs": 900, "hibernate_secs": 0, "hybrid_sleep": 1,
+                   "wake_timers": 1, "wake_timers_battery": battery,
+                   "unattended_sleep_secs": 120})
+        };
+        // battery prints beside the mains value, and a missing keepalive warns
+        let h = H::new();
+        h.win.reply(&tz_value(28800, false));
+        h.win.reply_text(r#"{"ok":true,"error":null}"#);
+        h.win.reply(&task_value());
+        h.win.reply(&power(Some(0)));
+        h.win.reply(&json!({"exists": false}));
+        assert_eq!(h.run(|c| install(c, false)), 0, "{}", h.warned());
+        assert!(
+            h.said().contains("allow wake timers (mains): on (1)"),
+            "{}",
+            h.said()
+        );
+        assert!(
+            h.said().contains("allow wake timers (battery): 0"),
+            "{}",
+            h.said()
+        );
+        assert!(
+            h.warned()
+                .contains("claudecat-wsl-keepalive task is not there"),
+            "{}",
+            h.warned()
+        );
+        assert!(
+            h.warned().contains("only thing holding WSL up"),
+            "{}",
+            h.warned()
+        );
+        // a keepalive that cannot be told is said as cannot-tell, not as not there
+        let h = H::new();
+        h.win.reply(&tz_value(28800, false));
+        h.win.reply_text(r#"{"ok":true,"error":null}"#);
+        h.win.reply(&task_value());
+        h.win.reply(&power(Some(1)));
+        h.win
+            .reply(&json!({"exists": false, "unreadable": true, "error_id": "x"}));
+        assert_eq!(h.run(|c| install(c, false)), 0, "{}", h.warned());
+        assert!(
+            h.warned().contains("claudecat-wsl-keepalive") && h.warned().contains("cannot be told"),
+            "{}",
+            h.warned()
+        );
+        assert!(!h.warned().contains("task is not there"), "{}", h.warned());
+    }
+
+    #[test]
+    fn install_says_the_task_may_be_there_when_it_fails_after_registering() {
+        // registering times out: the task may be there, and uninstall is named
+        let h = H::new();
+        h.win.reply(&tz_value(28800, false));
+        h.win
+            .replies
+            .borrow_mut()
+            .push_back(Err("powershell.exe did not end within 60 s".to_owned()));
+        assert_eq!(h.run(|c| install(c, false)), 1);
+        assert!(
+            h.warned().contains("may be there") && h.warned().contains("uninstall"),
+            "{}",
+            h.warned()
+        );
+        // registered, but the read-back cannot be read: the same note
+        let h = H::new();
+        h.win.reply(&tz_value(28800, false));
+        h.win.reply_text(r#"{"ok":true,"error":null}"#);
+        h.win
+            .replies
+            .borrow_mut()
+            .push_back(Err("powershell.exe did not end within 60 s".to_owned()));
+        assert_eq!(h.run(|c| install(c, false)), 1);
+        assert!(h.warned().contains("cannot be read back"), "{}", h.warned());
+        assert!(
+            h.warned().contains("may be there") && h.warned().contains("uninstall"),
+            "{}",
+            h.warned()
         );
     }
 
@@ -3625,6 +4424,7 @@ mod tests {
         h.win.reply(&task);
         h.win.reply(&power);
         h.win.reply(&event);
+        h.win.reply(&logon_value(&[1]));
         h
     }
 
@@ -3632,7 +4432,7 @@ mod tests {
     fn status_matching_is_0_and_shows_task_wake_and_power() {
         let h = status_harness(
             task_value(),
-            power_value(Some(0)),
+            power_value(Some(1)),
             event_value(json!({
                 "SleepTime": "2026-11-01T06:13:25.4748218Z",
                 "WakeTime": "2026-11-01T06:30:00Z",
@@ -3646,7 +4446,16 @@ mod tests {
         assert!(said.contains("計時器"), "{said}");
         assert!(said.contains("睡眠"), "{said}");
         assert!(said.contains("900 秒"), "{said}");
-        assert!(said.contains("allow wake timers: 0"), "{said}");
+        assert!(said.contains("allow wake timers (mains): 1"), "{said}");
+        assert!(said.contains("allow wake timers (battery): 1"), "{said}");
+        assert!(said.contains("unattended sleep timeout: 120 秒"), "{said}");
+        assert!(said.contains("someone is logged on"), "{said}");
+        assert_eq!(
+            h.warned(),
+            "",
+            "no warning where the value is 1: {}",
+            h.warned()
+        );
     }
 
     #[test]
@@ -3662,7 +4471,7 @@ mod tests {
         let said = h.said();
         assert!(said.contains("repetition_interval"), "{said}");
         assert!(said.contains("install"), "{said}");
-        assert!(said.contains("沒有睡過"), "{said}");
+        assert!(said.contains("no wake event in the log"), "{said}");
 
         let h = status_harness(
             json!({"me": "EXAMPLE\\me", "task": null}),
@@ -3710,7 +4519,11 @@ mod tests {
         let h = status_harness(task, power_value(None), json!({"found": false, "data": {}}));
         h.run(|c| status(c, false));
         assert!(h.said().contains("讀不到"), "{}", h.said());
-        assert!(!h.said().contains("allow wake timers: 0"), "{}", h.said());
+        assert!(
+            !h.said().contains("allow wake timers (mains): 0"),
+            "{}",
+            h.said()
+        );
     }
 
     #[test]
@@ -3720,6 +4533,7 @@ mod tests {
         h.win.reply(&json!({"me": "EXAMPLE\\me", "task": null}));
         h.win.reply(&power_value(Some(1)));
         h.win.reply(&json!({"found": false, "data": {}}));
+        h.win.reply(&logon_value(&[1]));
         assert_eq!(h.run(|c| status(c, false)), 0, "{}", h.said());
         assert!(h.said().contains("setting (alpha): none"), "{}", h.said());
         assert!(h.said().contains("is not installed"), "{}", h.said());
@@ -3734,6 +4548,7 @@ mod tests {
         h.win.reply(&task_value());
         h.win.reply(&power_value(Some(1)));
         h.win.reply(&json!({"found": false, "data": {}}));
+        h.win.reply(&logon_value(&[1]));
         assert_eq!(h.run(|c| status(c, false)), 1, "{}", h.said());
         let said = h.said();
         assert!(said.contains("setting (alpha): 讀不到"), "{said}");
@@ -3746,6 +4561,7 @@ mod tests {
         h.win.reply(&task_value());
         h.win.reply(&power_value(Some(1)));
         h.win.reply(&json!({"found": false, "data": {}}));
+        h.win.reply(&logon_value(&[1]));
         assert_eq!(h.run(|c| status(c, true)), 1, "{}", h.said());
         let v: Value = serde_json::from_str(&h.said()).unwrap();
         assert_eq!(v["setting"], Value::Null);
@@ -3775,7 +4591,220 @@ mod tests {
         assert_eq!(h.run(|c| status(c, false)), 1, "{}", h.said());
         let said = h.said();
         assert!(said.contains("last wake: 讀不到"), "{said}");
-        assert!(!said.contains("沒有睡過"), "{said}");
+        assert!(!said.contains("no wake event in the log"), "{said}");
+    }
+
+    #[test]
+    fn status_warns_and_is_not_0_when_allow_wake_timers_is_not_1() {
+        for (value, want_exit, words) in [
+            (Some(0u64), NEEDS_PERSON_EXIT, "will not be woken"),
+            (Some(2), NEEDS_PERSON_EXIT, "probably will not be woken"),
+            (Some(7), NEEDS_PERSON_EXIT, "reads 7"),
+        ] {
+            let h = status_harness(
+                task_value(),
+                power_value(value),
+                json!({"found": false, "data": {}}),
+            );
+            assert_eq!(h.run(|c| status(c, false)), want_exit, "{value:?}");
+            assert!(
+                h.warned().contains("(mains)") && h.warned().contains(words),
+                "{value:?}: {}",
+                h.warned()
+            );
+            assert!(
+                h.warned().contains("never changes a power setting"),
+                "{value:?}: {}",
+                h.warned()
+            );
+        }
+        // a value that cannot be read: the same warning in its cannot-tell form, exit 1
+        let h = status_harness(
+            task_value(),
+            power_value(None),
+            json!({"found": false, "data": {}}),
+        );
+        assert_eq!(h.run(|c| status(c, false)), 1, "{}", h.said());
+        assert!(
+            h.warned().contains("(mains)") && h.warned().contains("讀不到"),
+            "{}",
+            h.warned()
+        );
+    }
+
+    #[test]
+    fn status_tells_no_wake_event_from_unreadable_and_says_nobody_logged_on_plainly() {
+        // JSON: `none` (no wake event in the log) apart from `unreadable`
+        let h = status_harness(
+            task_value(),
+            power_value(Some(1)),
+            json!({"found": false, "data": {}}),
+        );
+        assert_eq!(h.run(|c| status(c, true)), 0, "{}", h.said());
+        let v: Value = serde_json::from_str(&h.said()).unwrap();
+        assert_eq!(v["last_wake_event"], "none", "{v}");
+        assert_eq!(v["last_wake"], Value::Null);
+        assert_eq!(v["interactive_logged_on"], true);
+        // unreadable logon: null in JSON, exit 1, said as cannot-tell in text
+        let h = H::new();
+        h.win.reply(&task_value());
+        h.win.reply(&power_value(Some(1)));
+        h.win
+            .reply(&json!({"found": true, "data": {}, "unreadable": true, "error_id": "x"}));
+        h.win
+            .reply(&json!({"readable": false, "explorer_sessions": [], "error_id": "x"}));
+        assert_eq!(h.run(|c| status(c, true)), 1, "{}", h.said());
+        let v: Value = serde_json::from_str(&h.said()).unwrap();
+        assert_eq!(v["last_wake_event"], "unreadable", "{v}");
+        assert_eq!(v["interactive_logged_on"], Value::Null);
+        // nobody logged on: said plainly, in text and as false in JSON
+        let h = H::new();
+        h.win.reply(&task_value());
+        h.win.reply(&power_value(Some(1)));
+        h.win.reply(&json!({"found": false, "data": {}}));
+        h.win.reply(&logon_value(&[]));
+        assert_eq!(h.run(|c| status(c, false)), 0, "{}", h.said());
+        assert!(
+            h.said().contains("沒有人登入 Windows，不會自己醒來跑"),
+            "{}",
+            h.said()
+        );
+        let h = H::new();
+        h.win.reply(&task_value());
+        h.win.reply(&power_value(Some(1)));
+        h.win.reply(&json!({"found": false, "data": {}}));
+        h.win.reply(&logon_value(&[]));
+        h.run(|c| status(c, true));
+        let v: Value = serde_json::from_str(&h.said()).unwrap();
+        assert_eq!(v["interactive_logged_on"], false, "{v}");
+    }
+
+    #[test]
+    fn status_says_not_yet_measured_until_our_own_task_has_woken_the_machine() {
+        // the live event is a device wake and no stored record stands: not yet
+        // measured, beside the wake line, and false in JSON
+        let device = event_value(json!({
+            "SleepTime": "2026-11-01T06:13:25Z",
+            "WakeTime": "2026-11-01T06:30:00Z",
+            "WakeSourceType": "5",
+            "WakeSourceText": "Example NIC",
+            "TargetState": "4"
+        }));
+        let h = status_harness(task_value(), power_value(Some(1)), device.clone());
+        assert_eq!(h.run(|c| status(c, false)), 0, "{}", h.said());
+        assert!(h.said().contains("尚未實測睡眠喚醒"), "{}", h.said());
+        let h = status_harness(task_value(), power_value(Some(1)), device.clone());
+        assert_eq!(h.run(|c| status(c, true)), 0, "{}", h.said());
+        let v: Value = serde_json::from_str(&h.said()).unwrap();
+        assert_eq!(v["own_task_wake_seen"], false, "{v}");
+        assert_eq!(v["last_wake"]["source"], "裝置（Example NIC）", "{v}");
+        // the stored record says our task woke it once (its last source has since
+        // been overwritten by the device wake): never said again
+        let h = status_harness(task_value(), power_value(Some(1)), device.clone());
+        *h.wake_record.borrow_mut() = Ok(Some(WakeRecord {
+            host: "alpha".to_owned(),
+            woke_at: Some("2026-11-01T06:30:00Z".to_owned()),
+            slept_at: None,
+            source: Some("裝置（Example NIC）".to_owned()),
+            from_state: Some("睡眠".to_owned()),
+            next_at: None,
+            recorded_at: "2026-11-01T06:31:00Z".to_owned(),
+            interactive_logged_on: None,
+            own_task_wake_seen: true,
+        }));
+        assert_eq!(h.run(|c| status(c, false)), 0, "{}", h.said());
+        assert!(!h.said().contains("尚未實測睡眠喚醒"), "{}", h.said());
+        let h = status_harness(task_value(), power_value(Some(1)), device);
+        *h.wake_record.borrow_mut() = Ok(Some(WakeRecord {
+            host: "alpha".to_owned(),
+            woke_at: None,
+            slept_at: None,
+            source: None,
+            from_state: None,
+            next_at: None,
+            recorded_at: "2026-11-01T06:31:00Z".to_owned(),
+            interactive_logged_on: None,
+            own_task_wake_seen: true,
+        }));
+        assert_eq!(h.run(|c| status(c, true)), 0, "{}", h.said());
+        let v: Value = serde_json::from_str(&h.said()).unwrap();
+        assert_eq!(v["own_task_wake_seen"], true, "{v}");
+        // the stored record cannot be read: null in JSON, exit 1, and the phrase is
+        // not claimed either way
+        let h = status_harness(
+            task_value(),
+            power_value(Some(1)),
+            event_value(json!({
+                "SleepTime": "2026-11-01T06:13:25Z",
+                "WakeTime": "2026-11-01T06:30:00Z",
+                "WakeSourceType": "5",
+                "WakeSourceText": "Example NIC",
+                "TargetState": "4"
+            })),
+        );
+        *h.wake_record.borrow_mut() = Err("Turso configuration is missing".to_owned());
+        assert_eq!(h.run(|c| status(c, true)), 1, "{}", h.said());
+        let v: Value = serde_json::from_str(&h.said()).unwrap();
+        assert_eq!(v["own_task_wake_seen"], Value::Null, "{v}");
+    }
+
+    /// `status` counts the live event toward the seen fact only where ALL hold:
+    /// the text names exactly our task's path and the state woken from is sleep.
+    /// Owner-only, hibernation and unknown state never count (the stored record
+    /// here says nothing: default harness, no stored record).
+    #[test]
+    fn status_counts_a_live_wake_only_from_an_exact_path_and_from_sleep() {
+        let seen_of = |data: Value| {
+            let h = status_harness(task_value(), power_value(Some(1)), event_value(data));
+            assert_eq!(h.run(|c| status(c, true)), 0, "{}", h.said());
+            let v: Value = serde_json::from_str(&h.said()).unwrap();
+            (
+                v["own_task_wake_seen"].clone(),
+                v["last_wake"]["source"].clone(),
+            )
+        };
+        let named = |state: Option<&str>| {
+            let mut data = json!({
+                "SleepTime": "2026-11-01T06:13:25Z",
+                "WakeTime": "2026-11-01T06:30:00Z",
+                "WakeSourceType": "6",
+                "WakeSourceText": "Windows 將執行 'NT TASK\\claudecat-wake-timer' 排定要求喚醒電腦的工作。"
+            });
+            if let Some(state) = state {
+                data["TargetState"] = json!(state);
+            }
+            data
+        };
+        // the real shape: counted
+        let (seen, source) = seen_of(named(Some("4")));
+        assert_eq!(source, OWN_TASK_SOURCE, "{source}");
+        assert_eq!(seen, true, "exact path from sleep counts");
+        // hibernation: source still ours, not counted
+        let (seen, source) = seen_of(named(Some("5")));
+        assert_eq!(source, OWN_TASK_SOURCE, "{source}");
+        assert_eq!(seen, false, "hibernation does not count");
+        // unknown state: not counted
+        let (seen, _) = seen_of(named(None));
+        assert_eq!(seen, false, "unknown state does not count");
+        // owner alone (no text naming a task): never counted
+        let (seen, source) = seen_of(json!({
+            "SleepTime": "2026-11-01T06:13:25Z",
+            "WakeTime": "2026-11-01T06:30:00Z",
+            "WakeTimerOwner": "\\claudecat-wake-timer",
+            "TargetState": "4"
+        }));
+        assert_eq!(source, "計時器", "{source}");
+        assert_eq!(seen, false, "owner alone does not count");
+        // a name containing ours: not counted
+        let (seen, source) = seen_of(json!({
+            "SleepTime": "2026-11-01T06:13:25Z",
+            "WakeTime": "2026-11-01T06:30:00Z",
+            "WakeSourceType": "6",
+            "WakeSourceText": "Windows 將執行 'NT TASK\\claudecat-wake-timer-extra' 排定要求喚醒電腦的工作。",
+            "TargetState": "4"
+        }));
+        assert_ne!(source, OWN_TASK_SOURCE, "{source}");
+        assert_eq!(seen, false, "a containing name does not count");
     }
 
     #[test]
@@ -3814,6 +4843,7 @@ mod tests {
         }));
         h.win.reply(&power_value(Some(1)));
         h.win.reply(&json!({"found": false, "data": {}}));
+        h.win.reply(&logon_value(&[1]));
         assert_eq!(h.run(|c| status(c, true)), 1, "{}", h.said());
         let v: Value = serde_json::from_str(&h.said()).unwrap();
         assert_eq!(v["task"], Value::Null);
@@ -3843,9 +4873,305 @@ mod tests {
         let h = H::new();
         h.win.reply(&wake_event_value("2026-11-01T06:30:00Z"));
         h.win.reply(&task_value());
+        h.win.reply(&logon_value(&[1]));
         h.win.reply(&wake_event_value("2026-11-01T06:30:00Z"));
         h.win.reply(&task_value());
         h
+    }
+
+    #[test]
+    fn a_round_that_our_own_task_woke_records_the_seen_fact() {
+        // the measured type-6 shape naming our task: the record carries our words
+        // and the monotonic fact set, although the owner is a shared `svchost.exe`
+        let own_event = event_value(json!({
+            "SleepTime": "2026-11-01T06:13:25Z",
+            "WakeTime": "2026-11-01T06:30:00Z",
+            "WakeSourceType": "6",
+            "WakeSourceText": "Windows 將執行 'NT TASK\\claudecat-wake-timer' 排定要求喚醒電腦的工作。",
+            "WakeTimerOwner": "\\Device\\HarddiskVolume4\\Windows\\System32\\svchost.exe",
+            "WakeTimerContext": "SystemEventsBroker",
+            "TargetState": "4"
+        }));
+        let h = H::new();
+        h.win.reply(&own_event);
+        h.win.reply(&task_value());
+        h.win.reply(&logon_value(&[1]));
+        h.win.reply(&own_event);
+        h.win.reply(&task_value());
+        assert_eq!(h.run(round), 0, "{}", h.warned());
+        let attempts = h.record_attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 1, "{attempts:?}");
+        assert_eq!(attempts[0].source.as_deref(), Some(OWN_TASK_SOURCE));
+        assert!(attempts[0].own_task_wake_seen);
+        // the owner-only shape (a text that names no task) is never proof, however
+        // clearly the owner names our task: the source says `計時器`, the fact is not set
+        let h = round_harness();
+        assert_eq!(h.run(round), 0, "{}", h.warned());
+        let attempts = h.record_attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 1, "{attempts:?}");
+        assert_eq!(
+            attempts[0].source.as_deref(),
+            Some("計時器"),
+            "{attempts:?}"
+        );
+        assert!(
+            !attempts[0].own_task_wake_seen,
+            "owner alone never binds the fact: {attempts:?}"
+        );
+    }
+
+    /// Only the real shape binds the seen fact: the event text names exactly our
+    /// task's path AND the state woken from is sleep. A name containing ours, the
+    /// owner/context alone (`計時器`, never proof), hibernation and an unknown state
+    /// each bind nothing -- for hibernation the source still says ours, only the fact
+    /// is not set.
+    #[test]
+    fn only_an_exact_task_path_from_sleep_binds_the_seen_fact() {
+        let bound = |pairs: &[(&str, &str)]| {
+            let wake = last_wake_from_data(&event_data(pairs));
+            let record = wake_record(
+                "alpha",
+                &snapshot_of(Some(&wake), None, Some(true)),
+                1_796_900_000,
+            );
+            (wake, record.own_task_wake_seen)
+        };
+        let named =
+            |path: &str| format!("Windows 將執行 'NT TASK\\{path}' 排定要求喚醒電腦的工作。");
+        // the real shape: exactly our path, from sleep -- seen
+        let text = named(TASK);
+        let (wake, seen) = bound(&[
+            ("WakeSourceText", text.as_str()),
+            ("WakeSourceType", "6"),
+            ("TargetState", "4"),
+        ]);
+        assert_eq!(wake.source.as_deref(), Some(OWN_TASK_SOURCE), "{wake:?}");
+        assert_eq!(wake.from_state.as_deref(), Some("睡眠"), "{wake:?}");
+        assert!(seen, "exact path from sleep binds the fact");
+        // same path, from hibernation: source still ours, fact not set
+        let (wake, seen) = bound(&[
+            ("WakeSourceText", text.as_str()),
+            ("WakeSourceType", "6"),
+            ("TargetState", "5"),
+        ]);
+        assert_eq!(wake.source.as_deref(), Some(OWN_TASK_SOURCE), "{wake:?}");
+        assert_eq!(wake.from_state.as_deref(), Some("休眠"), "{wake:?}");
+        assert!(!seen, "hibernation never binds the fact");
+        // same path, unknown state (no TargetState, and another code): not set
+        for extra in [&[][..], &[("TargetState", "9")][..]] {
+            let mut pairs: Vec<(&str, &str)> =
+                vec![("WakeSourceText", text.as_str()), ("WakeSourceType", "6")];
+            pairs.extend_from_slice(extra);
+            let (wake, seen) = bound(&pairs);
+            assert_eq!(wake.source.as_deref(), Some(OWN_TASK_SOURCE), "{wake:?}");
+            assert!(!seen, "unknown state never binds the fact: {wake:?}");
+        }
+        // a name containing ours is another task: not set, source says so
+        for path in ["claudecat-wake-timer-extra", "foo\\claudecat-wake-timer"] {
+            let text = named(path);
+            let (wake, seen) = bound(&[
+                ("WakeSourceText", text.as_str()),
+                ("WakeSourceType", "6"),
+                ("TargetState", "4"),
+            ]);
+            assert!(
+                wake.source.as_deref() != Some(OWN_TASK_SOURCE),
+                "{path}: {wake:?}"
+            );
+            assert!(!seen, "a containing name never binds the fact: {wake:?}");
+        }
+        // owner/context alone, though it holds our name whole or as a substring:
+        // `計時器` is never proof
+        for owner in [r"\claudecat-wake-timer", r"x\claudecat-wake-timer-y"] {
+            let (wake, seen) = bound(&[
+                ("WakeTimerOwner", owner),
+                ("WakeTime", "2026-12-11T01:30:00Z"),
+                ("SleepTime", "2026-12-11T01:00:00Z"),
+                ("TargetState", "4"),
+            ]);
+            assert!(
+                wake.source
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("計時器")),
+                "{owner}: {wake:?}"
+            );
+            assert!(!seen, "owner alone never binds the fact: {wake:?}");
+        }
+    }
+
+    /// The monotonic fact, really executed on SQLite: an unnamed timer wake and
+    /// another task's wake bind nothing, the real shape binds it, and a later wake
+    /// by something else keeps it while its own record stands.
+    #[test]
+    fn a_real_sleep_wake_binds_the_fact_and_a_later_other_wake_keeps_it() {
+        let at = |text: &str| crate::fleet_view::parse_rfc3339_utc(text).unwrap();
+        let unnamed = last_wake_from_data(&event_data(&[
+            ("WakeTimerOwner", r"\claudecat-wake-timer"),
+            ("WakeTime", "2026-12-11T01:30:00Z"),
+            ("SleepTime", "2026-12-11T01:00:00Z"),
+            ("TargetState", "4"),
+        ]));
+        assert_eq!(unnamed.source.as_deref(), Some("計時器"));
+        let real = last_wake_from_data(&event_data(&[
+            ("WakeSourceType", "6"),
+            (
+                "WakeSourceText",
+                "Windows 將執行 'NT TASK\\claudecat-wake-timer' 排定要求喚醒電腦的工作。",
+            ),
+            ("WakeTime", "2026-12-11T03:30:00Z"),
+            ("SleepTime", "2026-12-11T03:00:00Z"),
+            ("TargetState", "4"),
+        ]));
+        assert_eq!(real.source.as_deref(), Some(OWN_TASK_SOURCE));
+        let other_task = last_wake_from_data(&event_data(&[
+            ("WakeSourceType", "6"),
+            (
+                "WakeSourceText",
+                "Windows 將執行 'NT TASK\\Other' 排定要求喚醒電腦的工作。",
+            ),
+            ("WakeTime", "2026-12-11T08:30:00Z"),
+            ("SleepTime", "2026-12-11T08:00:00Z"),
+            ("TargetState", "4"),
+        ]));
+        assert_eq!(other_task.source.as_deref(), Some(r"排程工作 \Other"));
+        let records = [
+            wake_record(
+                "alpha",
+                &snapshot_of(Some(&unnamed), None, Some(true)),
+                at("2026-12-11T01:31:00Z"),
+            ),
+            wake_record(
+                "alpha",
+                &snapshot_of(Some(&real), None, Some(true)),
+                at("2026-12-11T03:31:00Z"),
+            ),
+            wake_record(
+                "alpha",
+                &snapshot_of(Some(&other_task), None, Some(true)),
+                at("2026-12-11T08:31:00Z"),
+            ),
+        ];
+        assert!(!records[0].own_task_wake_seen, "unnamed binds nothing");
+        assert!(records[1].own_task_wake_seen, "the real shape binds it");
+        assert!(!records[2].own_task_wake_seen);
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::fleet_store::CREATE_WAKE_SQL)
+            .unwrap();
+        for record in &records {
+            let opt = |v: &Option<String>| match v {
+                Some(text) => rusqlite::types::Value::Text(text.clone()),
+                None => rusqlite::types::Value::Null,
+            };
+            let logged_on = match record.interactive_logged_on {
+                Some(v) => rusqlite::types::Value::Integer(i64::from(v)),
+                None => rusqlite::types::Value::Null,
+            };
+            conn.execute(
+                crate::fleet_store::UPSERT_WAKE_SQL,
+                rusqlite::params![
+                    record.host,
+                    opt(&record.woke_at),
+                    opt(&record.slept_at),
+                    opt(&record.source),
+                    opt(&record.from_state),
+                    opt(&record.next_at),
+                    record.recorded_at,
+                    logged_on,
+                    i64::from(record.own_task_wake_seen),
+                ],
+            )
+            .unwrap();
+        }
+        let (source, seen): (String, i64) = conn
+            .query_row(
+                "SELECT source, own_task_wake_seen FROM claudecat_fleet_wake WHERE host = 'alpha'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(source, r"排程工作 \Other", "the later record stands");
+        assert_eq!(seen, 1, "and the own-wake fact with it");
+    }
+
+    /// False, then a reading that cannot tell the logon state: the stored record
+    /// then reads NULL (see the `fleet_store` test on the same upsert), and the
+    /// fleet line does not say nobody is logged on.
+    #[test]
+    fn a_logon_state_that_cannot_be_told_after_false_says_nothing_about_login() {
+        let at = |text: &str| crate::fleet_view::parse_rfc3339_utc(text).unwrap();
+        let wake = last_wake_from_data(&event_data(&[
+            ("WakeTime", "2026-12-11T01:30:00Z"),
+            ("SleepTime", "2026-12-11T01:00:00Z"),
+            ("TargetState", "4"),
+        ]));
+        let first = wake_record(
+            "alpha",
+            &snapshot_of(Some(&wake), None, Some(false)),
+            at("2026-12-11T01:31:00Z"),
+        );
+        let second = wake_record(
+            "alpha",
+            &snapshot_of(Some(&wake), None, None),
+            at("2026-12-11T02:31:00Z"),
+        );
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::fleet_store::CREATE_WAKE_SQL)
+            .unwrap();
+        for record in [&first, &second] {
+            let opt = |v: &Option<String>| match v {
+                Some(text) => rusqlite::types::Value::Text(text.clone()),
+                None => rusqlite::types::Value::Null,
+            };
+            let logged_on = match record.interactive_logged_on {
+                Some(v) => rusqlite::types::Value::Integer(i64::from(v)),
+                None => rusqlite::types::Value::Null,
+            };
+            conn.execute(
+                crate::fleet_store::UPSERT_WAKE_SQL,
+                rusqlite::params![
+                    record.host,
+                    opt(&record.woke_at),
+                    opt(&record.slept_at),
+                    opt(&record.source),
+                    opt(&record.from_state),
+                    opt(&record.next_at),
+                    record.recorded_at,
+                    logged_on,
+                    i64::from(record.own_task_wake_seen),
+                ],
+            )
+            .unwrap();
+        }
+        let logged_on: Option<i64> = conn
+            .query_row(
+                "SELECT interactive_logged_on FROM claudecat_fleet_wake WHERE host = 'alpha'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(logged_on, None, "the unreadable reading stored NULL");
+        let stored = WakeRecord {
+            interactive_logged_on: logged_on.map(|v| v != 0),
+            ..second.clone()
+        };
+        let line = wake_timer_line(
+            &[("alpha".to_owned(), example_setting())],
+            &[stored],
+            at("2026-12-11T02:45:00Z"),
+        )
+        .unwrap();
+        assert!(
+            !line.contains("沒有人登入"),
+            "no login claim from an unreadable reading: {line}"
+        );
+        // and the false it replaced did say so, so the difference is the NULL
+        let line = wake_timer_line(
+            &[("alpha".to_owned(), example_setting())],
+            &[first],
+            at("2026-12-11T02:45:00Z"),
+        )
+        .unwrap();
+        assert!(line.contains("沒有人登入"), "{line}");
     }
 
     #[test]
@@ -3959,6 +5285,7 @@ mod tests {
         let h = H::new();
         h.win.reply(&wake_event_value("2026-11-01T06:30:00Z"));
         h.win.reply(&task_value_with_next(1_797_000_000));
+        h.win.reply(&logon_value(&[1]));
         h.win.reply(&wake_event_value("2026-11-01T07:30:00Z"));
         h.win.reply(&task_value_with_next(1_797_100_000));
         assert_eq!(h.run(round), 0, "{}", h.warned());
@@ -3983,6 +5310,7 @@ mod tests {
         let h = H::new();
         h.win.reply(&wake_event_value("2026-11-01T06:30:00Z"));
         h.win.reply(&task_value_with_next(1_797_000_000));
+        h.win.reply(&logon_value(&[1]));
         h.win.reply(&wake_event_value("2026-11-01T07:30:00Z"));
         h.win.reply(&task_value_with_next(1_797_100_000));
         *h.ensure_result.borrow_mut() =
@@ -4001,6 +5329,7 @@ mod tests {
         let h = H::new();
         h.win.reply(&wake_event_value("2026-11-01T06:30:00Z"));
         h.win.reply(&task_value_with_next(1_797_000_000));
+        h.win.reply(&logon_value(&[1]));
         h.win.reply(&wake_event_value("2026-11-01T07:30:00Z"));
         h.win.reply(&task_value_with_next(1_797_100_000));
         *h.record_failures.lock().unwrap() = 12;
@@ -4062,6 +5391,7 @@ mod tests {
         let h = H::new();
         h.win.reply(&wake_event_value("2026-11-01T06:30:00Z"));
         h.win.reply(&task_value());
+        h.win.reply(&logon_value(&[1]));
         h.win.reply_text("not the JSON asked for");
         assert_eq!(h.run(round), 0, "{}", h.warned());
         assert_eq!(
@@ -4082,6 +5412,7 @@ mod tests {
         let h = H::new();
         h.win.reply_text("not the JSON asked for");
         h.win.reply(&task_value());
+        h.win.reply(&logon_value(&[1]));
         h.win.reply(&wake_event_value("2026-11-01T06:30:00Z"));
         h.win.reply(&task_value());
         assert_eq!(h.run(round), 0, "{}", h.warned());
@@ -4134,9 +5465,10 @@ mod tests {
         let h = H::new();
         h.win.reply(&wake_event_value("2026-11-01T06:30:00Z"));
         h.win.reply(&task_value());
+        h.win.reply(&logon_value(&[1]));
         h.win.reply(&wake_event_value("2026-11-01T06:30:00Z"));
         h.win.reply(&task_value());
-        h.win.advance(&[45, 10, 0, 0]);
+        h.win.advance(&[45, 10, 0, 0, 0]);
         let code = h.run(|c| {
             round_within(
                 c,
@@ -4151,6 +5483,7 @@ mod tests {
             [
                 Duration::from_secs(60),
                 Duration::from_secs(15),
+                Duration::from_secs(5),
                 Duration::from_secs(120),
                 Duration::from_secs(120),
             ],
@@ -4214,7 +5547,7 @@ mod tests {
         // on, and 2 seconds pass
         let h = round_harness();
         h.steady.stepped.set(9 * 3600);
-        h.win.advance(&[9 * 3600 + 2, 0, 0, 0]);
+        h.win.advance(&[9 * 3600 + 2, 0, 0, 0, 0]);
         let code = h.run(|c| {
             round_within(
                 c,
@@ -4245,7 +5578,7 @@ mod tests {
         let run = |step: u64| {
             let h = round_harness();
             h.steady.stepped.set(step);
-            h.win.advance(&[0, 0, step, 0]);
+            h.win.advance(&[0, 0, 0, step, 0]);
             let code = h.run(round);
             assert_eq!(code, 0, "{}", h.warned());
             let times: Vec<String> = h
@@ -4331,6 +5664,101 @@ mod tests {
             "SYSLOG_IDENTIFIER=claudecat-wake-timer\nPRIORITY=4\n\
              MESSAGE=the ensure did not finish PRIORITY=0\n"
         );
+    }
+
+    #[test]
+    fn a_round_journals_the_started_line_the_warnings_and_the_end() {
+        let recv_kind = |journal: &std::os::unix::net::UnixDatagram| {
+            let mut entry = [0u8; 1024];
+            let n = journal.recv(&mut entry).unwrap();
+            std::str::from_utf8(&entry[..n]).unwrap().to_owned()
+        };
+        for (code, end_words) in [(0, "ensure ended without failure"), (1, "ended with 1")] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("socket");
+            let journal = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+            journal
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let got = cmd_round_at(&path, |warn| {
+                warn("fleet wake-timer round: cannot record the last wake: no network yet");
+                code
+            });
+            assert_eq!(got, code);
+            let entries: Vec<String> = (0..3).map(|_| recv_kind(&journal)).collect();
+            assert!(
+                entries[0].contains("PRIORITY=6")
+                    && entries[0].ends_with("MESSAGE=fleet wake-timer round: started\n"),
+                "{entries:?}"
+            );
+            assert!(
+                entries[1].contains("PRIORITY=4")
+                    && entries[1].contains("cannot record the last wake"),
+                "{entries:?}"
+            );
+            assert!(entries[2].contains(end_words), "{entries:?}");
+            assert_eq!(
+                entries.iter().filter(|e| e.contains("started")).count(),
+                1,
+                "exactly one started line: {entries:?}"
+            );
+            if code == 0 {
+                assert!(
+                    !entries
+                        .iter()
+                        .any(|e| e.contains("done, the ensure finished")),
+                    "{entries:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_ensure_clients_first_stderr_line_is_kept_and_its_stdin_is_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let noisy = dir.path().join("noisy");
+        std::fs::write(
+            &noisy,
+            "#!/bin/sh\necho first boom >&2\necho second line >&2\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = run_ensure_unit(
+            noisy.to_str().unwrap(),
+            PROGRAM,
+            &[],
+            Duration::from_secs(10),
+        )
+        .unwrap_err();
+        assert!(err.contains("exit status: 3"), "{err}");
+        assert!(err.contains("first boom"), "{err}");
+        assert!(!err.contains("second line"), "{err}");
+        // a client that reads its stdin gets nothing there: null, so a script fed to
+        // the caller on stdin is not eaten by the client this round starts
+        let eaten = dir.path().join("stdin.txt");
+        let reader = dir.path().join("reader");
+        std::fs::write(
+            &reader,
+            format!("#!/bin/sh\ncat > {}\nexit 0\n", eaten.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&reader, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run_ensure_unit(
+            reader.to_str().unwrap(),
+            PROGRAM,
+            &[],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&eaten).unwrap(), "");
+    }
+
+    #[test]
+    fn the_readme_says_a_windows_program_from_an_ssh_session_may_run_as_administrator() {
+        let readme = include_str!("../README.md");
+        for words in ["完整的管理員權限", "視為管理員權限執行", "S4U"] {
+            assert!(readme.contains(words), "missing {words}");
+        }
     }
 
     #[test]
@@ -4447,6 +5875,8 @@ mod tests {
             from_state: Some("睡眠".to_owned()),
             next_at: next.map(str::to_owned),
             recorded_at: "2026-12-11T02:31:00Z".to_owned(),
+            interactive_logged_on: None,
+            own_task_wake_seen: false,
         }
     }
 
@@ -4461,7 +5891,7 @@ mod tests {
         // no record yet for either
         assert_eq!(
             wake_timer_line(&settings, &[], now).as_deref(),
-            Some("定時喚醒：alpha 尚無紀錄、beta 尚無紀錄")
+            Some("定時喚醒：alpha 尚無紀錄、尚未實測睡眠喚醒、beta 尚無紀錄、尚未實測睡眠喚醒")
         );
         // one woke at 10:30 Taipei (02:30Z), its next at 11:00 Taipei still ahead
         let records = vec![record(
@@ -4471,7 +5901,7 @@ mod tests {
         )];
         assert_eq!(
             wake_timer_line(&settings, &records, now).as_deref(),
-            Some("定時喚醒：alpha 上次 12/11 10:30（計時器）、下次 12/11 11:00、beta 尚無紀錄")
+            Some("定時喚醒：alpha 上次 12/11 10:30（計時器）、下次 12/11 11:00、尚未實測睡眠喚醒、beta 尚無紀錄、尚未實測睡眠喚醒")
         );
         // a next time already past is not shown as the next one
         let records = vec![record(
@@ -4482,20 +5912,86 @@ mod tests {
         assert_eq!(
             wake_timer_line(&settings, &records, now).as_deref(),
             Some(
-                "定時喚醒：alpha 上次 12/11 10:30（計時器）、下次時間已過，沒有回報、beta 尚無紀錄"
+                "定時喚醒：alpha 上次 12/11 10:30（計時器）、下次時間已過，沒有回報、尚未實測睡眠喚醒、beta 尚無紀錄、尚未實測睡眠喚醒"
             )
         );
-        // a record without a wake (the machine never slept) still shows its known
-        // next start; 尚無紀錄 is only where there is no record at all
+        // a record without a wake time still shows its known next start; 尚無紀錄 is
+        // only where there is no record at all
         let records = vec![record("alpha", None, Some("2026-12-11T03:00:00Z"))];
         assert_eq!(
             wake_timer_line(&settings, &records, now).as_deref(),
-            Some("定時喚醒：alpha 沒有睡過的紀錄、下次 12/11 11:00、beta 尚無紀錄")
+            Some("定時喚醒：alpha 沒有喚醒時間的紀錄、下次 12/11 11:00、尚未實測睡眠喚醒、beta 尚無紀錄、尚未實測睡眠喚醒")
         );
         let records = vec![record("alpha", None, Some("2026-12-11T02:00:00Z"))];
         assert_eq!(
             wake_timer_line(&settings, &records, now).as_deref(),
-            Some("定時喚醒：alpha 沒有睡過的紀錄、下次時間已過，沒有回報、beta 尚無紀錄")
+            Some("定時喚醒：alpha 沒有喚醒時間的紀錄、下次時間已過，沒有回報、尚未實測睡眠喚醒、beta 尚無紀錄、尚未實測睡眠喚醒")
+        );
+        // grace: a next time just past (within one round's recording time) is waited
+        // for, not said to have had no report; one second past the grace is not
+        let grace = RECORD_GRACE.as_secs();
+        let just_past = wake_timer_line(
+            &settings,
+            &[record(
+                "alpha",
+                Some("2026-12-11T02:30:00Z"),
+                Some(&crate::fleet::rfc3339_utc(now - grace)),
+            )],
+            now,
+        )
+        .unwrap();
+        assert!(just_past.contains("等待回報"), "{just_past}");
+        assert!(!just_past.contains("沒有回報"), "{just_past}");
+        let past_grace = wake_timer_line(
+            &settings,
+            &[record(
+                "alpha",
+                Some("2026-12-11T02:30:00Z"),
+                Some(&crate::fleet::rfc3339_utc(now - grace - 1)),
+            )],
+            now,
+        )
+        .unwrap();
+        assert!(past_grace.contains("沒有回報"), "{past_grace}");
+        // a record that read nobody logged on says so plainly, beside the next time
+        let mut logged_out = record(
+            "alpha",
+            Some("2026-12-11T02:30:00Z"),
+            Some("2026-12-11T03:00:00Z"),
+        );
+        logged_out.interactive_logged_on = Some(false);
+        assert_eq!(
+            wake_timer_line(&settings, &[logged_out], now).as_deref(),
+            Some(
+                "定時喚醒：alpha 上次 12/11 10:30（計時器）、下次 12/11 11:00、沒有人登入 Windows，不會自己醒來跑、尚未實測睡眠喚醒、beta 尚無紀錄、尚未實測睡眠喚醒"
+            )
+        );
+        // until our own task has woken alpha once, its part ends with the
+        // not-yet-measured words beside the wake words; the fact then stands even
+        // where a later record's source is another task's wake
+        let mut other_task = record(
+            "alpha",
+            Some("2026-12-11T02:30:00Z"),
+            Some("2026-12-11T03:00:00Z"),
+        );
+        other_task.source = Some(
+            "排程工作 \\Microsoft\\Windows\\UpdateOrchestrator\\Schedule Wake To Work".to_owned(),
+        );
+        let line = wake_timer_line(&settings, &[other_task.clone()], now).unwrap();
+        assert!(
+            line.contains("Schedule Wake To Work）、下次 12/11 11:00、尚未實測睡眠喚醒"),
+            "alpha's own part carries the words: {line}"
+        );
+        other_task.own_task_wake_seen = true;
+        let line = wake_timer_line(&settings, &[other_task], now).unwrap();
+        assert!(
+            line.starts_with("定時喚醒：alpha 上次 12/11 10:30（排程工作"),
+            "{line}"
+        );
+        assert_eq!(
+            line.matches("尚未實測睡眠喚醒").count(),
+            1,
+            "only beta (no record) still says it: {line}"
         );
         // the record is looked up by the host as stored, the shown host printable:
         // an invisible character in the host does not lose its record
@@ -4507,7 +6003,7 @@ mod tests {
         )];
         assert_eq!(
             wake_timer_line(&hidden, &records, now).as_deref(),
-            Some("定時喚醒：a\\u{200b}b 上次 12/11 10:30（計時器）、下次 12/11 11:00")
+            Some("定時喚醒：a\\u{200b}b 上次 12/11 10:30（計時器）、下次 12/11 11:00、尚未實測睡眠喚醒")
         );
         // the attach puts the field only on a host with a setting
         let mut one = crate::fleet_view::Summary {
@@ -4552,6 +6048,10 @@ mod tests {
         let v = serde_json::to_value(&rows[0]).unwrap();
         assert_eq!(v["wake_timer"]["last_wake_at"], "2026-12-11T02:30:00Z");
         assert_eq!(v["wake_timer"]["last_source"], "計時器");
+        assert_eq!(
+            v["wake_timer"]["own_task_wake_seen"], false,
+            "a 計時器 source with no bound fact is not seen"
+        );
         assert_eq!(v["wake_timer"]["next_at"], Value::Null);
         assert_eq!(v["wake_timer"]["from"], "09:00");
         assert!(serde_json::to_value(&rows[1])

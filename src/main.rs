@@ -551,8 +551,9 @@ fn main() {
         Commands::Status { json } => std::process::exit(gate::status(json)),
         Commands::Fleet { action, json } => std::process::exit(match action {
             None => claudecat::fleet_cmd::show(json),
-            // a plain push never retakes the Windows sleep reading: only `fleet ensure`'s
-            // own push does (`fleet_cmd::push`), at most once an hour
+            // a plain push retakes the Windows sleep reading when due (at most once an
+            // hour, `fleet_cmd::refresh_sleep_reading`), unless it is the gate's
+            // automatic background push, marked at its spawn (`fleet_cmd::push_with`)
             Some(FleetAction::Push { timeout_secs }) => {
                 claudecat::fleet_cmd::push_with(timeout_secs, false)
             }
