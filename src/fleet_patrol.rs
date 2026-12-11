@@ -3030,6 +3030,10 @@ mod tests {
         ) -> Result<Vec<crate::fleet_wake::BoardMessage>, String> {
             Err("not used".to_owned())
         }
+
+        fn pending(&self, _board: &str, _reader: &str) -> Result<Option<u64>, String> {
+            Err("not used".to_owned())
+        }
     }
 
     /// A board whose every post takes `step` of the fake clock.
@@ -3051,6 +3055,10 @@ mod tests {
             _board: &str,
             _since: Option<u64>,
         ) -> Result<Vec<crate::fleet_wake::BoardMessage>, String> {
+            Err("not used".to_owned())
+        }
+
+        fn pending(&self, _board: &str, _reader: &str) -> Result<Option<u64>, String> {
             Err("not used".to_owned())
         }
     }

@@ -3675,6 +3675,103 @@ mod tests {
     /// What a run that stopped where the keys go gives as its code.
     const CRASHED: i32 = -1;
 
+    /// One scripted reply of `Board::pending`: the receipt told, or why it cannot be told.
+    type PendingReply = Result<Option<u64>, String>;
+
+    /// A fake board as the server holds it: its messages in id order, and the receipt of
+    /// each reader — how far that reader, and no other, has read. A `read` gives one page:
+    /// the oldest 200 after the id asked from (the newest one alone for the first sight);
+    /// nothing past a full page is known from it, as llm4cc tells by its further-page hint.
+    /// A `pending` for one name gives only that name's receipt. A receipt moves only where
+    /// a read is contiguous from it (`aib_read`): with `--since N` only if no message
+    /// stands with receipt < id <= N, whoever it is for — messages to others count,
+    /// because the `--to` filter is in the client, after the page. Ensure's own reads
+    /// carry `--reader claudecat-ensure` (argv-tested in `fleet_wake`), so they move no
+    /// receipt kept here; only a claude's own reading (`aib_read`) moves one.
+    struct ServerBoard {
+        messages: Vec<crate::fleet_wake::BoardMessage>,
+        receipts: BTreeMap<String, u64>,
+    }
+
+    impl ServerBoard {
+        fn read(&self, since: Option<u64>) -> Vec<crate::fleet_wake::BoardMessage> {
+            match since {
+                None => self.messages.last().cloned().into_iter().collect(),
+                Some(id) => self
+                    .messages
+                    .iter()
+                    .filter(|m| m.0 > id)
+                    .take(200)
+                    .cloned()
+                    .collect(),
+            }
+        }
+
+        /// The receipt of the one reader asked for; a reader the server has none for
+        /// tells none.
+        fn pending(&self, reader: &str) -> Option<u64> {
+            self.receipts.get(reader).copied()
+        }
+
+        /// Whether a message is shown for `to`: its `To:` header (as the tests' messages
+        /// carry it, on the first line) has a broadcast or one of `to`, without case.
+        fn shown_for(message: &crate::fleet_wake::BoardMessage, to: &[String]) -> bool {
+            let (_, _, body) = message;
+            let Some(header) = body.lines().next().and_then(|l| l.strip_prefix("To:")) else {
+                return false;
+            };
+            header.split(',').map(str::trim).any(|name| {
+                name.eq_ignore_ascii_case("all")
+                    || name == "*"
+                    || to.iter().any(|n| n.eq_ignore_ascii_case(name))
+            })
+        }
+
+        /// A claude runs `aib read <board> --since <since> --reader <reader> --to <to>`:
+        /// what is not for `to` is not shown to it, and the receipt of exactly `reader`
+        /// moves by the contiguity rule. Pages are one page of 200 at a time, oldest
+        /// first; `follow` is the claude following the further-page hint — reading on
+        /// with the same `--reader` and `--to` to the board's end — and without it the
+        /// receipt stops at the first page's last id. Returns the ids shown and the
+        /// reader's receipt after.
+        fn aib_read(
+            &mut self,
+            since: u64,
+            reader: &str,
+            to: &[String],
+            follow: bool,
+        ) -> (Vec<u64>, u64) {
+            let mut receipt = self.receipts.get(reader).copied().unwrap_or(0);
+            let movable = !self.messages.iter().any(|m| m.0 > receipt && m.0 <= since);
+            let mut shown = Vec::new();
+            let mut from = since;
+            loop {
+                let page: Vec<crate::fleet_wake::BoardMessage> = self
+                    .messages
+                    .iter()
+                    .filter(|m| m.0 > from)
+                    .take(200)
+                    .cloned()
+                    .collect();
+                let Some(last) = page.last().map(|m| m.0) else {
+                    break;
+                };
+                shown.extend(page.iter().filter(|m| Self::shown_for(m, to)).map(|m| m.0));
+                if movable {
+                    receipt = receipt.max(last);
+                }
+                from = last;
+                if !follow || page.len() < 200 {
+                    break;
+                }
+            }
+            if movable {
+                self.receipts.insert(reader.to_owned(), receipt);
+            }
+            (shown, receipt)
+        }
+    }
+
     struct H {
         tmp: tempfile::TempDir,
         w: Rc<W>,
@@ -3708,6 +3805,17 @@ mod tests {
         /// The replies of the board reads, one per call, as scripted; a call without a reply
         /// reads an empty board.
         board_replies: RefCell<VecDeque<Result<Vec<crate::fleet_wake::BoardMessage>, String>>>,
+        /// What each board receipt was asked for, in order: (board, reader).
+        board_receipt_calls: RefCell<Vec<(String, String)>>,
+        /// The replies of the board pendings, one per call, as scripted; a call without a
+        /// reply tells no receipt (`Ok(None)`).
+        board_receipts: RefCell<VecDeque<PendingReply>>,
+        /// A board held as the server holds it (`ServerBoard`), where a test drives the
+        /// claude's own reading between rounds instead of scripting each reply.
+        board_server: RefCell<Option<ServerBoard>>,
+        /// The machine allows a row's own `AIB_NAME` env (for a row whose started `AIB_NAME`
+        /// is its own).
+        aib_env_allow: Cell<bool>,
         /// What happens to the world while a board read is under way (it takes up to 30 s).
         on_board_read: RefCell<Option<Change>>,
         /// Whether a `--boot` run is the first of its boot to the boot wake. The harness says no
@@ -3744,11 +3852,29 @@ mod tests {
             if let Some(change) = self.0.on_board_read.borrow().as_ref() {
                 change(&self.0.w);
             }
+            if let Some(server) = self.0.board_server.borrow().as_ref() {
+                return Ok(server.read(since));
+            }
             self.0
                 .board_replies
                 .borrow_mut()
                 .pop_front()
                 .unwrap_or_else(|| Ok(Vec::new()))
+        }
+
+        fn pending(&self, board: &str, reader: &str) -> Result<Option<u64>, String> {
+            self.0
+                .board_receipt_calls
+                .borrow_mut()
+                .push((board.to_owned(), reader.to_owned()));
+            if let Some(server) = self.0.board_server.borrow().as_ref() {
+                return Ok(server.pending(reader));
+            }
+            self.0
+                .board_receipts
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Ok(None))
         }
     }
 
@@ -3793,6 +3919,10 @@ mod tests {
                 supervisor: RefCell::new(crate::fleet_afk::Supervisor::Present),
                 board_reads: RefCell::new(Vec::new()),
                 board_replies: RefCell::new(VecDeque::new()),
+                board_receipt_calls: RefCell::new(Vec::new()),
+                board_receipts: RefCell::new(VecDeque::new()),
+                board_server: RefCell::new(None),
+                aib_env_allow: Cell::new(false),
                 on_board_read: RefCell::new(None),
                 boot_wakes: Cell::new(false),
             }
@@ -3902,7 +4032,14 @@ mod tests {
             self.w.crash.set(o.crash);
             self.w.readings.borrow_mut().clear();
             let (tmux, procs) = (FakeTmux(Rc::clone(&self.w)), FakeProc(Rc::clone(&self.w)));
-            let allow = Allow::default();
+            let allow = if self.aib_env_allow.get() {
+                crate::fleet_allow::parse_allow(
+                    "launchers = [\"claude\"]\n[env]\nAIB_NAME = \".*\"\n",
+                )
+                .unwrap()
+            } else {
+                Allow::default()
+            };
             let said = RefCell::new(Vec::new());
             let home = self.home();
             let env = Env {
@@ -8244,6 +8381,150 @@ mod tests {
         h.board_replies.borrow_mut().push_back(Ok(messages));
     }
 
+    /// The board nudge of a batch judged by receipt `r`, with the reader and names the
+    /// command carries, as typed while the supervisor is present.
+    #[cfg(target_os = "linux")]
+    fn board_nudge_receipt_names(
+        first: u64,
+        to: &str,
+        r: u64,
+        reader: &str,
+        names: &str,
+    ) -> String {
+        format!(
+            "[claudecat wake] 看 claude-code 板 #{first} 起給 {to} 的新訊息\
+             （aib read claude-code --since {r} --reader {reader} --to {names}；\
+             有下一頁的提示就接著讀完）"
+        )
+    }
+
+    /// The board nudge judged by a receipt, for the tests' default row (`bsr`, woken for
+    /// `to`): the reader is `bsr` and every name of the row is `bsr` plus `to`'s names
+    /// not already there.
+    #[cfg(target_os = "linux")]
+    fn board_nudge_receipt(first: u64, to: &str, r: u64) -> String {
+        board_nudge_receipt_names(first, to, r, "bsr", &format!("bsr,{to}"))
+    }
+
+    /// Script one board pending's reply: how far the reader has read the board, or why it
+    /// cannot be told.
+    #[cfg(target_os = "linux")]
+    fn board_receipt(h: &H, receipt: Result<Option<u64>, String>) {
+        h.board_receipts.borrow_mut().push_back(receipt);
+    }
+
+    /// Hold a board as the server holds it: `messages` in id order, `receipt` how far the
+    /// reader `bsr` (the tests' rows' reader) has read.
+    #[cfg(target_os = "linux")]
+    fn server_board(h: &H, receipt: u64, messages: Vec<crate::fleet_wake::BoardMessage>) {
+        *h.board_server.borrow_mut() = Some(ServerBoard {
+            messages,
+            receipts: BTreeMap::from([("bsr".to_owned(), receipt)]),
+        });
+    }
+
+    /// A message arrives on the server board.
+    #[cfg(target_os = "linux")]
+    fn server_add(h: &H, id: u64, author: &str, to: &str) {
+        h.board_server
+            .borrow_mut()
+            .as_mut()
+            .expect("a server board")
+            .messages
+            .push(board_msg(id, author, to));
+    }
+
+    /// The receipt of `reader` on the server board (0 where the server has none for it).
+    #[cfg(target_os = "linux")]
+    fn server_receipt_of(h: &H, reader: &str) -> u64 {
+        h.board_server
+            .borrow()
+            .as_ref()
+            .expect("a server board")
+            .receipts
+            .get(reader)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The tests' reader `bsr`'s receipt on the server board.
+    #[cfg(target_os = "linux")]
+    fn server_receipt(h: &H) -> u64 {
+        server_receipt_of(h, "bsr")
+    }
+
+    /// The reader catches up by itself, without a nudge: its receipt stands where said.
+    #[cfg(target_os = "linux")]
+    fn server_catch_up(h: &H, to: u64) {
+        let mut server = h.board_server.borrow_mut();
+        let server = server.as_mut().expect("a server board");
+        let entry = server.receipts.entry("bsr".to_owned()).or_insert(0);
+        *entry = (*entry).max(to);
+    }
+
+    /// The command the last nudge sent carries, read out of its text: (`--since`, `--reader`,
+    /// `--to` names).
+    #[cfg(target_os = "linux")]
+    fn nudge_command(text: &str) -> (u64, String, Vec<String>) {
+        let word = |flag: &str| -> String {
+            text.split(flag)
+                .nth(1)
+                .unwrap_or_else(|| panic!("no `{flag}` in the nudge: {text}"))
+                .split([' ', '；', '）'])
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let since: u64 = word("--since ")
+            .parse()
+            .unwrap_or_else(|_| panic!("no `--since` in the nudge: {text}"));
+        let reader = word("--reader ");
+        let names = word("--to ")
+            .split(',')
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .collect();
+        (since, reader, names)
+    }
+
+    /// The claude runs the command the last nudge sent to it carries, following the
+    /// further-page hint: the board answers by its `--to` filter and its contiguity rule,
+    /// and the ids shown to it are returned.
+    #[cfg(target_os = "linux")]
+    fn claude_runs_nudge_command(h: &H) -> Vec<u64> {
+        claude_runs_nudge_command_followed(h, true)
+    }
+
+    /// The claude runs the nudge's command but does not follow the further-page hint: one
+    /// page only, and the ids shown to it are returned.
+    #[cfg(target_os = "linux")]
+    fn claude_runs_nudge_command_no_hint(h: &H) -> Vec<u64> {
+        claude_runs_nudge_command_followed(h, false)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn claude_runs_nudge_command_followed(h: &H, follow: bool) -> Vec<u64> {
+        let text = h.w.sent().last().expect("a nudge was typed").1.clone();
+        let (since, reader, names) = nudge_command(&text);
+        h.board_server
+            .borrow_mut()
+            .as_mut()
+            .expect("a server board")
+            .aib_read(since, &reader, &names, follow)
+            .0
+    }
+
+    /// The claude reads the board from `since` itself, as `--to-me` would for a claude
+    /// started as `bsr` (one page, not following any hint).
+    #[cfg(target_os = "linux")]
+    fn claude_reads_since(h: &H, since: u64) {
+        h.board_server
+            .borrow_mut()
+            .as_mut()
+            .expect("a server board")
+            .aib_read(since, "bsr", &["bsr".to_owned()], false);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_claude_with_shells_running_in_the_background_reads_the_board_and_is_woken() {
@@ -8299,6 +8580,7 @@ mod tests {
                 board: "claude-code".to_owned(),
                 cursor: 8166,
                 pending: None,
+                told: None,
             })
         );
         assert_eq!(wake_actions(&h), ["board-cursor-set"]);
@@ -8325,6 +8607,7 @@ mod tests {
                 board: "other-board".to_owned(),
                 cursor: 7,
                 pending: None,
+                told: None,
             })
         );
     }
@@ -8374,7 +8657,10 @@ mod tests {
             (b.board.as_str(), b.cursor, b.pending.is_none()),
             ("claude-code", 103, true)
         );
-        assert_eq!(wake_actions(&h), ["board-cursor-set", "board-woken:#101"]);
+        assert_eq!(
+            wake_actions(&h),
+            ["board-cursor-set", "board-receipt-none", "board-woken:#101"]
+        );
         // a board wake is no finding: the exit code is 0, the WAKE column says nothing
         assert_eq!(code, 0);
         assert_eq!(reported(&h).wake, None);
@@ -8465,9 +8751,14 @@ mod tests {
         let (code, said) = wake_run(&h, row());
         assert_eq!(code, 0, "{said:?}");
         assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
-        // the cursor still moves past them, and nothing is logged
+        // the cursor still moves past them, and the quiet round asks no receipt and logs
+        // nothing about one: the read brought no message for the row
         assert_eq!(board_state(&h).unwrap().cursor, 102);
         assert_eq!(wake_actions(&h), ["board-cursor-set"]);
+        assert!(
+            h.board_receipt_calls.borrow().is_empty(),
+            "a quiet round asks nothing"
+        );
         assert!(h.posts.borrow().is_empty());
     }
 
@@ -8562,8 +8853,11 @@ mod tests {
             wake_actions(&h),
             [
                 "board-cursor-set",
+                "board-receipt-none",
                 "not-submitted",
+                "board-receipt-none",
                 "not-submitted",
+                "board-receipt-none",
                 "not-submitted",
                 "board-gave-up:#101",
             ]
@@ -8791,7 +9085,14 @@ mod tests {
         let (code, said) = wake_run(&h, row());
         assert_eq!(code, 0, "{said:?}");
         assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
-        assert_eq!(wake_actions(&h), ["board-cursor-set", "board-gave-up:#101"]);
+        assert_eq!(
+            wake_actions(&h),
+            [
+                "board-cursor-set",
+                "board-receipt-none",
+                "board-gave-up:#101"
+            ]
+        );
         let b = board_state(&h).unwrap();
         assert_eq!((b.cursor, b.pending), (101, None));
     }
@@ -8849,7 +9150,11 @@ mod tests {
         assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
         assert_eq!(
             wake_actions(&h),
-            ["board-cursor-set", "skip:input-has-draft"]
+            [
+                "board-cursor-set",
+                "board-receipt-none",
+                "skip:input-has-draft"
+            ]
         );
         // no try is counted and the cursor stays: the batch waits for the box to be free
         let b = board_state(&h).unwrap();
@@ -9078,6 +9383,7 @@ mod tests {
                     tries: 1,
                     nudge: board_nudge(101, "catgpu"),
                 }),
+                told: None,
             })),
             "the try was saved before the first key"
         );
@@ -9271,6 +9577,1119 @@ mod tests {
         assert_eq!(board_state(&h).unwrap().cursor, 101);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn already_read_messages_are_not_woken_and_partly_read_names_the_lowest_unread() {
+        let h = H::new();
+        let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        assert!(
+            h.board_receipt_calls.borrow().is_empty(),
+            "the first sight asks no receipt"
+        );
+        // the claude has read to 102 itself: 101 and 102 are never woken for, and the
+        // cursor still moves past everything read
+        board_receipt(&h, Ok(Some(102)));
+        board_reply(
+            &h,
+            vec![
+                board_msg(101, "a@b", "catgpu"),
+                board_msg(102, "a@b", "catgpu"),
+                board_msg(103, "a@b", "other"),
+            ],
+        );
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.sent().is_empty(), "{said:?}");
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (103, None));
+        assert_eq!(
+            h.board_receipt_calls.borrow().as_slice(),
+            [("claude-code".to_owned(), "bsr".to_owned())]
+        );
+        // the receipt (102) is at or above the cursor (100): not behind, and no further
+        // read is made to tell — the only reads are the sight's and this round's
+        assert_eq!(
+            h.board_reads.borrow().as_slice(),
+            [
+                ("claude-code".to_owned(), None),
+                ("claude-code".to_owned(), Some(100)),
+            ]
+        );
+        // partly read: 104 read, 105 not — the nudge names the lowest unread, 105, and a
+        // confirmed receipt nudge keeps the cursor where it was and sets `told`
+        let at = h.now.get();
+        board_receipt(&h, Ok(Some(104)));
+        board_reply(
+            &h,
+            vec![
+                board_msg(104, "a@b", "catgpu"),
+                board_msg(105, "a@b", "catgpu"),
+            ],
+        );
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            h.w.sent(),
+            [(pane_id, board_nudge_receipt(105, "catgpu", 104))]
+        );
+        let b = board_state(&h).unwrap();
+        assert_eq!(
+            (b.cursor, b.pending, b.told),
+            (
+                103,
+                None,
+                Some(crate::fleet_wake::ToldBoardWake {
+                    highest: 105,
+                    at,
+                    reminders: 0,
+                })
+            )
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_confirmed_nudge_not_read_is_reminded_twice_then_given_up_on() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        // t0: nudged for 101, confirmed; the cursor stays at 100 and `told` is set
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+        let told = board_state(&h).unwrap().told.expect("a told is kept");
+        assert_eq!((told.highest, told.reminders), (101, 0));
+        assert_eq!(board_state(&h).unwrap().cursor, 100);
+        // still unread, but not yet 30 minutes: no reminder, nothing moves
+        for (wait, sent) in [(10, 1), (19, 1)] {
+            minutes(&h, wait);
+            board_receipt(&h, Ok(Some(100)));
+            board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+            wake_run(&h, row());
+            assert_eq!(h.w.sent().len(), sent, "after {wait} more minutes");
+            assert_eq!(board_state(&h).unwrap().told, Some(told.clone()));
+        }
+        // at 30 minutes: the first reminder, of the same lowest unread id
+        minutes(&h, 1);
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 2);
+        assert_eq!(h.w.sent()[1].1, board_nudge_receipt(101, "catgpu", 100));
+        let told = board_state(&h).unwrap().told.expect("a told is kept");
+        assert_eq!((told.highest, told.reminders), (101, 1));
+        assert_eq!(told.at, h.now.get(), "reminded at this round");
+        // 29 minutes later: nothing; at 30: the second and last reminder
+        minutes(&h, 29);
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 2);
+        minutes(&h, 1);
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 3, "the second reminder");
+        let told = board_state(&h).unwrap().told.expect("a told is kept");
+        assert_eq!(told.reminders, 2);
+        // 30 minutes more, still unread: given up on — `board-unread`, the cursor past
+        // `told`, nothing posted, no more keys ever for 101
+        minutes(&h, 30);
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 3);
+        assert_eq!(wake_actions(&h).last().unwrap(), "board-unread:#101");
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.pending, b.told), (101, None, None));
+        assert!(h.posts.borrow().is_empty());
+        // the next round reads from past 101
+        board_receipt(&h, Ok(Some(101)));
+        board_reply(&h, vec![board_msg(102, "a@b", "other")]);
+        wake_run(&h, row());
+        assert_eq!(
+            h.board_reads.borrow().last(),
+            Some(&("claude-code".to_owned(), Some(101)))
+        );
+        assert_eq!(board_state(&h).unwrap().cursor, 102);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nudged_and_then_read_needs_no_reminder() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+        // past the reminder interval, but the receipt has reached 101: read, dealt with
+        minutes(&h, 40);
+        board_receipt(&h, Ok(Some(101)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 1, "no reminder for what was read");
+        assert!(!wake_actions(&h)
+            .iter()
+            .any(|a| a.starts_with("board-unread")));
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (101, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_newer_unread_message_is_nudged_now_naming_the_lowest_unread() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        // five minutes later — well before any reminder — 102 arrived, both still unread:
+        // a new nudge now, naming the lowest unread id, and `told` starts over at 102
+        minutes(&h, 5);
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(
+            &h,
+            vec![
+                board_msg(101, "a@b", "catgpu"),
+                board_msg(102, "a@b", "catgpu"),
+            ],
+        );
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 2);
+        assert_eq!(h.w.sent()[1].1, board_nudge_receipt(101, "catgpu", 100));
+        let told = board_state(&h).unwrap().told.expect("a told is kept");
+        assert_eq!((told.highest, told.reminders), (102, 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_receipt_and_a_failed_receipt_go_by_the_cursor_with_one_line_each() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        // no receipt told: today's behaviour — nudged, the cursor moves past, no `told`
+        board_receipt(&h, Ok(None));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 1);
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (101, None));
+        assert_eq!(
+            wake_actions(&h),
+            ["board-cursor-set", "board-receipt-none", "board-woken:#101"]
+        );
+        // asking failed: the same, with its reason, and still exactly one line
+        board_receipt(&h, Err("llm4cc exited 4".to_owned()));
+        board_reply(&h, vec![board_msg(102, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 2);
+        assert_eq!(h.w.sent()[1].1, board_nudge(102, "catgpu"));
+        assert_eq!(board_state(&h).unwrap().cursor, 102);
+        let actions = wake_actions(&h);
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| a.starts_with("board-receipt"))
+                .count(),
+            2,
+            "one line per such round: {actions:?}"
+        );
+        assert_eq!(actions[3], "board-receipt-failed: llm4cc exited 4");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_receipt_lost_after_told_counts_what_is_below_told_as_dealt_with() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert!(board_state(&h).unwrap().told.is_some());
+        // the receipt is lost: 101 (at `told`) is not nudged for again; 102 is, as today —
+        // confirmed under the cursor alone, so the cursor moves past and `told` is gone
+        board_receipt(&h, Err("llm4cc exited 4".to_owned()));
+        board_reply(
+            &h,
+            vec![
+                board_msg(101, "a@b", "catgpu"),
+                board_msg(102, "a@b", "catgpu"),
+            ],
+        );
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 2);
+        assert_eq!(
+            h.w.sent()[1].1,
+            board_nudge(102, "catgpu"),
+            "nothing nudged twice for 101"
+        );
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (102, None));
+        assert!(wake_actions(&h)
+            .iter()
+            .any(|a| a == "board-receipt-failed: llm4cc exited 4"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cursor_from_before_receipts_is_the_baseline_and_older_unread_is_history() {
+        // a state file as today's build wrote it (cursor only, no `told` in it) for a board
+        // whose reader still stands 35 messages behind the cursor: those 35 are history,
+        // read from the cursor they are never even seen, let alone woken for
+        let h = H::new();
+        idle_on_board(&h);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(135, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert_eq!(board_state(&h).unwrap().cursor, 135);
+        let path = h.paths(&Opts::default()).state();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("told"),
+            "the old shape carries no told: {text}"
+        );
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(136, "a@b", "other")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.sent().is_empty(), "{said:?}");
+        assert_eq!(
+            h.board_reads.borrow().last(),
+            Some(&("claude-code".to_owned(), Some(135))),
+            "read from the cursor, not from the receipt"
+        );
+        // the read brought nothing for the row, so the receipt was not even asked
+        assert!(
+            h.board_receipt_calls.borrow().is_empty(),
+            "a quiet round asks nothing"
+        );
+        assert_eq!(
+            h.board_receipts.borrow().len(),
+            1,
+            "the scripted receipt was not consumed"
+        );
+        assert_eq!(board_state(&h).unwrap().cursor, 136);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_reader_is_the_first_name_of_the_rows_aib_name_not_the_wake_on_name() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        // the wake-on names the alias `mgpu`; the row's AIB_NAME is `bsr,fin,mgpu,NUC`, and
+        // the receipt belongs to its first name alone
+        let mut row = board_cells("bsr", "aib:claude-code:mgpu");
+        row.push(text("fin"));
+        row.push(text("[\"mgpu\",\"NUC\"]"));
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row.clone());
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "mgpu")]);
+        let (code, said) = wake_run(&h, row);
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            h.board_receipt_calls.borrow().as_slice(),
+            [("claude-code".to_owned(), "bsr".to_owned())]
+        );
+        assert_eq!(h.w.sent().len(), 1);
+        // the command names every name of the row (`mgpu` is already among the AIB_NAME
+        // names, so it is not repeated), under the reader `bsr`
+        assert_eq!(
+            h.w.sent()[0].1,
+            board_nudge_receipt_names(101, "mgpu", 100, "bsr", "bsr,fin,mgpu,NUC")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_row_without_an_aib_name_asks_no_receipt_and_wakes_as_today() {
+        let h = H::new();
+        h.aib_env_allow.set(true);
+        stuck_session(&h, "bsr", "idle", &[]);
+        // the row's own AIB_NAME has no first name: no reader, no receipt, the cursor alone
+        let row = || {
+            with(
+                board_cells("bsr", "aib:claude-code:catgpu"),
+                10,
+                text("{\"AIB_NAME\":\",,\"}"),
+            )
+        };
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        board_receipt(&h, Ok(Some(0)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 1, "woken as today: {said:?}");
+        assert!(h.board_receipt_calls.borrow().is_empty(), "never asked");
+        assert_eq!(
+            h.board_receipts.borrow().len(),
+            1,
+            "the scripted receipt was not consumed"
+        );
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (101, None));
+        assert!(wake_actions(&h).iter().any(|a| a == "board-receipt-none"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crash_between_the_saved_try_and_the_keys_keeps_the_try_and_tells_no_told() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        h.push(vec![row()]);
+        let (code, _) = h.run(&Opts {
+            crash: true,
+            ..Opts::default()
+        });
+        assert_eq!(code, CRASHED);
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
+        let b = board_state(&h).unwrap();
+        assert_eq!(
+            (b.cursor, b.pending.map(|p| (p.first, p.tries)), b.told),
+            (100, Some((101, 1)), None),
+            "the try saved before the keys is on disk; nothing was confirmed"
+        );
+        // the next round retries the pending batch and, confirmed, sets `told`
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 1);
+        let b = board_state(&h).unwrap();
+        assert_eq!(b.pending, None);
+        assert_eq!(b.told.map(|t| (t.highest, t.reminders)), Some((101, 0)));
+    }
+
+    #[test]
+    fn a_file_with_told_reads_as_the_old_shape_and_one_without_reads_with_none() {
+        use serde::Deserialize;
+        // the old build's board state: board, cursor, pending — and nothing else
+        #[derive(Deserialize)]
+        struct OldBoardState {
+            board: String,
+            cursor: u64,
+            pending: Option<crate::fleet_wake::PendingBoardWake>,
+        }
+        let mut state = StateFile::default();
+        state.boards.insert(
+            "bsr".into(),
+            crate::fleet_wake::BoardState {
+                board: "claude-code".into(),
+                cursor: 101,
+                pending: None,
+                told: Some(crate::fleet_wake::ToldBoardWake {
+                    highest: 101,
+                    at: 42,
+                    reminders: 1,
+                }),
+            },
+        );
+        let json = serde_json::to_string(&state).unwrap();
+        assert!(json.contains("\"told\""), "{json}");
+        // this build's file read through the old shape: the extra field is simply not there
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let old: OldBoardState = serde_json::from_value(value["boards"]["bsr"].clone()).unwrap();
+        assert_eq!(
+            (old.board.as_str(), old.cursor, old.pending),
+            ("claude-code", 101, None)
+        );
+        // and the old shape read by this build: `told` none, the cursor the baseline
+        let old_json =
+            r#"{"boot":"b","rows":{},"boards":{"bsr":{"board":"claude-code","cursor":101}}}"#;
+        let read: StateFile = serde_json::from_str(old_json).unwrap();
+        let b = &read.boards["bsr"];
+        assert_eq!(
+            (b.cursor, b.pending.is_none(), b.told.is_none()),
+            (101, true, true)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_running_the_nudges_command_is_clean_next_round_with_others_and_more_than_200_between(
+    ) {
+        let h = H::new();
+        let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        server_board(&h, 100, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        assert_eq!(board_state(&h).unwrap().cursor, 100);
+        // 250 messages to others stand between the receipt (100) and the one for the row
+        for id in 101..=350 {
+            server_add(&h, id, "a@b", "other");
+        }
+        server_add(&h, 351, "a@b", "catgpu");
+        // the first round reads the oldest 200 after the cursor — none for the row: quiet,
+        // the cursor moves, and no receipt is asked
+        wake_run(&h, row());
+        assert_eq!(board_state(&h).unwrap().cursor, 300);
+        assert!(
+            h.board_receipt_calls.borrow().is_empty(),
+            "a quiet round asks nothing"
+        );
+        assert!(h.w.sent().is_empty());
+        // the next read reaches 351: nudged by its receipt, naming 351 and `--since 100`
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            h.w.sent(),
+            [(pane_id, board_nudge_receipt(351, "catgpu", 100))]
+        );
+        let b = board_state(&h).unwrap();
+        assert_eq!(
+            (b.cursor, b.told.map(|t| t.highest)),
+            (300, Some(351)),
+            "the cursor stays so the message stays readable from it"
+        );
+        // the claude does what the nudge says: `aib read --since 100 --reader bsr
+        // --to bsr,catgpu`, following the hint, reads contiguously from its receipt,
+        // over the more than 200 messages to others
+        claude_runs_nudge_command(&h);
+        assert_eq!(server_receipt(&h), 351);
+        // clean next round: nothing unread, no second nudge, `told` cleared, cursor past
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            h.w.sent().len(),
+            1,
+            "no reminder for what was read: {said:?}"
+        );
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.pending, b.told), (351, None, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reading_since_first_minus_one_leaves_the_receipt_standing_still() {
+        // why the nudge carries `--since <receipt>` and not `--since <first-1>`: the latter
+        // skips the messages to others between the receipt and `first`, the receipt does
+        // not move, and the claude is never clean again
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        server_board(&h, 100, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        server_add(&h, 101, "a@b", "other");
+        server_add(&h, 102, "a@b", "other");
+        server_add(&h, 103, "a@b", "catgpu");
+        wake_run(&h, row());
+        assert_eq!(h.w.sent()[0].1, board_nudge_receipt(103, "catgpu", 100));
+        assert_eq!(board_state(&h).unwrap().told.map(|t| t.highest), Some(103));
+        // instead of the nudge's command the claude reads from `first - 1`
+        claude_reads_since(&h, 102);
+        assert_eq!(
+            server_receipt(&h),
+            100,
+            "skipped over 101 and 102: the receipt stands"
+        );
+        // next round: still unread, still told — not clean, and no reminder is due yet
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told.map(|t| t.highest)), (100, Some(103)));
+        // running the nudge's own command does move it, and the next round is clean
+        claude_runs_nudge_command(&h);
+        assert_eq!(server_receipt(&h), 103);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (103, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reader_behind_the_cursor_is_woken_as_today_with_no_reminder_until_it_catches_up() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        // the reader stands at 100; 150 for the row is unread history at or below the
+        // cursor the first sight sets (200)
+        server_board(
+            &h,
+            100,
+            vec![
+                board_msg(100, "a@b", "other"),
+                board_msg(150, "a@b", "catgpu"),
+                board_msg(200, "a@b", "other"),
+            ],
+        );
+        wake_run(&h, row());
+        assert_eq!(board_state(&h).unwrap().cursor, 200);
+        server_add(&h, 201, "a@b", "catgpu");
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        // as today: the plain text (no command sending it to history), no `told`, and one
+        // `board-receipt-behind` line
+        assert_eq!(h.w.sent()[0].1, board_nudge(201, "catgpu"));
+        assert!(!h.w.sent()[0].1.contains("aib read"), "{}", h.w.sent()[0].1);
+        assert_eq!(
+            wake_actions(&h),
+            [
+                "board-cursor-set",
+                "board-receipt-behind",
+                "board-woken:#201"
+            ]
+        );
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (201, None));
+        // no reminder ever: past the reminder interval a quiet round asks nothing either
+        minutes(&h, 31);
+        server_add(&h, 202, "a@b", "other");
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1, "no reminder behind the cursor");
+        assert_eq!(
+            h.board_receipt_calls.borrow().len(),
+            1,
+            "the quiet round asked nothing"
+        );
+        assert!(!wake_actions(&h)
+            .iter()
+            .any(|a| a.starts_with("board-unread")));
+        // caught up by itself: the receipt mode — and its command — is back
+        server_catch_up(&h, 202);
+        server_add(&h, 203, "a@b", "catgpu");
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 2);
+        assert_eq!(h.w.sent()[1].1, board_nudge_receipt(203, "catgpu", 202));
+        assert_eq!(board_state(&h).unwrap().told.map(|t| t.highest), Some(203));
+        assert_eq!(
+            wake_actions(&h)
+                .iter()
+                .filter(|a| *a == "board-receipt-behind")
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn history_for_the_readers_own_name_is_behind_where_the_row_is_woken_by_an_alias() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        // woken by `catgpu`, read as `bsr`: the command's `--to` names `bsr` too, so the
+        // old message for `bsr` is history it is behind on
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        server_board(
+            &h,
+            100,
+            vec![board_msg(150, "a@b", "bsr"), board_msg(200, "a@b", "other")],
+        );
+        wake_run(&h, row());
+        server_add(&h, 201, "a@b", "catgpu");
+        wake_run(&h, row());
+        assert_eq!(h.w.sent()[0].1, board_nudge(201, "catgpu"));
+        assert!(wake_actions(&h).iter().any(|a| a == "board-receipt-behind"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claudecats_own_unread_posts_are_not_behind() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        // claudecat's own post to the row stands unread below the cursor: the row's own
+        // notices are never history it is behind on
+        server_board(
+            &h,
+            100,
+            vec![
+                board_msg(100, "a@b", "other"),
+                board_msg(150, "claudecat@gpu", "catgpu"),
+                board_msg(200, "a@b", "other"),
+            ],
+        );
+        wake_run(&h, row());
+        server_add(&h, 201, "a@b", "catgpu");
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent()[0].1, board_nudge_receipt(201, "catgpu", 100));
+        assert!(!wake_actions(&h).iter().any(|a| a == "board-receipt-behind"));
+        assert_eq!(board_state(&h).unwrap().told.map(|t| t.highest), Some(201));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn after_board_unread_a_new_message_is_as_today_until_the_reader_catches_up() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        server_board(&h, 100, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        server_add(&h, 101, "a@b", "catgpu");
+        wake_run(&h, row());
+        assert_eq!(h.w.sent()[0].1, board_nudge_receipt(101, "catgpu", 100));
+        for _ in 0..2 {
+            minutes(&h, 30);
+            wake_run(&h, row());
+        }
+        assert_eq!(h.w.sent().len(), 3, "the nudge and its two reminders");
+        minutes(&h, 30);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 3, "given up on: no more keys for 101");
+        assert_eq!(wake_actions(&h).last().unwrap(), "board-unread:#101");
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (101, None));
+        // a new message: the given-up 101 is still unread at the cursor, so the reader is
+        // behind — today's text, no command, no `told`
+        server_add(&h, 102, "a@b", "catgpu");
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 4);
+        assert_eq!(h.w.sent()[3].1, board_nudge(102, "catgpu"));
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (102, None));
+        assert!(wake_actions(&h).iter().any(|a| a == "board-receipt-behind"));
+        // caught up by itself, the next message is judged by the receipt again
+        server_catch_up(&h, 102);
+        server_add(&h, 103, "a@b", "catgpu");
+        wake_run(&h, row());
+        assert_eq!(h.w.sent()[4].1, board_nudge_receipt(103, "catgpu", 102));
+        assert_eq!(board_state(&h).unwrap().told.map(|t| t.highest), Some(103));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_in_the_box_is_ours_with_either_nudge_text() {
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        // Each case puts the OTHER text in the box — not the pending batch's stored one,
+        // which is what this round types — so recognizing it needs `also_own`: without it
+        // the copy reads as a person's draft and nothing is typed.
+        //
+        // The receipt text in the box (typed under a receipt), the stored text the plain
+        // one, now judged by a receipt: the copy is ours, cleared, and the stored plain
+        // text typed in its place
+        let h = H::new();
+        let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[]);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        write_pending(&h, 101, 1, &board_nudge(101, "catgpu"));
+        *h.w.input.borrow_mut() = vec![board_nudge_receipt(101, "catgpu", 100)];
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            h.w.sent(),
+            [(pane_id, board_nudge(101, "catgpu"))],
+            "the stored text typed after clearing ours: {said:?}"
+        );
+        assert_eq!(h.w.keys()[0], "C-u", "our other copy cleared: {said:?}");
+        assert!(!wake_actions(&h).iter().any(|a| a == "skip:input-has-draft"));
+        assert_eq!(board_state(&h).unwrap().told.map(|t| t.highest), Some(101));
+        // The plain text in the box, the stored text the receipt one, now under the
+        // cursor alone: the same — cleared, the stored receipt text typed, and the
+        // cursor moves past as today
+        let h = H::new();
+        let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[]);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        write_pending(&h, 101, 1, &board_nudge_receipt(101, "catgpu", 100));
+        *h.w.input.borrow_mut() = vec![board_nudge(101, "catgpu")];
+        board_receipt(&h, Ok(None));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            h.w.sent(),
+            [(pane_id, board_nudge_receipt(101, "catgpu", 100))],
+            "the stored text typed after clearing ours: {said:?}"
+        );
+        assert_eq!(h.w.keys()[0], "C-u", "our other copy cleared: {said:?}");
+        assert!(!wake_actions(&h).iter().any(|a| a == "skip:input-has-draft"));
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (101, None));
+        assert_eq!(wake_actions(&h).last().unwrap(), "board-woken:#101");
+        // a file from before the text was kept (none stored) whose box holds the plain
+        // text, now judged by a receipt: the copy is ours too — cleared, and this round's
+        // text typed in its place, never left as a draft
+        let h = H::new();
+        let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[]);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        write_pending(&h, 101, 1, "");
+        *h.w.input.borrow_mut() = vec![board_nudge(101, "catgpu")];
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            h.w.sent(),
+            [(pane_id, board_nudge_receipt(101, "catgpu", 100))],
+            "{said:?}"
+        );
+        assert_eq!(
+            h.w.keys()[0],
+            "C-u",
+            "our other copy cleared, not a draft: {said:?}"
+        );
+        assert!(!wake_actions(&h).iter().any(|a| a == "skip:input-has-draft"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_alias_outside_aib_name_is_shown_by_the_command_and_its_history_is_behind() {
+        // `catgpu` is in the row's wake-on `to` but not in its `AIB_NAME` (`bsr`): the
+        // nudge's own `--to` names it, so the command shows the alias message and moves
+        // the reader's (`bsr`'s) receipt — `--to-me` would show neither. Ensure's own
+        // reads move no real reader's receipt.
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        server_board(&h, 100, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        server_add(&h, 101, "a@b", "other");
+        server_add(&h, 102, "a@b", "catgpu");
+        wake_run(&h, row());
+        assert_eq!(
+            h.w.sent()[0].1,
+            board_nudge_receipt(102, "catgpu", 100),
+            "the command names the alias itself"
+        );
+        assert_eq!(
+            server_receipt(&h),
+            100,
+            "ensure's reads moved no real receipt"
+        );
+        let shown = claude_runs_nudge_command(&h);
+        assert!(shown.contains(&102), "shown for the alias: {shown:?}");
+        assert_eq!(server_receipt(&h), 102, "the reader's receipt moved");
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1, "clean next round");
+        assert_eq!(board_state(&h).unwrap().cursor, 102);
+        // and history for that same alias, at or below the cursor, is behind: the plain
+        // text by the cursor alone, no command sending it to the history
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        server_board(
+            &h,
+            100,
+            vec![
+                board_msg(100, "a@b", "other"),
+                board_msg(150, "a@b", "catgpu"),
+                board_msg(200, "a@b", "other"),
+            ],
+        );
+        wake_run(&h, row());
+        assert_eq!(board_state(&h).unwrap().cursor, 200);
+        server_add(&h, 201, "a@b", "catgpu");
+        wake_run(&h, row());
+        assert_eq!(h.w.sent()[0].1, board_nudge(201, "catgpu"));
+        assert!(wake_actions(&h).iter().any(|a| a == "board-receipt-behind"));
+        assert_eq!(board_state(&h).unwrap().told, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn history_for_a_second_aib_name_is_behind() {
+        // the row's `to` is `catgpu`; `fin` is only the second name of its `AIB_NAME`
+        // (`bsr,fin`): unread history for `fin` below the cursor still makes it behind,
+        // for the nudge's `--to` would show it
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let mut cells = board_cells("bsr", "aib:claude-code:catgpu");
+        cells.push(text("fin"));
+        let row = || cells.clone();
+        server_board(
+            &h,
+            100,
+            vec![board_msg(150, "a@b", "fin"), board_msg(200, "a@b", "other")],
+        );
+        wake_run(&h, row());
+        server_add(&h, 201, "a@b", "catgpu");
+        wake_run(&h, row());
+        assert_eq!(h.w.sent()[0].1, board_nudge(201, "catgpu"));
+        assert!(wake_actions(&h).iter().any(|a| a == "board-receipt-behind"));
+        assert_eq!(board_state(&h).unwrap().told, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn after_board_unread_of_a_second_name_the_next_round_is_behind() {
+        // `fin` is the second name of the row's `AIB_NAME` and its wake-on `to`: a batch
+        // for it given up on (`board-unread`) leaves it unread at the new cursor, so the
+        // next round is behind — plain text, no `told` — until it catches up by itself
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let mut cells = board_cells("bsr", "aib:claude-code:fin");
+        cells.push(text("fin"));
+        let row = || cells.clone();
+        server_board(&h, 100, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        server_add(&h, 101, "a@b", "fin");
+        wake_run(&h, row());
+        assert_eq!(
+            h.w.sent()[0].1,
+            board_nudge_receipt_names(101, "fin", 100, "bsr", "bsr,fin")
+        );
+        for _ in 0..2 {
+            minutes(&h, 30);
+            wake_run(&h, row());
+        }
+        minutes(&h, 30);
+        wake_run(&h, row());
+        assert_eq!(wake_actions(&h).last().unwrap(), "board-unread:#101");
+        assert_eq!(board_state(&h).unwrap().cursor, 101);
+        server_add(&h, 102, "a@b", "fin");
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().last().unwrap().1, board_nudge(102, "fin"));
+        assert!(wake_actions(&h).iter().any(|a| a == "board-receipt-behind"));
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (102, None));
+        server_catch_up(&h, 102);
+        server_add(&h, 103, "a@b", "fin");
+        wake_run(&h, row());
+        assert_eq!(
+            h.w.sent().last().unwrap().1,
+            board_nudge_receipt_names(103, "fin", 102, "bsr", "bsr,fin")
+        );
+        assert_eq!(board_state(&h).unwrap().told.map(|t| t.highest), Some(103));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn not_following_the_hint_is_reminded_never_lost_and_never_endless() {
+        // more than 200 messages between the receipt (100) and the one for the row (351):
+        // the nudge's command reads one page, and a claude that does not follow the
+        // further-page hint stops at that page's end (300) — reminded later, the batch
+        // never lost, and given up on after its reminders rather than nudged for ever
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        server_board(&h, 100, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        for id in 101..=350 {
+            server_add(&h, id, "a@b", "other");
+        }
+        server_add(&h, 351, "a@b", "catgpu");
+        wake_run(&h, row());
+        assert_eq!(board_state(&h).unwrap().cursor, 300);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent()[0].1, board_nudge_receipt(351, "catgpu", 100));
+        let shown = claude_runs_nudge_command_no_hint(&h);
+        assert!(!shown.contains(&351), "one page only: {shown:?}");
+        assert_eq!(
+            server_receipt(&h),
+            300,
+            "the receipt stops at the page's end"
+        );
+        // not lost: `told` still holds 351 and the cursor still reads from 300; no
+        // reminder is due yet
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+        let b = board_state(&h).unwrap();
+        assert_eq!(
+            (b.cursor, b.told.map(|t| t.highest)),
+            (300, Some(351)),
+            "still there to be reminded of"
+        );
+        // reminded twice, thirty minutes apart, naming the new receipt (300)
+        for _ in 0..2 {
+            minutes(&h, 30);
+            wake_run(&h, row());
+        }
+        assert_eq!(h.w.sent().len(), 3, "the nudge and its two reminders");
+        assert_eq!(h.w.sent()[1].1, board_nudge_receipt(351, "catgpu", 300));
+        assert_eq!(h.w.sent()[2].1, board_nudge_receipt(351, "catgpu", 300));
+        // then given up on, never endless: `board-unread`, the cursor past 351
+        minutes(&h, 30);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 3);
+        assert_eq!(wake_actions(&h).last().unwrap(), "board-unread:#351");
+        assert_eq!(board_state(&h).unwrap().cursor, 351);
+        server_add(&h, 352, "a@b", "other");
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 3, "no more keys for 351");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_page_that_does_not_reach_the_cursor_is_behind() {
+        // the receipt stands at 100, the cursor at 500: the one read from the receipt
+        // gives the oldest 200 (101..=300), full but not reaching the cursor, so what
+        // stands past — a message for the row at 450, unseen in that page — cannot be
+        // told apart from none: behind, by the cursor alone
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        let mut messages = vec![board_msg(100, "a@b", "other")];
+        for id in 101..=500 {
+            messages.push(board_msg(
+                id,
+                "a@b",
+                if id == 450 { "catgpu" } else { "other" },
+            ));
+        }
+        server_board(&h, 100, messages);
+        wake_run(&h, row());
+        assert_eq!(board_state(&h).unwrap().cursor, 500);
+        server_add(&h, 501, "a@b", "catgpu");
+        wake_run(&h, row());
+        assert_eq!(h.w.sent()[0].1, board_nudge(501, "catgpu"));
+        assert!(wake_actions(&h).iter().any(|a| a == "board-receipt-behind"));
+        assert_eq!(board_state(&h).unwrap().told, None);
+        assert!(
+            h.board_reads
+                .borrow()
+                .iter()
+                .any(|r| *r == ("claude-code".to_owned(), Some(100))),
+            "the telling read is from the receipt: {:?}",
+            h.board_reads.borrow()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_behind_read_goes_by_the_cursor_with_receipt_failed() {
+        // receipt 100 below the cursor 200: the one read that tells whether the reader
+        // is behind fails, and the round goes by the cursor alone with its one line
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(200, "a@b", "other")]);
+        wake_run(&h, row());
+        assert_eq!(board_state(&h).unwrap().cursor, 200);
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(201, "a@b", "catgpu")]);
+        h.board_replies
+            .borrow_mut()
+            .push_back(Err("llm4cc exited 4".to_owned()));
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent()[0].1, board_nudge(201, "catgpu"));
+        assert_eq!(
+            h.board_reads.borrow().as_slice(),
+            [
+                ("claude-code".to_owned(), None),
+                ("claude-code".to_owned(), Some(200)),
+                ("claude-code".to_owned(), Some(100)),
+            ],
+            "the main read, then the telling read from the receipt"
+        );
+        let actions = wake_actions(&h);
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| a.starts_with("board-receipt"))
+                .count(),
+            1,
+            "exactly one receipt line: {actions:?}"
+        );
+        assert!(actions
+            .iter()
+            .any(|a| a == "board-receipt-failed: llm4cc exited 4"));
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (201, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_with_a_character_outside_the_aib_set_means_no_receipt_mode() {
+        // a name the nudge's command cannot carry (a space, in the reader's place or
+        // after it): no receipt is even asked for, and the row wakes by the cursor alone
+        for aib in ["bsr,odd name", "odd name,bsr"] {
+            let h = H::new();
+            h.aib_env_allow.set(true);
+            stuck_session(&h, "bsr", "idle", &[]);
+            let row = || {
+                with(
+                    board_cells("bsr", "aib:claude-code:catgpu"),
+                    10,
+                    text(&format!("{{\"AIB_NAME\":\"{aib}\"}}")),
+                )
+            };
+            board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+            wake_run(&h, row());
+            board_receipt(&h, Ok(Some(100)));
+            board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+            let (code, said) = wake_run(&h, row());
+            assert_eq!(code, 0, "{aib}: {said:?}");
+            assert_eq!(h.w.sent()[0].1, board_nudge(101, "catgpu"), "{aib}");
+            assert!(
+                h.board_receipt_calls.borrow().is_empty(),
+                "{aib}: never asked"
+            );
+            assert_eq!(
+                h.board_receipts.borrow().len(),
+                1,
+                "{aib}: the scripted receipt was not consumed"
+            );
+            assert!(
+                wake_actions(&h).iter().any(|a| a == "board-receipt-none"),
+                "{aib}"
+            );
+            let b = board_state(&h).unwrap();
+            assert_eq!((b.cursor, b.told), (101, None), "{aib}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_receipt_nudge_past_the_limit_means_no_receipt_mode() {
+        // every name is a legal aib name, but the command naming them all would pass
+        // `NUDGE_MAX_CHARS`: no receipt mode, the plain text by the cursor alone
+        let h = H::new();
+        h.aib_env_allow.set(true);
+        stuck_session(&h, "bsr", "idle", &[]);
+        let aib = format!("bsr,{}", vec!["a".repeat(60); 10].join(","));
+        let row = || {
+            with(
+                board_cells("bsr", "aib:claude-code:catgpu"),
+                10,
+                text(&format!("{{\"AIB_NAME\":\"{aib}\"}}")),
+            )
+        };
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        board_receipt(&h, Ok(Some(100)));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            h.board_receipt_calls.borrow().as_slice(),
+            [("claude-code".to_owned(), "bsr".to_owned())],
+            "the receipt was asked for, then held out of receipt mode"
+        );
+        assert_eq!(h.w.sent()[0].1, board_nudge(101, "catgpu"));
+        assert!(
+            h.w.sent()[0].1.chars().count() <= crate::fleet_sessions::NUDGE_MAX_CHARS,
+            "{}",
+            h.w.sent()[0].1
+        );
+        assert!(wake_actions(&h).iter().any(|a| a == "board-receipt-none"));
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.told), (101, None));
+    }
+
     #[test]
     fn the_board_cursor_is_a_state_of_the_row_that_old_files_do_not_have() {
         // a state file from before the board wake loads, its rows as they were
@@ -9291,6 +10710,7 @@ mod tests {
                     tries: 1,
                     nudge: String::new(),
                 }),
+                told: None,
             },
         );
         let back: StateFile =
