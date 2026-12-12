@@ -781,7 +781,7 @@ pub fn show(json: bool) -> i32 {
     let push_failed = read_push_failed();
     let mut rows = match summaries(report_stale_limit_secs) {
         Ok(r) if r.is_empty() => r,
-        Ok(r) => with_nicks(r),
+        Ok(r) => with_asleep(with_nicks(r)),
         Err(e) => {
             if let Some(note) = &push_failed {
                 let _ = writeln!(std::io::stderr(), "{}", note.line());
@@ -911,6 +911,125 @@ fn with_nicks(mut rows: Vec<Summary>) -> Vec<Summary> {
         }
     }
     rows
+}
+
+/// `rows` with each host's expected-asleep mark. Marks that cannot be read are said on stderr
+/// and are no reason to hide the hosts: the rows then have none, as `with_nicks`.
+fn with_asleep(mut rows: Vec<Summary>) -> Vec<Summary> {
+    match with_store("asleep", |s| s.list_asleep()) {
+        Ok((marks, skipped)) => {
+            for r in &mut rows {
+                if let Some(note) = marks.get(&r.host) {
+                    r.asleep_expected = true;
+                    r.note = (!note.is_empty()).then(|| note.clone());
+                }
+            }
+            warn_skipped_asleep(&skipped);
+        }
+        Err(e) => {
+            // with_store already led with `fleet asleep: `
+            let e = e.strip_prefix("fleet asleep: ").unwrap_or(&e);
+            let _ = writeln!(
+                std::io::stderr(),
+                "fleet: the expected-asleep marks cannot be read: {e}"
+            );
+        }
+    }
+    rows
+}
+
+/// On stderr, one line per host whose expected-asleep row was left out, with the reason.
+fn warn_skipped_asleep(skipped: &[(String, String)]) {
+    for (host, reason) in skipped {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet: the expected-asleep mark of {} is not shown: {reason}",
+            printable(host)
+        );
+    }
+}
+
+/// Every host marked expected asleep: a table, or JSON (`[{"host", "note"}]`, `note` null
+/// where the mark has none).
+pub fn asleep_cmd(json: bool) -> i32 {
+    let (marks, skipped) = match with_store("asleep", |s| s.list_asleep()) {
+        Ok(m) => m,
+        Err(e) => return fail(&e),
+    };
+    warn_skipped_asleep(&skipped);
+    if json {
+        let rows: Vec<_> = marks
+            .iter()
+            .map(|(host, note)| {
+                serde_json::json!({
+                    "host": host,
+                    "note": if note.is_empty() { serde_json::Value::Null } else { serde_json::json!(note) },
+                })
+            })
+            .collect();
+        println!("{}", crate::fleet_sessions::shown_json(&rows));
+    } else if marks.is_empty() {
+        return fail(
+            "fleet asleep: none marked; mark one with `claudecat fleet asleep set <host> [--note \"...\"]`",
+        );
+    } else {
+        let mut cells = vec![vec!["HOST".to_owned(), "NOTE".to_owned()]];
+        cells.extend(marks.iter().map(|(h, n)| {
+            vec![
+                printable(h),
+                if n.is_empty() {
+                    "-".to_owned()
+                } else {
+                    printable(n)
+                },
+            ]
+        }));
+        print!("{}", crate::fleet_view::align(&cells));
+    }
+    0
+}
+
+/// Mark a host expected asleep, with the note it was given (none where `--note` is absent or
+/// blank at the edges).
+pub fn asleep_set(host: &str, note: Option<&str>) -> i32 {
+    let what = "asleep set";
+    let note = note.unwrap_or("");
+    let host = match crate::fleet_host_meta::check_note(note).and_then(|()| host_arg(host)) {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    let note = note.trim();
+    if let Err(e) = with_store(what, |s| s.set_asleep(&host, note, &now())) {
+        return fail(&e);
+    }
+    if note.is_empty() {
+        println!("saved: {host} asleep_expected=true");
+    } else {
+        println!(
+            "saved: {host} asleep_expected=true note={}",
+            printable(note)
+        );
+    }
+    0
+}
+
+/// Take a host's expected-asleep mark away.
+pub fn asleep_rm(host: &str) -> i32 {
+    let what = "asleep rm";
+    let host = match host_arg(host) {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    match with_store(what, |s| s.remove_asleep(&host)) {
+        Ok(true) => {
+            println!("removed: {host}");
+            0
+        }
+        Ok(false) => fail(&format!(
+            "fleet {what}: {host} is not marked expected asleep"
+        )),
+        Err(e) => fail(&e),
+    }
 }
 
 /// On stderr, one line per host whose nickname row was left out, with the reason.

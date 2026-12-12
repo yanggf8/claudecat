@@ -6030,6 +6030,8 @@ mod tests {
             build: None,
             tools: None,
             nick: None,
+            asleep_expected: false,
+            note: None,
             sleep: None,
             wake_timer: None,
             push_failed: None,

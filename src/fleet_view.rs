@@ -54,6 +54,10 @@ impl PushFailed {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One machine, as its last row tells. Every figure is None where the row cannot tell it: a
 /// machine whose resources could not be read, or a build older than the figure.
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -112,6 +116,15 @@ pub struct Summary {
     /// nicknames could not be read; not written then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nick: Option<String>,
+    /// The host is expected to be asleep (`fleet asleep`): its stale or unreachable report
+    /// reads as asleep first, not as a fault. `false` -- and not written -- where it is not
+    /// marked, or the marks could not be read.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub asleep_expected: bool,
+    /// The note of the host's expected-asleep mark (`fleet asleep set --note`): only ever
+    /// set with `asleep_expected`, and only where a note was given; not written otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// The host's sleep state (`sleep`), set only where the host is on the always-on list and
     /// that list could be read: `will_sleep` with `idle_secs` and `which`, `never`, or
     /// `unknown` where the setting cannot be told -- never read as `never`. Not written
@@ -570,6 +583,8 @@ pub fn summarize_with_report_stale(row: &Row, now: u64, report_stale_secs: u64) 
             .map(crate::fleet_ensure::no_rc_count),
         tools: snap.tools.clone(),
         nick: None,
+        asleep_expected: false,
+        note: None,
         sleep: None,
         wake_timer: None,
         push_failed: None,
@@ -676,7 +691,9 @@ pub(crate) fn align(cells: &[Vec<String>]) -> String {
 /// the last reported load and memory, marked as old values; a row past the stale limit is STALE,
 /// read as IDLE is but said so, its SESS, MISS and NORC starred like its load. BUILD is the commit the machine's
 /// binary was built from (`short_build`), as of its last report. NICK is the machine's nickname
-/// (`fleet nick`), a dash where it has none; columns are lined up by terminal width.
+/// (`fleet nick`), a dash where it has none; a host marked expected asleep (`fleet asleep`)
+/// carries `(expected asleep)` after its STATE and one ASLEEP line below the table with its
+/// note; columns are lined up by terminal width.
 pub fn render_table(rows: &[Summary]) -> String {
     const COLUMNS: usize = 17;
     let mut cells: Vec<[String; COLUMNS]> = vec![[
@@ -698,11 +715,15 @@ pub fn render_table(rows: &[Summary]) -> String {
             r.nick
                 .as_deref()
                 .map_or_else(dash, crate::fleet_sessions::printable),
-            match r.state {
-                State::Ok => "ok",
-                State::Idle => "IDLE",
-                State::Stale => "STALE",
-                State::Unknown => "UNKNOWN",
+            match (r.state, r.asleep_expected) {
+                (State::Ok, true) => "ok (expected asleep)",
+                (State::Ok, false) => "ok",
+                (State::Idle, true) => "IDLE (expected asleep)",
+                (State::Idle, false) => "IDLE",
+                (State::Stale, true) => "STALE (expected asleep)",
+                (State::Stale, false) => "STALE",
+                (State::Unknown, true) => "UNKNOWN (expected asleep)",
+                (State::Unknown, false) => "UNKNOWN",
             }
             .to_owned(),
             format_age(r.age_secs),
@@ -764,6 +785,27 @@ pub fn render_table(rows: &[Summary]) -> String {
     }
     if any(State::Stale) {
         out.push_str("STALE = no report for longer than the limit, nothing is known of now\n");
+    }
+    // A host marked expected asleep is said once below the table, with its note where it has
+    // one: for such a host a stale (or unreachable) report means asleep first, not a fault
+    // needing on-site attention.
+    for r in rows.iter().filter(|r| r.asleep_expected) {
+        let stale_suffix = if r.state == State::Stale {
+            " — stale/timeout means asleep, not a fault"
+        } else {
+            ""
+        };
+        let note_suffix = r
+            .note
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .map_or_else(String::new, |n| {
+                format!(" ({})", crate::fleet_sessions::printable(n))
+            });
+        out.push_str(&format!(
+            "ASLEEP {}: expected asleep{stale_suffix}{note_suffix}\n",
+            crate::fleet_sessions::printable(&r.host)
+        ));
     }
     out
 }
@@ -1819,6 +1861,66 @@ mod tests {
         let idle = summarize(&row("idle", 400, Ok(old_status(9000, 1.0, 0, 1))), NOW);
         let out = render_table(std::slice::from_ref(&idle));
         assert!(!out.contains("STALE ="), "{out}");
+    }
+
+    /// A host marked expected asleep: its STATE carries the mark even stale, the note stands
+    /// below the table with the neutral wording, and the JSON carries `asleep_expected` and
+    /// `note`. Without the mark neither is written, and the table is as it was.
+    #[test]
+    fn an_expected_asleep_host_is_marked_in_the_table_and_the_json_even_stale() {
+        let mut zhuji = summarize(
+            &row("i5940R3070", 7_200, Ok(old_status(9000, 1.0, 0, 1))),
+            NOW,
+        );
+        assert_eq!(zhuji.state, State::Stale);
+        zhuji.asleep_expected = true;
+        zhuji.note = Some("平常睡眠；stale/timeout = 睡眠，不是故障".into());
+        let out = render_table(std::slice::from_ref(&zhuji));
+        assert!(out.contains("STALE (expected asleep)"), "{out}");
+        assert!(
+            out.contains("ASLEEP i5940R3070: expected asleep — stale/timeout means asleep, not a fault (平常睡眠；stale/timeout = 睡眠，不是故障)"),
+            "{out}"
+        );
+        let j = json_of(&zhuji);
+        assert_eq!(j["asleep_expected"], serde_json::json!(true));
+        assert_eq!(j["note"], "平常睡眠；stale/timeout = 睡眠，不是故障");
+        // a bad note another writer left cannot be shown raw: the table escapes it
+        let mut bad = zhuji.clone();
+        bad.note = Some("a\u{202e}b".into());
+        let out = render_table(std::slice::from_ref(&bad));
+        assert!(out.contains("a\\u{202e}b"), "{out}");
+        assert!(crate::fleet_sessions::shown_value(&json_of(&bad))["note"]
+            .as_str()
+            .unwrap()
+            .contains("\\u{202e}"));
+        // marked with no note: the marker stands, no `note` key
+        let mut plain = zhuji.clone();
+        plain.note = None;
+        let out = render_table(std::slice::from_ref(&plain));
+        assert!(
+            out.contains(
+                "ASLEEP i5940R3070: expected asleep — stale/timeout means asleep, not a fault\n"
+            ),
+            "{out}"
+        );
+        let j = json_of(&plain);
+        assert_eq!(j["asleep_expected"], serde_json::json!(true));
+        assert!(j.get("note").is_none(), "{j}");
+        // a fresh marked host carries the mark too
+        let mut fresh = unreported("i5940R3070", 0, 0.0, 4000);
+        fresh.asleep_expected = true;
+        assert!(render_table(std::slice::from_ref(&fresh)).contains("ok (expected asleep)"));
+        // unmarked: no keys, no ASLEEP line, the STALE cell as before
+        let unmarked = summarize(
+            &row("i5940R3070", 7_200, Ok(old_status(9000, 1.0, 0, 1))),
+            NOW,
+        );
+        let j = json_of(&unmarked);
+        assert!(j.get("asleep_expected").is_none(), "{j}");
+        assert!(j.get("note").is_none(), "{j}");
+        let out = render_table(std::slice::from_ref(&unmarked));
+        assert!(!out.contains("ASLEEP"), "{out}");
+        assert!(out.contains("STALE "), "{out}");
     }
 
     /// Idle means the machine has stopped reporting: whether anything runs there now is not to be

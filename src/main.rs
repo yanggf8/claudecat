@@ -162,6 +162,14 @@ enum FleetAction {
         #[arg(long)]
         json: bool,
     },
+    /// Hosts expected to be asleep: shown in the `fleet` table and `--json`, so a stale or
+    /// unreachable report of such a host reads as asleep, not as a fault
+    Asleep {
+        #[command(subcommand)]
+        action: Option<AsleepAction>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Keep WSL alive from the Windows side: a scheduled task at Windows' startup that holds one
     /// wsl.exe (WSL only)
     WslKeepalive {
@@ -369,6 +377,20 @@ enum NickAction {
         nick: String,
     },
     /// Take a host's nickname away
+    Rm { host: String },
+}
+
+#[derive(Subcommand)]
+enum AsleepAction {
+    /// Mark a host expected asleep, replacing any mark it had
+    Set {
+        /// Host name (`.` is this machine)
+        host: String,
+        /// Why it may be asleep (at most 200 characters, no control, bidi or zero-width characters)
+        #[arg(long, allow_hyphen_values = true)]
+        note: Option<String>,
+    },
+    /// Take a host's expected-asleep mark away
     Rm { host: String },
 }
 
@@ -723,6 +745,13 @@ fn main() {
                     claudecat::fleet_cmd::nick_set(&host, &nick)
                 }
                 Some(NickAction::Rm { host }) => claudecat::fleet_cmd::nick_rm(&host),
+            },
+            Some(FleetAction::Asleep { action, json }) => match action {
+                None => claudecat::fleet_cmd::asleep_cmd(json),
+                Some(AsleepAction::Set { host, note }) => {
+                    claudecat::fleet_cmd::asleep_set(&host, note.as_deref())
+                }
+                Some(AsleepAction::Rm { host }) => claudecat::fleet_cmd::asleep_rm(&host),
             },
             Some(FleetAction::WslKeepalive { action }) => match action {
                 WslKeepaliveAction::Install { distro, print } => {
