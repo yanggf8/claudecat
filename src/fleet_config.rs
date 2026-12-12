@@ -1,0 +1,381 @@
+//! `claudecat fleet config install|status`: sync this machine's Claude config files
+//! (`CLAUDE.md` and the three fleet agents) from the copies embedded in the binary
+//! (`config/claude/…` in the repo, embedded with `include_str!`).
+//!
+//! Only the four files in [`FILES`] are ever read or written. Deliberately out of scope:
+//! `settings.json`, `settings.local.json`, `projects/`, `skills/` and everything else in the
+//! config directory -- in particular the hooks, which cort owns (see README's boundary table).
+//! Extra files are never deleted.
+use std::path::{Path, PathBuf};
+
+/// `fleet config status` exit code when any synced file differs from the embedded copy or is
+/// missing: drift a person (or a rollout check) should look at, in the style of
+/// `fleet_wsl::NEEDS_PERSON_EXIT`.
+pub const DRIFT_EXIT: i32 = 1;
+
+/// One file `fleet config` syncs: its path relative to the claude config directory, and the
+/// bytes it should hold (the repo's `config/claude/…`, embedded at build time).
+pub struct ConfigFile {
+    pub rel: &'static str,
+    pub contents: &'static str,
+}
+
+/// The whole sync list. Nothing else in the config directory is touched -- no `settings.json`,
+/// no `settings.local.json`, no `projects/`, no `skills/`, and no hooks (cort's, per README).
+pub const FILES: &[ConfigFile] = &[
+    ConfigFile {
+        rel: "CLAUDE.md",
+        contents: include_str!("../config/claude/CLAUDE.md"),
+    },
+    ConfigFile {
+        rel: "agents/agy-reviewer.md",
+        contents: include_str!("../config/claude/agents/agy-reviewer.md"),
+    },
+    ConfigFile {
+        rel: "agents/fullstack-engineer.md",
+        contents: include_str!("../config/claude/agents/fullstack-engineer.md"),
+    },
+    ConfigFile {
+        rel: "agents/software-troubleshooter.md",
+        contents: include_str!("../config/claude/agents/software-troubleshooter.md"),
+    },
+];
+
+/// How a synced file on disk stands against the embedded copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// Present, byte-identical.
+    Ok,
+    /// Present, different bytes.
+    Differ,
+    /// Not there.
+    Missing,
+}
+
+impl State {
+    pub fn word(self) -> &'static str {
+        match self {
+            State::Ok => "ok",
+            State::Differ => "differ",
+            State::Missing => "missing",
+        }
+    }
+}
+
+/// The status exit code for a set of states: 0 when every file is `Ok`, else [`DRIFT_EXIT`].
+pub fn status_exit(states: &[State]) -> i32 {
+    if states.iter().all(|s| *s == State::Ok) {
+        0
+    } else {
+        DRIFT_EXIT
+    }
+}
+
+/// The claude config directory for `home` under `config_dir` (the value of
+/// `$CLAUDE_CONFIG_DIR`): an absolute value wins, anything else (unset, empty, relative) is
+/// `~/.claude` -- the same rule `fleet_ensure::claude_sessions_dir` applies to `sessions/`.
+pub fn config_dir(home: &Path, config_dir: Option<&str>) -> PathBuf {
+    match config_dir.filter(|d| d.starts_with('/')) {
+        Some(d) => PathBuf::from(d),
+        None => home.join(".claude"),
+    }
+}
+
+/// This machine's claude config directory: [`config_dir`] of `$HOME` and `$CLAUDE_CONFIG_DIR`.
+pub fn config_dir_this_machine() -> Result<PathBuf, String> {
+    let home = crate::fleet_cmd::home().map_err(|e| e.replacen("fleet: ", "fleet config: ", 1))?;
+    Ok(config_dir(
+        Path::new(&home),
+        std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+    ))
+}
+
+/// The state of `target` against `expected`: `Ok` byte-identical, `Differ` present but
+/// different, `Missing` absent. Any other read failure is an `Err` -- never a guess.
+pub fn state_of(target: &Path, expected: &str) -> Result<State, String> {
+    match std::fs::read(target) {
+        Ok(bytes) if bytes == expected.as_bytes() => Ok(State::Ok),
+        Ok(_) => Ok(State::Differ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::Missing),
+        Err(e) => Err(format!("{}: {e}", target.display())),
+    }
+}
+
+/// Every file's state, in list order: the read-only plan `status` reports.
+pub fn plan(config_dir: &Path, files: &[ConfigFile]) -> Result<Vec<(&'static str, State)>, String> {
+    files
+        .iter()
+        .map(|f| Ok((f.rel, state_of(&config_dir.join(f.rel), f.contents)?)))
+        .collect()
+}
+
+/// `status` against `config_dir`: one line per file (`<rel>: ok|differ|missing`) and the exit
+/// code ([`status_exit`]). Reads only; writes nothing.
+pub fn status_to(config_dir: &Path, files: &[ConfigFile]) -> Result<(Vec<String>, i32), String> {
+    let planned = plan(config_dir, files)?;
+    let exit = status_exit(&planned.iter().map(|(_, s)| *s).collect::<Vec<_>>());
+    let lines = planned
+        .iter()
+        .map(|(rel, state)| format!("{rel}: {}", state.word()))
+        .collect();
+    Ok((lines, exit))
+}
+
+/// The backup directory stamp for `now` (unix seconds): the RFC 3339 UTC instant with `:`
+/// for `-`, so it is a plain directory name on every filesystem.
+pub fn backup_stamp(now: u64) -> String {
+    crate::fleet::rfc3339_utc(now).replace(':', "-")
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `install` into `config_dir`, one line per file. A missing file is written; an identical
+/// one is left alone (`unchanged`, no backup); a differing one is first copied byte-for-byte
+/// to `<config_dir>/backups/claudecat-config-<stamp>/<rel>`, then overwritten. Nothing else
+/// in `config_dir` is read, written or deleted -- `stamp` names the one backup directory of
+/// this run, so every file backed up in it lands together.
+pub fn install_to(
+    config_dir: &Path,
+    files: &[ConfigFile],
+    stamp: &str,
+) -> Result<Vec<String>, String> {
+    let mut lines = Vec::with_capacity(files.len());
+    for file in files {
+        let target = config_dir.join(file.rel);
+        match std::fs::read(&target) {
+            Ok(old) if old == file.contents.as_bytes() => {
+                lines.push(format!("{}: unchanged", file.rel));
+            }
+            Ok(old) => {
+                let backup = config_dir
+                    .join("backups")
+                    .join(format!("claudecat-config-{stamp}"))
+                    .join(file.rel);
+                write_file(&backup, &old)?;
+                write_file(&target, file.contents.as_bytes())?;
+                lines.push(format!(
+                    "{}: backed up to {} and installed",
+                    file.rel,
+                    backup.display()
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                write_file(&target, file.contents.as_bytes())?;
+                lines.push(format!("{}: installed", file.rel));
+            }
+            Err(e) => return Err(format!("{}: {e}", target.display())),
+        }
+    }
+    Ok(lines)
+}
+
+/// `fleet config install` on this machine: sync [`FILES`] into its claude config directory.
+pub fn cmd_install() -> i32 {
+    let dir = match config_dir_this_machine() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("fleet config install: {e}");
+            return 1;
+        }
+    };
+    let stamp = backup_stamp(crate::gate::unix_now());
+    match install_to(&dir, FILES, &stamp) {
+        Ok(lines) => {
+            for line in &lines {
+                println!("{line}");
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("fleet config install: {e}");
+            1
+        }
+    }
+}
+
+/// `fleet config status` on this machine: read-only; exit [`DRIFT_EXIT`] on any drift.
+pub fn cmd_status() -> i32 {
+    let dir = match config_dir_this_machine() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("fleet config status: {e}");
+            return 1;
+        }
+    };
+    match status_to(&dir, FILES) {
+        Ok((lines, exit)) => {
+            for line in &lines {
+                println!("{line}");
+            }
+            exit
+        }
+        Err(e) => {
+            eprintln!("fleet config status: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const FAKE: &[ConfigFile] = &[
+        ConfigFile {
+            rel: "CLAUDE.md",
+            contents: "new-claude\n",
+        },
+        ConfigFile {
+            rel: "agents/x.md",
+            contents: "new-agent\n",
+        },
+    ];
+
+    fn put(dir: &Path, rel: &str, bytes: &[u8]) {
+        let path = dir.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_missing_file_is_installed_and_no_backup_is_made() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join(".claude");
+        let lines = install_to(&dir, FAKE, "stamp").unwrap();
+        assert_eq!(lines, ["CLAUDE.md: installed", "agents/x.md: installed"]);
+        assert_eq!(fs::read(dir.join("CLAUDE.md")).unwrap(), b"new-claude\n");
+        assert_eq!(fs::read(dir.join("agents/x.md")).unwrap(), b"new-agent\n");
+        assert!(!dir.join("backups").exists(), "nothing differed, no backup");
+    }
+
+    #[test]
+    fn an_identical_file_is_unchanged_and_not_backed_up() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join(".claude");
+        put(&dir, "CLAUDE.md", b"new-claude\n");
+        put(&dir, "agents/x.md", b"new-agent\n");
+        let lines = install_to(&dir, FAKE, "stamp").unwrap();
+        assert_eq!(lines, ["CLAUDE.md: unchanged", "agents/x.md: unchanged"]);
+        assert!(!dir.join("backups").exists(), "identical: no backup");
+        assert_eq!(fs::read(dir.join("CLAUDE.md")).unwrap(), b"new-claude\n");
+    }
+
+    #[test]
+    fn a_differing_file_is_backed_up_byte_for_byte_then_installed() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join(".claude");
+        put(&dir, "CLAUDE.md", b"old-claude\n");
+        put(&dir, "agents/x.md", b"new-agent\n");
+        // a neighbour the sync must never touch
+        put(&dir, "settings.json", b"{\"mine\":true}\n");
+        let lines = install_to(&dir, FAKE, "stamp").unwrap();
+        assert_eq!(
+            lines[0],
+            format!(
+                "CLAUDE.md: backed up to {} and installed",
+                dir.join("backups/claudecat-config-stamp/CLAUDE.md")
+                    .display()
+            )
+        );
+        assert_eq!(lines[1], "agents/x.md: unchanged");
+        // the target holds the new bytes, the backup the old ones, exactly
+        assert_eq!(fs::read(dir.join("CLAUDE.md")).unwrap(), b"new-claude\n");
+        assert_eq!(
+            fs::read(dir.join("backups/claudecat-config-stamp/CLAUDE.md")).unwrap(),
+            b"old-claude\n"
+        );
+        assert_eq!(
+            fs::read(dir.join("settings.json")).unwrap(),
+            b"{\"mine\":true}\n",
+            "settings.json is never touched"
+        );
+    }
+
+    #[test]
+    fn a_differing_agent_is_backed_up_under_its_relative_path() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join(".claude");
+        put(&dir, "agents/x.md", b"old-agent\n");
+        let lines = install_to(&dir, FAKE, "stamp").unwrap();
+        assert!(lines[1].contains("backed up"), "{lines:?}");
+        assert_eq!(
+            fs::read(dir.join("backups/claudecat-config-stamp/agents/x.md")).unwrap(),
+            b"old-agent\n"
+        );
+        assert_eq!(fs::read(dir.join("agents/x.md")).unwrap(), b"new-agent\n");
+    }
+
+    #[test]
+    fn status_is_ok_only_when_every_file_matches() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join(".claude");
+        // missing: drift
+        let (lines, exit) = status_to(&dir, FAKE).unwrap();
+        assert_eq!(lines, ["CLAUDE.md: missing", "agents/x.md: missing"]);
+        assert_eq!(exit, DRIFT_EXIT);
+        // installed: ok
+        install_to(&dir, FAKE, "stamp").unwrap();
+        let (lines, exit) = status_to(&dir, FAKE).unwrap();
+        assert_eq!(lines, ["CLAUDE.md: ok", "agents/x.md: ok"]);
+        assert_eq!(exit, 0);
+        // one file drifts: that line says so, and the exit is the drift code
+        put(&dir, "agents/x.md", b"drifted\n");
+        let (lines, exit) = status_to(&dir, FAKE).unwrap();
+        assert_eq!(lines, ["CLAUDE.md: ok", "agents/x.md: differ"]);
+        assert_eq!(exit, DRIFT_EXIT);
+        // status wrote nothing: the drifted bytes are still there, no backup appeared
+        assert_eq!(fs::read(dir.join("agents/x.md")).unwrap(), b"drifted\n");
+        assert!(!dir.join("backups").exists());
+        // the pure exit rule, on its own
+        assert_eq!(status_exit(&[]), 0);
+        assert_eq!(status_exit(&[State::Ok, State::Ok]), 0);
+        assert_eq!(status_exit(&[State::Ok, State::Differ]), DRIFT_EXIT);
+        assert_eq!(status_exit(&[State::Missing]), DRIFT_EXIT);
+    }
+
+    #[test]
+    fn settings_are_never_in_the_file_list() {
+        let rels: Vec<&str> = FILES.iter().map(|f| f.rel).collect();
+        assert_eq!(
+            rels,
+            [
+                "CLAUDE.md",
+                "agents/agy-reviewer.md",
+                "agents/fullstack-engineer.md",
+                "agents/software-troubleshooter.md",
+            ]
+        );
+        for rel in &rels {
+            assert!(!rel.contains("settings"), "{rel} is out of scope");
+            assert!(!rel.contains("hook"), "{rel}: hooks are cort's");
+            assert!(!rel.starts_with("projects"), "{rel} is out of scope");
+            assert!(!rel.starts_with("skills"), "{rel} is out of scope");
+        }
+        // and each embedded copy is the repo file of that name, non-empty
+        for f in FILES {
+            assert!(!f.contents.is_empty(), "{} is embedded empty", f.rel);
+        }
+    }
+
+    #[test]
+    fn the_config_dir_is_claude_config_dir_when_absolute_else_under_home() {
+        // the rule `fleet_ensure::claude_sessions_dir` uses, without the `sessions/`
+        assert_eq!(
+            config_dir(Path::new("/h"), Some("/elsewhere/.claude")),
+            PathBuf::from("/elsewhere/.claude")
+        );
+        for not_absolute in [None, Some(""), Some("relative/.claude"), Some("~/x")] {
+            assert_eq!(
+                config_dir(Path::new("/h"), not_absolute),
+                PathBuf::from("/h/.claude"),
+                "{not_absolute:?}"
+            );
+        }
+    }
+}

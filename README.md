@@ -217,6 +217,7 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 | `claudecat fleet pick --checkout DIR --cap NAME` | 可重複指定，每個 checkout 與 capability 都必須符合；checkout 使用 `~/…` 或本機 HOME 下的絕對路徑。未回報 checkout 或沒有可用 hosts 列的主機不符合；要求 capability 時 hosts 表讀不到則 exit 1。路徑不合法則 exit 2 |
 | `claudecat fleet pick --kind gradle\|other` | **已棄用，保留一個版本。** 等於 `--need-mb 3072 --need-load 1`（gradle）或 `--need-mb 1024 --need-load 0`（other）；明寫的 `--need-mb`／`--need-load` 蓋過對應的預設，並在 stderr 印一行提示改用哪兩個旗標。提示裡的是這次實際的需求值：被蓋過的那一個照旗標的值印，照著提示改寫不會改變需求 |
 | `claudecat fleet tools [--host H] [--json]` | 每台的 codex／turso／wrangler／agy 版本（前三者加登入狀態）一張表（只需回報；偵測到版本不一致只標 `*`，登入失效只顯示，不會自動升級或重新登入）。agy 只回報版本，不探測登入（沒有不花額度的探測法，`agy -p` 會跑模型），它的格子只有版本、沒有登入後綴。`--host .` 是本機；沒這台主機或還沒有機器回報過時 exit 1 |
+| `claudecat fleet config install`、`claudecat fleet config status` | 把 binary 內嵌、repo `config/claude/` 裡的那四份（`CLAUDE.md` 與 `agents/` 下的 `agy-reviewer`、`fullstack-engineer`、`software-troubleshooter`）同步到本機 claude 設定目錄（`$CLAUDE_CONFIG_DIR` 絕對路徑，否則 `~/.claude`）：`install` 逐份寫入——不存在就寫、相同就報 `unchanged`、不同就先把舊檔按原相對路徑備份到 `<設定目錄>/backups/claudecat-config-<時間戳>/` 再寫入，一行一份；`status` 只讀比對（`ok`／`differ`／`missing`），全部 `ok` 才 exit 0，任何 drift 或缺少 exit 1。刻意不碰 `settings.json`、`settings.local.json`、`projects/`、`skills/` 與 hook（hook 歸 cort），也不刪任何額外檔案 |
 
 表的欄位：
 
@@ -690,7 +691,7 @@ WSL 只有在 **Windows 那邊**有 `wsl.exe` 在跑時才保住它的 VM；WSL 
 
 **實測**（mgpu，Windows 10.0.26300、WSL 3.0.5.0，2026-12-10）：以 `-LogonType S4U -RunLevel Limited`、`-AtStartup` 註冊的工作在 session 0 以使用者身分執行，**不儲存密碼**；`wsl --shutdown` 後迴圈 5 秒內把 distro 帶回來。非提權的使用者可以讀、停、啟動這個工作。PowerShell 5 會把帶空白的引號參數拆開，所以傳給 `wsl.exe` 的參數都不含空白。
 
-**其他工作只回報**：`WSLup`、`claudecat-wsl-keepalive-probe`、任何動作提到 `wsl` 的工作（例如手寫的 watchdog），`install` 與 `status` 列出名稱與 logon type，**絕不更改**。
+**其他工作只回報（probe 除外）**：`WSLup`、`claudecat-wsl-keepalive-probe`、任何動作提到 `wsl` 的工作（例如手寫的 watchdog），`install` 與 `status` 列出名稱、State 與 logon type，除 probe 外**絕不更改**。`install` 的提權腳本在註冊並啟動 keepalive 工作之後，若 `claudecat-wsl-keepalive-probe` 存在就一併停掉並解除註冊（不存在時靜默略過，移除失敗也不讓整個註冊失敗）；`status` 的 `other task:` 行自此也印出該工作的 State。
 
 **開機次數的來源**：`last -x --time-format iso reboot`（`/var/log/wtmp`）——systemd 在 distro 每次啟動時寫一筆，VM 的 kernel 沒重開也算得到（`journalctl --list-boots` 看不到這種）。distro 在 10 分鐘內啟動卻沒有任何紀錄（沒有 systemd 的 distro）、或讀不到時是 unknown。wtmp 剛好在這 10 分鐘內輪替的話會少算。
 

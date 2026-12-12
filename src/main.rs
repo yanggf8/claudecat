@@ -174,6 +174,12 @@ enum FleetAction {
         #[command(subcommand)]
         action: WakeTimerAction,
     },
+    /// Sync this machine's CLAUDE.md and fleet agents from the copies built into claudecat
+    /// (settings, program state and hooks -- cort's -- deliberately untouched)
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     /// The codex, turso, wrangler and agy versions each machine reports, and whether codex,
     /// turso and wrangler are logged in
     Tools {
@@ -267,6 +273,16 @@ enum KeysAction {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Install the embedded CLAUDE.md and fleet agents into this machine's claude config
+    /// directory; a differing file is backed up under `backups/claudecat-config-<timestamp>/`
+    /// first. Never touches settings.json, settings.local.json, projects/, skills/ or hooks
+    Install,
+    /// Read-only: `ok` / `differ` / `missing` per synced file; exit 1 on any drift or missing
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -731,6 +747,10 @@ fn main() {
                 WakeTimerAction::Uninstall => claudecat::fleet_wake_timer::cmd_uninstall(),
                 WakeTimerAction::Status { json } => claudecat::fleet_wake_timer::cmd_status(json),
                 WakeTimerAction::Round => claudecat::fleet_wake_timer::cmd_round(),
+            },
+            Some(FleetAction::Config { action }) => match action {
+                ConfigAction::Install => claudecat::fleet_cmd::config_install(),
+                ConfigAction::Status => claudecat::fleet_cmd::config_status(),
             },
             Some(FleetAction::Tools { host, json }) => claudecat::fleet_cmd::tools_cmd(host, json),
         }),

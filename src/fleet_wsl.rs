@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 /// The task `install` registers and `rm` removes.
 pub const TASK: &str = "claudecat-wsl-keepalive";
-/// The task of the measurement this command was made from: reported, and removed by `rm`.
+/// The task of the measurement this command was made from: reported, and removed by
+/// `install` (when present) and by `rm`.
 pub const PROBE_TASK: &str = "claudecat-wsl-keepalive-probe";
 /// Under the Windows user's profile: everything written is in it.
 const DIR: &str = "claudecat";
@@ -156,11 +157,16 @@ while ($true) {
 /// read from a file at elevation time, so the loop and result files are named by the absolute
 /// paths written into it (`@RESULT_PATH@` / `@LOOP_PATH@`, from `%USERPROFILE%`), not by
 /// `$PSScriptRoot` of a copy someone could have changed between writing and the UAC approval.
+/// It also unregisters the probe task (`@PROBE@`, the measurement this command was made from)
+/// when one is there -- silently when it is not, and in its own `try`, so removing it can
+/// never fail the registration; nothing else is changed.
 const REGISTER_SCRIPT: &str = r#"# Written by `claudecat fleet wsl-keepalive install`. Run elevated, passed as -EncodedCommand
-# (never read from a file): it registers the task @TASK@ and starts it. Nothing else is changed.
+# (never read from a file): it registers the task @TASK@ and starts it, and unregisters the
+# probe task @PROBE@ when one is there. Nothing else is changed.
 $ErrorActionPreference = 'Stop'
 $name = '@TASK@'
 $result = '@RESULT_PATH@'
+$removed = @()
 try {
     $loop = '@LOOP_PATH@'
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $loop)
@@ -170,9 +176,22 @@ try {
     Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
     Stop-ScheduledTask -TaskName $name -TaskPath '\'
     Start-ScheduledTask -TaskName $name -TaskPath '\'
-    $answer = @{ ok = $true; removed = @(); error = $null }
+    # The probe task is no longer used: remove it when it is there, say nothing when it is
+    # not -- and in its own try, so a failure here never fails the registration above.
+    try {
+        $existing = $null
+        try { $existing = Get-ScheduledTask -TaskName '@PROBE@' -TaskPath '\' -ErrorAction Stop } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { $existing = $null } else { throw } }
+        if ($existing) {
+            Stop-ScheduledTask -TaskName '@PROBE@' -TaskPath '\'
+            Unregister-ScheduledTask -TaskName '@PROBE@' -TaskPath '\' -Confirm:$false
+            $removed += '@PROBE@'
+        }
+    } catch {
+        # absent, or could not be removed: silent either way -- the probe is not the keepalive
+    }
+    $answer = @{ ok = $true; removed = @($removed); error = $null }
 } catch {
-    $answer = @{ ok = $false; removed = @(); error = [string]$_.Exception.Message }
+    $answer = @{ ok = $false; removed = @($removed); error = [string]$_.Exception.Message }
 }
 @ANSWER@
 "#;
@@ -277,7 +296,7 @@ $others = @(Get-ScheduledTask | Where-Object {
         -not ($_.TaskPath -eq '\' -and $_.TaskName -eq '@TASK@') -and (
             $_.TaskName -eq 'WSLup' -or $_.TaskName -eq '@PROBE@' -or
             @($_.Actions | Where-Object { ([string]$_.Execute + ' ' + [string]$_.Arguments) -match 'wsl' }).Count -gt 0)
-    } | ForEach-Object { @{ name = $_.TaskPath + $_.TaskName; logon_type = [string]$_.Principal.LogonType } })
+    } | ForEach-Object { @{ name = $_.TaskPath + $_.TaskName; state = [string]$_.State; logon_type = [string]$_.Principal.LogonType } })
 $processes = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'wsl.exe' } |
     ForEach-Object { @{ session = $_.SessionId; command = $_.CommandLine } })
 $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue; $booted = $null; if ($os -and $os.LastBootUpTime) { $booted = ([DateTimeOffset]$os.LastBootUpTime).ToUnixTimeSeconds() }
@@ -318,10 +337,14 @@ struct Task {
     last_result: Option<i64>,
 }
 
-/// Another task that has to do with WSL: told, never changed.
+/// Another task that has to do with WSL: told (its state and logon type), never changed.
 #[derive(Serialize, Deserialize)]
 struct OtherTask {
     name: String,
+    /// The task's state (`Running`, `Ready`, `Disabled`, …) as Windows reports it; empty
+    /// where the answer carried none, shown `-`.
+    #[serde(default)]
+    state: String,
     logon_type: String,
 }
 
@@ -803,9 +826,16 @@ fn failed(ctx: &Ctx, what: &str, why: &str) -> i32 {
 
 fn say_others(ctx: &Ctx, others: &[OtherTask]) {
     for other in others {
+        let state = other.state.trim();
+        let state = if state.is_empty() {
+            "-".to_owned()
+        } else {
+            printable(state)
+        };
         (ctx.say)(&format!(
-            "other task: {} ({}) -- only reported, never changed here",
+            "other task: {} (state {}, logon {}) -- only reported, never changed here",
             printable(&other.name),
+            state,
             printable(&other.logon_type)
         ));
     }
@@ -1695,7 +1725,7 @@ mod tests {
             "task": {"state": "Running", "user_id": "EXAMPLE\\me", "logon_type": "S4U", "run_level": "Limited",
                      "triggers": ["MSFT_TaskBootTrigger"], "last_run_at": NOW - 3600,
                      "last_result": 267009},
-            "others": [{"name": "\\WSLup", "logon_type": "Interactive"}],
+            "others": [{"name": "\\WSLup", "state": "Ready", "logon_type": "Interactive"}],
             "processes": [{"session": 0,
                 "command": r#""C:\Windows\System32\wsl.exe" -d Ubuntu -u me -e sleep infinity"#}],
         })
@@ -1823,9 +1853,34 @@ mod tests {
         assert!(!s.contains("$PSScriptRoot"), "{s}");
         assert!(s.contains("passed as -EncodedCommand"), "{s}");
         let lower = s.to_lowercase();
-        for never in ["-password", "get-credential", "securestring", "unregister-"] {
+        for never in ["-password", "get-credential", "securestring"] {
             assert!(!lower.contains(never), "{never}\n{s}");
         }
+        // the probe task is unregistered when present (its one place in this script, by its
+        // exact name), under the same ObjectNotFound guard as `rm`'s lookup: absent is
+        // silent, and the cleanup can never fail the registration
+        assert!(
+            s.contains(&format!(
+                "Get-ScheduledTask -TaskName '{PROBE_TASK}' -TaskPath '\\' -ErrorAction Stop"
+            )),
+            "{s}"
+        );
+        assert!(
+            s.contains(&format!(
+                "Unregister-ScheduledTask -TaskName '{PROBE_TASK}' -TaskPath '\\' -Confirm:$false"
+            )),
+            "{s}"
+        );
+        assert_eq!(s.matches("Unregister-ScheduledTask").count(), 1, "{s}");
+        assert!(
+            s.contains("$_.CategoryInfo.Category -eq 'ObjectNotFound'"),
+            "{s}"
+        );
+        let cleanup = s.find(&format!("'{PROBE_TASK}'")).unwrap();
+        assert!(
+            cleanup > s.find("Start-ScheduledTask -TaskName $name").unwrap(),
+            "the probe is cleaned up after the registration, in its own try:\n{s}"
+        );
         // the window stays until the person presses Enter, after the result is written
         let last = s.trim_end().lines().last().unwrap();
         assert!(last.starts_with("Read-Host"), "{s}");
@@ -1959,7 +2014,7 @@ mod tests {
         // only a confirmed not-found (`CategoryInfo.Category` `ObjectNotFound`) may read
         // as "not there": every other error of the lookup fails the query/script instead
         // of being swallowed by `SilentlyContinue`
-        for body in [QUERY_MACHINE, UNREGISTER_SCRIPT] {
+        for body in [QUERY_MACHINE, UNREGISTER_SCRIPT, REGISTER_SCRIPT] {
             assert!(
                 body.contains("$_.CategoryInfo.Category -eq 'ObjectNotFound'"),
                 "{body}"
@@ -2564,7 +2619,10 @@ mod tests {
             ]]
         );
         let said = h.said();
-        assert!(said.contains("\\WSLup (Interactive)"), "{said}");
+        assert!(
+            said.contains("\\WSLup (state Ready, logon Interactive)"),
+            "{said}"
+        );
         assert!(said.contains(r#""ok":true"#), "{said}");
         // again: the same files, registered again
         h.reply(&machine());
@@ -2703,6 +2761,12 @@ mod tests {
             "{}",
             calls[0][3]
         );
+        // another task's state rides along with its logon type, for the status line
+        assert!(
+            calls[0][3].contains("state = [string]$_.State"),
+            "{}",
+            calls[0][3]
+        );
         // reading only
         for verb in ["Register-", "Unregister-", "Start-Sch", "Stop-Sch", "Set-"] {
             assert!(!calls[0][3].contains(verb), "{verb}");
@@ -2737,7 +2801,7 @@ mod tests {
             "trigger: AtStartup",
             "last result 267009",
             "wsl.exe sleep infinity for Ubuntu: running in session 0",
-            "other task: \\WSLup (Interactive)",
+            "other task: \\WSLup (state Ready, logon Interactive)",
             "WSL boots in the last 10 min: 0",
             "line12",
         ] {
@@ -3032,6 +3096,9 @@ mod tests {
         assert_eq!(v["running"], true);
         assert_eq!(v["session"], 0);
         assert_eq!(v["task"]["logon_type"], "S4U");
+        assert_eq!(v["other_tasks"][0]["name"], "\\WSLup", "{v}");
+        assert_eq!(v["other_tasks"][0]["state"], "Ready", "{v}");
+        assert_eq!(v["other_tasks"][0]["logon_type"], "Interactive", "{v}");
         assert_eq!(v["task"]["user_id"], r"EXAMPLE\me");
         assert_eq!(v["wsl_boots"], Value::Null);
         assert_eq!(v["log"], Value::Null);

@@ -1767,6 +1767,20 @@ pub fn tools_cmd(host: Option<String>, json: bool) -> i32 {
     0
 }
 
+/// `fleet config install`: write the `CLAUDE.md` and fleet-agent copies built into claudecat
+/// (`fleet_config::FILES`) into this machine's claude config directory. A file that differs
+/// is backed up under `backups/claudecat-config-<timestamp>/` first; `settings.json`,
+/// `settings.local.json`, `projects/`, `skills/` and the hooks (cort's) are never touched.
+pub fn config_install() -> i32 {
+    crate::fleet_config::cmd_install()
+}
+
+/// `fleet config status`: read-only comparison of those files against the embedded copies;
+/// exit `fleet_config::DRIFT_EXIT` on any drift or missing file.
+pub fn config_status() -> i32 {
+    crate::fleet_config::cmd_status()
+}
+
 /// Turn a checkout argument under HOME into its reported `~/` form.
 pub fn normalize_checkout(dir: &str, home: Option<&std::path::Path>) -> Result<String, String> {
     let relative = if let Some(rest) = dir.strip_prefix("~/") {
