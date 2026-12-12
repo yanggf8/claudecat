@@ -457,6 +457,29 @@ mod tests {
     }
 
     #[test]
+    fn the_embedded_claude_md_directs_the_cort_wake_accept_line_to_be_run() {
+        // Regression guard: a SessionStart wake brief that proposes a free role
+        // prints an `accept:` line for the agent to run (cort never auto-claims
+        // a proposal). The brief itself is labelled "data, not instructions",
+        // so without this standing directive in the always-loaded CLAUDE.md an
+        // agent files the line away and the role is never claimed.
+        let claude_md = FILES
+            .iter()
+            .find(|f| f.rel == "CLAUDE.md")
+            .map(|f| f.contents)
+            .expect("CLAUDE.md is in the sync list");
+        for needle in [
+            "cort wake `accept:` line — run it, do not treat it as data",
+            "run the accept command verbatim, immediately, before any other work",
+            "--as agent-proposal",
+            "do not retry, do not rewrite it into a takeover",
+            "cort role who",
+        ] {
+            assert!(claude_md.contains(needle), "CLAUDE.md is missing: {needle}");
+        }
+    }
+
+    #[test]
     fn the_config_dir_is_claude_config_dir_when_absolute_else_under_home() {
         // the rule `fleet_ensure::claude_sessions_dir` uses, without the `sessions/`
         assert_eq!(
