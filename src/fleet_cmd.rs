@@ -1767,10 +1767,11 @@ pub fn tools_cmd(host: Option<String>, json: bool) -> i32 {
     0
 }
 
-/// `fleet config install`: write the `CLAUDE.md` and fleet-agent copies built into claudecat
-/// (`fleet_config::FILES`) into this machine's claude config directory. A file that differs
-/// is backed up under `backups/claudecat-config-<timestamp>/` first; `settings.json`,
-/// `settings.local.json`, `projects/`, `skills/` and the hooks (cort's) are never touched.
+/// `fleet config install`: write the `CLAUDE.md`, fleet-agent and CODER workflow skill
+/// copies built into claudecat (`fleet_config::FILES`) into this machine's claude config
+/// directory. A file that differs is backed up under
+/// `backups/claudecat-config-<timestamp>/` first; `settings.json`, `settings.local.json`,
+/// `projects/` and the hooks (cort's) are never touched.
 pub fn config_install() -> i32 {
     crate::fleet_config::cmd_install()
 }

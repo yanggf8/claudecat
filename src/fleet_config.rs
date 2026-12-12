@@ -1,9 +1,10 @@
 //! `claudecat fleet config install|status`: sync this machine's Claude config files
-//! (`CLAUDE.md` and the three fleet agents) from the copies embedded in the binary
-//! (`config/claude/…` in the repo, embedded with `include_str!`).
+//! (`CLAUDE.md`, the three fleet agents and the CODER workflow skills under `skills/coder-*/`)
+//! from the copies embedded in the binary (`config/claude/…` in the repo, embedded with
+//! `include_str!`).
 //!
-//! Only the four files in [`FILES`] are ever read or written. Deliberately out of scope:
-//! `settings.json`, `settings.local.json`, `projects/`, `skills/` and everything else in the
+//! Only the files in [`FILES`] are ever read or written. Deliberately out of scope:
+//! `settings.json`, `settings.local.json`, `projects/` and everything else in the
 //! config directory -- in particular the hooks, which cort owns (see README's boundary table).
 //! Extra files are never deleted.
 use std::path::{Path, PathBuf};
@@ -20,8 +21,10 @@ pub struct ConfigFile {
     pub contents: &'static str,
 }
 
-/// The whole sync list. Nothing else in the config directory is touched -- no `settings.json`,
-/// no `settings.local.json`, no `projects/`, no `skills/`, and no hooks (cort's, per README).
+/// The whole sync list: `CLAUDE.md`, the three fleet agents, then every file under the CODER
+/// workflow skills (`skills/coder-*/`). Nothing else in the config directory is touched --
+/// no `settings.json`, no `settings.local.json`, no `projects/`, and no hooks (cort's,
+/// per README).
 pub const FILES: &[ConfigFile] = &[
     ConfigFile {
         rel: "CLAUDE.md",
@@ -38,6 +41,60 @@ pub const FILES: &[ConfigFile] = &[
     ConfigFile {
         rel: "agents/software-troubleshooter.md",
         contents: include_str!("../config/claude/agents/software-troubleshooter.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-plan/SKILL.md",
+        contents: include_str!("../config/claude/skills/coder-plan/SKILL.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-review/SKILL.md",
+        contents: include_str!("../config/claude/skills/coder-review/SKILL.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-shared/SKILL.md",
+        contents: include_str!("../config/claude/skills/coder-shared/SKILL.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-shared/templates/integrations.md",
+        contents: include_str!("../config/claude/skills/coder-shared/templates/integrations.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-shared/templates/plan-output.md",
+        contents: include_str!("../config/claude/skills/coder-shared/templates/plan-output.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-shared/templates/review-output.md",
+        contents: include_str!("../config/claude/skills/coder-shared/templates/review-output.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-shared/templates/scope-lock.md",
+        contents: include_str!("../config/claude/skills/coder-shared/templates/scope-lock.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-shared/templates/state-token.md",
+        contents: include_str!("../config/claude/skills/coder-shared/templates/state-token.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-shared/templates/work-report.md",
+        contents: include_str!("../config/claude/skills/coder-shared/templates/work-report.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-work/SKILL.md",
+        contents: include_str!("../config/claude/skills/coder-work/SKILL.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-workflow/SKILL.md",
+        contents: include_str!("../config/claude/skills/coder-workflow/SKILL.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-workflow/references/checklist.md",
+        contents: include_str!("../config/claude/skills/coder-workflow/references/checklist.md"),
+    },
+    ConfigFile {
+        rel: "skills/coder-workflow/references/claude-md-template.md",
+        contents: include_str!(
+            "../config/claude/skills/coder-workflow/references/claude-md-template.md"
+        ),
     },
 ];
 
@@ -340,6 +397,23 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_skills_file_is_installed_into_a_nested_path() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join(".claude");
+        let files: &[ConfigFile] = &[ConfigFile {
+            rel: "skills/coder-plan/SKILL.md",
+            contents: "skill\n",
+        }];
+        let lines = install_to(&dir, files, "stamp").unwrap();
+        assert_eq!(lines, ["skills/coder-plan/SKILL.md: installed"]);
+        assert_eq!(
+            fs::read(dir.join("skills/coder-plan/SKILL.md")).unwrap(),
+            b"skill\n"
+        );
+        assert!(!dir.join("backups").exists(), "nothing differed, no backup");
+    }
+
+    #[test]
     fn settings_are_never_in_the_file_list() {
         let rels: Vec<&str> = FILES.iter().map(|f| f.rel).collect();
         assert_eq!(
@@ -349,13 +423,32 @@ mod tests {
                 "agents/agy-reviewer.md",
                 "agents/fullstack-engineer.md",
                 "agents/software-troubleshooter.md",
+                "skills/coder-plan/SKILL.md",
+                "skills/coder-review/SKILL.md",
+                "skills/coder-shared/SKILL.md",
+                "skills/coder-shared/templates/integrations.md",
+                "skills/coder-shared/templates/plan-output.md",
+                "skills/coder-shared/templates/review-output.md",
+                "skills/coder-shared/templates/scope-lock.md",
+                "skills/coder-shared/templates/state-token.md",
+                "skills/coder-shared/templates/work-report.md",
+                "skills/coder-work/SKILL.md",
+                "skills/coder-workflow/SKILL.md",
+                "skills/coder-workflow/references/checklist.md",
+                "skills/coder-workflow/references/claude-md-template.md",
             ]
         );
         for rel in &rels {
             assert!(!rel.contains("settings"), "{rel} is out of scope");
             assert!(!rel.contains("hook"), "{rel}: hooks are cort's");
             assert!(!rel.starts_with("projects"), "{rel} is out of scope");
-            assert!(!rel.starts_with("skills"), "{rel} is out of scope");
+        }
+        // the skills entries are exactly the CODER workflow skills
+        for rel in rels.iter().skip(4) {
+            assert!(
+                rel.starts_with("skills/coder-"),
+                "{rel} is not a coder skill"
+            );
         }
         // and each embedded copy is the repo file of that name, non-empty
         for f in FILES {
