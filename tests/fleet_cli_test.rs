@@ -3443,6 +3443,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
             "nudge": null,
             "notify": null,
             "wake_on": null, "group": null, "aib_aliases": [], "aib_name": null, "restart_to_apply": null,
+            "variant": null, "model": null,
             "enabled": false, "squad": null, "flagship": false, "state": "invalid",
             "reason": "launcher `zcode` is not in this machine's allowlist",
             "actual": null, "run_state": "not_told", "run_reason": "no snapshot for this host", "snapshot_at": null, "last_seen": null,
@@ -3477,7 +3478,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
             "env": {},
             "nudge": null,
             "notify": null,
-            "wake_on": null, "group": null, "aib_aliases": [], "aib_name": "bsrnuc", "restart_to_apply": null,
+            "wake_on": null, "group": null, "aib_aliases": [], "aib_name": "bsrnuc", "restart_to_apply": null, "variant": null, "model": null,
             "enabled": true, "squad": null, "flagship": false, "state": "ok",
             "actual": null, "run_state": "not_told", "run_reason": "no snapshot for this host", "snapshot_at": null, "last_seen": null,
         })
@@ -3648,7 +3649,11 @@ fn sessions_set_nudge_and_notify_round_trip_show_and_are_checked() {
         "{}",
         lines[0]
     );
-    assert!(lines[0].ends_with(" HEALTH WAKE FLAG SNAP"), "{}", lines[0]);
+    assert!(
+        lines[0].ends_with(" HEALTH WAKE FLAG VARIANT SNAP"),
+        "{}",
+        lines[0]
+    );
     assert!(
         lines[1].contains(" plain ") && lines[1].contains(" {} default - - - - plain 1 "),
         "{}",
@@ -3840,6 +3845,7 @@ fn sessions_set_env_round_trips_and_a_repeated_key_is_refused() {
             "start": "continue", "launcher": "claude", "args": [],
             "env": {"CLAUDE_CONFIG_DIR": "~/.claude-work", "NO_COLOR": "1"},
             "nudge": null, "notify": null, "wake_on": null, "group": null, "aib_aliases": [], "aib_name": null, "restart_to_apply": null,
+            "variant": null, "model": null,
             "enabled": true, "squad": null, "flagship": false, "state": "invalid",
             "reason": "env key `CLAUDE_CONFIG_DIR` is not in this machine's allowlist",
         }])
@@ -4115,14 +4121,14 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
         lines,
         [
             "監督：在",
-            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
-            "- gpu attach - - n ~/c/u claude [] {} - - - - - - 1 invalid cannot be read: start `attach` is unknown - - - - - - -",
-            "- gpu evil - continue n ~/c/v claude [\"--dangerously-skip-permissions\",\"x\"] {} - - - - - - 1 invalid flag `--dangerously-skip-permissions` is not in this machine's allowlist - - - - - - -",
-            "- gpu off - resume n ~/c/t claude [] {} default - - - - off 0 ok - - - - - - -",
-            "- gpu path - continue n ~/c/z ./sh [] {} - - - - - - 0 invalid launcher must be a bare name of A-Z a-z 0-9 _ - - - - - - - -",
-            "- nuc a:b - continue n ~/c/x claude [] {} - - - - - - 1 invalid session must be 1-64 of A-Z a-z 0-9 _ -; no AIB_NAME or AIB_AUTHOR is generated: session `a:b` is not an aib name (1-64 of A-Z a-z 0-9 - _ . @) - - - - - - -",
-            "- nuc bsrnuc - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - bsrnuc 1 ok - - - - - - -",
-            "- nuc dash - continue -x ~/c/y claude [] {} - - - - - - 1 invalid name must not start with - (it would be read as a flag) - - - - - - -",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG VARIANT SNAP",
+            "- gpu attach - - n ~/c/u claude [] {} - - - - - - 1 invalid cannot be read: start `attach` is unknown - - - - - - - -",
+            "- gpu evil - continue n ~/c/v claude [\"--dangerously-skip-permissions\",\"x\"] {} - - - - - - 1 invalid flag `--dangerously-skip-permissions` is not in this machine's allowlist - - - - - - - -",
+            "- gpu off - resume n ~/c/t claude [] {} default - - - - off 0 ok - - - - - - - -",
+            "- gpu path - continue n ~/c/z ./sh [] {} - - - - - - 0 invalid launcher must be a bare name of A-Z a-z 0-9 _ - - - - - - - - -",
+            "- nuc a:b - continue n ~/c/x claude [] {} - - - - - - 1 invalid session must be 1-64 of A-Z a-z 0-9 _ -; no AIB_NAME or AIB_AUTHOR is generated: session `a:b` is not an aib name (1-64 of A-Z a-z 0-9 - _ . @) - - - - - - - -",
+            "- nuc bsrnuc - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - bsrnuc 1 ok - - - - - - - -",
+            "- nuc dash - continue -x ~/c/y claude [] {} - - - - - - 1 invalid name must not start with - (it would be read as a flag) - - - - - - - -",
         ]
     );
     let v = listed(&db.stub, &["fleet", "sessions", "--json"]);
@@ -4173,7 +4179,7 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
         v[0],
         json!({
             "host": "gpu", "session": "attach", "dir": "~/c/u", "name": "n", "launcher": "claude",
-            "args": [], "env": {}, "nudge": null, "notify": null, "wake_on": null, "group": null, "aib_aliases": [], "aib_name": null, "restart_to_apply": null, "enabled": true, "squad": null, "flagship": false, "state": "invalid",
+            "args": [], "env": {}, "nudge": null, "notify": null, "wake_on": null, "group": null, "aib_aliases": [], "aib_name": null, "restart_to_apply": null, "variant": null, "model": null, "enabled": true, "squad": null, "flagship": false, "state": "invalid",
             "reason": "cannot be read: start `attach` is unknown",
             "actual": null, "run_state": "not_told", "run_reason": "no snapshot for this host", "snapshot_at": null, "last_seen": null,
         })
@@ -4271,6 +4277,8 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
                 health: Some("compact-stuck".to_owned()),
                 health_unknown: None,
                 flag: "running-not-desired".to_owned(),
+                variant: None,
+                model: None,
             }],
         ),
     );
@@ -4307,10 +4315,10 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
             "監督：在",
-            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
-            "bsr nuc bsrnuc - continue Bsr ~/c/y claude [] {} default - - - - bsrnuc 1 ok no - - - - desired-not-running 2m",
-            "- gpu bsrgpu - continue Bsr ~/b/x claude [] {} default - - - - bsrgpu 1 ok yes 4242 5m busy - - 2m",
-            "- gpu stray - - - /srv/stray - - - - - - - - - - - yes 9 11m compact-stuck - running-not-desired 2m",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG VARIANT SNAP",
+            "bsr nuc bsrnuc - continue Bsr ~/c/y claude [] {} default - - - - bsrnuc 1 ok no - - - - desired-not-running - 2m",
+            "- gpu bsrgpu - continue Bsr ~/b/x claude [] {} default - - - - bsrgpu 1 ok yes 4242 5m busy - - - 2m",
+            "- gpu stray - - - /srv/stray - - - - - - - - - - - yes 9 11m compact-stuck - running-not-desired - 2m",
         ]
     );
     // the JSON: each row gains `actual`, and the claude beyond the list has no row and no state
@@ -4495,8 +4503,8 @@ fn sessions_listing_without_readable_snapshots_warns_once_and_shows_dashes() {
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
             "監督：在",
-            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
-            "- nuc bsrnuc - continue Bsr ~/c/y claude [] {} default - - - - bsrnuc 1 ok - - - - - - -",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG VARIANT SNAP",
+            "- nuc bsrnuc - continue Bsr ~/c/y claude [] {} default - - - - bsrnuc 1 ok - - - - - - - -",
         ]
     );
     // the JSON rows are there, each told nothing of what runs
@@ -4700,8 +4708,8 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
             "監督：在",
-            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
-            "- nuc new - continue New ~/y claude [] {} default - - - - new 1 ok - - - - - - -",
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG VARIANT SNAP",
+            "- nuc new - continue New ~/y claude [] {} default - - - - new 1 ok - - - - - - - -",
         ]
     );
     // without the old table nothing is said of it
@@ -5005,6 +5013,8 @@ fn a_silent_hosts_old_report_is_stale_until_the_limit_is_raised() {
                 health: Some("idle".to_owned()),
                 health_unknown: None,
                 flag: "running-not-desired".to_owned(),
+                variant: None,
+                model: None,
             }],
         ),
     );
@@ -5777,7 +5787,7 @@ fn on_its_own_host_two_rows_in_one_directory_are_both_invalid() {
         assert!(
             lines[line].contains(&format!(" {session} - continue "))
                 && lines[line].ends_with(&format!(
-                " invalid dir `{mine}` is already session `{other}`'s directory on this host {one} - - - - - - -"
+                " invalid dir `{mine}` is already session `{other}`'s directory on this host {one} - - - - - - - -"
             )),
             "{}",
             lines[line]
@@ -5785,7 +5795,7 @@ fn on_its_own_host_two_rows_in_one_directory_are_both_invalid() {
     }
     assert!(
         lines[4].ends_with(
-            " own - continue Own ~/own claude [] {} default - - - - own 1 ok - - - - - - -"
+            " own - continue Own ~/own claude [] {} default - - - - own 1 ok - - - - - - - -"
         ),
         "{}",
         lines[4]

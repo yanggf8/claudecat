@@ -598,6 +598,12 @@ pub fn undesired(
                 health: files.health,
                 health_unknown,
                 flag: RUNNING_NOT_DESIRED.to_owned(),
+                // the same classification a desired row's claude gets, from the same tree
+                // reading this snapshot is built on: cheap, and told by the reporting host
+                variant: tree.claude_variant(pid).map(|v| v.name().to_owned()),
+                model: tree
+                    .claude_model(pid)
+                    .map(|m| crate::fleet_sessions::printable(&m)),
             })
         })
         .collect()
@@ -1570,6 +1576,8 @@ mod tests {
                     health: Some(BUSY.to_owned()),
                     health_unknown: None,
                     flag: RUNNING_NOT_DESIRED.to_owned(),
+                    variant: None,
+                    model: None,
                 },
                 UndesiredSession {
                     tmux: "dark".to_owned(),
@@ -1580,6 +1588,8 @@ mod tests {
                     health: None,
                     health_unknown: Some("frobnicate".to_owned()),
                     flag: RUNNING_NOT_DESIRED.to_owned(),
+                    variant: None,
+                    model: None,
                 },
             ],
             "the claude of the named session and the one below no pane are not findings"

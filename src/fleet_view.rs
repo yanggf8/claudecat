@@ -104,6 +104,11 @@ pub struct Summary {
     /// None where the machine told nothing of them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desired_no_rc: Option<usize>,
+    /// How many of the machine's desired sessions run under each login variant
+    /// (`subscription`/`gateway`, as the snapshot's rows tell them): not written where no row
+    /// told a variant — a build before the field, or nothing readable there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variants: Option<std::collections::BTreeMap<String, usize>>,
     /// The commit the machine's binary was built from, as its row tells it; null in a row of a
     /// build before it.
     pub build: Option<String>,
@@ -581,6 +586,17 @@ pub fn summarize_with_report_stale(row: &Row, now: u64, report_stale_secs: u64) 
             .desired_sessions
             .as_deref()
             .map(crate::fleet_ensure::no_rc_count),
+        // counted from the rows already in hand, only where a variant was told: a machine
+        // whose snapshot told none keeps no key, as a build before the field did
+        variants: snap.desired_sessions.as_deref().and_then(|rows| {
+            let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+            for row in rows {
+                if let Some(variant) = &row.variant {
+                    *counts.entry(variant.clone()).or_default() += 1;
+                }
+            }
+            (!counts.is_empty()).then_some(counts)
+        }),
         tools: snap.tools.clone(),
         nick: None,
         asleep_expected: false,
@@ -1635,6 +1651,45 @@ mod tests {
         ]);
         let s = summarize(&r, NOW);
         assert_eq!((s.desired_missing, s.desired_no_rc), (Some(1), Some(1)));
+    }
+
+    #[test]
+    fn variants_are_counted_from_the_reported_rows_and_omitted_when_none_told() {
+        let told = |session: &str, variant: Option<&str>| crate::fleet_ensure::DesiredSession {
+            session: session.to_owned(),
+            window: None,
+            enabled: true,
+            state: "ok".to_owned(),
+            running: Some(true),
+            pid: Some(4242),
+            pid_start: None,
+            activity_at: None,
+            health: None,
+            health_unknown: None,
+            wake: None,
+            flag: None,
+            variant: variant.map(str::to_owned),
+            model: None,
+        };
+        let mut r = row("nuc", 0, Ok(status(None)));
+        r.snapshot.desired_sessions = Some(vec![
+            told("a", Some("gateway")),
+            told("b", Some("gateway")),
+            told("c", Some("subscription")),
+            told("d", None),
+        ]);
+        let s = summarize(&r, NOW);
+        assert_eq!(
+            json_of(&s)["variants"],
+            serde_json::json!({"gateway": 2, "subscription": 1}),
+            "counted from the reported rows, untold variants not counted"
+        );
+        // no row told a variant: no key, as a build before the field
+        let mut r = row("nuc", 0, Ok(status(None)));
+        r.snapshot.desired_sessions = Some(vec![told("a", None)]);
+        let s = summarize(&r, NOW);
+        assert_eq!(s.variants, None);
+        assert!(json_of(&s).get("variants").is_none());
     }
 
     fn hosts(picked: &[Pick]) -> Vec<&str> {

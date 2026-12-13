@@ -6027,6 +6027,7 @@ mod tests {
             sessions_unsupported: false,
             desired_missing: None,
             desired_no_rc: None,
+            variants: None,
             build: None,
             tools: None,
             nick: None,

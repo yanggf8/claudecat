@@ -927,6 +927,15 @@ pub struct UndesiredSession {
     pub health_unknown: Option<String>,
     /// Always `running-not-desired`.
     pub flag: String,
+    /// `subscription` or `gateway`: which kind of login this claude runs under
+    /// (`fleet_proc::ClaudeVariant`), as with `DesiredSession.variant`; `None` where the
+    /// environment cannot be read, or a build before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    /// The model this claude runs with, where it can be told without guessing, as with
+    /// `DesiredSession.model`; `None` where it cannot be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// The `MISS` figure: missing and failed rows, and those kept from their Claude by a person or
@@ -6550,6 +6559,8 @@ mod tests {
                 health: Some("dialog".to_owned()),
                 health_unknown: None,
                 flag: RUNNING_NOT_DESIRED.to_owned(),
+                variant: None,
+                model: None,
             }]
         );
     }

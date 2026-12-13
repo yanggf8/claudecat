@@ -1971,9 +1971,19 @@ pub struct SessionsLine {
     /// Whether the running claude has another `AIB_NAME` than that, so that a restart would
     /// change it (`note_aib`); `None` where it cannot be told.
     pub restart_to_apply: Option<bool>,
+    /// `subscription` or `gateway`: which kind of login the claude the snapshot told of runs
+    /// under, from the matching snapshot entry — the same entry that fills `actual`, or
+    /// `last_seen` where the snapshot is stale (a stale line carries the stale snapshot's
+    /// variant). `None` where no claude runs there, the variant cannot be told, or the
+    /// snapshot told nothing of this line.
+    pub variant: Option<String>,
+    /// The model that claude runs with, where the snapshot told it without guessing; `None`
+    /// as for `variant`. Informational only.
+    pub model: Option<String>,
 }
 
 impl SessionsLine {
+    #[allow(clippy::too_many_arguments)]
     fn from_row(
         row: Listed,
         actual: Option<ActualState>,
@@ -1981,6 +1991,8 @@ impl SessionsLine {
         run_state: RunState,
         run_reason: Option<String>,
         snapshot_at: Option<String>,
+        variant: Option<String>,
+        model: Option<String>,
     ) -> SessionsLine {
         SessionsLine {
             host: row.host.clone(),
@@ -1994,6 +2006,8 @@ impl SessionsLine {
             snapshot_at,
             aib_name: None,
             restart_to_apply: None,
+            variant,
+            model,
         }
     }
 }
@@ -2158,16 +2172,23 @@ pub fn sessions_lines(
                     RunState::NotTold,
                     Some(reason.to_owned()),
                     None,
+                    None,
+                    None,
                 );
             };
             let at = row.updated_at.clone();
-            let entry = row
+            let found = row
                 .snapshot
                 .desired_sessions
                 .iter()
                 .flatten()
-                .find(|d| d.session == r.session && d.window.as_deref() == r.window.as_deref())
-                .map(|d| told(d, &at));
+                .find(|d| d.session == r.session && d.window.as_deref() == r.window.as_deref());
+            // the variant and model of that same snapshot entry, fresh or stale: a stale
+            // line carries the stale snapshot's, as its `last_seen` does
+            let (variant, model) = found
+                .map(|d| (d.variant.clone(), d.model.clone()))
+                .unwrap_or((None, None));
+            let entry = found.map(|d| told(d, &at));
             if platform_never_tells(&row.snapshot) {
                 // a build that told no `panes_told` reports no sessions, as it always did,
                 // however old its report is; one that did is read from its `sessions`, stale
@@ -2180,6 +2201,8 @@ pub fn sessions_lines(
                         RunState::PlatformNotReported,
                         None,
                         Some(at),
+                        variant,
+                        model,
                     );
                 };
                 if report_is_stale(&at, now, stale_secs) {
@@ -2190,6 +2213,8 @@ pub fn sessions_lines(
                         RunState::Stale,
                         None,
                         Some(at),
+                        variant,
+                        model,
                     );
                 }
                 let (run_state, run_reason) = match mac.running {
@@ -2207,6 +2232,8 @@ pub fn sessions_lines(
                     run_state,
                     run_reason,
                     Some(at),
+                    variant,
+                    model,
                 );
             }
             if report_is_stale(&at, now, stale_secs) {
@@ -2217,6 +2244,8 @@ pub fn sessions_lines(
                     RunState::Stale,
                     None,
                     Some(at),
+                    variant,
+                    model,
                 );
             }
             let Some(actual) = entry else {
@@ -2235,6 +2264,8 @@ pub fn sessions_lines(
                     RunState::NotTold,
                     Some(reason),
                     Some(at),
+                    variant,
+                    model,
                 );
             };
             let (run_state, run_reason) = match actual.running {
@@ -2252,6 +2283,8 @@ pub fn sessions_lines(
                 run_state,
                 run_reason,
                 Some(at),
+                variant,
+                model,
             )
         })
         .collect();
@@ -2309,6 +2342,10 @@ pub fn sessions_lines(
                         snapshot_at: Some(row.updated_at.clone()),
                         aib_name: None,
                         restart_to_apply: None,
+                        // as the snapshot told it (classified by the reporting host), stale
+                        // or fresh alike, as `last_seen`/`actual` carry the rest of its word
+                        variant: u.variant.clone(),
+                        model: u.model.clone(),
                     }
                 })
         })
@@ -2356,11 +2393,13 @@ pub const RESTART_TO_APPLY: &str = "restart-to-apply";
 
 /// The sessions table: SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY
 /// WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON, then what the hosts' last snapshots said actually runs there: RUN PID
-/// ACTIVE HEALTH WAKE FLAG SNAP. ROW is the row's validity (`ok` or `invalid`; `-`: no row, a
+/// ACTIVE HEALTH WAKE FLAG VARIANT SNAP. ROW is the row's validity (`ok` or `invalid`; `-`: no row, a
 /// claude beyond the desired list). NUDGE is `default` for a row with none of its own, NOTIFY
 /// and WAKE_ON `-` for the log only and no board wake. GROUP and ALIASES (comma-separated) are `-`
 /// for none; AIB_NAME is what the row would export. FLAG is the snapshot's, with
-/// `restart-to-apply` added (`note_aib`). RUN is `yes` or `no` where a fresh report said so,
+/// `restart-to-apply` added (`note_aib`). VARIANT is which kind of login the snapshot's claude
+/// runs under (`gateway`/`subscription`), suffixed `/<model>` where the model is told, `-`
+/// where the variant is unknown; a stale line shows its stale snapshot's, as RUN does. RUN is `yes` or `no` where a fresh report said so,
 /// `? (yes 3h ago)`/`? (no 3h ago)` where a stale one did then (`?` where it did not say),
 /// `n/a` where the reporting build does not report it yet (a platform that never tells its
 /// desired sessions, told of no `panes_told`), and `-` where it was not told; a stale
@@ -2375,10 +2414,10 @@ pub const RESTART_TO_APPLY: &str = "restart-to-apply";
 /// cell goes through `printable`, `args` and `env` (masked, `shown_env`) as JSON included: JSON
 /// escapes C0 itself, and would let DEL and C1 through as they are.
 pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
-    const HEADER: [&str; 26] = [
+    const HEADER: [&str; 27] = [
         "SQUAD", "HOST", "SESSION", "WINDOW", "START", "NAME", "DIR", "LAUNCHER", "ARGS", "ENV",
         "NUDGE", "NOTIFY", "WAKE_ON", "GROUP", "ALIASES", "AIB_NAME", "EN", "ROW", "REASON", "RUN",
-        "PID", "ACTIVE", "HEALTH", "WAKE", "FLAG", "SNAP",
+        "PID", "ACTIVE", "HEALTH", "WAKE", "FLAG", "VARIANT", "SNAP",
     ];
     let dash = || "-".to_owned();
     let cell = |v: &Option<String>| printable(v.as_deref().unwrap_or("-"));
@@ -2513,6 +2552,16 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
                     flags.join(",")
                 }
             },
+            // which kind of login the snapshot's claude runs under, suffixed with its model
+            // where told (`gateway/meta/muse-ember-1.1:free`); `-` where unknown. A stale
+            // line shows its stale snapshot's, as RUN shows what ran then.
+            {
+                let base = line.variant.as_deref().map(printable).unwrap_or_else(dash);
+                match &line.model {
+                    Some(model) => format!("{base}/{}", printable(model)),
+                    None => base,
+                }
+            },
             // the snapshot's age wherever the host has one, said of this line or not
             age(line
                 .snapshot_at
@@ -2555,7 +2604,8 @@ pub fn render_hosts_table(rows: &[ListedHost]) -> String {
 }
 
 /// The lines as JSON, to be read by a person or a terminal: each row as it always was, with
-/// `aib_name`, `restart_to_apply` (`null` where it cannot be told), `run_state`
+/// `aib_name`, `restart_to_apply` (`null` where it cannot be told), `variant` and `model`
+/// (the snapshot entry's, `null` where unknown), `run_state`
 /// (`running`/`not_running`/`stale`/`platform_not_reported`/`not_told`), `run_reason` (`null`
 /// unless `not_told`), `snapshot_at` (the host snapshot's moment, `null` where the host has
 /// none) and `actual` — what the host's last snapshot said of the session, or `null` where that
@@ -2610,6 +2660,9 @@ fn line_value(line: &SessionsLine, supervisor: Option<&Value>) -> Value {
     }
     value["aib_name"] = json!(line.aib_name);
     value["restart_to_apply"] = json!(line.restart_to_apply);
+    // always told, `null` where unknown, as `restart_to_apply` above
+    value["variant"] = json!(line.variant);
+    value["model"] = json!(line.model);
     value["run_state"] = json!(line.run_state);
     value["run_reason"] = json!(line.run_reason);
     value["snapshot_at"] = json!(line.snapshot_at);
@@ -4097,14 +4150,14 @@ mod tests {
                     .into(),
             ),
         };
-        // written out by hand: two spaces between columns, none after the last; the seven
+        // written out by hand: two spaces between columns, none after the last; the eight
         // columns of the actual state are all `-`, no snapshot having been read. A row that was
         // read has the nudge `default` where it has none of its own; one that was not, `-`
         let lines = [
-            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  ENV        NUDGE    NOTIFY  WAKE_ON  GROUP  ALIASES  AIB_NAME  EN  ROW      REASON                                                                                   RUN  PID  ACTIVE  HEALTH  WAKE  FLAG  SNAP",
-            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    {}         default  -       -        -      -        -         1   ok                                                                                                -    -    -       -       -     -     -",
-            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    {\"A\":\"x\"}  -        -       -        -      -        -         0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -                                          -    -    -       -       -     -     -",
-            "-      nuc   odd      -       -         -        -                     -         -     -          -        -       -        -      -        -         -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing  -    -    -       -       -     -     -",
+            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  ENV        NUDGE    NOTIFY  WAKE_ON  GROUP  ALIASES  AIB_NAME  EN  ROW      REASON                                                                                   RUN  PID  ACTIVE  HEALTH  WAKE  FLAG  VARIANT  SNAP",
+            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    {}         default  -       -        -      -        -         1   ok                                                                                                -    -    -       -       -     -     -        -",
+            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    {\"A\":\"x\"}  -        -       -        -      -        -         0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -                                          -    -    -       -       -     -     -        -",
+            "-      nuc   odd      -       -         -        -                     -         -     -          -        -       -        -      -        -         -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing  -    -    -       -       -     -     -        -",
         ];
         let ok = Listed {
             squad: Some("bsr".into()),
@@ -4121,7 +4174,7 @@ mod tests {
         assert_eq!(table.lines().collect::<Vec<_>>(), lines.to_vec(), "{table}");
         assert_eq!(
             render_sessions_table(&[], LISTING_NOW),
-            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  ENV  NUDGE  NOTIFY  WAKE_ON  GROUP  ALIASES  AIB_NAME  EN  ROW  REASON  RUN  PID  ACTIVE  HEALTH  WAKE  FLAG  SNAP\n"
+            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  ENV  NUDGE  NOTIFY  WAKE_ON  GROUP  ALIASES  AIB_NAME  EN  ROW  REASON  RUN  PID  ACTIVE  HEALTH  WAKE  FLAG  VARIANT  SNAP\n"
         );
         assert_eq!(render_hosts_table(&[]), "HOST  SSH  CAPS  STATE  REASON\n");
     }
@@ -4526,7 +4579,7 @@ mod tests {
         assert!(table
             .lines()
             .map(squeeze)
-            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok - - - - - - -"));
+            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok - - - - - - - -"));
         for (what, text) in [("table", table), ("json", json_out)] {
             let raw = text
                 .chars()
@@ -4964,6 +5017,83 @@ mod tests {
     }
 
     #[test]
+    fn variant_and_model_are_told_in_the_listing_json_and_table_fresh_and_stale() {
+        let mut gateway = desired("bsr", None, Some(true), Some("idle"), None);
+        gateway.variant = Some("gateway".to_owned());
+        gateway.model = Some("meta/muse-ember-1.1:free".to_owned());
+        let plain = desired("work", Some("claude"), Some(true), Some("idle"), None);
+        let mut stale = desired("bsr", None, Some(true), None, None);
+        stale.variant = Some("subscription".to_owned());
+        stale.model = Some("some-model".to_owned());
+        let stray = UndesiredSession {
+            tmux: "stray".to_owned(),
+            pid: 9,
+            cwd: Some("/home/u/stray".to_owned()),
+            running: true,
+            activity_at: None,
+            health: None,
+            health_unknown: None,
+            flag: "running-not-desired".to_owned(),
+            variant: Some("gateway".to_owned()),
+            model: Some("meta/muse-ember-1.1:free".to_owned()),
+        };
+        let snapshots = vec![
+            a_snapshot("nuc", 60, vec![gateway, plain], vec![stray]),
+            a_snapshot("gpu", 7200, vec![stale], vec![]),
+        ];
+        let rows = vec![
+            a_row("nuc", "bsr", None),
+            a_row("nuc", "work", Some("claude")),
+            a_row("gpu", "bsr", None),
+        ];
+        let (lines, undesired) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
+        // the line carries the matching snapshot entry's variant and model
+        assert_eq!(
+            (lines[0].variant.as_deref(), lines[0].model.as_deref()),
+            (Some("gateway"), Some("meta/muse-ember-1.1:free"))
+        );
+        assert_eq!(
+            (lines[1].variant.as_deref(), lines[1].model.as_deref()),
+            (None, None)
+        );
+        // stale: `actual` is none and the word is `last_seen`'s — the variant and model are
+        // the stale snapshot's all the same
+        assert_eq!(lines[2].run_state, RunState::Stale);
+        assert!(lines[2].actual.is_none() && lines[2].last_seen.is_some());
+        assert_eq!(
+            (lines[2].variant.as_deref(), lines[2].model.as_deref()),
+            (Some("subscription"), Some("some-model"))
+        );
+        // a claude beyond the desired list carries what its snapshot told of it
+        assert_eq!(undesired.len(), 1);
+        assert_eq!(
+            (
+                undesired[0].variant.as_deref(),
+                undesired[0].model.as_deref()
+            ),
+            (Some("gateway"), Some("meta/muse-ember-1.1:free"))
+        );
+        // JSON: the keys are always there, `null` where unknown
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        assert_eq!(v[0]["variant"], json!("gateway"));
+        assert_eq!(v[0]["model"], json!("meta/muse-ember-1.1:free"));
+        assert_eq!(v[1]["variant"], Value::Null);
+        assert_eq!(v[1]["model"], Value::Null);
+        assert_eq!(v[2]["variant"], json!("subscription"));
+        assert_eq!(v[2]["model"], json!("some-model"));
+        // table: VARIANT after FLAG, `<variant>/<model>`, `-` where unknown
+        let table = render_sessions_table(&lines, LISTING_NOW);
+        let squeezed: Vec<String> = table.lines().map(squeeze).collect();
+        assert!(squeezed[0].contains("FLAG VARIANT SNAP"), "{table}");
+        assert!(
+            squeezed[1].contains("gateway/meta/muse-ember-1.1:free"),
+            "{table}"
+        );
+        assert!(squeezed[2].contains(" idle - - - 1m"), "{table}");
+        assert!(squeezed[3].contains("subscription/some-model"), "{table}");
+    }
+
+    #[test]
     fn rows_join_their_hosts_snapshots_by_session_and_window() {
         let rows = vec![
             a_row("nuc", "bsr", None),
@@ -4995,6 +5125,8 @@ mod tests {
                     health: Some("idle".to_owned()),
                     health_unknown: None,
                     flag: "running-not-desired".to_owned(),
+                    variant: None,
+                    model: None,
                 }],
             ),
         ];
@@ -5116,6 +5248,8 @@ mod tests {
             health: Some("idle".to_owned()),
             health_unknown: None,
             flag: "running-not-desired".to_owned(),
+            variant: None,
+            model: None,
         };
         // (a) a fresh snapshot, taken before the row was set: the undesired entry is stale
         // word of the row's own claude, and the row's line is the only one
@@ -5177,6 +5311,8 @@ mod tests {
                     health: Some("compact-stuck".to_owned()),
                     health_unknown: None,
                     flag: "running-not-desired".to_owned(),
+                    variant: None,
+                    model: None,
                 }],
             ),
             a_snapshot(
@@ -5199,12 +5335,12 @@ mod tests {
         assert_eq!(
             squeezed,
             [
-                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
-                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok yes 4242 1m busy - - 1m",
+                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG VARIANT SNAP",
+                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok yes 4242 1m busy - - - 1m",
                 // gpu's report is two hours old, past the limit: RUN says what it said then,
                 // PID/ACTIVE/HEALTH/WAKE/FLAG are dashes, SNAP still its age, and a legend follows
-                "- gpu bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok ? (no 2h ago) - - - - - 2h",
-                "- nuc stray - - - /home/u/stray - - - - - - - - - - - yes 9 11m compact-stuck - running-not-desired 1m",
+                "- gpu bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok ? (no 2h ago) - - - - - - 2h",
+                "- nuc stray - - - /home/u/stray - - - - - - - - - - - yes 9 11m compact-stuck - running-not-desired - 1m",
                 "? = stale report: RUN is what the last report said (see SNAP), not what runs now",
             ],
             "{out}"
@@ -5221,8 +5357,8 @@ mod tests {
         assert_eq!(
             squeezed,
             [
-                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG SNAP",
-                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok - - - - - - -",
+                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG VARIANT SNAP",
+                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok - - - - - - - -",
             ],
             "{out}"
         );
@@ -5287,6 +5423,8 @@ mod tests {
                     health: None,
                     health_unknown: None,
                     flag: "running-not-desired".to_owned(),
+                    variant: None,
+                    model: None,
                 }],
             ),
             a_snapshot(
@@ -5893,6 +6031,8 @@ mod tests {
                 health: None,
                 health_unknown: None,
                 flag: "running-not-desired".to_owned(),
+                variant: None,
+                model: None,
             }],
         )];
         let (mut lines, undesired) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
@@ -5969,6 +6109,8 @@ mod tests {
             health: Some(crate::fleet_actual::IDLE_SHELLS.to_owned()),
             health_unknown: None,
             flag: "running-not-desired".to_owned(),
+            variant: None,
+            model: None,
         };
         let snapshots = vec![a_snapshot("nuc", 60, vec![], vec![stray])];
         let (lines, undesired) = sessions_lines(
@@ -5999,6 +6141,8 @@ mod tests {
             health: None,
             health_unknown: Some("frobnicate".to_owned()),
             flag: "running-not-desired".to_owned(),
+            variant: None,
+            model: None,
         };
         let snapshots = vec![a_snapshot("nuc", 60, vec![], vec![stray])];
         let (lines, undesired) = sessions_lines(
@@ -6377,12 +6521,16 @@ mod tests {
             squeezed[0].contains("ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW"),
             "{out}"
         );
-        assert!(squeezed[0].contains("HEALTH WAKE FLAG SNAP"), "{out}");
+        assert!(
+            squeezed[0].contains("HEALTH WAKE FLAG VARIANT SNAP"),
+            "{out}"
+        );
         // NUDGE: `default` for none, the text otherwise (shown through `printable`); NOTIFY and
         // WAKE_ON `-` for none
         assert!(
-            squeezed[1]
-                .contains(" {} default - - - - - 1 ok yes 4242 1m compact-stuck cannot-wake - 1m"),
+            squeezed[1].contains(
+                " {} default - - - - - 1 ok yes 4242 1m compact-stuck cannot-wake - - 1m"
+            ),
             "{out}"
         );
         assert!(
@@ -6611,6 +6759,8 @@ mod tests {
             health: None,
             health_unknown: None,
             flag: "running-not-desired".to_owned(),
+            variant: None,
+            model: None,
         };
         let snapshots = vec![a_snapshot("nuc", 60, vec![], vec![stray])];
         let (_, undesired) = sessions_lines(&[], Some(&snapshots), LISTING_NOW, 30 * 60);
@@ -6795,7 +6945,7 @@ mod tests {
         let squeezed: Vec<String> = table.lines().map(squeeze).collect();
         assert!(
             squeezed[2].contains(" bsr - differs,bsr 1 ok ")
-                && squeezed[2].ends_with(" restart-to-apply 1m"),
+                && squeezed[2].ends_with(" restart-to-apply - 1m"),
             "{table}"
         );
         assert!(!squeezed[1].contains("restart-to-apply"), "{table}");
