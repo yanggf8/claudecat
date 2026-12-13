@@ -1,4 +1,5 @@
-# Formatting, clippy and the tests, on Linux and on a Mac.
+# Formatting, clippy and the tests, on Linux and on a Mac, with a red gate
+# judged by ilogpipe (ccr-config's log triage) instead of only reported.
 name: CI
 
 on:
@@ -55,11 +56,116 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
 
+      # Each gate records its own exit code and log, then the next gate runs
+      # anyway: a red fmt must not hide whether clippy and the tests pass, and
+      # the triage step below needs every red gate's log, not just the first.
       - name: Format
-        run: cargo fmt --check
+        run: |
+          set +e
+          cargo fmt --check 2>&1 | tee "$RUNNER_TEMP/ci-format.log"
+          echo "format_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: |
+          set +e
+          cargo clippy --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/ci-clippy.log"
+          echo "clippy_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
 
       - name: Tests
-        run: cargo test --locked --no-fail-fast
+        run: |
+          set +e
+          cargo test --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/ci-tests.log"
+          echo "tests_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+
+      # A red gate is judged, not just reported (2026-12-13, the pattern from
+      # ccr-config's tests.yml): the failed gates' logs go through ilogpipe
+      # (m4m from yanggf8/ccr-config, cloned above with CCR_CONFIG_TOKEN).
+      # RETRYABLE reruns the failed gates once; ATTENTION/BLOCK -- and a judge
+      # that cannot answer -- post to the aib board and keep the job red
+      # (fail closed, like the judge's own contract). A green run never
+      # builds the judge: the gates passing is ground truth and needs no
+      # verdict. Without the secrets this step records the skip and keeps
+      # the red exit code, so the wiring can never silently turn red into
+      # green (fork PRs have no secrets). The judged logs are fmt/clippy/
+      # test output only -- never pipe secrets into ilogpipe: it posts to a
+      # free-tier endpoint that may log prompts.
+      - name: Triage a red gate with ilogpipe
+        if: always()
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          AI_BOARD_KEY: ${{ secrets.AI_BOARD_KEY }}
+          CCR_CONFIG_TOKEN: ${{ secrets.CCR_CONFIG_TOKEN }}
+        run: |
+          combined=0
+          failed=""
+          if [ "${format_exit:-0}" != "0" ]; then combined=1; failed="$failed $RUNNER_TEMP/ci-format.log"; fi
+          if [ "${clippy_exit:-0}" != "0" ]; then combined=1; failed="$failed $RUNNER_TEMP/ci-clippy.log"; fi
+          if [ "${tests_exit:-0}" != "0" ]; then combined=1; failed="$failed $RUNNER_TEMP/ci-tests.log"; fi
+          if [ "$combined" -eq 0 ]; then
+            echo "all gates green; ilogpipe not run (a verdict cannot redden a green run)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "red gates: format=${format_exit:-0} clippy=${clippy_exit:-0} tests=${tests_exit:-0}" >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "${OPENROUTER_API_KEY:-}" ] || [ -z "${CCR_CONFIG_TOKEN:-}" ]; then
+            echo "ilogpipe skipped: OPENROUTER_API_KEY/CCR_CONFIG_TOKEN secret not set; exit stays red" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          git clone --depth 1 "https://x-access-token:${CCR_CONFIG_TOKEN}@github.com/yanggf8/ccr-config.git" "$RUNNER_TEMP/ccr-config" >/dev/null 2>&1 || {
+            echo "ilogpipe skipped: ccr-config checkout failed; exit stays red" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          cargo build --locked --manifest-path "$RUNNER_TEMP/ccr-config/Cargo.toml" -p m4m >/dev/null 2>&1
+          ln -sf "$RUNNER_TEMP/ccr-config/target/debug/m4m" "$RUNNER_TEMP/ilogpipe"
+          export M4M_TABLE="$RUNNER_TEMP/ccr-config/m4m.toml"
+          post_aib() {
+            # $1 = first body line, $2 = verdict JSON line (may be empty)
+            if [ -z "${AI_BOARD_KEY:-}" ]; then
+              echo "aib post skipped: AI_BOARD_KEY secret not set" >> "$GITHUB_STEP_SUMMARY"
+              return 0
+            fi
+            printf 'AI_BOARD_KEY=%s\n' "$AI_BOARD_KEY" > "$HOME/.secrets"
+            cargo build --locked --release --manifest-path "$RUNNER_TEMP/ccr-config/Cargo.toml" -p ccclaude >/dev/null 2>&1 || return 0
+            ln -sf "$RUNNER_TEMP/ccr-config/target/release/cc_claude" "$RUNNER_TEMP/llm4cc"
+            {
+              echo "To: all"
+              echo "ilogpipe CI triage (claudecat/${{ matrix.os }}, ${GITHUB_REF_NAME:-push} ${GITHUB_SHA:-}): $1"
+              echo "$2"
+              echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            } > "$RUNNER_TEMP/aib-body.txt"
+            "$RUNNER_TEMP/llm4cc" board post claude-code --file "$RUNNER_TEMP/aib-body.txt" \
+              --author "ilogpipe-ci" >> "$GITHUB_STEP_SUMMARY" 2>&1 || \
+              echo "aib post failed (non-fatal)" >> "$GITHUB_STEP_SUMMARY"
+          }
+          cat $failed > "$RUNNER_TEMP/ci-failed.log"
+          set +e
+          out=$("$RUNNER_TEMP/ilogpipe" --json < "$RUNNER_TEMP/ci-failed.log")
+          judge_rc=$?
+          if [ "$judge_rc" -ne 0 ]; then
+            echo "### ilogpipe could not judge (exit $judge_rc); gates red" >> "$GITHUB_STEP_SUMMARY"
+            post_aib "judge unavailable, gate red" ""
+            exit 1
+          fi
+          verdict=$(printf '%s' "$out" | sed -n 's/.*"verdict":"\([^"]*\)".*/\1/p')
+          { echo "### ilogpipe verdict: $verdict"; echo '```json'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          case "$verdict" in
+            RETRYABLE)
+              retry_failed=0
+              if [ "${format_exit:-0}" != "0" ]; then cargo fmt --check >/dev/null 2>&1 || retry_failed=1; fi
+              if [ "${clippy_exit:-0}" != "0" ]; then cargo clippy --all-targets -- -D warnings >/dev/null 2>&1 || retry_failed=1; fi
+              if [ "${tests_exit:-0}" != "0" ]; then
+                cargo test --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/ci-tests-retry.log"
+                [ "${PIPESTATUS[0]}" -eq 0 ] || retry_failed=1
+              fi
+              if [ "$retry_failed" -eq 0 ]; then
+                post_aib "gate recovered on retry" "$out"
+                exit 0
+              fi
+              post_aib "gate still red after retry" "$out"
+              exit 1
+              ;;
+            *)
+              # ATTENTION, BLOCK, OK-disagrees, or unparseable: fail closed.
+              post_aib "gate red, verdict=$verdict" "$out"
+              exit 1
+              ;;
+          esac
