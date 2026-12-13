@@ -2423,7 +2423,7 @@ fn restart_plan(env: &Env, row: &SessionRow) -> Result<RestartPlan, String> {
                     .filter(|p| p.window_id == *only)
                     .find(|p| p.active)
                     .or_else(|| session.iter().copied().find(|p| p.window_id == *only))
-                    .map(|p| p.clone()),
+                    .cloned(),
                 _ => {
                     let pane_pids: Vec<u32> = session.iter().map(|p| p.pane_pid).collect();
                     if outermost(&procs, &claudes_below(&procs, &pane_pids)).is_empty() {
@@ -2454,7 +2454,7 @@ fn restart_plan(env: &Env, row: &SessionRow) -> Result<RestartPlan, String> {
     }
     match outermost(&procs, &claudes_below(&procs, &[pane.pane_pid])).as_slice() {
         [] => {
-            return Ok(RestartPlan::EnsureOnly {
+            Ok(RestartPlan::EnsureOnly {
                 pane_pid: Some(pane.pane_pid),
             })
         }
