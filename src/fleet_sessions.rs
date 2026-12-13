@@ -2265,6 +2265,14 @@ pub fn sessions_lines(
                 .undesired_sessions
                 .iter()
                 .flatten()
+                // a desired row for the same (host, session) already carries this claude on
+                // its own line (from this snapshot's word, or told not told where the row is
+                // newer than the snapshot): the stale undesired line is not a second one
+                .filter(|u| {
+                    !rows
+                        .iter()
+                        .any(|r| r.host == row.host && r.session == u.tmux)
+                })
                 .map(move |u| {
                     let told = ActualState {
                         running: Some(u.running),
@@ -5088,6 +5096,63 @@ mod tests {
         );
         assert!(told[0].actual.is_none());
         assert_eq!(beyond.len(), 1, "only gpu's snapshot told of one");
+    }
+
+    /// An undesired snapshot entry whose (host, session) a desired row now names is the
+    /// row's own claude as of the snapshot: one line, the row's, never two. An entry no row
+    /// names is still its own line, fresh or stale alike.
+    #[test]
+    fn an_undesired_entry_a_desired_row_now_names_is_not_a_second_line() {
+        let stray = |pid: u32| UndesiredSession {
+            tmux: "bsr".to_owned(),
+            pid,
+            cwd: Some("/home/u/bsr".to_owned()),
+            running: true,
+            activity_at: Some("2026-11-20T10:00:00Z".to_owned()),
+            health: Some("idle".to_owned()),
+            health_unknown: None,
+            flag: "running-not-desired".to_owned(),
+        };
+        // (a) a fresh snapshot, taken before the row was set: the undesired entry is stale
+        // word of the row's own claude, and the row's line is the only one
+        let rows = vec![a_row("nuc", "bsr", None)];
+        let snapshots = vec![a_snapshot("nuc", 60, vec![], vec![stray(9)])];
+        let (lines, undesired) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].session, "bsr");
+        assert!(lines[0].row.is_some());
+        assert!(undesired.is_empty(), "{undesired:?}");
+        // (b) no desired row names it: still listed, as ainews & co. before registration
+        let (lines, undesired) = sessions_lines(&[], Some(&snapshots), LISTING_NOW, 30 * 60);
+        assert!(lines.is_empty());
+        assert_eq!(undesired.len(), 1);
+        assert_eq!(undesired[0].session, "bsr");
+        assert!(undesired[0].row.is_none());
+        let (lines, undesired) = sessions_lines(
+            &[a_row("gpu", "bsr", None)],
+            Some(&snapshots),
+            LISTING_NOW,
+            30 * 60,
+        );
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            undesired.len(),
+            1,
+            "another host's row is not this snapshot's"
+        );
+        // (c) a stale snapshot: the row wins there too, its last_seen kept as the row logic
+        // already keeps it, and no second stale line stands beside it
+        let snapshots = vec![a_snapshot(
+            "nuc",
+            7200,
+            vec![desired("bsr", None, Some(true), Some("busy"), None)],
+            vec![stray(9)],
+        )];
+        let (lines, undesired) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].run_state, RunState::Stale);
+        assert_eq!(lines[0].last_seen.as_ref().and_then(|a| a.pid), Some(4242));
+        assert!(undesired.is_empty(), "{undesired:?}");
     }
 
     #[test]

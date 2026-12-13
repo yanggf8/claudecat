@@ -4900,6 +4900,7 @@ mod tests {
                 hold: None,
                 release: None,
                 retry: None,
+                restart: None,
                 paths: self.paths.clone(),
                 home: self.home.clone(),
                 allow: &self.allow,

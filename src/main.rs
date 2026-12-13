@@ -262,6 +262,14 @@ enum SessionsAction {
         host: String,
         session: String,
     },
+    /// Restart a session on this machine to apply its row as it stands now: exit its idle
+    /// claude (`/exit`) and start it again through ensure; a busy claude or one with a
+    /// dialog waiting is refused, with nothing typed
+    Restart {
+        /// Host the session runs on (`.` is this machine; another host is refused)
+        host: String,
+        session: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -664,6 +672,9 @@ fn main() {
                 Some(SessionsAction::Rm { host, session }) => {
                     claudecat::fleet_cmd::sessions_rm(&host, &session)
                 }
+                Some(SessionsAction::Restart { host, session }) => {
+                    claudecat::fleet_cmd::sessions_restart(&host, &session)
+                }
             },
             Some(FleetAction::Ensure {
                 boot,
@@ -682,6 +693,7 @@ fn main() {
                 hold,
                 release,
                 retry,
+                restart: None,
                 confirm_timeout: confirm_timeout_secs.map(std::time::Duration::from_secs),
                 now,
                 tmux_wait: tmux_wait_secs.map(std::time::Duration::from_secs),

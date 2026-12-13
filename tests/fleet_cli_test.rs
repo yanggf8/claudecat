@@ -4046,7 +4046,10 @@ fn set_warns_when_no_machine_has_pushed_under_the_host() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(
         text(&o.stderr).lines().collect::<Vec<_>>(),
-        ["fleet sessions set: warning: no machine has pushed under host `nuc`; it must be that machine's own name"]
+        [
+            "fleet sessions set: warning: no machine has pushed under host `nuc`; it must be that machine's own name",
+            "fleet sessions set: nuc/s has no group; give one with `claudecat fleet sessions set … --group <name>` (`set` replaces the whole row)",
+        ]
     );
     // once a machine pushes under the name there is nothing to say; `.` is this machine's name
     exec(&db, claudecat::fleet_store::CREATE_SQL);
@@ -4067,7 +4070,13 @@ fn set_warns_when_no_machine_has_pushed_under_the_host() {
     }
     let o = run(&db.stub, &set);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
-    assert_eq!(text(&o.stderr), "", "{}", text(&o.stdout));
+    // the host warning is gone; the no-group hint of this `set` (no --group) is still said
+    assert_eq!(
+        text(&o.stderr),
+        "fleet sessions set: nuc/s has no group; give one with `claudecat fleet sessions set … --group <name>` (`set` replaces the whole row)\n",
+        "{}",
+        text(&o.stdout)
+    );
     let o = run(
         &db.stub,
         &[
@@ -4075,7 +4084,13 @@ fn set_warns_when_no_machine_has_pushed_under_the_host() {
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
-    assert_eq!(text(&o.stderr), "");
+    assert_eq!(
+        text(&o.stderr),
+        format!(
+            "fleet sessions set: {}/s2 has no group; give one with `claudecat fleet sessions set … --group <name>` (`set` replaces the whole row)\n",
+            this_host()
+        )
+    );
 }
 
 #[test]
@@ -4470,10 +4485,7 @@ fn sessions_listing_without_readable_snapshots_warns_once_and_shows_dashes() {
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(
         text(&o.stderr).lines().collect::<Vec<_>>(),
-        [
-            "fleet sessions: the snapshots cannot be read (fleet sessions: Turso statement failed: cannot reach Turso); what actually runs is not shown",
-            "fleet sessions: nuc/bsrnuc has no group; give one with `claudecat fleet sessions set … --group <name>` (`set` replaces the whole row)",
-        ]
+        ["fleet sessions: the snapshots cannot be read (fleet sessions: Turso statement failed: cannot reach Turso); what actually runs is not shown"]
     );
     assert_eq!(
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
@@ -4676,17 +4688,10 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
         (1, "nuc", "new")
     );
     let hint = "fleet sessions: the old table `claudecat_fleet_sessions` is still there; it is neither read nor written -- drop it once you have checked its rows";
-    let no_group = "fleet sessions: nuc/new has no group; give one with `claudecat fleet sessions set … --group <name>` (`set` replaces the whole row)";
-    assert_eq!(
-        text(&o.stderr).lines().collect::<Vec<_>>(),
-        [hint, no_group]
-    );
+    assert_eq!(text(&o.stderr).lines().collect::<Vec<_>>(), [hint]);
     let o = run(&db.stub, &["fleet", "sessions"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
-    assert_eq!(
-        text(&o.stderr).lines().collect::<Vec<_>>(),
-        [hint, no_group]
-    );
+    assert_eq!(text(&o.stderr).lines().collect::<Vec<_>>(), [hint]);
     assert_eq!(
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
         [
@@ -4703,17 +4708,20 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
         "{}",
         text(&o.stderr)
     );
-    run(
+    let o = run(
         &clean.stub,
         &[
             "fleet", "sessions", "set", "nuc", "s", "--dir", "/x", "--name", "n",
         ],
     );
-    let o = run(&clean.stub, &["fleet", "sessions"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(
         text(&o.stderr),
-        "fleet sessions: nuc/s has no group; give one with `claudecat fleet sessions set … --group <name>` (`set` replaces the whole row)\n"
+        "fleet sessions set: warning: no machine has pushed under host `nuc`; it must be that machine's own name\nfleet sessions set: nuc/s has no group; give one with `claudecat fleet sessions set … --group <name>` (`set` replaces the whole row)\n"
     );
+    // and not again on the listing
+    let o = run(&clean.stub, &["fleet", "sessions"]);
+    assert_eq!(text(&o.stderr), "");
 }
 
 /// A nickname is shown beside its host in the `fleet` table and JSON, the table lined up by
@@ -14562,33 +14570,38 @@ fn sessions_set_group_and_aliases_round_trip_clear_and_are_checked() {
 }
 
 #[test]
-fn sessions_listing_reminds_once_of_each_enabled_row_without_a_group() {
+fn sessions_set_reminds_once_of_a_row_saved_without_a_group_and_listings_do_not() {
     let db = sqlited();
-    for (host, session, extra) in [
-        ("nuc", "bare", &[][..]),
-        ("nuc", "grouped", &["--group", "bsr"][..]),
-        ("nuc", "off", &["--disable"][..]),
-        ("gpu", "far", &["--aib-alias", "NUC"][..]),
+    // the hint: once, on the `set` that saves the row without a group; a grouped row gets
+    // none, and no listing repeats it
+    for (host, session, extra, reminded) in [
+        ("nuc", "bare", &[][..], true),
+        ("nuc", "grouped", &["--group", "bsr"][..], false),
+        ("nuc", "off", &["--disable"][..], true),
+        ("gpu", "far", &["--aib-alias", "NUC"][..], true),
     ] {
         let (code, _, err) = set_in(&db, host, session, extra);
         assert_eq!(code, 0, "{err}");
+        let hint = format!(
+            "fleet sessions set: {host}/{session} has no group; give one with `claudecat fleet sessions set … --group <name>` (`set` replaces the whole row)"
+        );
+        assert_eq!(err.contains(&hint), reminded, "{host}/{session}: {err}");
+        assert_eq!(err.matches("has no group").count(), usize::from(reminded));
     }
-    let reminded = |args: &[&str]| -> Vec<String> {
+    for args in [
+        &["fleet", "sessions"][..],
+        &["fleet", "sessions", "--json"][..],
+        &["fleet", "sessions", "--host", "nuc"][..],
+    ] {
         let o = run(&db.stub, args);
         assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
         assert!(!text(&o.stdout).contains("has no group"));
-        text(&o.stderr)
-            .lines()
-            .filter(|l| l.contains("has no group"))
-            .map(|l| l.split(';').next().unwrap().to_owned())
-            .collect()
-    };
-    let far = "fleet sessions: gpu/far has no group";
-    let bare = "fleet sessions: nuc/bare has no group";
-    assert_eq!(reminded(&["fleet", "sessions"]), [far, bare]);
-    assert_eq!(reminded(&["fleet", "sessions", "--json"]), [far, bare]);
-    // only of what is listed
-    assert_eq!(reminded(&["fleet", "sessions", "--host", "nuc"]), [bare]);
+        assert!(
+            !text(&o.stderr).contains("has no group"),
+            "a listing never repeats the hint: {}",
+            text(&o.stderr)
+        );
+    }
 }
 
 /// The listing of this machine reads the running claude's environment (a fake /proc here) and
@@ -14863,10 +14876,8 @@ fn an_invalid_row_gets_no_aib_name_and_no_group_reminder() {
     assert_eq!(of("bare")["aib_name"], "bare");
     let err = text(&o.stderr);
     let reminded: Vec<&str> = err.lines().filter(|l| l.contains("has no group")).collect();
-    assert_eq!(reminded.len(), 1, "{err}");
-    assert!(reminded[0].contains("nuc/bare"), "{err}");
     assert!(
-        !err.contains("nuc/badrow"),
-        "no reminder of an invalid row: {err}"
+        reminded.is_empty(),
+        "a listing gives no group reminder, of a valid row or an invalid one: {err}"
     );
 }

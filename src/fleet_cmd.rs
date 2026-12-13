@@ -1574,21 +1574,8 @@ pub fn sessions_cmd(host: Option<String>, squad: Option<String>, json: bool) -> 
     note_aib(&mut lines, &home, me.as_deref(), &|pid, pid_start| {
         procs.claude_aib_name(pid, pid_start)
     });
-    // a group is never guessed from the session's name: an enabled, valid row without one is
-    // said. An invalid row is not: ensure would not start it, so it has no group to miss.
-    for row in rows
-        .iter()
-        .filter(|r| r.state == "ok" && r.enabled == Some(true))
-    {
-        if row.group.is_none() {
-            let _ = writeln!(
-                std::io::stderr(),
-                "fleet sessions: {}/{} has no group; give one with `claudecat fleet sessions set … --group <name>` (`set` replaces the whole row)",
-                printable(&row.host),
-                printable(&row.session)
-            );
-        }
-    }
+    // no group hint here: it is said once, when the row is saved (`sessions_set`), not on
+    // every listing of a row that has none
     // the supervisor's state, read once: a line above the table, or a `supervisor` object in
     // each row of the JSON (which stays the array it always was, like `fleet --json`)
     let supervisor = crate::fleet_afk::read_at(now);
@@ -1750,6 +1737,16 @@ pub fn sessions_set(given: SessionSet) -> i32 {
             );
         }
     }
+    // a group is never guessed from the session's name: said once, here where the row is
+    // saved without one, not on every listing
+    if row.group.is_none() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "fleet sessions set: {}/{} has no group; give one with `claudecat fleet sessions set … --group <name>` (`set` replaces the whole row)",
+            printable(&row.host),
+            printable(&row.session)
+        );
+    }
     let window = row
         .window
         .as_deref()
@@ -1828,6 +1825,20 @@ pub fn sessions_rm(host: &str, session: &str) -> i32 {
         )),
         Err(e) => fail(&e),
     }
+}
+
+/// Restart one desired session on this machine: exit its idle claude (`/exit`) and let the
+/// ordinary ensure path start it again under the row as it stands now (a changed env, args
+/// or name). This machine only — `.` or this machine's own name; another host is refused
+/// here, naming the machine to run it on. A busy claude or one with a dialog waiting is
+/// refused under the ensure lock, with nothing typed (`fleet_ensure::restart_before_ensure`).
+pub fn sessions_restart(host: &str, session: &str) -> i32 {
+    let what = "sessions restart";
+    let host = match check_key("SESSION", session).and_then(|()| host_arg(host)) {
+        Ok(h) => h,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    crate::fleet_ensure::restart_cmd(host, session.to_owned())
 }
 
 /// Every known host and how it is reached: a table, or JSON.

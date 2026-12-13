@@ -243,6 +243,11 @@ pub trait Tmux {
     fn start_session(&self, session: &str, dir: &str) -> Result<(), String>;
     /// `new-window -d -t <$id> -n <window> -c <dir>`, in a scope; the window keeps its name.
     fn new_window(&self, session_id: &str, window: &str, dir: &str) -> Result<(), String>;
+    /// `rename-window -t <@id> <window>`; the window keeps its name (`automatic-rename` off).
+    /// A tmux that cannot rename it says so: the default.
+    fn rename_window(&self, _window_id: &str, _window: &str) -> Result<(), String> {
+        Err("rename-window is not supported".to_owned())
+    }
     /// `send-keys -t <%id> -l -- '<line>'`, then `Enter`, in one tmux command that tmux runs
     /// only while `guard` holds at that instant. `Ok(Refused)`: nothing was typed.
     fn send(&self, pane_id: &str, line: &str, guard: &Guard) -> Result<Sent, String>;
@@ -905,6 +910,12 @@ impl Tmux for RealTmux<'_> {
             .window_named(session_id, window)?
             .ok_or_else(|| format!("the new window `{window}` is not in session {session_id}"))?;
         self.pin_window_name(&created)
+    }
+
+    fn rename_window(&self, window_id: &str, window: &str) -> Result<(), String> {
+        self.checked(&["rename-window", "-t", window_id, window])
+            .map(|_| ())?;
+        self.pin_window_name(window_id)
     }
 
     fn send(&self, pane_id: &str, line: &str, guard: &Guard) -> Result<Sent, String> {

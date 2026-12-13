@@ -11,8 +11,8 @@ use crate::fleet_sessions::{
 };
 use crate::fleet_store::{resolve_config, Store, UreqHttp};
 use crate::fleet_tmux::{
-    within_deadline, ChildWatch, Client, DirectScope, Guard, Pane, RealTmux, ScopeRunner, Sent,
-    Systemd, SystemdHost, SystemdScope, Tmux,
+    within_deadline, ChildWatch, Client, DirectScope, Guard, Keys, Pane, RealTmux, ScopeRunner,
+    Sent, Systemd, SystemdHost, SystemdScope, Tmux,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -232,6 +232,9 @@ pub struct Env<'a> {
     pub hold: Option<String>,
     pub release: Option<String>,
     pub retry: Option<String>,
+    /// `fleet sessions restart <host> <session>`, resolved: the idle claude of that row is
+    /// exited (`/exit`) under the lock, then an ordinary ensure run starts it again.
+    pub restart: Option<(String, String)>,
     pub paths: Paths,
     pub home: String,
     pub allow: &'a Allow,
@@ -1665,9 +1668,16 @@ fn still_starting(env: &Env, made: Option<u64>) -> bool {
 /// `new-session -d -s <session> -c <dir>` when the session is not there, then
 /// `new-window -d -t <$id> -n <window> -c <dir>` for a row that names a window the session
 /// has not. Both may start a server, so both go through the scope.
+///
+/// A session that is already there with exactly one window and none of the row's name — its
+/// claude exited and tmux renamed the window after the shell (`zsh` for `claude`) — has
+/// that one window renamed to the row's name and reused, not a second empty window beside
+/// it. With several windows nothing is guessed among them: the named window is created,
+/// as before.
 fn create_target(env: &Env, row: &SessionRow) -> Result<(), String> {
     let dir = expand(&row.dir, &env.home);
     let panes = env.tmux.panes()?;
+    let existed = panes.iter().any(|p| p.session == row.session);
     let session_id = match panes.iter().find(|p| p.session == row.session) {
         Some(pane) => pane.session_id.clone(),
         None => {
@@ -1687,7 +1697,23 @@ fn create_target(env: &Env, row: &SessionRow) -> Result<(), String> {
         }
     };
     if let Some(window) = &row.window {
-        env.tmux.new_window(&session_id, window, &dir)?;
+        let named = existed
+            && panes
+                .iter()
+                .any(|p| p.session == row.session && p.window == *window);
+        // the session's one window, by id, where there is exactly one
+        let mut windows: Vec<&str> = panes
+            .iter()
+            .filter(|p| p.session == row.session)
+            .map(|p| p.window_id.as_str())
+            .collect();
+        windows.sort_unstable();
+        windows.dedup();
+        match (existed && !named, windows.as_slice()) {
+            (true, [only]) => env.tmux.rename_window(only, window)?,
+            _ if !named => env.tmux.new_window(&session_id, window, &dir)?,
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -2101,6 +2127,19 @@ pub fn run(env: &Env) -> i32 {
         let why = "this machine's host name cannot be determined";
         return gave_up(env, Some(booted_at), why, Found::default());
     }
+    // `fleet sessions restart`, under the lock: refuse (busy, a dialog, another host, no
+    // row) or exit the idle claude and wait for it; the ordinary run below then starts it
+    // under the row as it stands now (env, args, name). A refusal types nothing.
+    let mut restarted: Option<Restarted> = None;
+    if let Some((host, session)) = env.restart.clone() {
+        match restart_before_ensure(env, &host, &session) {
+            Ok(done) => restarted = Some(done),
+            Err(line) => {
+                say(line);
+                return 1;
+            }
+        }
+    }
     let before = crate::fleet_report::before_boot(&env.paths.claude_panes(), &identity);
     let attempts = if env.boot && !env.dry_run {
         BOOT_ATTEMPTS
@@ -2162,6 +2201,30 @@ pub fn run(env: &Env) -> i32 {
             // rows that were not checked are neither failing nor over it: nothing is said
             crate::fleet_report::tell_ensure(env, listed, checks, &report);
         }
+    }
+    // the restart this run carried, with the pid the ensure run left in the pane
+    if let Some(done) = &restarted {
+        let new_pid = done.pane_pid.and_then(|pane_pid| {
+            let procs = env.procs.snapshot();
+            crate::fleet_actual::outermost(
+                &procs,
+                &crate::fleet_actual::claudes_below(&procs, &[pane_pid]),
+            )
+            .into_iter()
+            .next()
+        });
+        let transition = match (done.old_pid, new_pid) {
+            (Some(old), Some(new)) => format!("pid {old} -> pid {new}"),
+            (Some(old), None) => format!(
+                "pid {old} exited; no new claude is running there (see the ensure lines above)"
+            ),
+            (None, Some(new)) => format!("no claude was running; started pid {new}"),
+            (None, None) => "no claude is running there (see the ensure lines above)".to_owned(),
+        };
+        say(format!(
+            "fleet sessions restart: {}/{}: {transition}",
+            done.host, done.session
+        ));
     }
     last.code
 }
@@ -2300,6 +2363,278 @@ fn attempt(env: &Env, state: &mut StateFile, ran: &mut Ran) -> Attempt {
         attempt.code = POSTCHECK_FAILED;
     }
     attempt
+}
+
+/// How long `fleet sessions restart` waits for the exited claude's pid to go.
+pub const RESTART_EXIT_WAIT_SECS: u64 = 20;
+
+/// What a restart does before the ordinary ensure run: start it (no claude there), or
+/// exit the idle one (`/exit` typed) so the ensure run starts it under the row again.
+enum RestartPlan {
+    EnsureOnly { pane_pid: Option<u32> },
+    Exit { pid: u32, pane: Pane, comm: String },
+}
+
+/// A restart whose exit (if any) is done: told with the new pid after the ensure run.
+struct Restarted {
+    host: String,
+    session: String,
+    old_pid: Option<u32>,
+    pane_pid: Option<u32>,
+}
+
+/// The restart decision for one running claude, from one reading: the pane it is in (the
+/// row's window, or the session's only window where the named one is gone — the window
+/// `create_target` reuses), its pid file's health and kind (idle at the prompt, with
+/// nothing in the background) and its screen (no dialog, not working). Anything else is
+/// a refusal (`Err`, nothing typed): busy, a dialog waiting, background shells a restart
+/// would kill, a claude that cannot be told idle, several claudes, a held or busy pane.
+/// No claude below the pane is `EnsureOnly`: the ensure run starts it.
+fn restart_plan(env: &Env, row: &SessionRow) -> Result<RestartPlan, String> {
+    use crate::fleet_actual::{
+        claude_files, claudes_below, outermost, API_ERROR, BUSY as HEALTH_BUSY, COMPACT_STUCK,
+        DIALOG, IDLE, IDLE_SHELLS, STATUS_IDLE, STATUS_SHELL,
+    };
+    let panes = env.tmux.panes()?;
+    let session: Vec<&Pane> = panes.iter().filter(|p| p.session == row.session).collect();
+    let procs = env.procs.snapshot();
+    let clients = env.tmux.clients().unwrap_or_default();
+    let view = View {
+        panes: &panes,
+        clients: &clients,
+        procs: &procs,
+        now: env.clock.now(),
+        attended_window: env.timing.attended_window,
+        home: &env.home,
+    };
+    let target = match view.target(row, &session) {
+        Ok(Some(pane)) => Some(pane.clone()),
+        Ok(None) => {
+            // the row's window is gone: the session's only window is the pane its claude
+            // is in (the one the ensure run will reuse and rename); with several, which
+            // pane a claude below the session is in is not guessed
+            let mut windows: Vec<&str> = session.iter().map(|p| p.window_id.as_str()).collect();
+            windows.sort_unstable();
+            windows.dedup();
+            match windows.as_slice() {
+                [only] => session
+                    .iter()
+                    .copied()
+                    .filter(|p| p.window_id == *only)
+                    .find(|p| p.active)
+                    .or_else(|| session.iter().copied().find(|p| p.window_id == *only))
+                    .map(|p| p.clone()),
+                _ => {
+                    let pane_pids: Vec<u32> = session.iter().map(|p| p.pane_pid).collect();
+                    if outermost(&procs, &claudes_below(&procs, &pane_pids)).is_empty() {
+                        None
+                    } else {
+                        return Err(printable(&format!(
+                            "a claude runs in session `{}` but not in a window that can be told apart; nothing is typed",
+                            row.session
+                        )));
+                    }
+                }
+            }
+        }
+        Err(reason) => return Err(printable(&reason)),
+    };
+    let Some(pane) = target else {
+        return Ok(RestartPlan::EnsureOnly { pane_pid: None });
+    };
+    if session.iter().any(|p| p.held) {
+        return Err(format!(
+            "session `{}` is held (@claudecat-hold); release it first (`fleet ensure --release {}`): nothing is typed",
+            printable(&row.session),
+            printable(&row.session)
+        ));
+    }
+    if pane.in_mode || pane.dead {
+        return Err("its pane is in a mode or dead (busy); nothing is typed".to_owned());
+    }
+    match outermost(&procs, &claudes_below(&procs, &[pane.pane_pid])).as_slice() {
+        [] => {
+            return Ok(RestartPlan::EnsureOnly {
+                pane_pid: Some(pane.pane_pid),
+            })
+        }
+        [pid] => {
+            let pid = *pid;
+            if !procs.is_foreground(pid) {
+                return Err(format!(
+                    "claude pid {pid} is not the foreground program of its pane; nothing is typed"
+                ));
+            }
+            match env.tmux.capture(&pane.pane_id) {
+                Ok(text) => {
+                    let screen = crate::fleet_wake::parse_screen(&text);
+                    if screen.dialog {
+                        return Err(
+                            "a dialog is waiting on its screen; answer it there first: nothing is typed"
+                                .to_owned(),
+                        );
+                    }
+                    if screen.working {
+                        return Err(
+                            "claude is working (busy); nothing is typed".to_owned()
+                        );
+                    }
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "its screen cannot be read ({e}), so a dialog waiting there cannot be told apart: nothing is typed"
+                    ))
+                }
+            }
+            let files = claude_files(
+                env.procs,
+                &procs,
+                &env.home,
+                pid,
+                env.clock.now(),
+                env.wake.stuck_secs,
+            );
+            if files.status.as_deref() == Some(STATUS_SHELL) {
+                return Err(format!(
+                    "claude pid {pid} is idle with background shells still running (status `{STATUS_SHELL}`); `/exit` would kill them: nothing is typed"
+                ));
+            }
+            match files.health.as_deref() {
+                Some(IDLE) => {}
+                Some(COMPACT_STUCK | API_ERROR) if files.status.as_deref() == Some(STATUS_IDLE) => {}
+                Some(DIALOG) => {
+                    return Err(
+                        "a dialog is waiting (health `dialog`); answer it there first: nothing is typed"
+                            .to_owned(),
+                    )
+                }
+                Some(HEALTH_BUSY) => {
+                    return Err("claude is busy; nothing is typed".to_owned())
+                }
+                Some(IDLE_SHELLS) => {
+                    return Err(format!(
+                        "claude pid {pid} is idle with background shells still running (health `{IDLE_SHELLS}`); `/exit` would kill them: nothing is typed"
+                    ))
+                }
+                other => {
+                    let status = files
+                        .status
+                        .as_deref()
+                        .map(|s| format!("status `{}`", printable(s)))
+                        .unwrap_or_else(|| "no status".to_owned());
+                    return Err(format!(
+                        "claude pid {pid} cannot be told idle (health {}, {status}); nothing is typed",
+                        other.unwrap_or("-")
+                    ));
+                }
+            }
+            let comm = procs.comm(pid).unwrap_or_default().to_owned();
+            Ok(RestartPlan::Exit { pid, pane, comm })
+        }
+        many => Err(format!(
+            "several claudes run below its pane ({many:?}); which is the row's cannot be told: nothing is typed"
+        )),
+    }
+}
+
+/// One restart, under the ensure lock and before its ordinary run: this machine only, the
+/// row there, an idle claude exited with `/exit` and waited for (at most
+/// `RESTART_EXIT_WAIT_SECS`), or nothing typed and the refusal as `Err` (said by the
+/// caller). A row with no claude running is left to the ensure run to start.
+fn restart_before_ensure(env: &Env, host: &str, session: &str) -> Result<Restarted, String> {
+    let me = env.self_host.as_deref().unwrap_or_default();
+    if host != me {
+        return Err(format!(
+            "fleet sessions restart: {host} is not this machine ({me}); a session can only be restarted on the machine it runs on: run `claudecat fleet sessions restart . {session}` on {host}"
+        ));
+    }
+    let who = format!("{host}/{session}");
+    let (cells, _from_copy) = desired_cells(env).map_err(|_| {
+        format!(
+            "fleet sessions restart: {who}: the desired sessions cannot be read; nothing is typed"
+        )
+    })?;
+    let cells: Vec<Value> = cells.iter().map(|c| Value::Array(c.clone())).collect();
+    let listed = read_cells(&cells, env.allow, &env.home, env.self_host.as_deref());
+    let Some(found) = listed
+        .iter()
+        .find(|l| l.host == host && l.session == session)
+    else {
+        return Err(format!(
+            "fleet sessions restart: {who}: no desired session is recorded; record one with `claudecat fleet sessions set {who} …` first: nothing is done"
+        ));
+    };
+    let Some(row) = found.row() else {
+        return Err(format!(
+            "fleet sessions restart: {who}: the recorded row is invalid ({}); fix it with `claudecat fleet sessions set …`: nothing is typed",
+            printable(found.reason.as_deref().unwrap_or("cannot be read"))
+        ));
+    };
+    if !row.enabled {
+        return Err(format!(
+            "fleet sessions restart: {who}: the row is disabled, so ensure would not start it again after an exit; enable it with `claudecat fleet sessions set …` (without --disable) first: nothing is typed"
+        ));
+    }
+    let plan = restart_plan(env, &row)
+        .map_err(|why| format!("fleet sessions restart: {who}: refused: {why}"))?;
+    match plan {
+        RestartPlan::EnsureOnly { pane_pid } => {
+            (env.say)(&format!(
+                "fleet sessions restart: {who}: no claude is running there; ensure will start it"
+            ));
+            Ok(Restarted {
+                host: host.to_owned(),
+                session: session.to_owned(),
+                old_pid: None,
+                pane_pid,
+            })
+        }
+        RestartPlan::Exit { pid, pane, comm } => {
+            (env.say)(&format!(
+                "fleet sessions restart: {who}: exiting idle claude pid {pid} (`/exit`); ensure will start it again under the row"
+            ));
+            let guard = Guard {
+                pane_pid: pane.pane_pid,
+                idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
+                comm,
+            };
+            for keys in [Keys::Literal("/exit"), Keys::Enter] {
+                match env.tmux.send_keys(&pane.pane_id, keys, &guard) {
+                    Ok(Sent::Typed) => {}
+                    Ok(Sent::Refused) => {
+                        return Err(format!(
+                            "fleet sessions restart: {who}: tmux's guard refused the keys into {} (the pane changed since it was read); nothing more is typed and ensure is not run",
+                            pane.pane_id
+                        ))
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "fleet sessions restart: {who}: the keys could not be sent into {}: {e}",
+                            pane.pane_id
+                        ))
+                    }
+                }
+            }
+            let deadline = env.clock.now() + RESTART_EXIT_WAIT_SECS;
+            loop {
+                if !env.procs.snapshot().procs.contains_key(&pid) {
+                    break;
+                }
+                if env.clock.now() >= deadline {
+                    return Err(format!(
+                        "fleet sessions restart: {who}: claude pid {pid} did not exit within {RESTART_EXIT_WAIT_SECS} s after `/exit`; ensure is not run (it is still there)"
+                    ));
+                }
+                env.clock.sleep(env.timing.poll_every);
+            }
+            Ok(Restarted {
+                host: host.to_owned(),
+                session: session.to_owned(),
+                old_pid: Some(pid),
+                pane_pid: Some(pane.pane_pid),
+            })
+        }
+    }
 }
 
 /// `--hold` / `--release`: `@claudecat-hold` on a session that exists; nothing else.
@@ -2688,6 +3023,8 @@ pub struct EnsureArgs {
     pub hold: Option<String>,
     pub release: Option<String>,
     pub retry: Option<String>,
+    /// `fleet sessions restart <host> <session>`, resolved (`.` already expanded).
+    pub restart: Option<(String, String)>,
     /// Tests: a short wait for claude after the keys.
     pub confirm_timeout: Option<Duration>,
     /// Tests: the moment the run is taken to start at.
@@ -2868,6 +3205,7 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
         hold: args.hold,
         release: args.release,
         retry: args.retry,
+        restart: args.restart.clone(),
         paths,
         home,
         allow: &allow,
@@ -2891,6 +3229,16 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
         supervisor: crate::fleet_afk::read_at(clock.now()),
     };
     run(&env)
+}
+
+/// `fleet sessions restart <host> <session>`: an ordinary ensure run on this machine that
+/// first exits the row's idle claude (`/exit`), so the run starts it under the row as it
+/// stands now. `host` is resolved (`.` already expanded by the caller).
+pub fn restart_cmd(host: String, session: String) -> i32 {
+    ensure_cmd(EnsureArgs {
+        restart: Some((host, session)),
+        ..EnsureArgs::default()
+    })
 }
 
 #[cfg(test)]
@@ -3399,6 +3747,23 @@ mod tests {
             Ok(())
         }
 
+        fn rename_window(&self, window_id: &str, window: &str) -> Result<(), String> {
+            self.0
+                .calls
+                .borrow_mut()
+                .push(format!("rename-window {window_id} {window}"));
+            for p in self
+                .0
+                .panes
+                .borrow_mut()
+                .iter_mut()
+                .filter(|p| p.window_id == window_id)
+            {
+                p.window = window.to_owned();
+            }
+            Ok(())
+        }
+
         fn send(&self, pane_id: &str, line: &str, guard: &Guard) -> Result<Sent, String> {
             self.0.calls.borrow_mut().push(format!("send {pane_id}"));
             self.0.guards.borrow_mut().push((
@@ -3709,6 +4074,7 @@ mod tests {
         hold: Option<String>,
         release: Option<String>,
         retry: Option<String>,
+        restart: Option<(String, String)>,
         no_marker: bool,
         no_runtime: bool,
         /// Another boot: a runtime directory made now.
@@ -4109,6 +4475,7 @@ mod tests {
                 hold: o.hold.clone(),
                 release: o.release.clone(),
                 retry: o.retry.clone(),
+                restart: o.restart.clone(),
                 paths,
                 home: home.clone(),
                 allow: &allow,
@@ -4452,9 +4819,66 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_missing_window_is_created_and_typed_into_not_the_sessions_first_window() {
+    fn a_sessions_only_window_renamed_after_its_shell_is_reused_under_the_rows_name() {
+        let h = H::new();
+        // the claude exited and tmux renamed its window after the shell (`0` stands in
+        // for that shell-named window here): the session's one window is reused
+        h.w.pane("bsr", "zsh", "zsh", None);
+        h.w.pane("plain", "0", "zsh", None);
+        let rows = vec![
+            with(cells("bsr", "~/w"), 2, text("claude")),
+            cells("plain", "~/p"),
+        ];
+        h.push(rows.clone());
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            states(&said),
+            [
+                ("bsr/claude".to_owned(), "started".to_owned()),
+                ("plain".to_owned(), "started".to_owned())
+            ]
+        );
+        // renamed and reused: no new window beside the stray shell one
+        assert!(
+            h.w.calls().contains(&"rename-window @1 claude".to_owned()),
+            "{:?}",
+            h.w.calls()
+        );
+        assert!(
+            !h.w.calls().iter().any(|c| c.starts_with("new-window")),
+            "{:?}",
+            h.w.calls()
+        );
+        assert_eq!(
+            h.w.sent(),
+            [
+                ("%1".to_owned(), expected(&h, &rows[0], "zsh")),
+                ("%2".to_owned(), expected(&h, &rows[1], "zsh"))
+            ]
+        );
+        // the pane typed into is the reused window's, now under the row's name; a login
+        // shell's argv[0] (`-zsh`) plays no part: it is `zsh` in comm
+        let reused =
+            h.w.panes
+                .borrow()
+                .iter()
+                .find(|p| p.pane_id == "%1")
+                .cloned()
+                .unwrap();
+        assert_eq!(
+            (reused.window.as_str(), reused.session_id.as_str()),
+            ("claude", "$1")
+        );
+        assert_eq!(h.w.panes.borrow().len(), 2, "no window was created");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_window_among_several_is_created_and_typed_into_not_a_window_guessed() {
         let h = H::new();
         h.w.pane("bsr", "0", "zsh", None);
+        h.w.pane("bsr", "other", "zsh", None);
         h.w.pane("plain", "0", "zsh", None);
         let rows = vec![
             with(cells("bsr", "~/w"), 2, text("claude")),
@@ -4475,11 +4899,16 @@ mod tests {
             "{:?}",
             h.w.calls()
         );
+        assert!(
+            !h.w.calls().iter().any(|c| c.starts_with("rename-window")),
+            "{:?}",
+            h.w.calls()
+        );
         assert_eq!(
             h.w.sent(),
             [
-                ("%3".to_owned(), expected(&h, &rows[0], "bash")),
-                ("%2".to_owned(), expected(&h, &rows[1], "zsh"))
+                ("%4".to_owned(), expected(&h, &rows[0], "bash")),
+                ("%3".to_owned(), expected(&h, &rows[1], "zsh"))
             ]
         );
         // the pane typed into is the new window's, in the row's directory; a login shell's
@@ -4488,14 +4917,144 @@ mod tests {
             h.w.panes
                 .borrow()
                 .iter()
-                .find(|p| p.pane_id == "%3")
+                .find(|p| p.pane_id == "%4")
                 .cloned()
                 .unwrap();
         assert_eq!(
             (created.window.as_str(), created.session_id.as_str()),
             ("claude", "$1")
         );
-        assert_eq!(h.w.procs.borrow().procs[&1003].comm, "bash");
+        assert_eq!(h.w.procs.borrow().procs[&1004].comm, "bash");
+    }
+
+    /// A claude of the row's session in its row's directory, its pid file saying `status`:
+    /// (claude pid, pane pid, pane id).
+    fn restart_claude(h: &H, session: &str, status: &str) -> (u32, u32, String) {
+        let dir = format!("{}/{session}", h.home());
+        let pane = h.w.pane(session, "0", "zsh", Some(&dir));
+        let claude = h.w.prog(pane, "claude", Some(&dir));
+        claude_files(h, claude, status, &dir, &[]);
+        let id = h.w.panes.borrow().last().unwrap().pane_id.clone();
+        (claude, pane, id)
+    }
+
+    fn restart_opts(host: &str, session: &str) -> Opts {
+        Opts {
+            restart: Some((host.to_owned(), session.to_owned())),
+            ..Opts::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restart_exits_an_idle_claude_and_ensure_starts_it_again_under_the_row() {
+        let h = H::new();
+        let (old, _, _) = restart_claude(&h, "bsr", "idle");
+        // `/exit` + Enter (presses 0 and 1) ends that claude, as a real one leaving does
+        after_press(&h, 1, move |w| w.kill(old));
+        let rows = my_rows(&["bsr"]);
+        // read twice: once for the restart's row, once for the ensure run it then makes
+        h.push(rows.clone());
+        h.push(rows.clone());
+        let (code, said) = h.run(&restart_opts("me", "bsr"));
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.keys(), ["type /exit", "Enter"], "{said:?}");
+        // the ordinary ensure run typed the row's start line into the same pane, and a new
+        // claude (the next pid the fake makes) runs there
+        assert_eq!(
+            h.w.sent(),
+            [
+                ("%1".to_owned(), "/exit".to_owned()),
+                ("%1".to_owned(), expected(&h, &rows[0], "zsh"))
+            ],
+            "{said:?}"
+        );
+        assert!(
+            said.iter()
+                .any(|l| l.contains(&format!("pid {old} -> pid 1003"))),
+            "{said:?}"
+        );
+        assert!(
+            !h.w.procs.borrow().procs.contains_key(&old),
+            "old claude gone"
+        );
+        assert_eq!(h.w.procs.borrow().procs[&1003].comm, "claude");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restart_with_no_claude_running_just_runs_ensure() {
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", Some(&format!("{}/bsr", h.home())));
+        let rows = my_rows(&["bsr"]);
+        h.push(rows.clone());
+        h.push(rows.clone());
+        let (code, said) = h.run(&restart_opts("me", "bsr"));
+        assert_eq!(code, 0, "{said:?}");
+        assert!(
+            h.w.keys().is_empty(),
+            "nothing typed but the start line: {said:?}"
+        );
+        assert_eq!(h.w.sent().len(), 1, "{said:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("no claude was running; started pid")),
+            "{said:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restart_refuses_a_busy_claude_and_a_dialog_and_types_nothing() {
+        for (status, said_word) in [("busy", "busy"), ("waiting", "dialog")] {
+            let h = H::new();
+            let (old, _, _) = restart_claude(&h, "bsr", status);
+            h.push(my_rows(&["bsr"]));
+            let (code, said) = h.run(&restart_opts("me", "bsr"));
+            assert_eq!(code, 1, "{status}: {said:?}");
+            assert!(
+                said.iter()
+                    .any(|l| l.contains("refused") && l.contains(said_word)),
+                "{status}: {said:?}"
+            );
+            assert!(
+                h.w.keys().is_empty() && h.w.sent().is_empty(),
+                "{status}: nothing was typed: {:?} {:?}",
+                h.w.keys(),
+                h.w.sent()
+            );
+            assert!(
+                h.w.procs.borrow().procs.contains_key(&old),
+                "{status}: the claude is still there"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restart_refuses_another_host_and_a_missing_row() {
+        // another host: refused before any row is read, naming the machine to run it on
+        let h = H::new();
+        let (code, said) = h.run(&restart_opts("other", "bsr"));
+        assert_eq!(code, 1, "{said:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("other is not this machine (me)")
+                    && l.contains("`claudecat fleet sessions restart . bsr` on other")),
+            "{said:?}"
+        );
+        assert_eq!(h.reads.get(), 0, "no row was read: {said:?}");
+        // this host, but no row for the session
+        let h = H::new();
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run(&restart_opts("me", "ghost"));
+        assert_eq!(code, 1, "{said:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("me/ghost") && l.contains("no desired session is recorded")),
+            "{said:?}"
+        );
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
     }
 
     #[cfg(target_os = "linux")]
