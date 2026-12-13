@@ -4958,6 +4958,8 @@ mod tests {
             health_unknown: None,
             wake: None,
             flag: flag.map(str::to_owned),
+            variant: None,
+            model: None,
         }
     }
 
@@ -5042,6 +5044,8 @@ mod tests {
             health_unknown: None,
             wake: None,
             flag: None,
+            variant: None,
+            model: None,
         };
         let (told, _) = sessions_lines(
             &[a_row("nuc", "bsr", None)],

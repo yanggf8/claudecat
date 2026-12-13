@@ -141,6 +141,89 @@ impl ProcSnapshot {
     }
 }
 
+/// Which kind of login a claude process runs with, as its environment tells it: a subscription
+/// (a real Claude account login, the only kind remote control works under) or a gateway
+/// (API-key/`ANTHROPIC_AUTH_TOKEN` auth, e.g. a router wrapper: remote control is off by
+/// design and is never a fault). Serialized as `"subscription"` / `"gateway"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeVariant {
+    Subscription,
+    Gateway,
+}
+
+impl ClaudeVariant {
+    pub fn name(self) -> &'static str {
+        match self {
+            ClaudeVariant::Subscription => "subscription",
+            ClaudeVariant::Gateway => "gateway",
+        }
+    }
+}
+
+/// The variant an environment tells: `Gateway` when the first `ANTHROPIC_AUTH_TOKEN` or
+/// `ANTHROPIC_API_KEY` it carries is non-empty (first value wins, as glibc `getenv` gives it),
+/// `Subscription` when the environment was read and neither is — only presence is ever looked
+/// at, the values themselves are discarded. `None`: nothing to read (an empty environment is
+/// cannot-tell, as `claude_aib_name` treats it).
+fn variant_from_environ(environ: &[u8]) -> Option<ClaudeVariant> {
+    if environ.is_empty() {
+        return None;
+    }
+    let mut auth_token: Option<bool> = None;
+    let mut api_key: Option<bool> = None;
+    for entry in environ.split(|byte| *byte == 0) {
+        if let Some(value) = entry.strip_prefix(b"ANTHROPIC_AUTH_TOKEN=".as_slice()) {
+            if auth_token.is_none() {
+                auth_token = Some(!value.is_empty());
+            }
+        } else if let Some(value) = entry.strip_prefix(b"ANTHROPIC_API_KEY=".as_slice()) {
+            if api_key.is_none() {
+                api_key = Some(!value.is_empty());
+            }
+        }
+    }
+    Some(if auth_token == Some(true) || api_key == Some(true) {
+        ClaudeVariant::Gateway
+    } else {
+        ClaudeVariant::Subscription
+    })
+}
+
+/// A model name worth recording: non-empty, at most 128 characters, no control characters.
+/// Anything else is cannot-tell, never a guess at what was meant.
+fn sanitized_model(value: &str) -> Option<String> {
+    if value.is_empty() || value.chars().count() > 128 || value.chars().any(char::is_control) {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+/// The one model a claude's `--settings` argument names: its `availableModels` array, only
+/// when it holds exactly one string. Several entries are ambiguous and told as none.
+fn model_from_settings(cmdline: &[u8]) -> Option<String> {
+    let mut words = cmdline.split(|byte| *byte == 0);
+    let flag = b"--settings".as_slice();
+    let settings = loop {
+        let word = words.next()?;
+        if word == flag {
+            break words.next()?;
+        }
+        if let Some([b'=', json @ ..]) = word.strip_prefix(flag) {
+            break json;
+        }
+    };
+    if settings.is_empty() {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(settings).ok()?;
+    let models = json.get("availableModels")?.as_array()?;
+    match models.as_slice() {
+        [only] => only.as_str().and_then(sanitized_model),
+        _ => None,
+    }
+}
+
 /// The process tree, read each time it is asked for: a pane is judged again right before
 /// anything is typed into it, and that judgement must not be an older one.
 pub trait ProcTree {
@@ -159,6 +242,24 @@ pub trait ProcTree {
     /// <name>` or `--remote-control=<name>` on its command line): only that one value is ever looked for. `None` where it
     /// cannot be told — no such flag with a value, or the command line cannot be read.
     fn remote_control_name(&self, _pid: u32) -> Option<String> {
+        None
+    }
+
+    /// Which kind of login a claude process runs with (`ClaudeVariant`), from the presence of
+    /// `ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_API_KEY` in its environment: only whether a value is
+    /// there and non-empty is ever looked at — the values are never retained, logged or
+    /// serialized. `None` where the environment cannot be read — another OS, another user,
+    /// unreadable — and no variant is then invented from ignorance.
+    fn claude_variant(&self, _pid: u32) -> Option<ClaudeVariant> {
+        None
+    }
+
+    /// The model a claude process runs with, where it can be told without guessing: a non-empty
+    /// `ANTHROPIC_MODEL` in its environment wins; failing that, the single entry of its
+    /// `--settings` argument's `availableModels`. `None` where it cannot be told — unreadable,
+    /// several entries, or a value that is not a sane model name. Model names are no secret;
+    /// nothing else of the environment or the command line is looked for.
+    fn claude_model(&self, _pid: u32) -> Option<String> {
         None
     }
 }
@@ -255,6 +356,37 @@ impl ProcTree for ProcFs {
                     .filter(|dir| dir.starts_with('/'))
                     .map(str::to_owned)
             })
+    }
+
+    fn claude_variant(&self, pid: u32) -> Option<ClaudeVariant> {
+        let dir = self.root.join(pid.to_string());
+        if fs::metadata(&dir).map(|m| m.uid()).ok() != Some(self.uid) {
+            return None;
+        }
+        let environ = fs::read(dir.join("environ")).ok()?;
+        variant_from_environ(&environ)
+    }
+
+    fn claude_model(&self, pid: u32) -> Option<String> {
+        let dir = self.root.join(pid.to_string());
+        if fs::metadata(&dir).map(|m| m.uid()).ok() != Some(self.uid) {
+            return None;
+        }
+        if let Ok(environ) = fs::read(dir.join("environ")) {
+            let key = b"ANTHROPIC_MODEL=".as_slice();
+            if let Some(value) = environ
+                .split(|byte| *byte == 0)
+                .filter_map(|entry| entry.strip_prefix(key))
+                .next()
+                .filter(|value| !value.is_empty())
+            {
+                // the environment names the model, even when what it names is not sane: that
+                // is cannot-tell, not a cue to guess from the command line instead
+                return std::str::from_utf8(value).ok().and_then(sanitized_model);
+            }
+        }
+        let cmdline = fs::read(dir.join("cmdline")).ok()?;
+        model_from_settings(&cmdline)
     }
 }
 
@@ -477,6 +609,105 @@ mod tests {
         assert_eq!(named(6, "claude\0--remote-control=\0fin\0"), None);
         assert_eq!(named(7, "claude\0--remote-control=--continue\0"), None);
         assert_eq!(named(8, "claude\0--remote-control-x=fin\0"), None);
+    }
+
+    #[test]
+    fn the_variant_and_model_are_read_from_a_claudes_environment_and_command_line() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("proc");
+        let work = t.path().join("work");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let procs = |pid: u32, environ: Option<&[u8]>, cmdline: &str| {
+            entry(
+                &root,
+                pid,
+                "claude",
+                1,
+                pid,
+                i64::from(pid),
+                Some(&work),
+                cmdline,
+            );
+            if let Some(environ) = environ {
+                fs::write(root.join(pid.to_string()).join("environ"), environ).unwrap();
+            }
+            ProcFs {
+                root: root.clone(),
+                uid: fs::metadata(&root).unwrap().uid(),
+            }
+        };
+        // a token in the environment: gateway; its model there wins over `--settings`
+        let p = procs(
+            20,
+            Some(b"ANTHROPIC_AUTH_TOKEN=x\0ANTHROPIC_MODEL=env-model\0"),
+            "claude\0--settings\0{\"availableModels\":[\"settings-model\"]}\0",
+        );
+        assert_eq!(p.claude_variant(20), Some(ClaudeVariant::Gateway));
+        assert_eq!(p.claude_model(20).as_deref(), Some("env-model"));
+        // no token variable: subscription; the single `--settings` model is the fallback
+        let p = procs(
+            21,
+            Some(b"HOME=/h\0"),
+            "claude\0--settings\0{\"availableModels\":[\"meta/muse-ember-1.1:free\"]}\0",
+        );
+        assert_eq!(p.claude_variant(21), Some(ClaudeVariant::Subscription));
+        assert_eq!(
+            p.claude_model(21).as_deref(),
+            Some("meta/muse-ember-1.1:free")
+        );
+        // an empty token value is no token; several `--settings` models are ambiguous: none
+        let p = procs(
+            22,
+            Some(b"ANTHROPIC_API_KEY=\0"),
+            "claude\0--settings={\"availableModels\":[\"a\",\"b\"]}\0",
+        );
+        assert_eq!(p.claude_variant(22), Some(ClaudeVariant::Subscription));
+        assert_eq!(p.claude_model(22), None, "several models: never guess");
+        // nothing to read in the environment: variant unknown, `--settings` still tells the model
+        let p = procs(
+            23,
+            None,
+            "claude\0--settings\0{\"availableModels\":[\"only\"]}\0",
+        );
+        assert_eq!(p.claude_variant(23), None);
+        assert_eq!(p.claude_model(23).as_deref(), Some("only"));
+        // a model the environment names but cannot be sane (a control character): none, and
+        // the command line is not then guessed from instead
+        let p = procs(
+            24,
+            Some(b"ANTHROPIC_MODEL=bad\x01model\0"),
+            "claude\0--settings\0{\"availableModels\":[\"settings-model\"]}\0",
+        );
+        assert_eq!(p.claude_variant(24), Some(ClaudeVariant::Subscription));
+        assert_eq!(p.claude_model(24), None);
+        // an overlong model is none too
+        let long = format!("ANTHROPIC_MODEL={}\0", "x".repeat(129));
+        let p = procs(25, Some(long.as_bytes()), "claude");
+        assert_eq!(p.claude_model(25), None, "longer than 128 characters");
+        // a token variable given twice: the first (empty) value is what `getenv` returns
+        let p = procs(
+            26,
+            Some(b"ANTHROPIC_AUTH_TOKEN=\0ANTHROPIC_AUTH_TOKEN=x\0"),
+            "claude",
+        );
+        assert_eq!(
+            p.claude_variant(26),
+            Some(ClaudeVariant::Subscription),
+            "the first value wins"
+        );
+        assert_eq!(
+            variant_from_environ(b""),
+            None,
+            "an empty environment tells nothing"
+        );
+        // another user's process is not read at all
+        let other = ProcFs {
+            root: root.clone(),
+            uid: fs::metadata(&root).unwrap().uid() + 1,
+        };
+        assert_eq!(other.claude_variant(20), None);
+        assert_eq!(other.claude_model(20), None);
     }
 
     struct S {

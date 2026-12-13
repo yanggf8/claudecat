@@ -4,7 +4,7 @@
 //! paths are given, so the whole flow runs on fakes in tests.
 use crate::fleet::{rfc3339_utc, tmux_session_for};
 use crate::fleet_allow::{allow_path, load_allow, Allow};
-use crate::fleet_proc::{ProcFs, ProcSnapshot, ProcTree};
+use crate::fleet_proc::{ClaudeVariant, ProcFs, ProcSnapshot, ProcTree};
 use crate::fleet_report::{Check, ClaudePane, Report, Verdict};
 use crate::fleet_sessions::{
     dir_key, expand, pane_command, printable, read_cells, Listed, SessionRow, Shell,
@@ -782,6 +782,9 @@ pub enum RemoteControl {
     On,
     /// A claude of the session whose file has no bridge session: remote control is off.
     Off(u32),
+    /// A claude of the session whose file has no bridge session, but which runs under a
+    /// gateway (API-token) login: remote control is not applicable to it, and never a fault.
+    Gateway(u32),
     /// No claude of the session has a file that can be read as its own.
     Unknown,
 }
@@ -793,8 +796,21 @@ pub enum RemoteControl {
 /// (`pid` equal and `procStart` equal where both are known): a file an earlier process of the
 /// same pid left is no answer. Claude Code's file is its own internal format, so a file that
 /// cannot be read is `Unknown`, never `Off`. Any claude that is on makes the session on.
-pub fn remote_control(procs: &ProcSnapshot, pane_pids: &[u32], sessions: &Path) -> RemoteControl {
+///
+/// The variant (`ProcTree::claude_variant`) is part of the judgement: a gateway claude (the
+/// router wrappers the fleet runs, logged in with an API token) has no remote control by
+/// design — it needs a subscription login — so its missing bridge is `Gateway`, never `Off`.
+/// A subscription claude keeps the rule above exactly, and one whose environment cannot be
+/// read (`Unknown` variant) is judged as before: no exemption is invented from ignorance. A
+/// subscription claude that is off outweighs a gateway one, as an on one outweighs both.
+pub fn remote_control(
+    tree: &dyn ProcTree,
+    procs: &ProcSnapshot,
+    pane_pids: &[u32],
+    sessions: &Path,
+) -> RemoteControl {
     let mut off = None;
+    let mut gateway = None;
     for pid in crate::fleet_actual::claudes_below(procs, pane_pids) {
         let Some(file) = fs::read_to_string(sessions.join(format!("{pid}.json")))
             .ok()
@@ -808,13 +824,23 @@ pub fn remote_control(procs: &ProcSnapshot, pane_pids: &[u32], sessions: &Path) 
         match file.get("bridgeSessionId") {
             Some(Value::String(id)) if !id.is_empty() => return RemoteControl::On,
             None | Some(Value::Null) | Some(Value::String(_)) => {
-                off.get_or_insert(pid);
+                if tree.claude_variant(pid) == Some(ClaudeVariant::Gateway) {
+                    gateway.get_or_insert(pid);
+                } else {
+                    off.get_or_insert(pid);
+                }
             }
             // a value of some other kind: not a format this build knows
             Some(_) => {}
         }
     }
-    off.map_or(RemoteControl::Unknown, RemoteControl::Off)
+    if let Some(pid) = off {
+        RemoteControl::Off(pid)
+    } else if let Some(pid) = gateway {
+        RemoteControl::Gateway(pid)
+    } else {
+        RemoteControl::Unknown
+    }
 }
 
 /// One desired session of this host as `fleet push` reports it (4.7): the desired state, and —
@@ -864,6 +890,18 @@ pub struct DesiredSession {
     /// `running-not-desired` (the row is disabled but a claude runs there); `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flag: Option<String>,
+    /// `subscription` or `gateway`: which kind of login the claude at `pid` runs under
+    /// (`fleet_proc::ClaudeVariant`), from the presence of an API-token variable in its
+    /// environment — never the value. `None` where no claude runs or the environment cannot
+    /// be read, or a build before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    /// The model that claude runs with, where it can be told without guessing
+    /// (`ANTHROPIC_MODEL`, else the single `--settings` `availableModels` entry). Informational:
+    /// it never changes a judgement. `None` where it cannot be told, or a build before this
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// A claude of this uid inside a tmux session no row of this host names, as the same report
@@ -1162,11 +1200,17 @@ fn settled(outcome: &mut RowOutcome, judged: &Judged) -> bool {
     true
 }
 
-/// 4.8 on a row whose Claude runs in its session: the pid of a claude there without the remote
-/// control the row asks for. `None`: the row does not ask, it is on, or it cannot be told.
-fn remote_control_off(view: &View, row: &SessionRow, sessions: &Path) -> Option<u32> {
+/// 4.8 on a row whose Claude runs in its session, from one reading: what the claude below the
+/// row's panes says of its remote control, under the variant rule (`remote_control`). The one
+/// place every `no-rc` judgement goes through.
+fn remote_control_result(
+    tree: &dyn ProcTree,
+    view: &View,
+    row: &SessionRow,
+    sessions: &Path,
+) -> RemoteControl {
     if !asks_remote_control(&row.args) {
-        return None;
+        return RemoteControl::Unknown;
     }
     let panes: Vec<u32> = view
         .panes
@@ -1174,14 +1218,47 @@ fn remote_control_off(view: &View, row: &SessionRow, sessions: &Path) -> Option<
         .filter(|p| p.session == row.session)
         .map(|p| p.pane_pid)
         .collect();
-    match remote_control(view.procs, &panes, sessions) {
+    remote_control(tree, view.procs, &panes, sessions)
+}
+
+/// The pid of a claude there without the remote control the row asks for. `None`: the row does
+/// not ask, it is on, it cannot be told, or the claude is a gateway one (remote control not
+/// applicable — see `remote_control_gateway`).
+fn remote_control_off(
+    tree: &dyn ProcTree,
+    view: &View,
+    row: &SessionRow,
+    sessions: &Path,
+) -> Option<u32> {
+    match remote_control_result(tree, view, row, sessions) {
         RemoteControl::Off(pid) => Some(pid),
-        RemoteControl::On | RemoteControl::Unknown => None,
+        RemoteControl::On | RemoteControl::Gateway(_) | RemoteControl::Unknown => None,
     }
 }
 
+/// The pid of a gateway claude there whose row asks for remote control it cannot have: told
+/// apart so the row's detail can say why it is not `no-rc`, never silently swallowed.
+fn remote_control_gateway(
+    tree: &dyn ProcTree,
+    view: &View,
+    row: &SessionRow,
+    sessions: &Path,
+) -> Option<u32> {
+    match remote_control_result(tree, view, row, sessions) {
+        RemoteControl::Gateway(pid) => Some(pid),
+        RemoteControl::On | RemoteControl::Off(_) | RemoteControl::Unknown => None,
+    }
+}
+
+/// Why a gateway claude is not told `no-rc`, as the row's detail carries it.
+fn gateway_rc_note(pid: u32) -> String {
+    format!("; gateway login (API token): remote control not applicable (claude pid {pid})")
+}
+
 /// 4.8 for ensure, from a reading of its own: an `ok` row whose Claude has remote control off
-/// becomes `no-rc`. A reading that fails leaves it `ok`: what cannot be told is not told.
+/// becomes `no-rc` — unless the Claude runs under a gateway login, whose remote control is off
+/// by design: it stays `ok`, and its detail says why. A reading that fails leaves it `ok`:
+/// what cannot be told is not told.
 fn remote_control_now(env: &Env, row: &SessionRow, outcome: &mut RowOutcome) {
     let Ok(panes) = env.tmux.panes() else {
         return;
@@ -1195,11 +1272,17 @@ fn remote_control_now(env: &Env, row: &SessionRow, outcome: &mut RowOutcome) {
         attended_window: env.timing.attended_window,
         home: &env.home,
     };
-    if let Some(pid) = remote_control_off(&view, row, &env.paths.claude_sessions) {
-        outcome.state = NO_RC;
-        outcome.detail = format!(
-            "claude runs in the session (pid {pid}), but remote control is off though the row asks for {REMOTE_CONTROL_FLAG}: turn it on there (/remote-control); ensure does not type into a running Claude"
-        );
+    match remote_control_result(env.procs, &view, row, &env.paths.claude_sessions) {
+        RemoteControl::Off(pid) => {
+            outcome.state = NO_RC;
+            outcome.detail = format!(
+                "claude runs in the session (pid {pid}), but remote control is off though the row asks for {REMOTE_CONTROL_FLAG}: turn it on there (/remote-control); ensure does not type into a running Claude"
+            );
+        }
+        RemoteControl::Gateway(pid) => {
+            outcome.detail.push_str(&gateway_rc_note(pid));
+        }
+        RemoteControl::On | RemoteControl::Unknown => {}
     }
 }
 
@@ -1207,9 +1290,10 @@ fn remote_control_now(env: &Env, row: &SessionRow, outcome: &mut RowOutcome) {
 /// outermost claude below the panes of its session (the test `judge` and the report go by) is the
 /// foreground program of its pane and runs under the remote control name the row asks for. A
 /// claude that has exited is not in the reading at all (`ProcFs`). A row without remote control
-/// stays what it was found (`no-rc`, exit 4), and so does one whose wake gave up: neither is a
-/// failure besides. A claude started a moment ago has not connected its remote control yet, so
-/// `started` is not asked whether it is off.
+/// stays what it was found (`no-rc`, exit 4) — a gateway claude (API-token login) is exempt,
+/// its detail saying remote control is not applicable to it — and so does one whose wake gave
+/// up: neither is a failure besides. A claude started a moment ago has not connected its
+/// remote control yet, so `started` is not asked whether it is off.
 fn check_row(env: &Env, view: &View, row: &SessionRow, outcome: &mut RowOutcome) -> Verdict {
     let session: Vec<&Pane> = view
         .panes
@@ -1276,8 +1360,15 @@ fn check_row(env: &Env, view: &View, row: &SessionRow, outcome: &mut RowOutcome)
     if front.is_empty() {
         return failed("claude is not the foreground program of its pane");
     }
-    if outcome.state == OK && remote_control_off(view, row, &env.paths.claude_sessions).is_some() {
+    if outcome.state == OK
+        && remote_control_off(env.procs, view, row, &env.paths.claude_sessions).is_some()
+    {
         outcome.state = NO_RC;
+    } else if outcome.state == OK && !outcome.detail.contains("gateway login") {
+        if let Some(pid) = remote_control_gateway(env.procs, view, row, &env.paths.claude_sessions)
+        {
+            outcome.detail.push_str(&gateway_rc_note(pid));
+        }
     }
     if outcome.state == NO_RC {
         return Verdict::Left(NO_RC);
@@ -2845,7 +2936,7 @@ pub fn desired_sessions(
     let rows = mine
         .iter()
         .map(|l| {
-            let name = state_name(&view, &state, l, sessions);
+            let name = state_name(procs, &view, &state, l, sessions);
             let row = l.row();
             // what actually runs below the session's panes, the same processes `judge` looks
             // below: told for a row that can be read — a disabled one too, whose Claude may run
@@ -2891,6 +2982,15 @@ pub fn desired_sessions(
                         .and_then(|e| e.wake.label())
                 })
                 .map(str::to_owned);
+            // the variant and model of that same running claude, where they can be told: the
+            // `pid` the actual-state reading above picked, so the snapshot says which kind of
+            // claude runs there (gateway/Ember router sessions read clearly in `--json`)
+            let variant = pid
+                .and_then(|p| procs.claude_variant(p))
+                .map(|v| v.name().to_owned());
+            let model = pid
+                .and_then(|p| procs.claude_model(p))
+                .map(|m| printable(&m));
             DesiredSession {
                 session: l.session.clone(),
                 window: l.window.clone(),
@@ -2904,6 +3004,8 @@ pub fn desired_sessions(
                 health_unknown,
                 wake,
                 flag: flag.map(str::to_owned),
+                variant,
+                model,
             }
         })
         .collect();
@@ -2915,7 +3017,13 @@ pub fn desired_sessions(
     Ok((rows, undesired))
 }
 
-fn state_name(view: &View, state: &StateFile, l: &Listed, sessions: &Path) -> &'static str {
+fn state_name(
+    tree: &dyn ProcTree,
+    view: &View,
+    state: &StateFile,
+    l: &Listed,
+    sessions: &Path,
+) -> &'static str {
     let Some(row) = l.row() else {
         return INVALID;
     };
@@ -2936,7 +3044,7 @@ fn state_name(view: &View, state: &StateFile, l: &Listed, sessions: &Path) -> &'
                 "missing"
             }
         }
-        Judged::ClaudeHere if remote_control_off(view, &row, sessions).is_some() => NO_RC,
+        Judged::ClaudeHere if remote_control_off(tree, view, &row, sessions).is_some() => NO_RC,
         Judged::ClaudeHere => OK,
         Judged::Elsewhere(..) => ELSEWHERE,
         Judged::Indeterminate(_) => INDETERMINATE,
@@ -3386,6 +3494,10 @@ mod tests {
         churn: Cell<bool>,
         /// The `--remote-control` name on the command line of a claude, by pid.
         rc_names: RefCell<BTreeMap<u32, String>>,
+        /// The login variant of a claude, by pid; absent is `None` (environment unreadable).
+        variants: RefCell<BTreeMap<u32, ClaudeVariant>>,
+        /// The model of a claude, by pid; absent is `None` (cannot be told).
+        models: RefCell<BTreeMap<u32, String>>,
     }
 
     impl W {
@@ -3429,6 +3541,8 @@ mod tests {
                 hidden: Cell::new(0),
                 churn: Cell::new(false),
                 rc_names: RefCell::new(BTreeMap::new()),
+                variants: RefCell::new(BTreeMap::new()),
+                models: RefCell::new(BTreeMap::new()),
             }
         }
 
@@ -4006,6 +4120,14 @@ mod tests {
 
         fn remote_control_name(&self, pid: u32) -> Option<String> {
             self.0.rc_names.borrow().get(&pid).cloned()
+        }
+
+        fn claude_variant(&self, pid: u32) -> Option<ClaudeVariant> {
+            self.0.variants.borrow().get(&pid).copied()
+        }
+
+        fn claude_model(&self, pid: u32) -> Option<String> {
+            self.0.models.borrow().get(&pid).cloned()
         }
     }
 
@@ -6889,6 +7011,8 @@ mod tests {
             health_unknown: None,
             wake: None,
             flag: None,
+            variant: None,
+            model: None,
         };
         assert_eq!(miss_count(&[row(INDETERMINATE), row(OK)]), 1);
         let outcome = |state: &'static str| RowOutcome {
@@ -7181,6 +7305,80 @@ mod tests {
         );
     }
 
+    /// A `bsr` whose claude runs under `variant` (absent: environment unreadable) and `model`,
+    /// its bridge session `bridge`: (ensure exit, ensure's state, the reported row, ensure's
+    /// lines). The report here reads through the fake tree, as `reported` does, so the variant
+    /// and model it records are the fake's.
+    #[cfg(target_os = "linux")]
+    fn rc_variant_round(
+        variant: Option<ClaudeVariant>,
+        bridge: Value,
+        model: Option<&str>,
+    ) -> (i32, String, DesiredSession, Vec<String>) {
+        let h = H::new();
+        let pane = h.w.pane("bsr", "0", "zsh", None);
+        let home = h.home();
+        let pid = h.w.prog(pane, "claude", Some(&format!("{home}/bsr")));
+        if let Some(variant) = variant {
+            h.w.variants.borrow_mut().insert(pid, variant);
+        }
+        if let Some(model) = model {
+            h.w.models.borrow_mut().insert(pid, model.to_owned());
+        }
+        session_file(&h, pid, json!({"pid": pid, "bridgeSessionId": bridge}));
+        h.push(vec![rc_cells("bsr")]);
+        let (code, said) = h.run(&Opts::default());
+        assert!(
+            h.w.sent().is_empty(),
+            "a running Claude is never typed into: {said:?}"
+        );
+        let reported = reported(&h);
+        (code, state(&said, "bsr").to_owned(), reported, said)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_gateway_claude_without_remote_control_is_not_no_rc_and_a_subscription_one_still_is() {
+        let ember = Some("meta/muse-ember-1.1:free");
+        // gateway (API-token login): remote control is not applicable, so no `no-rc` and no
+        // exit 4 — and the detail says why rather than swallowing it
+        let (code, said_state, told, said) =
+            rc_variant_round(Some(ClaudeVariant::Gateway), Value::Null, ember);
+        assert_eq!((code, said_state.as_str()), (0, OK), "{said:?}");
+        assert_eq!(told.state, OK);
+        assert_eq!(told.variant.as_deref(), Some("gateway"));
+        assert_eq!(told.model.as_deref(), ember, "the Ember model is recorded");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("gateway login (API token): remote control not applicable")),
+            "the exemption is told, not swallowed: {said:?}"
+        );
+        // subscription: judgement exactly as before, model or not — a model alone is no
+        // gateway proof
+        let (code, said_state, told, _) =
+            rc_variant_round(Some(ClaudeVariant::Subscription), Value::Null, ember);
+        assert_eq!((code, said_state.as_str()), (NO_RC_EXIT, NO_RC));
+        assert_eq!(told.state, NO_RC);
+        assert_eq!(told.variant.as_deref(), Some("subscription"));
+        assert_eq!(told.model.as_deref(), ember);
+        // environment unreadable (variant unknown): no exemption invented from ignorance, and
+        // nothing is recorded
+        let (code, said_state, told, _) = rc_variant_round(None, Value::Null, None);
+        assert_eq!((code, said_state.as_str()), (NO_RC_EXIT, NO_RC));
+        assert_eq!(told.state, NO_RC);
+        assert_eq!(told.variant, None);
+        assert_eq!(told.model, None);
+        let told_json = serde_json::to_value(&told).unwrap();
+        assert!(told_json.get("variant").is_none(), "{told_json}");
+        assert!(told_json.get("model").is_none(), "{told_json}");
+        // remote control on: on regardless of variant
+        let (code, said_state, told, _) =
+            rc_variant_round(Some(ClaudeVariant::Gateway), json!("session_017x"), ember);
+        assert_eq!((code, said_state.as_str()), (0, OK));
+        assert_eq!(told.state, OK);
+        assert_eq!(told.variant.as_deref(), Some("gateway"));
+    }
+
     #[test]
     fn no_rc_is_below_an_error_above_attention_and_neither_missing_nor_counted_long_missing() {
         let outcome = |state: &'static str, long_missing: bool| RowOutcome {
@@ -7220,6 +7418,8 @@ mod tests {
             health_unknown: None,
             wake: None,
             flag: None,
+            variant: None,
+            model: None,
         };
         let rows = [row(NO_RC), row(OK), row("missing"), row(NO_RC)];
         assert_eq!((no_rc_count(&rows), miss_count(&rows)), (2, 1));

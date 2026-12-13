@@ -4259,6 +4259,8 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
                 health_unknown: None,
                 wake: None,
                 flag: None,
+                variant: None,
+                model: None,
             }],
             vec![UndesiredSession {
                 tmux: "stray".to_owned(),
@@ -4291,6 +4293,8 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
                 health_unknown: None,
                 wake: None,
                 flag: Some("desired-not-running".to_owned()),
+                variant: None,
+                model: None,
             }],
             vec![],
         ),
@@ -4989,6 +4993,8 @@ fn a_silent_hosts_old_report_is_stale_until_the_limit_is_raised() {
                 health_unknown: None,
                 wake: None,
                 flag: None,
+                variant: None,
+                model: None,
             }],
             vec![UndesiredSession {
                 tmux: "stray".to_owned(),
@@ -5108,6 +5114,8 @@ fn an_unreadable_stale_limit_falls_back_to_the_default_with_one_line() {
                 health_unknown: None,
                 wake: None,
                 flag: None,
+                variant: None,
+                model: None,
             }],
             vec![],
         ),
@@ -14659,6 +14667,8 @@ fn sessions_listing_marks_a_running_claude_that_needs_a_restart_for_its_aib_name
             health_unknown: None,
             wake: None,
             flag: None,
+            variant: None,
+            model: None,
         })
         .collect();
     push_snapshot(&db, &pushed_snapshot(now(), &me, 60, desired, vec![]));

@@ -1624,6 +1624,8 @@ mod tests {
             health_unknown: None,
             wake: None,
             flag: None,
+            variant: None,
+            model: None,
         };
         let mut r = row("nuc", 0, Ok(status(None)));
         r.snapshot.desired_sessions = Some(vec![
