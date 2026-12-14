@@ -38,9 +38,10 @@ const ADDED_COLUMNS: [(&str, &str); 8] = [
     ("group_name", GROUP_COLUMN_DEFINITION),
     ("aib_aliases", AIB_ALIASES_COLUMN_DEFINITION),
 ];
-/// The env, nudge, notify, wake_on, group_name and aib_aliases columns on their own: the added
+/// The squad, env, nudge, notify, wake_on, group_name and aib_aliases columns on their own: the added
 /// columns `fleet ensure` reads (the line it types carries the env and the aib names; the wake
-/// types the nudge, posts to the notify and reads the wake_on board), so `session_cells` adds
+/// types the nudge, posts to the notify, reads the wake_on board and mirrors that read into
+/// the row's squad), so `session_cells` adds
 /// them alone where `sessions_ready` would add all.
 const ENV_COLUMN_DEFINITION: &str = "env TEXT NOT NULL DEFAULT '{}'";
 /// NULL is the default nudge, no notify is log only, and no wake_on means the board is never
@@ -71,8 +72,8 @@ pub const DOUBLE_FLAGSHIPS_SQL: &str = "SELECT squad, host, session FROM claudec
 /// wake_on; for one from before the group and the aliases, and the row's own).
 pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship, env, nudge, notify, wake_on, group_name, aib_aliases) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship, env = excluded.env, nudge = excluded.nudge, notify = excluded.notify, wake_on = excluded.wake_on, group_name = excluded.group_name, aib_aliases = excluded.aib_aliases";
 /// What `fleet sessions` and `fleet` read: the rows with their env, nudge, notify, wake_on and
-/// squad, and their aib group and aliases. `fleet ensure` keeps reading `SESSION_CELLS_OF_HOST_SQL`, without the squad: a squad
-/// decides nothing there. The env, nudge and notify sit at the cells after `updated_at`, where
+/// squad, and their aib group and aliases. `fleet ensure` keeps reading `SESSION_CELLS_OF_HOST_SQL`, with the squad but without the flagship: a squad
+/// decides nothing there beyond naming whose coordinator a board read is mirrored into. The env, nudge and notify sit at the cells after `updated_at`, where
 /// that reading has them too; the squad, the flagship, the wake_on, the group and the aliases
 /// follow, so no cell that was has moved.
 pub const LIST_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, flagship, wake_on, group_name, aib_aliases FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
@@ -82,11 +83,13 @@ pub const FLAGSHIP_OF_SQUAD_SQL: &str = "SELECT host, session FROM claudecat_fle
 pub const SELECT_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
 pub const SELECT_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 /// What `fleet ensure` keeps as its local copy (4.1 step 3): the columns of
-/// `SELECT_SESSIONS_OF_HOST_SQL` and the env, nudge, notify, wake_on, group and aliases at the
-/// cells after `updated_at`, where the listing reads them too, but neither the squad nor the flagship, which
-/// no line typed into a pane needs. Their two cells are there as NULLs all the same, so every
+/// `SELECT_SESSIONS_OF_HOST_SQL` and the env, nudge, notify, squad, wake_on, group and aliases at the
+/// cells after `updated_at`, where the listing reads them too, but not the flagship, which
+/// no line typed into a pane needs. The squad is read (its cell stands where the listing
+/// reads it) so a board wake can mirror its read into that squad's coordinator tables; the
+/// flagship's cell is there as a NULL all the same, so every
 /// cell sits at the index the listing reads it at and none had to move.
-pub const SESSION_CELLS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, NULL AS squad, NULL AS flagship, wake_on, group_name, aib_aliases FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
+pub const SESSION_CELLS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, NULL AS flagship, wake_on, group_name, aib_aliases FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 pub const DELETE_SESSION_SQL: &str =
     "DELETE FROM claudecat_fleet_sessions_v2 WHERE host = ? AND session = ?";
 /// Whether the retired table is still there. Its rows are not touched.
@@ -193,6 +196,11 @@ pub struct SessionRow {
     pub aib_aliases: Vec<String>,
     pub enabled: bool,
     pub updated_at: String,
+    /// The squad the row belongs to; `None` is no squad. `fleet ensure` reads
+    /// it for one thing only: mirroring a board wake's read into that squad's
+    /// coordinator sources and items (a row with no squad mirrors nothing).
+    /// It decides nothing else there.
+    pub squad: Option<String>,
 }
 
 /// One row of `claudecat_fleet_sessions_v2` as it was read back. The fields are as Turso sent
@@ -238,7 +246,8 @@ pub struct Listed {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     /// The squad, `None` for none: always in the JSON, as `null` there. Only who sails with
-    /// whom: it never makes a row invalid, and `fleet ensure` does not read it.
+    /// whom: it never makes a row invalid. `fleet ensure` reads it only to mirror a board
+    /// wake's read into that squad's coordinator tables; it decides nothing else there.
     pub squad: Option<String>,
     /// Whether the row is its squad's flagship.
     pub flagship: bool,
@@ -268,7 +277,7 @@ impl Listed {
             aib_aliases: Some(row.aib_aliases.clone()),
             enabled: Some(row.enabled),
             updated_at: Some(row.updated_at.clone()),
-            squad: None,
+            squad: row.squad.clone(),
             flagship: false,
             state: "invalid",
             reason: None,
@@ -304,6 +313,7 @@ impl Listed {
             aib_aliases: self.aib_aliases.clone()?,
             enabled: self.enabled?,
             updated_at: self.updated_at.clone()?,
+            squad: self.squad.clone(),
         })
     }
 }
@@ -1042,16 +1052,18 @@ impl<H: Http> Store<'_, H> {
 
     /// Host `host`'s rows as Turso sent them, cells and all: what `fleet ensure` keeps as its
     /// local copy (4.1 step 3). Reading them is `read_cells`, on that copy as on a reply. The
-    /// env, nudge, notify, wake_on, group_name and aib_aliases columns are added to a table that
+    /// squad, env, nudge, notify, wake_on, group_name and aib_aliases columns are added to a table that
     /// lacks them first: of the columns added after the table was first made they are the ones
     /// this flow reads (the line typed into a pane carries the env and the aib names; the wake
-    /// types the nudge, posts to the notify and reads the wake_on board), so an ensure must not fail because no `fleet sessions` has
-    /// migrated the table yet. The squad and the flagship it never reads are left to
+    /// types the nudge, posts to the notify, reads the wake_on board and mirrors that read into
+    /// the row's squad), so an ensure must not fail because no `fleet sessions` has
+    /// migrated the table yet. The flagship it never reads is left to
     /// `sessions_ready`.
     pub fn session_cells(&self, host: &str) -> Result<Vec<Vec<Value>>, String> {
         let present = self.session_columns()?;
         self.add_columns(
             &[
+                ("squad", "squad TEXT"),
                 ("env", ENV_COLUMN_DEFINITION),
                 ("nudge", NUDGE_COLUMN_DEFINITION),
                 ("notify", NOTIFY_COLUMN_DEFINITION),
@@ -2797,6 +2809,7 @@ mod tests {
             aib_aliases: Vec::new(),
             enabled: true,
             updated_at: "2026-11-20T00:00:00Z".into(),
+            squad: None,
         }
     }
 
@@ -3410,8 +3423,8 @@ mod tests {
         ];
         let (sent, cells) = cells_of(&old, row.clone(), 6);
         // the columns are added before the read, each in a call of its own: these are the added
-        // columns `fleet ensure` reads (the env, the nudge, the notify, the wake_on, the group
-        // and the aliases), and an
+        // columns `fleet ensure` reads (the squad, the env, the nudge, the notify, the wake_on,
+        // the group and the aliases), and an
         // ensure must not fail because no `fleet sessions` has migrated the table yet
         assert_eq!(sent.len(), 8, "{sent:?}");
         for (i, column) in [
@@ -3434,7 +3447,7 @@ mod tests {
             );
         }
         assert!(
-            sent[7].contains("SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, NULL AS squad, NULL AS flagship, wake_on, group_name, aib_aliases FROM"),
+            sent[7].contains("SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, NULL AS flagship, wake_on, group_name, aib_aliases FROM"),
             "{}",
             sent[7]
         );

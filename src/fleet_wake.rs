@@ -5,7 +5,11 @@
 //! paste and swallows the Enter). The only screen read is the input box and the words `esc to
 //! interrupt`, to see what is typed there and whether it was submitted; nothing here reads a
 //! transcript's text, and a board is read only for a row with `wake_on` — its `To:` lines and
-//! its ids, and of a message nothing but its id is ever written anywhere.
+//! its ids, and of a message nothing but its id is ever written anywhere — with one
+//! exception: a row with a squad also mirrors each read into that squad's coordinator
+//! tables (`sync_board_read`), where a message's item carries its id and the capped first
+//! meaningful line of its body as the title. The mirror never moves a cursor, a receipt
+//! or a `told`, and its failure is only logged.
 //!
 //! Per row, per episode — one stop of one conversation, told by the `uuid` of the line that
 //! stopped it — the wake is tried at most `CLAUDECAT_WAKE_MAX` times, `CLAUDECAT_WAKE_RETRY_MIN`
@@ -190,6 +194,13 @@ const BOARD_UNREAD: &str = "board-unread";
 /// (`board-responded:#<first id>`). Claude's confirmed wake keeps `board-woken`.
 const BOARD_NO_RESPONSE: &str = "board-no-response";
 const BOARD_RESPONDED: &str = "board-responded";
+/// Mirroring a board read into the coordinator tables failed: logged with no
+/// reason attached (the store's words are not carried anywhere new), and the
+/// board wake goes on exactly as it would have without the mirror.
+const BOARD_COORDINATOR_FAILED: &str = "board-coordinator-failed";
+/// The longest title a mirrored board message gets, in characters: the first
+/// meaningful line of its body, `printable`-escaped and cut here.
+const BOARD_TITLE_MAX_CHARS: usize = 80;
 /// The reader every `board read` of ensure carries: its receipt is its own and nobody uses
 /// it, so an ensure read marks nothing read for a real name — whatever `AIB_NAME` ensure's
 /// environment or `~/.secrets` would otherwise name (removing the variable is not enough:
@@ -2165,6 +2176,92 @@ fn board_receipt_names(row: &SessionRow, to: &str, home: &str) -> Option<(String
     Some((reader, names))
 }
 
+/// The coordinator error kind of a failed board read, from the shapes `read`
+/// already gives (`run` above): the program could not be run or waited for, it
+/// did not end in time, or it exited (or was killed) — the transport itself —
+/// is `unreachable`; anything else (it answered, but not in the shape a read
+/// is made of) is `read_failed`. The reason itself is never stored: only this
+/// coarse kind reaches the coordinator tables.
+fn board_error_kind(why: &str) -> &'static str {
+    if why.starts_with("llm4cc cannot be run")
+        || why.starts_with("llm4cc cannot be waited for")
+        || why.starts_with("llm4cc exited")
+        || why.contains("killed by a signal")
+        || why.contains("did not end within")
+    {
+        "unreachable"
+    } else {
+        "read_failed"
+    }
+}
+
+/// The title a board message is mirrored under: the first meaningful line of
+/// its body — past a leading `Re #<id>`/`To:` header pair and blank lines, as
+/// `to_names` reads them — `printable`-escaped and cut at
+/// `BOARD_TITLE_MAX_CHARS` characters. A body with no such line (a bare
+/// header) falls back to the board and id, which are all the wake ever
+/// writes of a message elsewhere.
+fn board_item_title(body: &str, board: &str, id: u64) -> String {
+    let header = |line: &str| -> bool {
+        let line = line.trim();
+        line.get(..3)
+            .is_some_and(|head| head.eq_ignore_ascii_case("to:"))
+            || line.strip_prefix("Re #").is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+    };
+    let meaningful = body
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .skip_while(|line| line.trim().is_empty() || header(line))
+        .map(str::trim)
+        .find(|line| !line.is_empty());
+    let title: String = meaningful
+        .map(printable)
+        .unwrap_or_default()
+        .chars()
+        .take(BOARD_TITLE_MAX_CHARS)
+        .collect();
+    let title = title.trim();
+    if title.is_empty() {
+        format!("aib:{board} #{id}")
+    } else {
+        title.to_owned()
+    }
+}
+
+/// Mirror one board read of `row` into its squad's coordinator tables, through
+/// `env.coordinator_board` (`fleet_coordinator::sync_board` in production):
+/// a successful read that brought messages for the row records the source ok
+/// and one received item per message; a failed read records the source error
+/// kind. A row with no squad mirrors nothing. A failed mirror is one
+/// `board-coordinator-failed` log line — no reason attached — and never
+/// touches the wake: the cursor, the receipt and the typing go on as they
+/// would have without it.
+fn sync_board_read(
+    env: &Env,
+    log: &Log,
+    row: &SessionRow,
+    board: &str,
+    error_kind: Option<&'static str>,
+    messages: Vec<crate::fleet_coordinator::BoardMessageSync>,
+) {
+    let Some(squad) = row.squad.as_deref() else {
+        return;
+    };
+    let sync = crate::fleet_coordinator::BoardSync {
+        squad: squad.to_owned(),
+        source: format!("aib:{board}"),
+        owner: format!("{}/{}", row.host, row.session),
+        now: env.clock.now(),
+        error_kind: error_kind.map(str::to_owned),
+        messages,
+    };
+    if (env.coordinator_board)(&sync).is_err() {
+        log.line(None, BOARD_COORDINATOR_FAILED);
+    }
+}
+
 /// Save the state file right after a board wake's outcome is applied, not at the end of the run:
 /// the keys went, and a run killed on a later row must not type again or try past the max. A
 /// save that fails is logged and the run goes on.
@@ -2230,7 +2327,12 @@ fn save_outcome(env: &Env, state: &StateFile, log: &Log) {
 /// that sent keys; a skip before any key, a draft in the box or a busy claude is not a try and
 /// waits. At the max the batch is given up on — the cursor moves past it — and nothing is
 /// posted. A read that fails is logged and changes nothing. Of the messages nothing but their
-/// ids is written anywhere: not to the log, the state file, the board or the pane.
+/// ids is written anywhere: not to the log, the state file, the board or the pane — except
+/// the coordinator mirror (`sync_board_read`): for a row with a squad, a read that brought
+/// messages for the row records the source ok and one received item per message (id as the
+/// ref, the capped first meaningful line as the title), and a failed read records the
+/// source's error kind; a mirror that cannot be written is only logged
+/// (`board-coordinator-failed`) and none of the above changes for it.
 ///
 /// The action as it goes into the row's report (`; board: …`), or `None` where nothing was
 /// done that says anything.
@@ -2263,6 +2365,17 @@ fn board_round(
     let messages = match env.board.read(&board, since) {
         Ok(messages) => messages,
         Err(why) => {
+            // the source's health mirrors the read (a failed query is never
+            // zero items); the mirror's own failure is only logged, inside
+            // sync_board_read, and changes none of what follows
+            sync_board_read(
+                env,
+                log,
+                row,
+                &board,
+                Some(board_error_kind(&why)),
+                Vec::new(),
+            );
             log.line(None, &format!("{BOARD_READ_FAILED}: {why}"));
             return None;
         }
@@ -2310,6 +2423,28 @@ fn board_round(
         set(state, past, None, None);
         return None;
     }
+    // the messages this read brought for the row mirror into the squad's
+    // coordinator items (source ok, one received item each; a repeat round
+    // re-mirrors the same ids and the items' natural key keeps one row per
+    // message). Only a read that brought something for the row mirrors, so a
+    // quiet round writes nothing; a failed mirror is only logged above and
+    // the wake below goes on untouched — cursor, receipt and told alike.
+    sync_board_read(
+        env,
+        log,
+        row,
+        &board,
+        None,
+        messages
+            .iter()
+            .filter(|m| is_for_row(m, &to))
+            .map(|(id, _, body)| crate::fleet_coordinator::BoardMessageSync {
+                id: *id,
+                title: board_item_title(body, &board, *id),
+                next_step: format!("看 {board} 板 #{id} 起給 {to} 的新訊息"),
+            })
+            .collect(),
+    );
     // how far the claude itself has read this board, asked only now that the read brought a
     // message for the row: `pending` gives only the receipt `r`. `receipt` is the one this
     // round may judge by — told, not behind, and its nudge within the limit — and
@@ -5394,6 +5529,10 @@ mod tests {
         }
     }
 
+    fn no_coordinator_board(_: &crate::fleet_coordinator::BoardSync) -> Result<(), String> {
+        Ok(())
+    }
+
     fn no_rows() -> Result<Vec<Vec<serde_json::Value>>, String> {
         Err("no rows".to_owned())
     }
@@ -5497,6 +5636,7 @@ mod tests {
                 say: &no_say,
                 wake: WakeConfig::default(),
                 board: &self.board,
+                coordinator_board: &no_coordinator_board,
                 supervisor: Supervisor::Present,
             }
         }
@@ -5842,6 +5982,7 @@ mod tests {
                 say: &no_say,
                 wake: WakeConfig::default(),
                 board: &self.board,
+                coordinator_board: &no_coordinator_board,
                 supervisor: Supervisor::Present,
             }
         }

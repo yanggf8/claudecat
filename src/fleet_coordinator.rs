@@ -272,6 +272,64 @@ pub fn add_item<H: Http>(
         .ok_or_else(|| "the item just added cannot be read back".to_owned())
 }
 
+/// One AIB board message to mirror as an open item: its id, the capped title
+/// made of its first meaningful line, and the next step (the board nudge's own
+/// guidance, one line).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardMessageSync {
+    pub id: u64,
+    pub title: String,
+    pub next_step: String,
+}
+
+/// One AIB board read of `fleet wake`'s, mirrored into this squad's sources
+/// and items: `error_kind: None` is a successful read (the source is ok and
+/// each message becomes — or refreshes — its item), `Some(kind)` a failed one
+/// (only the source's error is recorded; `messages` stands empty). `now` is
+/// the reading machine's clock at the read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardSync {
+    pub squad: String,
+    pub source: String,
+    pub owner: String,
+    pub now: u64,
+    pub error_kind: Option<String>,
+    pub messages: Vec<BoardMessageSync>,
+}
+
+/// Mirror one board read into the coordinator tables, through the same
+/// `record_source_*`/`add_item` writes the CLI uses: a duplicate message
+/// refreshes only its item's `last_seen_at` (the natural key), so a round
+/// that re-reads the same messages creates no second row. The caller owns
+/// when this runs and what a failure of it means (in `fleet wake`: log only,
+/// the wake goes on).
+pub fn sync_board<H: Http>(store: &Store<'_, H>, sync: &BoardSync, now: i64) -> Result<(), String> {
+    if let Some(kind) = &sync.error_kind {
+        return record_source_error(store, &sync.squad, &sync.source, kind, now);
+    }
+    record_source_ok(store, &sync.squad, &sync.source, now)?;
+    for message in &sync.messages {
+        add_item(
+            store,
+            &CoordinatorItem {
+                squad: sync.squad.clone(),
+                source: sync.source.clone(),
+                source_ref: message.id.to_string(),
+                title: message.title.clone(),
+                owner: sync.owner.clone(),
+                status: ItemStatus::Received,
+                next_step: Some(message.next_step.clone()),
+                due_at: None,
+                evidence: None,
+                last_seen_at: now,
+                created_at: now,
+                updated_at: now,
+            },
+        )?;
+    }
+    Ok(())
+}
+
 /// The item `(squad, source, source_ref)`, where one stands.
 pub fn get_item<H: Http>(
     store: &Store<'_, H>,
@@ -1218,6 +1276,95 @@ mod tests {
     }
 
     #[test]
+    fn sync_board_ok_records_the_source_and_adds_each_message_as_a_received_item() {
+        let (store, http) = queue_store(vec![
+            reply(vec![ok(json!([])); 4]),
+            reply(vec![
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([item_row("received", None)])),
+            ]),
+        ]);
+        let sync = BoardSync {
+            squad: "bsr".into(),
+            source: "aib:claude-code".into(),
+            owner: "me/bsr".into(),
+            now: 200,
+            error_kind: None,
+            messages: vec![BoardMessageSync {
+                id: 101,
+                title: "請處理這件事".into(),
+                next_step: "看 claude-code 板 #101 起給 catgpu 的新訊息".into(),
+            }],
+        };
+        sync_board(&store, &sync, 200).unwrap();
+        let calls = http.calls.borrow();
+        assert_eq!(calls.len(), 2, "source ok, then the item add");
+        let source_sql = sqls(&calls[0]);
+        assert!(
+            source_sql
+                .iter()
+                .any(|s| s.contains("claudecat_fleet_coordinator_sources")),
+            "{source_sql:?}"
+        );
+        let item_sql = sqls(&calls[1]);
+        assert!(
+            item_sql
+                .iter()
+                .any(|s| s.contains("INSERT INTO claudecat_fleet_coordinator_items")),
+            "{item_sql:?}"
+        );
+        assert!(
+            item_sql
+                .iter()
+                .any(|s| s.contains("ON CONFLICT(squad, source, source_ref)")),
+            "a duplicate round refreshes last_seen only: {item_sql:?}"
+        );
+        let args = calls[1]["requests"][3]["stmt"]["args"].as_array().unwrap();
+        let values: Vec<&str> = args
+            .iter()
+            .map(|a| a["value"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(values[0], "bsr");
+        assert_eq!(values[1], "aib:claude-code");
+        assert_eq!(values[2], "101", "the ref is the message id");
+        assert_eq!(values[3], "請處理這件事");
+        assert_eq!(values[4], "me/bsr");
+        assert_eq!(values[5], "received");
+    }
+
+    #[test]
+    fn sync_board_error_records_only_the_source_kind_and_no_item() {
+        let (store, http) = queue_store(vec![reply(vec![ok(json!([])); 4])]);
+        let sync = BoardSync {
+            squad: "bsr".into(),
+            source: "aib:claude-code".into(),
+            owner: "me/bsr".into(),
+            now: 200,
+            error_kind: Some("unreachable".into()),
+            messages: vec![],
+        };
+        sync_board(&store, &sync, 200).unwrap();
+        let calls = http.calls.borrow();
+        assert_eq!(calls.len(), 1, "the error is one source upsert");
+        let sent = sqls(&calls[0]);
+        assert!(
+            sent.iter().any(|s| s.contains("last_error_kind")),
+            "{sent:?}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|s| s.contains("INSERT INTO claudecat_fleet_coordinator_items")),
+            "a failed read creates no item: {sent:?}"
+        );
+        let args = calls[0]["requests"][3]["stmt"]["args"].as_array().unwrap();
+        assert_eq!(args[3]["value"].as_str(), Some("unreachable"));
+    }
+
+    #[test]
     fn an_item_turned_accepted_without_evidence_is_refused() {
         let (store, http) = queue_store(vec![reply(vec![
             ok(json!([])),
@@ -1483,6 +1630,42 @@ mod tests {
         let text = render_show("bsr", None, Some(&view), &[], &sources, &[], None, false);
         assert!(text.contains("查詢失敗"), "{text}");
         assert!(text.contains("login_expired"), "{text}");
+    }
+
+    #[test]
+    fn show_keeps_a_failed_source_and_a_healthy_one_apart() {
+        // acceptance case 5, at the presentation layer: one source only ever
+        // failed (a query failure, never zero items) beside another whose
+        // last read succeeded — each line stands on its own
+        let view = flagship("claude", Some("claude"), true);
+        let sources = vec![
+            SourceHealth {
+                source: "aib:claude-code".into(),
+                last_ok_at: None,
+                last_error_at: Some(1_700_000_100),
+                last_error_kind: Some("unreachable".into()),
+            },
+            SourceHealth {
+                source: "jira".into(),
+                last_ok_at: Some(1_700_000_200),
+                last_error_at: None,
+                last_error_kind: None,
+            },
+        ];
+        let text = render_show("bsr", None, Some(&view), &[], &sources, &[], None, false);
+        let failed = text
+            .lines()
+            .find(|line| line.contains("aib:claude-code"))
+            .expect("the failed source is shown");
+        assert!(failed.contains("查詢失敗"), "{failed}");
+        assert!(failed.contains("kind=unreachable"), "{failed}");
+        assert!(failed.contains("無最後成功"), "{failed}");
+        let healthy = text
+            .lines()
+            .find(|line| line.contains("jira"))
+            .expect("the healthy source is shown");
+        assert!(!healthy.contains("查詢失敗"), "{healthy}");
+        assert!(healthy.contains("最後成功"), "{healthy}");
     }
 
     #[test]

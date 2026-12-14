@@ -404,7 +404,7 @@ aib 的讀取紀錄用 `AIB_NAME` 的**第一個**名字當讀者，所以 sessi
 - **一隊一旗艦**：把一列設成某隊旗艦時，若同隊已有**另一列**是旗艦，拒絕（exit 1、不寫入），訊息指出現有旗艦（`host/session`），先把那列以不帶 `--flagship` 的 `set` 改成隊員再設。同一列重設不算衝突。規則由資料庫的 partial unique index `claudecat_fleet_sessions_v2_one_flagship`（`ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1`）守住；寫入前的檢查只是為了給友善訊息。兩台同時 `set` 同隊旗艦時，後寫的那台被索引擋下（UNIQUE constraint），再查一次現有旗艦，用同樣的訊息拒絕。
 - **列表**：`fleet sessions` 表格第一欄是 `SQUAD`（旗艦 `bsr*`、隊員 `bsr`、無隊 `-`）；排序是有隊的依隊名、同隊旗艦在前、再依 host、session，無隊的排最後（都是逐位元組比，大寫排在小寫前）。`--squad NAME` 只列那一隊（可與 `--host` 併用）。`--json` 每列都有 `squad`（無隊為 `null`）與 `flagship`（bool）。
 - **總表**：`claudecat fleet` 表格上方、巡檢那幾行之後，每隊一行：`squad bsr: flagship NUC11i5/bsrnuc (enabled); members: Thinkpade15/bsrthink (disabled), …`（沒有旗艦寫 `flagship -`，沒有隊員寫 `members: -`，`enabled` 讀不出來寫 `unknown`）；沒有任何隊就不印。期望清單讀不到時表格照印，stderr 說一行。`fleet --json` 不變（仍是主機陣列），隊的資訊只在 `fleet sessions --json` 每列的 `squad`／`flagship`。
-- **儲存與遷移**：表多兩欄 `squad TEXT`（可 NULL）、`flagship INTEGER NOT NULL DEFAULT 0`，以及上述一隊一旗艦的索引。新建的表直接就有兩欄；舊表在 `fleet sessions`、`fleet sessions set` 或 `fleet` 時補上，分兩趟：先在同一個 pipeline 裡 `CREATE TABLE IF NOT EXISTS` 並讀 `pragma_table_info`，缺哪欄才各送一次 `ALTER TABLE … ADD COLUMN`（Hrana batch 的 condition 分不出錯誤種類，所以不用它）。ALTER 回 `duplicate column name` 視為成功（另一台剛好同時補上）；讀欄位或 ALTER 的其他任何錯誤都讓指令失敗並印出 Turso 的原話。欄位齊了才在下一個 pipeline 開頭 `CREATE UNIQUE INDEX IF NOT EXISTS` 索引。重跑不會再 ALTER。`fleet ensure` 與巡檢不讀這兩欄、也不做遷移。
+- **儲存與遷移**：表多兩欄 `squad TEXT`（可 NULL）、`flagship INTEGER NOT NULL DEFAULT 0`，以及上述一隊一旗艦的索引。新建的表直接就有兩欄；舊表在 `fleet sessions`、`fleet sessions set` 或 `fleet` 時補上，分兩趟：先在同一個 pipeline 裡 `CREATE TABLE IF NOT EXISTS` 並讀 `pragma_table_info`，缺哪欄才各送一次 `ALTER TABLE … ADD COLUMN`（Hrana batch 的 condition 分不出錯誤種類，所以不用它）。ALTER 回 `duplicate column name` 視為成功（另一台剛好同時補上）；讀欄位或 ALTER 的其他任何錯誤都讓指令失敗並印出 Turso 的原話。欄位齊了才在下一個 pipeline 開頭 `CREATE UNIQUE INDEX IF NOT EXISTS` 索引。重跑不會再 ALTER。`fleet ensure` 只讀 `squad`（供 board wake 的 AIB 自動同步寫該隊的 coordinator 表）、不讀 `flagship`，也不做這兩欄的遷移；巡檢兩欄都不讀。
 - **與舊版共存**：舊版 binary 的 UPSERT 只 `SET` 它列出的欄位，在舊版機器上 `set` 一列**不會清掉**該列的隊；它新增的列是無隊、非旗艦。舊版 SELECT 列欄位名，加欄位不影響它。反過來，要改隊只能用新版。
 
 ### 總管（coordinator）：守則、來源健康與未結事項
@@ -414,12 +414,44 @@ aib 的讀取紀錄用 `AIB_NAME` 的**第一個**名字當讀者，所以 sessi
 - **守則**：`fleet coordinator set --squad bsr --file RUNBOOK.md [--backup aib:BOARD:TO] [--role NAME]`。至少給一個欄位；空檔或超過 1 MiB 的檔拒絕。`--file` 整份取代，存全文與其 sha256 前 12 碼的 hash、更新時間與更新者（本機 hostname）；repo 裡的守則檔仍是編輯來源，上傳動作即發布並釘住版本，漂移看 hash 就知道。`--backup` 格式同列上的 `notify`，空字串（`--backup ""`）清掉該欄；`--role` 是 cort 角色名，**僅顯示**。
 - **來源健康**：`fleet coordinator source set --squad bsr --source jira (--ok | --error KIND)`（自由字串）。`--ok` 記下成功時間並清掉錯誤；`--error` 只記失敗時間與種類（如 `login_expired`），成功時間不動。從沒回報過的來源不顯示。**只有失敗、沒有成功是「查詢失敗」，不會被讀成零筆待辦**。
 - **未結事項**：`items add --squad S --source SRC --ref REF --title T [--owner H/S] [--next T] [--due EPOCH]`。自然鍵是 `(squad, source, source_ref)`：重複 `add` 只刷新 `last_seen_at`、回報既有列，不重複派工、不覆寫 title／owner。owner 預設旗艦，明給時只驗 `HOST/SESSION` 的形狀（`.` 是本機）。`items list [--all]` 預設藏起 accepted。`items update … [--status S] [--next T] [--evidence T] [--due EPOCH] [--owner H/S]` 的狀態可任意互轉（`received`／`read`／`working`／`waiting-evidence`／`accepted`）；`items accept` 是轉 accepted 的簡寫。**轉 accepted 必須有非空 evidence**（本次給定或既有），否則拒絕、不寫入。進 `waiting-evidence` 會清掉 evidence（待補什麼寫在 `--next`），之後要先 `update --evidence` 補上新證據才能 accept。`update` 與 `source set` 都不動 `last_seen_at`。
+- **AIB 自動同步**：列設了 `wake_on` 且屬某個隊時，board wake 的讀板結果自動寫進該隊的來源健康與未結事項（不經這節上面的手動指令），來源名逐板分開、形如 `aib:<board>`。讀到給該列的新訊息 → 來源記 ok，每則訊息建一列 open item（`source` 同上、`ref` 是訊息 id、title 是內文第一行有意義的那行——跳過開頭的 `Re #…`／`To:` 頭與空白行、`printable` 跳脫後截斷 80 字、整則只有標頭時用 `aib:<board> #<id>`；owner 是該列的 `host/session`；status `received`；next_step 放看板叫醒的指引一句），同一訊息再讀到只刷新 `last_seen_at`。讀板失敗 → 來源記 error，種類粗分：llm4cc 起不來／等不到／逾時／非零結束屬傳輸類記 `unreachable`，有應答但形狀不對記 `read_failed`；錯誤原文不寫進表也不寫進這條新 log。安靜的一輪（讀到、但沒有給該列的新訊息，含第一次見到板子時的歷史）不寫、游標照舊。沒設 `wake_on` 的列不讀板，沒 squad 的列不寫入（不留無主資料）。寫入失敗（Turso 不通等）只記一條 `board-coordinator-failed` log，叫醒、游標與回執照常。自動建 item 不已讀：它不動該列在板子上的回執、`told` 判定與游標，該讀的仍由該列自己讀。
+**Jira 輪詢契約**：claudecat 不內建 Jira 用戶端、不讀也不存 Jira 憑證；Jira 的來源健康與事項由 patron 排程的外部腳本（如 cron 定期跑）以同樣的 `source set`／`items` 指令回報，照 #13 驗收案例 3、5 的形狀：登入失效是查詢失敗（`--error login_expired`）、查到零筆是成功（`--ok`、不建 item），兩者不混；查到的票以自然鍵 `(squad, jira, <票號>)` 建列（acli 查詢本身、JQL 與欄位形狀由 patron 那邊決定，下面只是形狀示範）；回報的附件 CSV 只有標頭就是待補件，把該列轉 `waiting-evidence`，缺什麼寫進 `--next`；補件抵達後先以 `--evidence` 補上新證據，才可 `accept`。
+
+```sh
+#!/bin/sh
+# Jira 輪詢（形狀示範）：由 patron 排程執行（如 cron 每 N 分鐘一輪），
+# claudecat 本身不跑這個、不碰 Jira 憑證。
+SQUAD=bsr
+CC=claudecat
+
+# 1) 登入失效／查不到：記 error、不建 item（「查詢失敗」不等於「零筆」）
+if ! acli jira workitem search --jql '<patron 的 JQL>' >/dev/null 2>&1; then
+  $CC fleet coordinator source set --squad "$SQUAD" --source jira --error login_expired
+  exit 0
+fi
+# 查到了（零筆也一樣）：記 ok、不建 item
+$CC fleet coordinator source set --squad "$SQUAD" --source jira --ok
+
+# 2) 每張票一列；自然鍵 (squad, source, ref) 去重，重跑同一票只刷新 last_seen
+$CC fleet coordinator items add --squad "$SQUAD" --source jira --ref PROJ-123 \
+  --title '<票的標題>' --next '<下一步>'
+
+# 3) 回報的 CSV 只有標頭：轉待補件，缺什麼寫在 --next（會清掉 evidence）
+$CC fleet coordinator items update --squad "$SQUAD" --source jira --ref PROJ-123 \
+  --status waiting-evidence --next 'CSV 只有標頭，缺資料列，請補件'
+
+# 4) 補件後：先用 --evidence 補新證據，再 accept
+$CC fleet coordinator items update --squad "$SQUAD" --source jira --ref PROJ-123 \
+  --evidence '已收到補件 CSV（資料列已齊），與原回報對上'
+$CC fleet coordinator items accept --squad "$SQUAD" --source jira --ref PROJ-123
+```
+
 - **交接**：`fleet coordinator transfer --squad bsr --to HOST/SESSION [--note T]`。目標列必須存在、屬於該隊且啟用，否則拒絕、不動任何資料。旗艦切換是手術式的單欄 UPDATE（先清該隊其他列的 `flagship`、再設目標）——不走整列取代，其他欄位與 `updated_at` 都不動。接著把未 accepted、owner 是舊旗艦的 items 全部改派給新旗艦並印出筆數（accepted 不改派）。中途失敗最多留下「旗艦已換、items 未改派」，**重跑同一指令會補完**；目標已是旗艦時切換部分是 no-op。`--note` 不落欄，只在輸出回顯。
 - **一次看完**：`fleet coordinator show --squad bsr [--full] [--json]`。印旗艦（host/session、登記 launcher、實際前景程式、喚醒能力）、旗艦主機的工具登入（codex／turso／wrangler 的版本與 `logged_in`；登記 launcher 是 codex 而登入未確認時加警告）、守則 hash／時間／更新者（`--full` 印全文）、備援、來源健康逐來源、未結事項（未 accepted 者依狀態與期限排序；accepted 只顯示計數）。這隊沒有旗艦時明說「此隊無旗艦」並列隊員；沒有 coordinator 列時守則寫「未設定」。`--json` 是 script-facing 的最小契約：頂層與旗艦物件都有 `wake_capability`（`board-wake`／`notify-only`／`unknown`）與 `mismatch`，欄位名照資料模型的名稱，`runbook_text` 只在 `--full` 時出現。
 
 **喚醒能力**怎麼分（`show` 與 `--json` 共用）：實際程式是 claude 或 codex → 可喚醒（board wake 會打字進 pane；codex 的回執分級與備援見下面「板子訊息的叫醒」一節的 codex 一條）；實際是其他已知程式 → 僅通知、需人工喚醒，備援是 coordinator 的 `backup`、沒有就旗艦列的 `notify`；實際未知（沒程式、shell 在前景、或快照過舊）→ 尚無法確認，並附 snapshot 年齡。登記與實際同屬已知程式且不同就是「不符」（含登記 claude、實際 codex 與登記 codex、實際 claude 的反向情況；兩者都仍可喚醒，但照樣標不符——登記問題與喚醒能力是兩件事）。實際程式來自快照新增的平行欄位 `program`：`fleet push` 在回報主機上、只看該列 window 的 pane，把前景程序分類成 `claude`／`codex`／其他 comm（nvm 版 codex 的 comm 是 `node`，靠 exe/cmdline 含 `@openai/codex` 等標記認領；分類在本機完成、只存結果，不存原始 cmdline）。它不改變 `running` 的語意、主表與 sessions 列表的呈現；macOS 快照第一版判定不了時記 None。
 
-**第一版不做**：不讀 `cort role who` 自動同步持有人（`--role` 僅顯示，交接以 `transfer` 為準）、不自動巡檢 Jira/AIB 寫入（守則描述巡檢方式，健康與事項由當班者用上面的指令回報）、守則不從 repo 自動同步（`set --file` 是人工發布點，hash 讓漂移可見）。codex 的板子叫醒（打字與回執）已做，見下面「板子訊息的叫醒」一節；卡住與開機叫醒仍只對 claude。
+**第一版不做**：不讀 `cort role who` 自動同步持有人（`--role` 僅顯示，交接以 `transfer` 為準）、Jira 不內建自動巡檢（見上「Jira 輪詢契約」，由 patron 排程以指令回報；AIB 已由 board wake 自動同步，見上「AIB 自動同步」）、守則不從 repo 自動同步（`set --file` 是人工發布點，hash 讓漂移可見）。codex 的板子叫醒（打字與回執）已做，見下面「板子訊息的叫醒」一節；卡住與開機叫醒仍只對 claude。
 
 ### 實際狀態（程序層，`fleet sessions` 的 actual 欄）
 

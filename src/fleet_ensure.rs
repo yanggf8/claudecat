@@ -263,6 +263,14 @@ pub struct Env<'a> {
     pub wake: crate::fleet_wake::WakeConfig,
     /// Where a notice of a row that cannot be woken is posted.
     pub board: &'a dyn crate::fleet_wake::Board,
+    /// Mirrors one board wake read into the coordinator tables
+    /// (`fleet_coordinator::sync_board` over Turso in production): the source
+    /// health (`aib:<board>`, ok or the error kind) and, on a successful read,
+    /// one received item per message for the row. Only called for a row with
+    /// a squad, and only on a failed read or a successful read that brought a
+    /// message for the row; what fails here is logged by the caller and never
+    /// fails the wake.
+    pub coordinator_board: &'a dyn Fn(&crate::fleet_coordinator::BoardSync) -> Result<(), String>,
     /// The supervisor's AFK state (`fleet_afk`), read once for the whole run in `ensure_cmd`:
     /// it shapes the wake texts and the notices, and is never re-read per row.
     pub supervisor: crate::fleet_afk::Supervisor,
@@ -3347,6 +3355,12 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
     let patrol_notify = || -> Result<Option<String>, String> {
         store()?.setting(crate::fleet_settings::PATROL_NOTIFY)
     };
+    // the board wake's coordinator mirror: the same Turso store the rows came
+    // from, written through `fleet_coordinator::sync_board`; a failure here
+    // is logged by `fleet_wake` and stops nothing else
+    let coordinator_board = |sync: &crate::fleet_coordinator::BoardSync| {
+        crate::fleet_coordinator::sync_board(&store()?, sync, sync.now as i64)
+    };
     let (procs, clock) = (
         ProcFs {
             root: PathBuf::from("/proc"),
@@ -3398,6 +3412,7 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
             eprintln!("{line}")
         }),
         board: &board,
+        coordinator_board: &coordinator_board,
         // read once per ensure run, not per row
         supervisor: crate::fleet_afk::read_at(clock.now()),
     };
@@ -4475,6 +4490,10 @@ mod tests {
         /// unless a test says yes: the rows' sessions are then written down as woken and moved, so
         /// that a test of anything else of a boot sees no key and no wait of the wake.
         boot_wakes: Cell<bool>,
+        /// Every board-wake coordinator mirror a run attempted, in order.
+        coordinator_syncs: RefCell<Vec<crate::fleet_coordinator::BoardSync>>,
+        /// The coordinator mirror fails (Turso cannot be written).
+        coordinator_fails: Cell<bool>,
     }
 
     struct FakeBoard<'a>(&'a H);
@@ -4583,6 +4602,8 @@ mod tests {
                 aib_env_allow: Cell::new(false),
                 on_board_read: RefCell::new(None),
                 boot_wakes: Cell::new(false),
+                coordinator_syncs: RefCell::new(Vec::new()),
+                coordinator_fails: Cell::new(false),
             }
         }
 
@@ -4739,6 +4760,13 @@ mod tests {
                 say: &|l| said.borrow_mut().push(l.to_owned()),
                 wake: self.wake_config.get(),
                 board: &FakeBoard(self),
+                coordinator_board: &|sync: &crate::fleet_coordinator::BoardSync| {
+                    if self.coordinator_fails.get() {
+                        return Err("cannot reach Turso".to_owned());
+                    }
+                    self.coordinator_syncs.borrow_mut().push(sync.clone());
+                    Ok(())
+                },
                 supervisor: self.supervisor.borrow().clone(),
             };
             // a crash is a panic where the keys go, caught as a crash leaves nothing to clean up
@@ -10142,6 +10170,172 @@ mod tests {
         assert!(
             said.iter().all(|l| !l.contains("SECRET-BOARD-BODY")),
             "{said:?}"
+        );
+    }
+
+    /// `board_cells` with the squad's cell carrying `squad` instead of NULL.
+    #[cfg(target_os = "linux")]
+    fn board_cells_squad(session: &str, wake_on: &str, squad: &str) -> Vec<Value> {
+        let mut c = wake_cells(session, None, None);
+        c.push(text(squad));
+        c.push(json!({"type": "null"}));
+        c.push(text(wake_on));
+        c
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_board_read_with_new_messages_mirrors_ok_and_items_once_per_message() {
+        let h = H::new();
+        let _ = stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells_squad("bsr", "aib:claude-code:catgpu", "bsr");
+        // the first sight is history: no mirror, as no wake
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        assert_eq!(wake_run(&h, row()).0, 0);
+        assert!(
+            h.coordinator_syncs.borrow().is_empty(),
+            "the first sight mirrors nothing"
+        );
+        // a new message for the row: woken as before, and mirrored ok with its item
+        let message = (
+            101,
+            "a@b".to_owned(),
+            "To: catgpu\n請處理 #101 的事\n第二行細節".to_owned(),
+        );
+        board_reply(&h, vec![message.clone(), board_msg(102, "a@b", "other")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 1, "woken as before: {said:?}");
+        {
+            let syncs = h.coordinator_syncs.borrow();
+            assert_eq!(syncs.len(), 1, "{syncs:?}");
+            let sync = &syncs[0];
+            assert_eq!(sync.squad, "bsr");
+            assert_eq!(sync.source, "aib:claude-code");
+            assert_eq!(sync.owner, "me/bsr");
+            assert_eq!(sync.error_kind, None);
+            assert_eq!(sync.messages.len(), 1, "only the row's message: {sync:?}");
+            assert_eq!(sync.messages[0].id, 101);
+            assert_eq!(sync.messages[0].title, "請處理 #101 的事");
+            assert_eq!(
+                sync.messages[0].next_step,
+                "看 claude-code 板 #101 起給 catgpu 的新訊息"
+            );
+        }
+        // a repeat round bringing the same message mirrors it again, but the
+        // items' natural key (squad, source, ref) still holds one row for it
+        board_reply(&h, vec![message]);
+        assert_eq!(wake_run(&h, row()).0, 0);
+        let refs: Vec<String> = h
+            .coordinator_syncs
+            .borrow()
+            .iter()
+            .flat_map(|s| {
+                s.messages
+                    .iter()
+                    .map(move |m| format!("{}/{}/{}", s.squad, s.source, m.id))
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            refs,
+            ["bsr/aib:claude-code/101"],
+            "one item row per message"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_board_read_mirrors_the_error_kind_and_wakes_nothing() {
+        let h = H::new();
+        let _ = stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells_squad("bsr", "aib:claude-code:catgpu", "bsr");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        assert_eq!(wake_run(&h, row()).0, 0);
+        // spawn failure: unreachable, nothing typed, the cursor stands
+        h.board_replies
+            .borrow_mut()
+            .push_back(Err("llm4cc cannot be run: not found".to_owned()));
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.sent().is_empty(), "nothing typed: {said:?}");
+        assert_eq!(board_state(&h).unwrap().cursor, 100);
+        assert!(
+            wake_actions(&h)
+                .iter()
+                .any(|a| a.starts_with("board-read-failed")),
+            "{:?}",
+            wake_actions(&h)
+        );
+        // an unusable answer: read_failed, still no ok recorded for either
+        h.board_replies
+            .borrow_mut()
+            .push_back(Err("llm4cc did not answer JSON".to_owned()));
+        assert_eq!(wake_run(&h, row()).0, 0);
+        let syncs = h.coordinator_syncs.borrow();
+        assert_eq!(syncs.len(), 2, "{syncs:?}");
+        assert_eq!(syncs[0].error_kind.as_deref(), Some("unreachable"));
+        assert_eq!(syncs[1].error_kind.as_deref(), Some("read_failed"));
+        assert!(
+            syncs.iter().all(|s| s.messages.is_empty()),
+            "a failed read mirrors no item"
+        );
+        assert_eq!(syncs[0].source, "aib:claude-code");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_row_with_no_squad_mirrors_nothing_but_still_wakes() {
+        let h = H::new();
+        let _ = stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        assert_eq!(wake_run(&h, row()).0, 0);
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 1, "woken as before: {said:?}");
+        assert!(
+            h.coordinator_syncs.borrow().is_empty(),
+            "no squad, no mirror"
+        );
+        // and a failed read of a squadless row mirrors nothing either
+        h.board_replies
+            .borrow_mut()
+            .push_back(Err("llm4cc exited 4".to_owned()));
+        assert_eq!(wake_run(&h, row()).0, 0);
+        assert!(h.coordinator_syncs.borrow().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_coordinator_mirror_is_only_logged_and_the_wake_still_types() {
+        let h = H::new();
+        let _ = stuck_session(&h, "bsr", "idle", &[]);
+        let row = || board_cells_squad("bsr", "aib:claude-code:catgpu", "bsr");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        assert_eq!(wake_run(&h, row()).0, 0);
+        h.coordinator_fails.set(true);
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent().len(), 1, "typed anyway: {said:?}");
+        assert_eq!(
+            board_state(&h).unwrap().cursor,
+            101,
+            "the cursor moved as before"
+        );
+        assert!(
+            wake_actions(&h)
+                .iter()
+                .any(|a| a == "board-coordinator-failed"),
+            "{:?}",
+            wake_actions(&h)
+        );
+        assert!(
+            h.coordinator_syncs.borrow().is_empty(),
+            "the failing mirror recorded nothing"
         );
     }
 

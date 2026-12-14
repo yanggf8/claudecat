@@ -1655,7 +1655,7 @@ pub fn sessions_set(given: SessionSet) -> i32 {
     }
     let membership = Membership {
         flagship: given.flagship && given.squad.is_some(),
-        squad: given.squad,
+        squad: given.squad.clone(),
     };
     let valid = host_arg(&given.host).and_then(|h| {
         let row = SessionRow {
@@ -1675,6 +1675,7 @@ pub fn sessions_set(given: SessionSet) -> i32 {
             aib_aliases: given.aib_aliases,
             enabled: !given.disable,
             updated_at: now(),
+            squad: given.squad,
         };
         check_row(&row).map(|()| row)
     });
