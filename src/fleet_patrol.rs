@@ -595,7 +595,7 @@ pub fn decide(rows: &[PatrolRow], me: &str) -> Result<Decision, String> {
             generation: generation(Role::Primary)?,
         });
     }
-    if !of(Role::Backup).is_some_and(|r| r.host == me) {
+    if of(Role::Backup).is_none_or(|r| r.host != me) {
         return Ok(Decision::Idle(
             "this machine is neither the primary nor the backup: nothing to do".to_owned(),
         ));
@@ -7034,7 +7034,7 @@ mod tests {
             "a remote past the budget was attempted and not reached"
         );
         assert!(done.attempted_remote, "{done:?}");
-        assert!(!(done.reached || !done.attempted_remote), "{done:?}");
+        assert!(!done.reached && done.attempted_remote, "{done:?}");
     }
 
     /// The push at the end of the round asks exactly the usable hosts table rows this
