@@ -3,7 +3,8 @@ use crate::fleet_allow::{allow_path, load_allow, Allow};
 use crate::fleet_sessions::{
     check_key, check_row, check_ssh, doubled_flagships, note_aib, parse_env, printable,
     render_hosts_json, render_hosts_table, render_sessions_table, sessions_lines, squad_lines,
-    squads, Doubled, HostRow, Membership, SessionRow, Start, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
+    squads, Doubled, HostRow, Membership, SessionRow, Start, NOTIFY_RULE, OLD_SESSIONS_TABLE,
+    UNIQUE_FAILED,
 };
 use crate::fleet_store::{
     resolve_config, Config, FailKind, Store, StoreError, UreqHttp, NO_CONFIG,
@@ -1895,6 +1896,490 @@ pub fn tools_cmd(host: Option<String>, json: bool) -> i32 {
         print!("{}", render_tools_table(&rows));
     }
     0
+}
+
+/// An owner `HOST/SESSION` as given: exactly one `/`, both sides non-empty, the
+/// host held to `host_arg`'s rule (`.` is this machine, normalized to its name).
+fn coordinator_owner(owner: &str) -> Result<String, String> {
+    let parts: Vec<&str> = owner.split('/').collect();
+    let [host, session] = parts.as_slice() else {
+        return Err(format!(
+            "owner `{}` must be HOST/SESSION (exactly one `/`)",
+            printable(owner)
+        ));
+    };
+    if host.is_empty() || session.is_empty() {
+        return Err(format!(
+            "owner `{}` must be HOST/SESSION (both sides non-empty)",
+            printable(owner)
+        ));
+    }
+    let host = host_arg(host)?;
+    check_key("owner session", session)?;
+    Ok(format!("{host}/{session}"))
+}
+
+/// A `--due` as given: empty clears it, else epoch seconds.
+fn coordinator_due(due: &str) -> Result<Option<i64>, String> {
+    if due.is_empty() {
+        return Ok(None);
+    }
+    due.parse::<i64>()
+        .map(Some)
+        .map_err(|_| format!("--due `{}` is not epoch seconds", printable(due)))
+}
+
+fn coordinator_item_line(item: &crate::fleet_coordinator::CoordinatorItem) -> String {
+    format!(
+        "{}/{} [{}] {} owner={} next={} due={} evidence={}",
+        item.source,
+        item.source_ref,
+        item.status.as_str(),
+        item.title,
+        item.owner,
+        item.next_step.as_deref().unwrap_or("-"),
+        item.due_at
+            .map_or_else(|| "-".to_owned(), |d| d.to_string()),
+        item.evidence.as_deref().unwrap_or("-")
+    )
+}
+
+/// `fleet coordinator set`: publish a runbook file and/or change the backup and
+/// role name of a squad. At least one field must be given; an empty
+/// `--backup`/`--role` clears that field.
+pub fn coordinator_set(
+    squad: String,
+    file: Option<PathBuf>,
+    backup: Option<String>,
+    role: Option<String>,
+) -> i32 {
+    let what = "coordinator set";
+    if let Some(backup) = backup.as_deref().filter(|b| !b.is_empty()) {
+        if crate::fleet_sessions::parse_notify(backup).is_err() {
+            return fail(&format!("fleet {what}: backup {NOTIFY_RULE}"));
+        }
+    }
+    let runbook = match &file {
+        Some(path) => {
+            let bytes = match std::fs::read(path) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return fail(&format!(
+                        "fleet {what}: cannot read {}: {e}",
+                        path.display()
+                    ))
+                }
+            };
+            if bytes.is_empty() {
+                return fail(&format!(
+                    "fleet {what}: runbook file {} is empty; nothing to publish",
+                    path.display()
+                ));
+            }
+            if bytes.len() > crate::fleet_coordinator::RUNBOOK_MAX_BYTES {
+                return fail(&format!(
+                    "fleet {what}: runbook file {} is larger than 1 MiB ({} bytes)",
+                    path.display(),
+                    bytes.len()
+                ));
+            }
+            match String::from_utf8(bytes) {
+                Ok(text) => Some(text),
+                Err(_) => {
+                    return fail(&format!(
+                        "fleet {what}: runbook file {} is not valid UTF-8",
+                        path.display()
+                    ))
+                }
+            }
+        }
+        None => None,
+    };
+    let clearable = |value: Option<String>| value.map(|v| (!v.is_empty()).then_some(v));
+    let patch = crate::fleet_coordinator::CoordinatorPatch {
+        runbook_text: runbook.clone().map(Some),
+        backup: clearable(backup),
+        role: clearable(role),
+    };
+    if patch.runbook_text.is_none() && patch.backup.is_none() && patch.role.is_none() {
+        return fail(&format!(
+            "fleet {what}: give at least one of --file, --backup or --role"
+        ));
+    }
+    let by_host = crate::host::resolve_host().unwrap_or_else(|| "unknown".to_owned());
+    let now = crate::gate::unix_now() as i64;
+    if let Err(e) = with_store(what, |s| {
+        crate::fleet_coordinator::put_coordinator(s, &squad, &patch, now, &by_host)
+    }) {
+        return fail(&e);
+    }
+    match &runbook {
+        Some(text) => println!(
+            "squad {squad} coordinator updated (runbook hash {})",
+            crate::fleet_coordinator::runbook_hash(text)
+        ),
+        None => println!("squad {squad} coordinator updated"),
+    }
+    0
+}
+
+/// `fleet coordinator source set`: say a source of a squad answered, or failed.
+pub fn coordinator_source_set(
+    squad: String,
+    source: String,
+    ok: bool,
+    error: Option<String>,
+) -> i32 {
+    let what = "coordinator source set";
+    let now = crate::gate::unix_now() as i64;
+    let outcome = match (ok, error.as_deref()) {
+        (true, None) => with_store(what, |s| {
+            crate::fleet_coordinator::record_source_ok(s, &squad, &source, now)
+        })
+        .map(|()| format!("squad {squad} source {source}: ok")),
+        (false, Some(kind)) if !kind.is_empty() => with_store(what, |s| {
+            crate::fleet_coordinator::record_source_error(s, &squad, &source, kind, now)
+        })
+        .map(|()| format!("squad {squad} source {source}: error {kind}")),
+        (true, Some(_)) => {
+            return fail(&format!("fleet {what}: give only one of --ok and --error"))
+        }
+        (false, Some(_)) => return fail(&format!("fleet {what}: --error needs a kind")),
+        (false, None) => return fail(&format!("fleet {what}: give --ok or --error KIND")),
+    };
+    match outcome {
+        Ok(line) => {
+            println!("{line}");
+            0
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+/// `fleet coordinator items add`: record an item of a squad. A repeated
+/// (source, ref) reports the stored row — refreshed in `last_seen_at` only —
+/// instead of assigning the item twice. The owner defaults to the flagship.
+#[allow(clippy::too_many_arguments)]
+pub fn coordinator_items_add(
+    squad: String,
+    source: String,
+    source_ref: String,
+    title: String,
+    owner: Option<String>,
+    next: Option<String>,
+    due: Option<String>,
+) -> i32 {
+    let what = "coordinator items add";
+    let given_owner = match owner.as_deref().map(coordinator_owner).transpose() {
+        Ok(owner) => owner,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    let due_at = match due.as_deref().map(coordinator_due).transpose() {
+        Ok(due) => due.flatten(),
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    let now = crate::gate::unix_now() as i64;
+    let next_step = next.filter(|n| !n.is_empty());
+    let outcome = with_store(what, |s| {
+        let owner = match &given_owner {
+            Some(owner) => owner.clone(),
+            None => {
+                let (rows, _doubled) = s.squad_rows()?;
+                rows.iter()
+                    .find(|r| r.squad.as_deref() == Some(squad.as_str()) && r.flagship)
+                    .map(|r| format!("{}/{}", r.host, r.session))
+                    .ok_or_else(|| {
+                        format!("squad {squad} has no flagship; give --owner HOST/SESSION")
+                    })?
+            }
+        };
+        let existed =
+            crate::fleet_coordinator::get_item(s, &squad, &source, &source_ref)?.is_some();
+        let item = crate::fleet_coordinator::CoordinatorItem {
+            squad: squad.clone(),
+            source: source.clone(),
+            source_ref: source_ref.clone(),
+            title: title.clone(),
+            owner,
+            status: crate::fleet_coordinator::ItemStatus::Received,
+            next_step: next_step.clone(),
+            due_at,
+            evidence: None,
+            last_seen_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        let stored = crate::fleet_coordinator::add_item(s, &item)?;
+        Ok((stored, existed))
+    });
+    match outcome {
+        Ok((stored, existed)) => {
+            if existed {
+                println!(
+                    "already existed: {} (last_seen_at refreshed)",
+                    coordinator_item_line(&stored)
+                );
+            } else {
+                println!("added: {}", coordinator_item_line(&stored));
+            }
+            0
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+/// `fleet coordinator items list`: a squad's items, accepted ones only with `all`.
+pub fn coordinator_items_list(squad: String, all: bool) -> i32 {
+    let what = "coordinator items list";
+    match with_store(what, |s| {
+        crate::fleet_coordinator::list_items(s, &squad, all)
+    }) {
+        Ok(items) => {
+            if items.is_empty() {
+                println!("squad {squad}: no {}items", if all { "" } else { "open " });
+            } else {
+                for item in &items {
+                    println!("{}", coordinator_item_line(item));
+                }
+            }
+            0
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coordinator_item_patch(
+    status: Option<String>,
+    next: Option<String>,
+    evidence: Option<String>,
+    due: Option<String>,
+    owner: Option<String>,
+) -> Result<crate::fleet_coordinator::ItemPatch, String> {
+    let parsed_status = match &status {
+        Some(s) => Some(
+            crate::fleet_coordinator::ItemStatus::parse(s).ok_or_else(|| {
+                format!(
+                    "unknown status `{}` (received, read, working, waiting-evidence, accepted)",
+                    printable(s)
+                )
+            })?,
+        ),
+        None => None,
+    };
+    let any = parsed_status.is_some()
+        || next.is_some()
+        || evidence.is_some()
+        || due.is_some()
+        || owner.is_some();
+    if !any {
+        return Err(
+            "give at least one of --status, --next, --evidence, --due or --owner".to_owned(),
+        );
+    }
+    Ok(crate::fleet_coordinator::ItemPatch {
+        status: parsed_status,
+        title: None,
+        next_step: next.map(|n| (!n.is_empty()).then_some(n)),
+        due_at: due.as_deref().map(coordinator_due).transpose()?,
+        evidence,
+        owner: owner.as_deref().map(coordinator_owner).transpose()?,
+        last_seen_at: None,
+    })
+}
+
+/// `fleet coordinator items update`: change an item. An empty `--next`/`--due`
+/// clears that field; turning an item `accepted` needs evidence.
+#[allow(clippy::too_many_arguments)]
+pub fn coordinator_items_update(
+    squad: String,
+    source: String,
+    source_ref: String,
+    status: Option<String>,
+    next: Option<String>,
+    evidence: Option<String>,
+    due: Option<String>,
+    owner: Option<String>,
+) -> i32 {
+    let what = "coordinator items update";
+    let patch = match coordinator_item_patch(status, next, evidence, due, owner) {
+        Ok(patch) => patch,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    let now = crate::gate::unix_now() as i64;
+    match with_store(what, |s| {
+        crate::fleet_coordinator::update_item(s, &squad, &source, &source_ref, &patch, now)
+    }) {
+        Ok(item) => {
+            println!("updated: {}", coordinator_item_line(&item));
+            0
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+/// `fleet coordinator items accept`: `update --status accepted`.
+pub fn coordinator_items_accept(
+    squad: String,
+    source: String,
+    source_ref: String,
+    evidence: Option<String>,
+) -> i32 {
+    let what = "coordinator items accept";
+    let patch = crate::fleet_coordinator::ItemPatch {
+        status: Some(crate::fleet_coordinator::ItemStatus::Accepted),
+        evidence,
+        ..crate::fleet_coordinator::ItemPatch::default()
+    };
+    let now = crate::gate::unix_now() as i64;
+    match with_store(what, |s| {
+        crate::fleet_coordinator::update_item(s, &squad, &source, &source_ref, &patch, now)
+    }) {
+        Ok(item) => {
+            println!("accepted: {}", coordinator_item_line(&item));
+            0
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+/// `fleet coordinator show`: one view of a squad — flagship and wake capability
+/// (its snapshot's actual program, marked `*` where the snapshot is stale),
+/// the flagship host's tools, the runbook, source health and open items.
+pub fn coordinator_show(squad: String, full: bool, json: bool) -> i32 {
+    let what = "coordinator show";
+    let stale_secs = report_stale_limit_secs();
+    let now_secs = crate::gate::unix_now();
+    let outcome = with_store(what, |s| {
+        let coordinator = crate::fleet_coordinator::get_coordinator(s, &squad)?;
+        let (rows, _doubled) = s.squad_rows()?;
+        let mine: Vec<_> = rows
+            .into_iter()
+            .filter(|r| r.squad.as_deref() == Some(squad.as_str()))
+            .collect();
+        let flagship_row = mine.iter().find(|r| r.flagship);
+        let snapshots = s.list().unwrap_or_default();
+        let (flagship, tools) = match flagship_row {
+            Some(row) => {
+                let snap = snapshots.iter().find(|r| r.host == row.host);
+                let told_at = snap.map(|r| crate::fleet_view::parse_rfc3339_utc(&r.updated_at));
+                let fresh = told_at
+                    .flatten()
+                    .is_some_and(|t| now_secs.abs_diff(t) <= stale_secs);
+                let program = snap.and_then(|r| {
+                    r.snapshot.desired_sessions.as_ref().and_then(|rows| {
+                        rows.iter()
+                            .find(|d| {
+                                d.session == row.session
+                                    && d.window.as_deref() == row.window.as_deref()
+                            })
+                            .and_then(|d| d.program.clone())
+                    })
+                });
+                (
+                    Some(crate::fleet_coordinator::FlagshipView {
+                        host: row.host.clone(),
+                        session: row.session.clone(),
+                        launcher: row.launcher.clone(),
+                        actual_program: program,
+                        actual_fresh: fresh,
+                        snapshot_age_secs: told_at.flatten().map(|t| now_secs.abs_diff(t)),
+                        snapshot_at: snap.map(|r| r.updated_at.clone()),
+                        notify: row.notify.clone(),
+                        enabled: row.enabled,
+                    }),
+                    snap.and_then(|r| r.snapshot.tools.clone()),
+                )
+            }
+            None => (None, None),
+        };
+        let members: Vec<crate::fleet_coordinator::MemberView> = mine
+            .iter()
+            .filter(|r| flagship_row.is_none_or(|f| !(r.host == f.host && r.session == f.session)))
+            .map(|r| crate::fleet_coordinator::MemberView {
+                host: r.host.clone(),
+                session: r.session.clone(),
+                enabled: r.enabled,
+            })
+            .collect();
+        let sources = crate::fleet_coordinator::list_sources(s, &squad)?;
+        let items = crate::fleet_coordinator::list_items(s, &squad, true)?;
+        Ok((coordinator, flagship, members, sources, items, tools))
+    });
+    let (coordinator, flagship, members, sources, items, tools) = match outcome {
+        Ok(outcome) => outcome,
+        Err(e) => return fail(&e),
+    };
+    if json {
+        let value = crate::fleet_coordinator::render_show_json(
+            &squad,
+            coordinator.as_ref(),
+            flagship.as_ref(),
+            &members,
+            &sources,
+            &items,
+            tools.as_ref(),
+            full,
+        );
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        print!(
+            "{}",
+            crate::fleet_coordinator::render_show(
+                &squad,
+                coordinator.as_ref(),
+                flagship.as_ref(),
+                &members,
+                &sources,
+                &items,
+                tools.as_ref(),
+                full,
+            )
+        );
+    }
+    0
+}
+
+/// `fleet coordinator transfer`: hand a squad's flagship to another of its rows
+/// (a surgical flagship switch — no other column of any row moves) and reassign
+/// its open items. A rerun completes a handover a failure stopped halfway.
+pub fn coordinator_transfer(squad: String, to: String, note: Option<String>) -> i32 {
+    let what = "coordinator transfer";
+    let owner = match coordinator_owner(&to) {
+        Ok(owner) => owner,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    let (to_host, to_session) = owner.split_once('/').unwrap();
+    let now = crate::gate::unix_now() as i64;
+    let outcome = with_store(what, |s| {
+        let doubled = s.sessions_ready()?;
+        if doubled.iter().any(|d| d.squad == squad) {
+            return Err(doubled_flagships(&doubled));
+        }
+        crate::fleet_coordinator::transfer(s, &squad, to_host, to_session, now)
+    });
+    match outcome {
+        Ok(report) => {
+            match &report.from {
+                Some(from) => println!(
+                    "transfer: flagship {from} -> {}; reassigned {} open items",
+                    report.to, report.reassigned
+                ),
+                None => println!(
+                    "transfer: {} is already the flagship; reassigned {} open items",
+                    report.to, report.reassigned
+                ),
+            }
+            if let Some(note) = &note {
+                println!("note: {note}");
+            }
+            0
+        }
+        Err(e) => fail(&e),
+    }
 }
 
 /// `fleet config install`: write the `CLAUDE.md`, fleet-agent and CODER workflow skill

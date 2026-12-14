@@ -126,13 +126,19 @@ impl ProcSnapshot {
             .is_some_and(|p| p.tpgid == Some(p.pgid))
     }
 
-    /// The program in the foreground of `pid`'s terminal when that is not `pid` itself.
-    pub fn foreground_program(&self, pid: u32) -> Option<String> {
+    /// The pid in the foreground of `pid`'s terminal when that is not `pid` itself:
+    /// below `pid`, in the foreground process group of its terminal.
+    pub fn foreground_pid(&self, pid: u32) -> Option<u32> {
         let tpgid = self.procs.get(&pid)?.tpgid?;
         self.below(pid)
             .into_iter()
             .skip(1)
             .find(|&p| self.procs.get(&p).is_some_and(|q| q.pgid == tpgid))
+    }
+
+    /// The program in the foreground of `pid`'s terminal when that is not `pid` itself.
+    pub fn foreground_program(&self, pid: u32) -> Option<String> {
+        self.foreground_pid(pid)
             .and_then(|p| self.comm(p).map(str::to_owned))
     }
 
@@ -262,6 +268,15 @@ pub trait ProcTree {
     fn claude_model(&self, _pid: u32) -> Option<String> {
         None
     }
+
+    /// A marker string for classifying the program a process is: its executable
+    /// path and its command line, as read here. Only ever used to tell a renamed
+    /// launcher from its `comm` — an nvm codex runs as `node`, so its `comm`
+    /// names the interpreter, not the program — and only the classification is
+    /// kept by the caller, never this text. `None` where it cannot be read.
+    fn program_hint(&self, _pid: u32) -> Option<String> {
+        None
+    }
 }
 
 /// `/proc` (or a directory laid out like it) of one uid. Reads `comm`, `stat`, the directory's
@@ -387,6 +402,28 @@ impl ProcTree for ProcFs {
         }
         let cmdline = fs::read(dir.join("cmdline")).ok()?;
         model_from_settings(&cmdline)
+    }
+
+    fn program_hint(&self, pid: u32) -> Option<String> {
+        let dir = self.root.join(pid.to_string());
+        if fs::metadata(&dir).map(|m| m.uid()).ok() != Some(self.uid) {
+            return None;
+        }
+        let exe = fs::read_link(dir.join("exe"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cmdline = fs::read(dir.join("cmdline"))
+            .map(|bytes| {
+                bytes
+                    .split(|b| *b == 0)
+                    .filter(|word| !word.is_empty())
+                    .map(|word| String::from_utf8_lossy(word).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        let hint = format!("{exe} {cmdline}").trim().to_owned();
+        (!hint.is_empty()).then_some(hint.chars().take(4096).collect())
     }
 }
 
@@ -609,6 +646,37 @@ mod tests {
         assert_eq!(named(6, "claude\0--remote-control=\0fin\0"), None);
         assert_eq!(named(7, "claude\0--remote-control=--continue\0"), None);
         assert_eq!(named(8, "claude\0--remote-control-x=fin\0"), None);
+    }
+
+    #[test]
+    fn the_program_hint_is_the_exe_and_command_line_of_one_uids_process() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("proc");
+        fs::create_dir_all(&root).unwrap();
+        // a node running codex: the comm says node, the command line says codex
+        entry(
+            &root,
+            20,
+            "node",
+            1,
+            20,
+            20,
+            None,
+            "/home/u/.nvm/versions/node/v22/bin/node /home/u/.nvm/versions/node/v22/lib/node_modules/@openai/codex/bin/codex.js",
+        );
+        entry(&root, 21, "claude", 1, 21, 21, None, "claude");
+        // a process that left: no directory to read
+        let uid = fs::metadata(&root).unwrap().uid();
+        let procs = ProcFs {
+            root: root.clone(),
+            uid,
+        };
+        let hint = procs.program_hint(20).expect("its own process is read");
+        assert!(hint.contains("@openai/codex"), "{hint}");
+        assert_eq!(procs.program_hint(21).as_deref(), Some("claude"));
+        assert_eq!(procs.program_hint(99), None, "no such process");
+        let other = ProcFs { root, uid: uid + 1 };
+        assert_eq!(other.program_hint(20), None, "another user's");
     }
 
     #[test]

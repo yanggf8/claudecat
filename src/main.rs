@@ -189,6 +189,11 @@ enum FleetAction {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// The coordinator of a squad: its runbook, source health and open items, in Turso
+    Coordinator {
+        #[command(subcommand)]
+        action: CoordinatorAction,
+    },
     /// The codex, turso, wrangler and agy versions each machine reports, and whether codex,
     /// turso and wrangler are logged in
     Tools {
@@ -269,6 +274,156 @@ enum SessionsAction {
         /// Host the session runs on (`.` is this machine; another host is refused)
         host: String,
         session: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CoordinatorAction {
+    /// Publish or change a squad's runbook, backup or cort role name (at least one field; an empty --backup/--role clears it)
+    Set {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// The runbook file to publish whole (at most 1 MiB, never empty)
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// The backup notice target, `aib:BOARD:TO`; empty clears it
+        #[arg(long, value_name = "aib:BOARD:TO")]
+        backup: Option<String>,
+        /// The cort role name (display only); empty clears it
+        #[arg(long)]
+        role: Option<String>,
+    },
+    /// Flagship, wake capability, tools login, runbook, source health and open items of a squad, in one view
+    Show {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// Print the runbook text whole (the hash stands without it)
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hand the flagship of a squad to another of its rows and reassign its open items
+    Transfer {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// The row taking over, HOST/SESSION (`.` is this machine)
+        #[arg(long, value_name = "HOST/SESSION")]
+        to: String,
+        /// A note echoed in the report only (nothing is stored)
+        #[arg(long, allow_hyphen_values = true)]
+        note: Option<String>,
+    },
+    /// Report whether a source answered
+    Source {
+        #[command(subcommand)]
+        action: CoordinatorSourceAction,
+    },
+    /// The open items of a squad
+    Items {
+        #[command(subcommand)]
+        action: CoordinatorItemsAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum CoordinatorSourceAction {
+    /// Say a source answered (`--ok`, clearing its error) or failed (`--error KIND`)
+    Set {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// The source name, as reported (free string)
+        #[arg(long)]
+        source: String,
+        /// The source answered just now
+        #[arg(long)]
+        ok: bool,
+        /// The source failed just now, with its kind (for example `login_expired`)
+        #[arg(long, value_name = "KIND")]
+        error: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum CoordinatorItemsAction {
+    /// Record an item (a repeated source+ref reports the stored row instead)
+    Add {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// The source the item came from (free string)
+        #[arg(long)]
+        source: String,
+        /// The item's reference within the source (its natural key with the source)
+        #[arg(long = "ref", value_name = "REF")]
+        source_ref: String,
+        /// What the item is about
+        #[arg(long, allow_hyphen_values = true)]
+        title: String,
+        /// Who owns it, HOST/SESSION (`.` is this machine); the flagship by default
+        #[arg(long, value_name = "HOST/SESSION")]
+        owner: Option<String>,
+        /// The next step; empty is none
+        #[arg(long, allow_hyphen_values = true)]
+        next: Option<String>,
+        /// When it is due, epoch seconds
+        #[arg(long, value_name = "EPOCH")]
+        due: Option<String>,
+    },
+    /// List a squad's items (accepted ones only with --all)
+    List {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// Include accepted items
+        #[arg(long)]
+        all: bool,
+    },
+    /// Change an item (any status to any status; accepted needs evidence)
+    Update {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// The source the item came from
+        #[arg(long)]
+        source: String,
+        /// The item's reference within the source
+        #[arg(long = "ref", value_name = "REF")]
+        source_ref: String,
+        /// received, read, working, waiting-evidence or accepted
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+        /// The next step; empty clears it
+        #[arg(long, allow_hyphen_values = true)]
+        next: Option<String>,
+        /// The acceptance evidence; empty clears it
+        #[arg(long, allow_hyphen_values = true)]
+        evidence: Option<String>,
+        /// When it is due, epoch seconds; empty clears it
+        #[arg(long, value_name = "EPOCH")]
+        due: Option<String>,
+        /// Who owns it now, HOST/SESSION
+        #[arg(long, value_name = "HOST/SESSION")]
+        owner: Option<String>,
+    },
+    /// Accept an item: `update --status accepted`, evidence required
+    Accept {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// The source the item came from
+        #[arg(long)]
+        source: String,
+        /// The item's reference within the source
+        #[arg(long = "ref", value_name = "REF")]
+        source_ref: String,
+        /// The acceptance evidence (stored evidence stands where none is given)
+        #[arg(long, allow_hyphen_values = true)]
+        evidence: Option<String>,
     },
 }
 
@@ -794,6 +949,65 @@ fn main() {
             Some(FleetAction::Config { action }) => match action {
                 ConfigAction::Install => claudecat::fleet_cmd::config_install(),
                 ConfigAction::Status => claudecat::fleet_cmd::config_status(),
+            },
+            Some(FleetAction::Coordinator { action }) => match action {
+                CoordinatorAction::Set {
+                    squad,
+                    file,
+                    backup,
+                    role,
+                } => claudecat::fleet_cmd::coordinator_set(squad, file, backup, role),
+                CoordinatorAction::Show { squad, full, json } => {
+                    claudecat::fleet_cmd::coordinator_show(squad, full, json)
+                }
+                CoordinatorAction::Transfer { squad, to, note } => {
+                    claudecat::fleet_cmd::coordinator_transfer(squad, to, note)
+                }
+                CoordinatorAction::Source {
+                    action:
+                        CoordinatorSourceAction::Set {
+                            squad,
+                            source,
+                            ok,
+                            error,
+                        },
+                } => claudecat::fleet_cmd::coordinator_source_set(squad, source, ok, error),
+                CoordinatorAction::Items { action } => match action {
+                    CoordinatorItemsAction::Add {
+                        squad,
+                        source,
+                        source_ref,
+                        title,
+                        owner,
+                        next,
+                        due,
+                    } => claudecat::fleet_cmd::coordinator_items_add(
+                        squad, source, source_ref, title, owner, next, due,
+                    ),
+                    CoordinatorItemsAction::List { squad, all } => {
+                        claudecat::fleet_cmd::coordinator_items_list(squad, all)
+                    }
+                    CoordinatorItemsAction::Update {
+                        squad,
+                        source,
+                        source_ref,
+                        status,
+                        next,
+                        evidence,
+                        due,
+                        owner,
+                    } => claudecat::fleet_cmd::coordinator_items_update(
+                        squad, source, source_ref, status, next, evidence, due, owner,
+                    ),
+                    CoordinatorItemsAction::Accept {
+                        squad,
+                        source,
+                        source_ref,
+                        evidence,
+                    } => claudecat::fleet_cmd::coordinator_items_accept(
+                        squad, source, source_ref, evidence,
+                    ),
+                },
             },
             Some(FleetAction::Tools { host, json }) => claudecat::fleet_cmd::tools_cmd(host, json),
         }),

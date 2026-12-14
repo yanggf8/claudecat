@@ -902,6 +902,12 @@ pub struct DesiredSession {
     /// field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The classified program in front of the row's window pane (`fleet_actual::pane_program`):
+    /// `claude`, `codex`, another program's comm, or `None` where a shell is in front, where
+    /// the pane cannot be told, or a build before this field. It changes nothing about
+    /// `running`: coordinator capability checks read it beside the row's launcher.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
 }
 
 /// A claude of this uid inside a tmux session no row of this host names, as the same report
@@ -2959,6 +2965,29 @@ pub fn desired_sessions(
                     .collect();
                 crate::fleet_actual::actual(procs, &snapshot, home, &pane_pids, now, stuck_secs)
             });
+            // the program in front of this row's own window pane only (the active pane of
+            // the session's first window where the row names none), classified through the
+            // same tree the snapshot came from, fake proc roots included
+            let program = row.as_ref().and_then(|_| {
+                let window_pids: Vec<u32> = {
+                    let mut in_window: Vec<&Pane> = panes
+                        .iter()
+                        .filter(|p| p.session == l.session)
+                        .filter(|p| match l.window.as_deref() {
+                            Some(w) => p.window == w,
+                            None => true,
+                        })
+                        .collect();
+                    if l.window.is_none() {
+                        if let Some(first) = in_window.iter().map(|p| p.window_index).min() {
+                            in_window.retain(|p| p.window_index == first);
+                        }
+                        in_window.sort_by_key(|p| std::cmp::Reverse(p.active));
+                    }
+                    in_window.iter().map(|p| p.pane_pid).collect()
+                };
+                crate::fleet_actual::pane_program(procs, &snapshot, &window_pids)
+            });
             let (running, pid, pid_start, activity_at, health, health_unknown, flag) = match actual
             {
                 Some(told) => (
@@ -3015,6 +3044,7 @@ pub fn desired_sessions(
                 flag: flag.map(str::to_owned),
                 variant,
                 model,
+                program,
             }
         })
         .collect();
@@ -7024,6 +7054,7 @@ mod tests {
             flag: None,
             variant: None,
             model: None,
+            program: None,
         };
         assert_eq!(miss_count(&[row(INDETERMINATE), row(OK)]), 1);
         let outcome = |state: &'static str| RowOutcome {
@@ -7431,6 +7462,7 @@ mod tests {
             flag: None,
             variant: None,
             model: None,
+            program: None,
         };
         let rows = [row(NO_RC), row(OK), row("missing"), row(NO_RC)];
         assert_eq!((no_rc_count(&rows), miss_count(&rows)), (2, 1));
@@ -7540,6 +7572,21 @@ mod tests {
                 flag: "running-not-desired".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn a_snapshot_without_a_program_reads_as_none_and_one_with_it_carries_it() {
+        let without = json!({
+            "session": "bsr", "enabled": true, "state": "ok", "running": false
+        });
+        let told: DesiredSession = serde_json::from_value(without).unwrap();
+        assert_eq!(told.program, None, "a build before program told none");
+        let mut with = json!({
+            "session": "bsr", "enabled": true, "state": "ok", "running": false
+        });
+        with["program"] = json!("codex");
+        let told: DesiredSession = serde_json::from_value(with).unwrap();
+        assert_eq!(told.program.as_deref(), Some("codex"));
     }
 
     /// The report of the test above, in the state file of a run: a row that was missing and now

@@ -1915,6 +1915,12 @@ pub struct ActualState {
     pub wake: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flag: Option<String>,
+    /// The classified program in front of the row's window pane, as the snapshot
+    /// told it (`fleet_ensure::DesiredSession.program`); `None` where the snapshot
+    /// told none (an older build, a shell in front, or a platform that cannot).
+    /// Read by the coordinator capability check; it changes no listing column here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
     /// The snapshot's `updated_at`: the moment everything above was told at.
     pub snapshot_at: String,
 }
@@ -2081,6 +2087,7 @@ fn mac_actual(
         health_unknown: None,
         wake: None,
         flag: None,
+        program: None,
         snapshot_at: at.to_owned(),
     };
     let told = snapshot.panes_told?;
@@ -2105,6 +2112,7 @@ fn mac_actual(
             health_unknown: None,
             wake: None,
             flag: None,
+            program: None,
             snapshot_at: at.to_owned(),
         });
     }
@@ -2157,6 +2165,7 @@ pub fn sessions_lines(
                     .map(crate::fleet_actual::cap_unknown_status),
                 wake: d.wake.clone(),
                 flag: d.flag.clone(),
+                program: d.program.clone(),
                 snapshot_at: at.to_owned(),
             };
             let Some(row) = by_host.get(r.host.as_str()) else {
@@ -2319,6 +2328,7 @@ pub fn sessions_lines(
                             .map(crate::fleet_actual::cap_unknown_status),
                         wake: None,
                         flag: Some(u.flag.clone()),
+                        program: None,
                         snapshot_at: row.updated_at.clone(),
                     };
                     let (actual, last_seen, run_state) = if platform {
@@ -5013,6 +5023,7 @@ mod tests {
             flag: flag.map(str::to_owned),
             variant: None,
             model: None,
+            program: None,
         }
     }
 
@@ -5178,6 +5189,7 @@ mod tests {
             flag: None,
             variant: None,
             model: None,
+            program: None,
         };
         let (told, _) = sessions_lines(
             &[a_row("nuc", "bsr", None)],

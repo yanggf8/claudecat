@@ -6,6 +6,7 @@ pub mod fleet_afk;
 pub mod fleet_allow;
 pub mod fleet_cmd;
 pub mod fleet_config;
+pub mod fleet_coordinator;
 pub mod fleet_ensure;
 pub mod fleet_host_meta;
 pub mod fleet_keys;

@@ -490,6 +490,75 @@ pub fn outermost(procs: &ProcSnapshot, claudes: &[u32]) -> Vec<u32> {
         .collect()
 }
 
+/// Whether `comm` names a shell a pane sits at when nothing runs in front of it.
+pub fn is_shell_comm(comm: &str) -> bool {
+    matches!(
+        comm.strip_prefix('-').unwrap_or(comm),
+        "sh" | "bash" | "zsh" | "fish"
+    )
+}
+
+/// The program a process is, classified: `"claude"` or `"codex"` where the comm
+/// or the `hint` (its executable path and command line, see
+/// `ProcTree::program_hint`) names it — an nvm codex's comm is `node`, so only
+/// its hint tells it — the comm itself for any other program, and `None` for a
+/// shell (nothing in front of the pane but the shell) or a comm that cannot be
+/// a program name. Only the classification is ever kept, never the hint.
+pub fn classify_program(comm: &str, hint: Option<&str>) -> Option<String> {
+    if let Some(hint) = hint {
+        if hint.contains("@openai/codex")
+            || hint.contains("/bin/codex")
+            || hint.contains("/codex/")
+            || hint.ends_with("/codex")
+        {
+            return Some("codex".to_owned());
+        }
+        if hint.contains("/claude/") || hint.ends_with("/claude") {
+            return Some("claude".to_owned());
+        }
+    }
+    let comm = comm.strip_prefix('-').unwrap_or(comm);
+    if crate::fleet::is_claude_comm(comm) {
+        return Some("claude".to_owned());
+    }
+    if comm == "codex" {
+        return Some("codex".to_owned());
+    }
+    if comm.is_empty() || is_shell_comm(comm) || comm.chars().any(char::is_control) {
+        return None;
+    }
+    Some(comm.to_owned())
+}
+
+/// The classified foreground program of the panes `pane_pids`: the process in
+/// front of a pane's terminal where one runs below the pane, else the pane's
+/// own process where that is no shell. `None` where every pane is a shell at
+/// its prompt (or cannot be told). The hint is read through `tree`, so a fake
+/// proc root classifies exactly as the real tree does.
+pub fn pane_program(
+    tree: &dyn ProcTree,
+    procs: &ProcSnapshot,
+    pane_pids: &[u32],
+) -> Option<String> {
+    for &pane_pid in pane_pids {
+        if let Some(fg) = procs.foreground_pid(pane_pid) {
+            if let Some(comm) = procs.comm(fg) {
+                if let Some(program) = classify_program(comm, tree.program_hint(fg).as_deref()) {
+                    return Some(program);
+                }
+            }
+            // the foreground of this pane is its shell (a subshell): no program here
+            continue;
+        }
+        if let Some(comm) = procs.comm(pane_pid) {
+            if let Some(program) = classify_program(comm, tree.program_hint(pane_pid).as_deref()) {
+                return Some(program);
+            }
+        }
+    }
+    None
+}
+
 /// What actually runs below one session's panes, as this machine can tell it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Actual {
@@ -506,6 +575,11 @@ pub struct Actual {
     /// The claude's raw pid-file `status` where its health cannot be told because the status
     /// is one this build does not know (`unknown_status`), capped; `None` otherwise.
     pub health_unknown: Option<String>,
+    /// The classified program in front of the panes (`pane_program`): `claude`,
+    /// `codex`, another program's comm, or `None` where a shell is in front (or
+    /// nothing can be told). Told whether or not a claude runs there: a codex in
+    /// front of a pane whose row names claude is the fact this carries.
+    pub program: Option<String>,
 }
 
 /// What actually runs below `pane_pids` — the panes of one row's session — and what Claude
@@ -519,8 +593,12 @@ pub fn actual(
     stuck_secs: u64,
 ) -> Actual {
     let files = |pid: u32| claude_files(tree, procs, home, pid, now, stuck_secs);
+    let program = pane_program(tree, procs, pane_pids);
     match outermost(procs, &claudes_below(procs, pane_pids)).as_slice() {
-        [] => Actual::default(),
+        [] => Actual {
+            program,
+            ..Actual::default()
+        },
         [one] => {
             let files = files(*one);
             let health_unknown = unknown_status(&files);
@@ -531,6 +609,7 @@ pub fn actual(
                 activity_at: files.activity_at,
                 health: files.health,
                 health_unknown,
+                program,
             }
         }
         // the latest activity of them all; their pids tell them apart, and no one health of
@@ -554,6 +633,7 @@ pub fn actual(
                 health: None,
                 // which claude's unknown status would be the session's cannot be told either
                 health_unknown: None,
+                program,
             }
         }
     }
@@ -1594,6 +1674,74 @@ mod tests {
             ],
             "the claude of the named session and the one below no pane are not findings"
         );
+        drop(t);
+    }
+
+    /// A tree whose `program_hint` names exe/cmdline markers by pid, as `ProcFs`
+    /// reads them: what tells a `node` running codex from a plain `node`.
+    struct WithHints {
+        snapshot: Fixed,
+        hints: BTreeMap<u32, String>,
+    }
+
+    impl ProcTree for WithHints {
+        fn snapshot(&self) -> ProcSnapshot {
+            self.snapshot.snapshot()
+        }
+
+        fn program_hint(&self, pid: u32) -> Option<String> {
+            self.hints.get(&pid).cloned()
+        }
+    }
+
+    #[test]
+    fn pane_program_is_the_foreground_programs_classification() {
+        let (t, home) = home();
+        // a shell pane with codex in its foreground group
+        let mut procs = world(&[(10, 1, "zsh", None), (20, 10, "codex", None)]);
+        procs.procs.get_mut(&20).unwrap().pgid = 20;
+        procs.procs.get_mut(&10).unwrap().tpgid = Some(20);
+        let told = actual(&plain(procs.clone()), &procs, &home, &[10], NOW, STUCK);
+        assert_eq!(told.program.as_deref(), Some("codex"));
+        assert!(
+            !told.running,
+            "no claude runs there, and that changes nothing"
+        );
+        // a pane whose own process exec'd codex: no foreground process below it
+        let execd = world(&[(30, 1, "codex", None)]);
+        let told = actual(&plain(execd.clone()), &execd, &home, &[30], NOW, STUCK);
+        assert_eq!(told.program.as_deref(), Some("codex"));
+        // an idle shell at its prompt: the shell itself is no program
+        let idle = world(&[(40, 1, "zsh", None)]);
+        let told = actual(&plain(idle.clone()), &idle, &home, &[40], NOW, STUCK);
+        assert_eq!(told.program, None);
+        // an nvm codex: its comm is `node`, its hint names the codex binary
+        let mut nodecx = world(&[(50, 1, "bash", None), (51, 50, "node", None)]);
+        nodecx.procs.get_mut(&51).unwrap().pgid = 51;
+        nodecx.procs.get_mut(&50).unwrap().tpgid = Some(51);
+        let with_hints = WithHints {
+            snapshot: Fixed(nodecx.clone()),
+            hints: BTreeMap::from([(
+                51,
+                "/home/u/.nvm/versions/node/v22/bin/node /home/u/.nvm/versions/node/v22/lib/node_modules/@openai/codex/bin/codex.js"
+                    .to_owned(),
+            )]),
+        };
+        let told = actual(&with_hints, &nodecx, &home, &[50], NOW, STUCK);
+        assert_eq!(
+            told.program.as_deref(),
+            Some("codex"),
+            "claimed by its hint"
+        );
+        // the same node with no hint is told as the other program it is
+        let told = actual(&plain(nodecx.clone()), &nodecx, &home, &[50], NOW, STUCK);
+        assert_eq!(told.program.as_deref(), Some("node"));
+        // claude in front is "claude", whatever else runs below the pane
+        let mut front = world(&[(60, 1, "zsh", None), (61, 60, "claude", Some("/c"))]);
+        front.procs.get_mut(&61).unwrap().pgid = 61;
+        front.procs.get_mut(&60).unwrap().tpgid = Some(61);
+        let told = actual(&plain(front.clone()), &front, &home, &[60], NOW, STUCK);
+        assert_eq!(told.program.as_deref(), Some("claude"));
         drop(t);
     }
 }

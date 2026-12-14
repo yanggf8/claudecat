@@ -4267,6 +4267,7 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
                 flag: None,
                 variant: None,
                 model: None,
+                program: None,
             }],
             vec![UndesiredSession {
                 tmux: "stray".to_owned(),
@@ -4303,6 +4304,7 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
                 flag: Some("desired-not-running".to_owned()),
                 variant: None,
                 model: None,
+                program: None,
             }],
             vec![],
         ),
@@ -5003,6 +5005,7 @@ fn a_silent_hosts_old_report_is_stale_until_the_limit_is_raised() {
                 flag: None,
                 variant: None,
                 model: None,
+                program: None,
             }],
             vec![UndesiredSession {
                 tmux: "stray".to_owned(),
@@ -5126,6 +5129,7 @@ fn an_unreadable_stale_limit_falls_back_to_the_default_with_one_line() {
                 flag: None,
                 variant: None,
                 model: None,
+                program: None,
             }],
             vec![],
         ),
@@ -14679,6 +14683,7 @@ fn sessions_listing_marks_a_running_claude_that_needs_a_restart_for_its_aib_name
             flag: None,
             variant: None,
             model: None,
+            program: None,
         })
         .collect();
     push_snapshot(&db, &pushed_snapshot(now(), &me, 60, desired, vec![]));
@@ -14900,4 +14905,519 @@ fn an_invalid_row_gets_no_aib_name_and_no_group_reminder() {
         reminded.is_empty(),
         "a listing gives no group reminder, of a valid row or an invalid one: {err}"
     );
+}
+
+// ---- fleet coordinator (issue #13, first version) -------------------------------------------
+
+/// `claudecat fleet coordinator <args>` against the stub: (exit code, stdout, stderr).
+fn coord(db: &Sqlited, args: &[&str]) -> (i32, String, String) {
+    let mut full = vec!["fleet", "coordinator"];
+    full.extend_from_slice(args);
+    let o = run(&db.stub, &full);
+    (
+        o.status.code().unwrap_or(-1),
+        text(&o.stdout),
+        text(&o.stderr),
+    )
+}
+
+/// A flagship and a member of squad `bsr`, as `sessions set` writes them.
+fn coord_squad(db: &Sqlited) {
+    let (code, _, err) = set_in(
+        db,
+        "gpu",
+        "main",
+        &["--squad", "bsr", "--flagship", "--notify", "aib:board:gpu"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = set_in(db, "nuc", "alt", &["--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+}
+
+fn coord_item(db: &Sqlited, source_ref: &str) -> (String, String, String) {
+    let conn = db.conn.lock().unwrap();
+    conn.query_row(
+        "SELECT owner, status, title FROM claudecat_fleet_coordinator_items \
+         WHERE squad = 'bsr' AND source = 'jira' AND source_ref = ?",
+        rusqlite::params![source_ref],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn coordinator_set_then_items_add_list_update_accept_round_trip() {
+    let db = sqlited();
+    coord_squad(&db);
+    let dir = tempfile::tempdir().unwrap();
+    let runbook = dir.path().join("runbook.md");
+    std::fs::write(&runbook, "# 守則第一版\n先看 Jira。\n").unwrap();
+    let path = runbook.to_string_lossy().into_owned();
+    let (code, out, err) = coord(
+        &db,
+        &[
+            "set",
+            "--squad",
+            "bsr",
+            "--file",
+            &path,
+            "--backup",
+            "aib:board:gpu",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("bsr"), "{out}");
+    {
+        let conn = db.conn.lock().unwrap();
+        let (hash, backup): (String, String) = conn
+            .query_row(
+                "SELECT runbook_hash, backup FROM claudecat_fleet_coordinators WHERE squad = 'bsr'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            hash,
+            claudecat::fleet_coordinator::runbook_hash("# 守則第一版\n先看 Jira。\n")
+        );
+        assert_eq!(backup, "aib:board:gpu");
+    }
+    let (code, out, err) = coord(
+        &db,
+        &[
+            "items",
+            "add",
+            "--squad",
+            "bsr",
+            "--source",
+            "jira",
+            "--ref",
+            "T-1",
+            "--title",
+            "Fix login",
+            "--next",
+            "look at the logs",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("gpu/main"),
+        "the default owner is the flagship: {out}"
+    );
+    let (code, out, err) = coord(&db, &["items", "list", "--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("T-1"), "{out}");
+    let (code, _, err) = coord(
+        &db,
+        &[
+            "items", "update", "--squad", "bsr", "--source", "jira", "--ref", "T-1", "--status",
+            "read",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(coord_item(&db, "T-1").1, "read");
+    // accepted without evidence is refused and changes nothing
+    let (code, _out, err) = coord(
+        &db,
+        &[
+            "items", "update", "--squad", "bsr", "--source", "jira", "--ref", "T-1", "--status",
+            "accepted",
+        ],
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("evidence"), "{err}");
+    assert_eq!(coord_item(&db, "T-1").1, "read");
+    let (code, _out, err) = coord(
+        &db,
+        &[
+            "items",
+            "accept",
+            "--squad",
+            "bsr",
+            "--source",
+            "jira",
+            "--ref",
+            "T-1",
+            "--evidence",
+            "tests pass",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(coord_item(&db, "T-1").1, "accepted");
+    let (code, out, err) = coord(&db, &["items", "list", "--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("T-1"), "accepted leaves the open list: {out}");
+    let (code, out, err) = coord(&db, &["items", "list", "--squad", "bsr", "--all"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("T-1"), "{out}");
+    // waiting-evidence clears the evidence, so a later accept needs a fresh one
+    let (code, _out, err) = coord(
+        &db,
+        &[
+            "items",
+            "add",
+            "--squad",
+            "bsr",
+            "--source",
+            "jira",
+            "--ref",
+            "T-2",
+            "--title",
+            "GPU report",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, _out, err) = coord(
+        &db,
+        &[
+            "items",
+            "update",
+            "--squad",
+            "bsr",
+            "--source",
+            "jira",
+            "--ref",
+            "T-2",
+            "--status",
+            "waiting-evidence",
+            "--next",
+            "CSV has only the header; ask for a resend",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, _out, err) = coord(
+        &db,
+        &[
+            "items", "accept", "--squad", "bsr", "--source", "jira", "--ref", "T-2",
+        ],
+    );
+    assert_eq!(code, 1, "no evidence yet: {err}");
+    let (code, _out, err) = coord(
+        &db,
+        &[
+            "items",
+            "update",
+            "--squad",
+            "bsr",
+            "--source",
+            "jira",
+            "--ref",
+            "T-2",
+            "--evidence",
+            "resent csv: 100 rows",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, _out, err) = coord(
+        &db,
+        &[
+            "items", "accept", "--squad", "bsr", "--source", "jira", "--ref", "T-2",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(coord_item(&db, "T-2").1, "accepted");
+}
+
+#[test]
+fn items_add_is_deduped_by_source_and_ref() {
+    let db = sqlited();
+    coord_squad(&db);
+    let add = |title: &str, owner: &str| {
+        coord(
+            &db,
+            &[
+                "items",
+                "add",
+                "--squad",
+                "bsr",
+                "--source",
+                "jira",
+                "--ref",
+                "T-1",
+                "--title",
+                title,
+                "--owner",
+                owner,
+                "--next",
+                "first next",
+            ],
+        )
+    };
+    let (code, _out, err) = add("first title", "gpu/main");
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = add("second title", "nuc/alt");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("already existed"), "{out}");
+    let (owner, _status, title) = coord_item(&db, "T-1");
+    assert_eq!(title, "first title", "a duplicate add overwrites nothing");
+    assert_eq!(owner, "gpu/main");
+    let count: i64 = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM claudecat_fleet_coordinator_items WHERE squad = 'bsr'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1, "one row for the natural key");
+}
+
+#[test]
+fn source_error_without_ok_is_shown_as_a_failed_source() {
+    let db = sqlited();
+    coord_squad(&db);
+    let (code, _out, err) = coord(
+        &db,
+        &[
+            "source",
+            "set",
+            "--squad",
+            "bsr",
+            "--source",
+            "jira",
+            "--error",
+            "login_expired",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = coord(&db, &["show", "--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("查詢失敗"), "{out}");
+    assert!(out.contains("login_expired"), "{out}");
+    let (code, _out, err) = coord(
+        &db,
+        &[
+            "source", "set", "--squad", "bsr", "--source", "jira", "--ok",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = coord(&db, &["show", "--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("最後成功"), "{out}");
+    assert!(!out.contains("查詢失敗"), "the ok cleared the error: {out}");
+    let (last_error_at,): (Option<i64>,) = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT last_error_at FROM claudecat_fleet_coordinator_sources WHERE squad = 'bsr' AND source = 'jira'",
+            [],
+            |r| Ok((r.get(0)?,)),
+        )
+        .unwrap();
+    assert_eq!(last_error_at, None);
+}
+
+#[test]
+fn coordinator_set_rejects_an_empty_runbook_file_and_a_bad_backup() {
+    let db = sqlited();
+    coord_squad(&db);
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty.md");
+    std::fs::write(&empty, "").unwrap();
+    let (code, _out, err) = coord(
+        &db,
+        &["set", "--squad", "bsr", "--file", &empty.to_string_lossy()],
+    );
+    assert_eq!(code, 1);
+    assert!(err.contains("空") || err.contains("empty"), "{err}");
+    let (code, _out, err) = coord(&db, &["set", "--squad", "bsr", "--backup", "bogus"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("backup"), "{err}");
+    let (code, _out, err) = coord(&db, &["set", "--squad", "bsr"]);
+    assert_eq!(code, 1, "at least one field is required: {err}");
+    // an empty backup clears the stored one
+    let (code, _out, err) = coord(&db, &["set", "--squad", "bsr", "--backup", "aib:board:gpu"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _out, err) = coord(&db, &["set", "--squad", "bsr", "--backup", ""]);
+    assert_eq!(code, 0, "{err}");
+    let backup: Option<String> = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT backup FROM claudecat_fleet_coordinators WHERE squad = 'bsr'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(backup, None);
+}
+
+/// Push a snapshot for `host` whose desired row for session `main` runs
+/// `program` in front of its pane, with codex logged in as told.
+fn push_program_snapshot(db: &Sqlited, host: &str, program: &str, codex_logged_in: bool) {
+    exec(db, claudecat::fleet_store::CREATE_SQL);
+    let mut snap = assemble(
+        host,
+        "linux",
+        now(),
+        Ok(json!({"load_1m": 0.5})),
+        Some(vec![]),
+    );
+    snap.desired_sessions = Some(vec![claudecat::fleet_ensure::DesiredSession {
+        session: "main".to_owned(),
+        window: None,
+        enabled: true,
+        state: "missing".to_owned(),
+        running: Some(false),
+        pid: None,
+        pid_start: None,
+        activity_at: None,
+        health: None,
+        health_unknown: None,
+        wake: None,
+        flag: None,
+        variant: None,
+        model: None,
+        program: Some(program.to_owned()),
+    }]);
+    snap.tools = Some(claudecat::fleet_tools::Tools {
+        codex: Some(tool_info(Some("codex-cli 1"), Some(codex_logged_in), None)),
+        turso: None,
+        wrangler: None,
+        agy: None,
+    });
+    let payload = serde_json::to_string(&snap).unwrap();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO claudecat_fleet (host, updated_at, payload) VALUES (?, ?, ?)",
+            rusqlite::params![host, snap.collected_at, payload],
+        )
+        .unwrap();
+}
+
+#[test]
+fn coordinator_show_flags_a_launcher_actual_mismatch() {
+    let db = sqlited();
+    coord_squad(&db);
+    push_program_snapshot(&db, "gpu", "codex", true);
+    let (code, out, err) = coord(&db, &["show", "--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("gpu/main"), "{out}");
+    assert!(out.contains("不符"), "the mismatch is named: {out}");
+    assert!(out.contains("codex"), "{out}");
+    assert!(out.contains("僅通知"), "{out}");
+    assert!(
+        out.contains("aib:board:gpu"),
+        "the standby notify is named: {out}"
+    );
+    let (code, out, err) = coord(&db, &["show", "--squad", "bsr", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["wake_capability"], "notify-only", "{v}");
+    assert_eq!(v["mismatch"], true, "{v}");
+    assert_eq!(v["flagship"]["actual_program"], "codex", "{v}");
+    assert_eq!(v["flagship"]["launcher"], "claude", "{v}");
+    assert!(v["runbook"].get("runbook_text").is_none(), "{v}");
+}
+
+#[test]
+fn coordinator_transfer_swaps_the_flagship_and_reassigns_open_items() {
+    let db = sqlited();
+    coord_squad(&db);
+    let (code, _out, err) = set_in(&db, "gpu", "off", &["--squad", "bsr", "--disable"]);
+    assert_eq!(code, 0, "{err}");
+    let before: (String, String, Option<String>, String) = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT dir, name, notify, updated_at FROM claudecat_fleet_sessions_v2 \
+             WHERE host = 'nuc' AND session = 'alt'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    for (r, title) in [("T-1", "open one"), ("T-2", "open two"), ("T-3", "done")] {
+        let (code, _out, err) = coord(
+            &db,
+            &[
+                "items", "add", "--squad", "bsr", "--source", "jira", "--ref", r, "--title", title,
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+    }
+    let (code, _out, err) = coord(
+        &db,
+        &[
+            "items",
+            "accept",
+            "--squad",
+            "bsr",
+            "--source",
+            "jira",
+            "--ref",
+            "T-3",
+            "--evidence",
+            "done proof",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    // a row outside the squad and a disabled row are both refused, changing nothing
+    let (code, _out, _err) = coord(&db, &["transfer", "--squad", "bsr", "--to", "gpu/main"]);
+    assert_eq!(
+        code, 0,
+        "transfer to the sitting flagship is a no-op, not an error"
+    );
+    let (code, _out, err) = coord(&db, &["transfer", "--squad", "bsr", "--to", "gpu/off"]);
+    assert_eq!(code, 1, "disabled target refused: {err}");
+    let (code, out, err) = coord(
+        &db,
+        &[
+            "transfer",
+            "--squad",
+            "bsr",
+            "--to",
+            "nuc/alt",
+            "--note",
+            "handover note",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("reassigned 2"), "{out}");
+    assert!(out.contains("handover note"), "the note is echoed: {out}");
+    let flagships: Vec<(String, String)> = {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT host, session FROM claudecat_fleet_sessions_v2 \
+                 WHERE squad = 'bsr' AND flagship = 1",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(flagships, [("nuc".to_owned(), "alt".to_owned())]);
+    // the surgical switch moved nothing else of the target row
+    let after: (String, String, Option<String>, String) = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT dir, name, notify, updated_at FROM claudecat_fleet_sessions_v2 \
+             WHERE host = 'nuc' AND session = 'alt'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(after, before, "no other column of the target row moved");
+    assert_eq!(coord_item(&db, "T-1").0, "nuc/alt");
+    assert_eq!(coord_item(&db, "T-2").0, "nuc/alt");
+    assert_eq!(
+        coord_item(&db, "T-3").0,
+        "gpu/main",
+        "accepted items stay put"
+    );
+    assert_eq!(coord_item(&db, "T-3").1, "accepted");
+    // rerunning completes nothing and moves nothing
+    let (code, out, err) = coord(&db, &["transfer", "--squad", "bsr", "--to", "nuc/alt"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("reassigned 0"), "{out}");
 }
