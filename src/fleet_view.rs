@@ -936,7 +936,10 @@ fn tool_cell(row: &Summary, column: &ToolColumn, modal: Option<&str>) -> String 
 }
 
 /// The table of `claudecat fleet tools`: one line per host, by host name, with every tool of
-/// `TOOL_COLUMNS` each host reports. A version that differs from the fleet's most common one for
+/// `TOOL_COLUMNS` each host reports. AGE is how long ago the host last reported (`format_age`,
+/// as the main table), starred on an IDLE or STALE row exactly as the main table stars its last
+/// reported values, with the same legends under the table -- a stale host's tools are its last
+/// reported ones, never taken for now. A version that differs from the fleet's most common one for
 /// that tool carries a trailing `*`, and the legend under the table says so; where no tool has two
 /// reports to compare there is no star and no legend. No rows, just the header.
 pub fn render_tools_table(rows: &[Summary]) -> String {
@@ -946,19 +949,31 @@ pub fn render_tools_table(rows: &[Summary]) -> String {
         .collect();
     let mut sorted: Vec<&Summary> = rows.iter().collect();
     sorted.sort_by(|a, b| a.host.cmp(&b.host));
-    let mut cells: Vec<Vec<String>> = vec![std::iter::once("HOST".to_owned())
+    let mut cells: Vec<Vec<String>> = vec![["HOST".to_owned(), "AGE".to_owned()]
+        .into_iter()
         .chain(TOOL_COLUMNS.iter().map(|column| column.header.to_owned()))
         .collect()];
     for row in &sorted {
+        // Idle and stale rows show the last reported tools: star the AGE, as the main table
+        // stars the values of such a row (its own `*`; see the legends below).
+        let old = if matches!(row.state, State::Idle | State::Stale) {
+            "*"
+        } else {
+            ""
+        };
         cells.push(
-            std::iter::once(row.host.clone())
-                .chain(
-                    TOOL_COLUMNS
-                        .iter()
-                        .zip(&modals)
-                        .map(|(column, modal)| tool_cell(row, column, modal.as_deref())),
-                )
-                .collect(),
+            [
+                row.host.clone(),
+                format!("{}{old}", format_age(row.age_secs)),
+            ]
+            .into_iter()
+            .chain(
+                TOOL_COLUMNS
+                    .iter()
+                    .zip(&modals)
+                    .map(|(column, modal)| tool_cell(row, column, modal.as_deref())),
+            )
+            .collect(),
         );
     }
     let mut out = align(&cells);
@@ -975,6 +990,16 @@ pub fn render_tools_table(rows: &[Summary]) -> String {
     });
     if differs {
         out.push_str("* differs from the fleet's most common version for that tool\n");
+    }
+    // The main table's own words for the same fact: a starred AGE is a last reported row.
+    let any = |state: State| rows.iter().any(|r| r.state == state);
+    if any(State::Idle) {
+        out.push_str("* last reported values (see AGE); IDLE = no recent report, no work\n");
+    } else if any(State::Stale) {
+        out.push_str("* last reported values (see AGE)\n");
+    }
+    if any(State::Stale) {
+        out.push_str("STALE = no report for longer than the limit, nothing is known of now\n");
     }
     out
 }
@@ -1415,11 +1440,11 @@ mod tests {
         assert_eq!(lines.len(), 4, "{out}");
         assert_eq!(
             lines[0].split_whitespace().collect::<Vec<_>>(),
-            ["HOST", "CODEX", "TURSO", "WRANGLER", "AGY"]
+            ["HOST", "AGE", "CODEX", "TURSO", "WRANGLER", "AGY"]
         );
         assert_eq!(
             lines[1].split_whitespace().collect::<Vec<_>>(),
-            ["a-old", "-", "-", "-", "-"],
+            ["a-old", "0s", "-", "-", "-", "-"],
             "{out}"
         );
         assert!(lines[2].contains("0.174.0 in"), "{}", lines[2]);
@@ -1439,7 +1464,7 @@ mod tests {
         assert!(!out.contains('*'), "{out}");
         assert_eq!(
             render_tools_table(&[]),
-            "HOST  CODEX  TURSO  WRANGLER  AGY\n"
+            "HOST  AGE  CODEX  TURSO  WRANGLER  AGY\n"
         );
     }
 
@@ -1623,6 +1648,42 @@ mod tests {
             "{row}"
         );
         assert!(!out.contains('*'), "one report differs from nothing: {out}");
+    }
+
+    #[test]
+    fn the_tools_table_shows_age_and_stars_a_stale_hosts_age() {
+        let tools = || {
+            all_tools(
+                Some(tool_info(Some("codex-cli 0.177.3"), Some(true), None)),
+                Some(tool_info(Some("turso version v1.0.32"), Some(true), None)),
+                None,
+                None,
+            )
+        };
+        let fresh = with_tools("a-fresh", tools());
+        let mut stale = summarize(&row("b-stale", 7_200, Ok(old_status(9000, 1.0, 0, 1))), NOW);
+        assert_eq!(stale.state, State::Stale);
+        stale.tools = tools();
+        let out = render_tools_table(&[stale, fresh]);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[0].split_whitespace().collect::<Vec<_>>(),
+            ["HOST", "AGE", "CODEX", "TURSO", "WRANGLER", "AGY"],
+            "{out}"
+        );
+        let fresh_cells: Vec<&str> = lines[1].split_whitespace().collect();
+        assert_eq!(fresh_cells[1], "0s", "a fresh row's age, unstarred: {out}");
+        assert!(!lines[1].contains('*'), "{}", lines[1]);
+        let stale_cells: Vec<&str> = lines[2].split_whitespace().collect();
+        assert_eq!(
+            stale_cells[1], "2h*",
+            "a stale row's age starred, as the main table stars its last reported values: {out}"
+        );
+        assert!(out.contains("* last reported values (see AGE)"), "{out}");
+        assert!(
+            out.contains("STALE = no report for longer than the limit"),
+            "{out}"
+        );
     }
 
     #[test]

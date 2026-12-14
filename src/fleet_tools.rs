@@ -174,6 +174,92 @@ fn agy_program(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> String {
     "agy".to_owned()
 }
 
+/// Where one of `codex`, `turso` or `wrangler` is run from, given the `PATH` in effect and this
+/// machine's home: the executable named `name` on that `PATH` first, else a file under home in
+/// this order -- `~/.local/bin/<name>`, `~/.cargo/bin/<name>`, an nvm install's
+/// `~/.nvm/versions/node/*/bin/<name>` (newest version first), and, for `codex` only, the
+/// standalone install's `~/.codex/packages/standalone/current/bin/codex` (else the newest
+/// `releases/<version>/bin/codex`). This is `agy_program`'s pattern generalized: collectors run
+/// under ssh in a non-login shell whose `PATH` has none of those directories (issue #11), so the
+/// bare name found nothing and every host was told `absent` for a tool it had. The home files are
+/// taken as they stand, executable or not, as `agy`'s is: one that is there but cannot run is a
+/// probe that failed, where a file in none of the places is absent. Nowhere at all, the bare name
+/// is run, and the runner's not-found is the absent above. The result is resolved once per tool
+/// and shared by its version and login probes, so the two can never disagree about the binary.
+fn tool_program(name: &str, path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> String {
+    if let Some(found) = crate::gate::find_executable_on_path(name, path) {
+        return found.to_string_lossy().into_owned();
+    }
+    if let Some(home) = home {
+        let rels = [format!(".local/bin/{name}"), format!(".cargo/bin/{name}")];
+        let refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+        if let Some(found) = crate::gate::find_under_home(home, &refs, false) {
+            return found.to_string_lossy().into_owned();
+        }
+        if let Some(found) = find_in_nvm_bins(home, name) {
+            return found.to_string_lossy().into_owned();
+        }
+        if name == "codex" {
+            if let Some(found) = find_codex_standalone(home) {
+                return found.to_string_lossy().into_owned();
+            }
+        }
+    }
+    name.to_owned()
+}
+
+/// The `<rel>` file under the newest version directory in `base` (`bin/<name>` under an nvm
+/// version directory, `bin/codex` under a standalone release): versions are compared as dotted
+/// numbers (`version_key`), not as strings, so `0.177.4-…` beats `0.99.0-…` as `v24` beats `v9`.
+/// `None` where `base` cannot be read or no version directory holds the file.
+fn newest_version_bin(base: &Path, rel: &str) -> Option<PathBuf> {
+    let mut found: Vec<(Vec<u64>, String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(base).ok()? {
+        let Ok(entry) = entry else { continue };
+        let candidate = entry.path().join(rel);
+        if candidate.is_file() {
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            found.push((version_key(&dir_name), dir_name, candidate));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    found.into_iter().next().map(|(_, _, candidate)| candidate)
+}
+
+/// The dotted-number version a version directory is named for: `v24.3.0` is `[24, 3, 0]`,
+/// `0.177.4-x86_64-unknown-linux-musl` is `[0, 177, 4]`. A component that does not start with a
+/// digit counts 0, so a stray name sorts below every real version.
+fn version_key(dir_name: &str) -> Vec<u64> {
+    let rest = dir_name.strip_prefix('v').unwrap_or(dir_name);
+    let version = rest.split('-').next().unwrap_or(rest);
+    version
+        .split('.')
+        .map(|part| {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse().unwrap_or(0)
+        })
+        .collect()
+}
+
+/// `<name>` under an nvm install in `home`: `~/.nvm/versions/node/*/bin/<name>`, newest first.
+fn find_in_nvm_bins(home: &Path, name: &str) -> Option<PathBuf> {
+    newest_version_bin(&home.join(".nvm/versions/node"), &format!("bin/{name}"))
+}
+
+/// The standalone `codex` in `home`: `~/.codex/packages/standalone/current/bin/codex` where that
+/// file is there (the `current` symlink to the release in use), else the newest release's
+/// `bin/codex` under `releases/`.
+fn find_codex_standalone(home: &Path) -> Option<PathBuf> {
+    let current = home.join(".codex/packages/standalone/current/bin/codex");
+    if current.is_file() {
+        return Some(current);
+    }
+    newest_version_bin(
+        &home.join(".codex/packages/standalone/releases"),
+        "bin/codex",
+    )
+}
+
 /// Where `tmux` is run from, given the `PATH` in effect and the directories to fall back on: an
 /// executable named `tmux` on that `PATH` first, else an executable in one of `fallback_dirs` in
 /// their order. The lookup is `gate::find_executable_on_path` -- the one `agy_program` above and
@@ -208,8 +294,9 @@ pub(crate) fn tmux_program(path: Option<&std::ffi::OsStr>, fallback_dirs: &[&Pat
 /// needs and turn a codex cell that is right today into `?`. A probe
 /// past its share fails as `None` where it stands; no probe's failure stops the rest. A login probe
 /// runs only where that tool's version probe produced a version: a binary whose version could not
-/// be read is not asked about its login either. No `PATH` is consulted for `agy` here: only
-/// `~/.local/bin/agy` under `home`, else the bare name -- the runner decides what that finds.
+/// be read is not asked about its login either. No `PATH` is consulted here: every tool is looked
+/// for under `home` only (`tool_program` for codex/turso/wrangler, `agy_program` for `agy`), else
+/// the bare name -- the runner decides what that finds.
 pub fn collect_tools_with(
     runner: &dyn Fn(&str, &[&str], Duration) -> BoundedOutcome,
     home: Option<&Path>,
@@ -219,9 +306,9 @@ pub fn collect_tools_with(
     collect_tools_with_program_path(runner, home, None, now, budget)
 }
 
-/// `collect_tools_with` with the `PATH` in effect given, for the one tool looked for on it
-/// (`agy`, see `agy_program`): where that `PATH` names an executable `agy`, it is the program
-/// run, ahead of `~/.local/bin/agy`.
+/// `collect_tools_with` with the `PATH` in effect given, searched first for every tool
+/// (`tool_program`; `agy` keeps its own `agy_program`): where that `PATH` names an executable,
+/// it is the program run, ahead of every directory under `home`.
 pub(crate) fn collect_tools_with_program_path(
     runner: &dyn Fn(&str, &[&str], Duration) -> BoundedOutcome,
     home: Option<&Path>,
@@ -231,13 +318,18 @@ pub(crate) fn collect_tools_with_program_path(
 ) -> Tools {
     let began = Instant::now();
     let remaining = || budget.saturating_sub(began.elapsed());
-    let codex_version = version_of(runner, "codex", remaining());
-    let turso_version = version_of(runner, "turso", remaining());
-    let wrangler_version = version_of(runner, "wrangler", remaining());
+    // Resolved once per tool and shared by its version and login probes (see `tool_program`):
+    // a bare name under an ssh collector's PATH is the false `absent` of issue #11.
+    let codex_program = tool_program("codex", path.as_deref(), home);
+    let turso_program = tool_program("turso", path.as_deref(), home);
+    let wrangler_program = tool_program("wrangler", path.as_deref(), home);
+    let codex_version = version_of(runner, &codex_program, remaining());
+    let turso_version = version_of(runner, &turso_program, remaining());
+    let wrangler_version = version_of(runner, &wrangler_program, remaining());
     // The codex login probe runs before `agy`'s version probe: `agy` is last, so a probe of it
     // that hangs eats only what is left after every other tool's answer is already told.
     let codex_logged_in = if codex_version.as_ref().is_some_and(Option::is_some) {
-        codex_logged_in(runner, remaining())
+        codex_logged_in(runner, &codex_program, remaining())
     } else {
         None
     };
@@ -319,16 +411,18 @@ fn first_line_version(out: &str) -> Option<String> {
     Some(printable(line).chars().take(MAX_VERSION_CHARS).collect())
 }
 
-/// `codex login status`, bounded, its output discarded whole: logged in is exiting successfully.
-/// Anything else -- not there any more, failed to start, out of budget -- is unknown.
+/// `codex login status` on the resolved `program` (the same one its version probe ran), bounded,
+/// its output discarded whole: logged in is exiting successfully. Anything else -- not there any
+/// more, failed to start, out of budget -- is unknown.
 fn codex_logged_in(
     runner: &dyn Fn(&str, &[&str], Duration) -> BoundedOutcome,
+    program: &str,
     budget: Duration,
 ) -> Option<bool> {
     if budget.is_zero() {
         return None;
     }
-    match runner("codex", &["login", "status"], budget) {
+    match runner(program, &["login", "status"], budget) {
         BoundedOutcome::Ran(status, _) => Some(status.success()),
         BoundedOutcome::NotFound | BoundedOutcome::Failed => None,
     }
@@ -1062,6 +1156,166 @@ mod tests {
         assert_eq!(
             tools.agy.unwrap().unwrap().version.as_deref(),
             Some("1.5.28")
+        );
+    }
+
+    #[test]
+    fn codex_in_the_local_bin_is_probed_there_for_both_version_and_login() {
+        // The ssh-collector shape of issue #11: no `codex` on the PATH in effect, one in
+        // `~/.local/bin`. Both probes must run that resolved path, never the bare name --
+        // the bare name is what reported every fleet host `absent`.
+        let home = tempfile::tempdir().unwrap();
+        let local = home.path().join(".local/bin/codex");
+        executable(&local, "#!/bin/sh\necho codex-cli 0.177.3\n");
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut map: HashMap<String, Fake> = HashMap::new();
+        map.insert(
+            format!("{} --version", local.to_string_lossy()),
+            Fake::Ran(true, "codex-cli 0.177.3\n".into()),
+        );
+        map.insert(
+            format!("{} login status", local.to_string_lossy()),
+            Fake::Ran(true, String::new()),
+        );
+        let tools = collect_tools_with(
+            &recording_runner(map, std::rc::Rc::clone(&calls)),
+            Some(home.path()),
+            NOW,
+            Duration::from_secs(4),
+        );
+        assert!(
+            calls
+                .borrow()
+                .iter()
+                .any(|c| c == &format!("{} --version", local.to_string_lossy())),
+            "the version probe runs the resolved path: {:?}",
+            calls.borrow()
+        );
+        assert!(
+            calls
+                .borrow()
+                .iter()
+                .any(|c| c == &format!("{} login status", local.to_string_lossy())),
+            "the login probe runs the same resolved path: {:?}",
+            calls.borrow()
+        );
+        assert!(
+            !calls.borrow().iter().any(|c| c.starts_with("codex ")),
+            "no bare-name probe: {:?}",
+            calls.borrow()
+        );
+        let codex = tools.codex.clone().expect("codex present, not absent");
+        assert_eq!(codex.version.as_deref(), Some("codex-cli 0.177.3"));
+        assert_eq!(codex.logged_in, Some(true));
+    }
+
+    #[test]
+    fn tool_program_prefers_path_then_local_then_cargo_then_nvm_then_standalone() {
+        let home = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let no_path_hit = Some(empty.path().as_os_str());
+        let at = |rel: &str| home.path().join(rel);
+        // nowhere at all: the bare name, whose not-found the runner tells as absent
+        assert_eq!(
+            tool_program("codex", no_path_hit, Some(home.path())),
+            "codex"
+        );
+        assert_eq!(
+            tool_program("turso", no_path_hit, Some(home.path())),
+            "turso"
+        );
+        assert_eq!(tool_program("codex", None, None), "codex");
+
+        // codex's standalone install, reached only for codex
+        let current = at(".codex/packages/standalone/current/bin/codex");
+        executable(&current, "#!/bin/sh\necho standalone\n");
+        assert_eq!(
+            tool_program("codex", no_path_hit, Some(home.path())),
+            current.to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            tool_program("turso", no_path_hit, Some(home.path())),
+            "turso",
+            "the standalone directory is codex's alone"
+        );
+
+        // an nvm install beats the standalone one; the newest node version first
+        let nvm_old = at(".nvm/versions/node/v20.11.0/bin/codex");
+        let nvm_new = at(".nvm/versions/node/v24.3.0/bin/codex");
+        executable(&nvm_old, "#!/bin/sh\necho old\n");
+        executable(&nvm_new, "#!/bin/sh\necho new\n");
+        assert_eq!(
+            tool_program("codex", no_path_hit, Some(home.path())),
+            nvm_new.to_string_lossy().into_owned()
+        );
+        // wrangler likewise lives only under nvm on the machines that have it
+        let wrangler_nvm = at(".nvm/versions/node/v22.23.1/bin/wrangler");
+        executable(&wrangler_nvm, "#!/bin/sh\necho 4.131.2\n");
+        assert_eq!(
+            tool_program("wrangler", no_path_hit, Some(home.path())),
+            wrangler_nvm.to_string_lossy().into_owned()
+        );
+
+        // ~/.cargo/bin beats nvm, ~/.local/bin beats ~/.cargo/bin, the PATH beats them all
+        let cargo = at(".cargo/bin/codex");
+        executable(&cargo, "#!/bin/sh\necho cargo\n");
+        assert_eq!(
+            tool_program("codex", no_path_hit, Some(home.path())),
+            cargo.to_string_lossy().into_owned()
+        );
+        let local = at(".local/bin/codex");
+        executable(&local, "#!/bin/sh\necho local\n");
+        assert_eq!(
+            tool_program("codex", no_path_hit, Some(home.path())),
+            local.to_string_lossy().into_owned(),
+            "~/.local/bin ahead of ~/.cargo/bin and nvm"
+        );
+        assert_eq!(
+            tool_program("codex", None, Some(home.path())),
+            local.to_string_lossy().into_owned(),
+            "with no PATH in effect the home fallbacks still answer"
+        );
+        let on_path = empty.path().join("codex");
+        executable(&on_path, "#!/bin/sh\necho path\n");
+        assert_eq!(
+            tool_program("codex", no_path_hit, Some(home.path())),
+            on_path.to_string_lossy().into_owned(),
+            "the executable on the PATH ahead of every home directory"
+        );
+        // turso in ~/.cargo/bin alone is found there, for turso's own name
+        let turso_cargo = at(".cargo/bin/turso");
+        executable(&turso_cargo, "#!/bin/sh\necho turso\n");
+        assert_eq!(
+            tool_program("turso", None, Some(home.path())),
+            turso_cargo.to_string_lossy().into_owned()
+        );
+    }
+
+    #[test]
+    fn codex_standalone_without_current_falls_back_to_the_newest_release() {
+        let home = tempfile::tempdir().unwrap();
+        // as strings "0.99.0-…" sorts after "0.177.4-…": the newest release is the numeric
+        // greatest version, 0.177.4, not the lexicographic one
+        let older = home
+            .path()
+            .join(".codex/packages/standalone/releases/0.99.0-x86_64-unknown-linux-musl/bin/codex");
+        let newest = home.path().join(
+            ".codex/packages/standalone/releases/0.177.4-x86_64-unknown-linux-musl/bin/codex",
+        );
+        executable(&older, "#!/bin/sh\necho old\n");
+        executable(&newest, "#!/bin/sh\necho new\n");
+        assert_eq!(
+            tool_program("codex", None, Some(home.path())),
+            newest.to_string_lossy().into_owned()
+        );
+        // with `current` there, it is the one run, ahead of every release
+        let current = home
+            .path()
+            .join(".codex/packages/standalone/current/bin/codex");
+        executable(&current, "#!/bin/sh\necho current\n");
+        assert_eq!(
+            tool_program("codex", None, Some(home.path())),
+            current.to_string_lossy().into_owned()
         );
     }
 
