@@ -1918,7 +1918,8 @@ pub struct ActualState {
     /// The classified program in front of the row's window pane, as the snapshot
     /// told it (`fleet_ensure::DesiredSession.program`); `None` where the snapshot
     /// told none (an older build, a shell in front, or a platform that cannot).
-    /// Read by the coordinator capability check; it changes no listing column here.
+    /// Read by the coordinator capability check, and shown in the table's `ACTUAL` column
+    /// (where present); it changes no `RUN`, health or flag judgement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
     /// The snapshot's `updated_at`: the moment everything above was told at.
@@ -2402,12 +2403,17 @@ pub fn note_aib(
 pub const RESTART_TO_APPLY: &str = "restart-to-apply";
 
 /// The sessions table: SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY
-/// WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON, then what the hosts' last snapshots said actually runs there: RUN PID
+/// WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON, then what the hosts' last snapshots said actually runs there: RUN ACTUAL PID
 /// ACTIVE HEALTH WAKE FLAG VARIANT SNAP. ROW is the row's validity (`ok` or `invalid`; `-`: no row, a
 /// claude beyond the desired list). NUDGE is `default` for a row with none of its own, NOTIFY
 /// and WAKE_ON `-` for the log only and no board wake. GROUP and ALIASES (comma-separated) are `-`
 /// for none; AIB_NAME is what the row would export. FLAG is the snapshot's, with
-/// `restart-to-apply` added (`note_aib`). VARIANT is which kind of login the snapshot's claude
+/// `restart-to-apply` added (`note_aib`); on a disabled row (`EN` 0) the snapshot's
+/// `desired-not-running` is shown as `disabled` instead, never as an absence alarm (the JSON
+/// still carries the snapshot's own flag). ACTUAL is the program in front of the pane as the
+/// snapshot classified it (`claude`/`codex`/another program's comm), `-` where none is told
+/// (a shell in front, an older build, a platform that cannot), and `-*` on a stale line,
+/// whose stale program is not shown as now. VARIANT is which kind of login the snapshot's claude
 /// runs under (`gateway`/`subscription`), suffixed `/<model>` where the model is told, `-`
 /// where the variant is unknown; a stale line shows its stale snapshot's, as RUN does. RUN is `yes` or `no` where a fresh report said so,
 /// `? (yes 3h ago)`/`? (no 3h ago)` where a stale one did then (`?` where it did not say),
@@ -2424,10 +2430,10 @@ pub const RESTART_TO_APPLY: &str = "restart-to-apply";
 /// cell goes through `printable`, `args` and `env` (masked, `shown_env`) as JSON included: JSON
 /// escapes C0 itself, and would let DEL and C1 through as they are.
 pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
-    const HEADER: [&str; 27] = [
+    const HEADER: [&str; 28] = [
         "SQUAD", "HOST", "SESSION", "WINDOW", "START", "NAME", "DIR", "LAUNCHER", "ARGS", "ENV",
         "NUDGE", "NOTIFY", "WAKE_ON", "GROUP", "ALIASES", "AIB_NAME", "EN", "ROW", "REASON", "RUN",
-        "PID", "ACTIVE", "HEALTH", "WAKE", "FLAG", "VARIANT", "SNAP",
+        "ACTUAL", "PID", "ACTIVE", "HEALTH", "WAKE", "FLAG", "VARIANT", "SNAP",
     ];
     let dash = || "-".to_owned();
     let cell = |v: &Option<String>| printable(v.as_deref().unwrap_or("-"));
@@ -2527,6 +2533,14 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
                     }
                 }
             },
+            // the program in front of the pane, as classified by the reporting host: told
+            // whether or not its claude runs (RUN's question). `-` where untold; a stale
+            // line's is `-*`, never the stale snapshot's program dressed up as now
+            if line.run_state == RunState::Stale {
+                "-*".to_owned()
+            } else {
+                told(&|a| a.program.clone())
+            },
             actual
                 .and_then(|a| a.pid)
                 .map_or_else(dash, |pid| pid.to_string()),
@@ -2549,8 +2563,20 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
                 .unwrap_or_else(dash),
             told(&|a| a.wake.clone()),
             {
+                // a disabled row is never shown as an absence alarm: the snapshot's
+                // `desired-not-running` (told before the row was disabled, say) reads
+                // `disabled` here; the JSON keeps the snapshot's own flag
+                let disabled = row.and_then(|r| r.enabled) == Some(false);
                 let flags: Vec<String> = actual
-                    .and_then(|a| a.flag.as_deref().map(printable))
+                    .and_then(|a| {
+                        a.flag.as_deref().map(|f| {
+                            if disabled && f == crate::fleet_ensure::DESIRED_NOT_RUNNING {
+                                "disabled".to_owned()
+                            } else {
+                                printable(f)
+                            }
+                        })
+                    })
                     .into_iter()
                     .chain(
                         (line.restart_to_apply == Some(true)).then(|| RESTART_TO_APPLY.to_owned()),
@@ -2588,7 +2614,7 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
     }
     if lines.iter().any(|l| l.run_state == RunState::Stale) {
         out.push_str(
-            "? = stale report: RUN is what the last report said (see SNAP), not what runs now\n",
+            "? = stale report: RUN is what the last report said (see SNAP), not what runs now; ACTUAL -* = unknown then\n",
         );
     }
     out
@@ -4160,14 +4186,14 @@ mod tests {
                     .into(),
             ),
         };
-        // written out by hand: two spaces between columns, none after the last; the eight
+        // written out by hand: two spaces between columns, none after the last; the nine
         // columns of the actual state are all `-`, no snapshot having been read. A row that was
         // read has the nudge `default` where it has none of its own; one that was not, `-`
         let lines = [
-            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  ENV        NUDGE    NOTIFY  WAKE_ON  GROUP  ALIASES  AIB_NAME  EN  ROW      REASON                                                                                   RUN  PID  ACTIVE  HEALTH  WAKE  FLAG  VARIANT  SNAP",
-            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    {}         default  -       -        -      -        -         1   ok                                                                                                -    -    -       -       -     -     -        -",
-            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    {\"A\":\"x\"}  -        -       -        -      -        -         0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -                                          -    -    -       -       -     -     -        -",
-            "-      nuc   odd      -       -         -        -                     -         -     -          -        -       -        -      -        -         -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing  -    -    -       -       -     -     -        -",
+            "SQUAD  HOST  SESSION  WINDOW  START     NAME     DIR                   LAUNCHER  ARGS  ENV        NUDGE    NOTIFY  WAKE_ON  GROUP  ALIASES  AIB_NAME  EN  ROW      REASON                                                                                   RUN  ACTUAL  PID  ACTIVE  HEALTH  WAKE  FLAG  VARIANT  SNAP",
+            "bsr*   nuc   bsrnuc   -       continue  Bsr nuc  ~/c/agent-portal-tpm  claude    []    {}         default  -       -        -      -        -         1   ok                                                                                                -    -       -    -       -       -     -     -        -",
+            "bsr    gpu   bsrgpu   claude  new       -x       ~/b                   ./sh      []    {\"A\":\"x\"}  -        -       -        -      -        -         0   invalid  launcher must be a bare name of A-Z a-z 0-9 _ -                                          -    -       -    -       -       -     -     -        -",
+            "-      nuc   odd      -       -         -        -                     -         -     -          -        -       -        -      -        -         -   invalid  cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing  -    -       -    -       -       -     -     -        -",
         ];
         let ok = Listed {
             squad: Some("bsr".into()),
@@ -4184,7 +4210,7 @@ mod tests {
         assert_eq!(table.lines().collect::<Vec<_>>(), lines.to_vec(), "{table}");
         assert_eq!(
             render_sessions_table(&[], LISTING_NOW),
-            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  ENV  NUDGE  NOTIFY  WAKE_ON  GROUP  ALIASES  AIB_NAME  EN  ROW  REASON  RUN  PID  ACTIVE  HEALTH  WAKE  FLAG  VARIANT  SNAP\n"
+            "SQUAD  HOST  SESSION  WINDOW  START  NAME  DIR  LAUNCHER  ARGS  ENV  NUDGE  NOTIFY  WAKE_ON  GROUP  ALIASES  AIB_NAME  EN  ROW  REASON  RUN  ACTUAL  PID  ACTIVE  HEALTH  WAKE  FLAG  VARIANT  SNAP\n"
         );
         assert_eq!(render_hosts_table(&[]), "HOST  SSH  CAPS  STATE  REASON\n");
     }
@@ -4589,7 +4615,7 @@ mod tests {
         assert!(table
             .lines()
             .map(squeeze)
-            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok - - - - - - - -"));
+            .any(|l| l == "- nuc fine - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok - - - - - - - - -"));
         for (what, text) in [("table", table), ("json", json_out)] {
             let raw = text
                 .chars()
@@ -5347,13 +5373,13 @@ mod tests {
         assert_eq!(
             squeezed,
             [
-                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG VARIANT SNAP",
-                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok yes 4242 1m busy - - - 1m",
+                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN ACTUAL PID ACTIVE HEALTH WAKE FLAG VARIANT SNAP",
+                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok yes - 4242 1m busy - - - 1m",
                 // gpu's report is two hours old, past the limit: RUN says what it said then,
-                // PID/ACTIVE/HEALTH/WAKE/FLAG are dashes, SNAP still its age, and a legend follows
-                "- gpu bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok ? (no 2h ago) - - - - - - 2h",
-                "- nuc stray - - - /home/u/stray - - - - - - - - - - - yes 9 11m compact-stuck - running-not-desired - 1m",
-                "? = stale report: RUN is what the last report said (see SNAP), not what runs now",
+                // ACTUAL is `-*`, PID/ACTIVE/HEALTH/WAKE/FLAG are dashes, SNAP still its age, and a legend follows
+                "- gpu bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok ? (no 2h ago) -* - - - - - - 2h",
+                "- nuc stray - - - /home/u/stray - - - - - - - - - - - yes - 9 11m compact-stuck - running-not-desired - 1m",
+                "? = stale report: RUN is what the last report said (see SNAP), not what runs now; ACTUAL -* = unknown then",
             ],
             "{out}"
         );
@@ -5369,11 +5395,102 @@ mod tests {
         assert_eq!(
             squeezed,
             [
-                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN PID ACTIVE HEALTH WAKE FLAG VARIANT SNAP",
-                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok - - - - - - - -",
+                "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN ACTUAL PID ACTIVE HEALTH WAKE FLAG VARIANT SNAP",
+                "- nuc bsr - continue Bsr nuc ~/c/agent-portal-tpm claude [\"--remote-control\",\"finance-engineering\"] {} default - - - - - 1 ok - - - - - - - - -",
             ],
             "{out}"
         );
+    }
+
+    #[test]
+    fn the_sessions_table_shows_the_actual_program_separately_from_en_and_run() {
+        // EN is the row's autostart setting, RUN whether the launcher's claude runs, and
+        // ACTUAL the program in front of the pane: three facts, told apart. A program the
+        // snapshot told nothing of (a shell in front, an older build) is `-`; a stale
+        // snapshot's program is not shown as now, only `-*` (unknown, stale).
+        let mut off = a_row("nuc", "offcodex", None);
+        off.enabled = Some(false);
+        let mut manual_codex = desired(
+            "offcodex",
+            None,
+            Some(false),
+            None,
+            Some("desired-not-running"),
+        );
+        manual_codex.program = Some("codex".to_owned());
+        let mut enabled_codex = desired(
+            "oncodex",
+            None,
+            Some(false),
+            None,
+            Some("desired-not-running"),
+        );
+        enabled_codex.program = Some("codex".to_owned());
+        let shell_only = desired(
+            "shellonly",
+            None,
+            Some(false),
+            None,
+            Some("desired-not-running"),
+        );
+        let mut stale_codex = desired("stalecodex", None, Some(true), Some("busy"), None);
+        stale_codex.program = Some("codex".to_owned());
+        let rows = vec![
+            off,
+            a_row("nuc", "oncodex", None),
+            a_row("nuc", "shellonly", None),
+            a_row("gpu", "stalecodex", None),
+        ];
+        let snapshots = vec![
+            a_snapshot(
+                "nuc",
+                60,
+                vec![manual_codex, enabled_codex, shell_only],
+                vec![],
+            ),
+            a_snapshot("gpu", 7200, vec![stale_codex], vec![]),
+        ];
+        let (lines, undesired) = sessions_lines(&rows, Some(&snapshots), LISTING_NOW, 30 * 60);
+        assert!(undesired.is_empty());
+        let table = render_sessions_table(&lines, LISTING_NOW);
+        let squeezed: Vec<String> = table.lines().map(squeeze).collect();
+        assert!(squeezed[0].contains("RUN ACTUAL PID"), "{table}");
+        // (a) disabled, then run by hand under codex: ACTUAL says so, and the row is not
+        // shown as an absence alarm even though the (pre-disable) snapshot told
+        // `desired-not-running` beside it. (b) enabled but another program runs: ACTUAL
+        // differs, RUN/FLAG keep their mismatch. (c) nothing but a shell: ACTUAL unknown,
+        // `-`. (d) stale (gpu, two hours old): ACTUAL `-*`, the stale program not shown.
+        let common = "Bsr nuc ~/c/agent-portal-tpm claude \
+            [\"--remote-control\",\"finance-engineering\"] {} default - - - - -";
+        let expected: Vec<String> = vec![
+            "SQUAD HOST SESSION WINDOW START NAME DIR LAUNCHER ARGS ENV NUDGE NOTIFY \
+             WAKE_ON GROUP ALIASES AIB_NAME EN ROW REASON RUN ACTUAL PID ACTIVE HEALTH \
+             WAKE FLAG VARIANT SNAP"
+                .to_owned(),
+            format!("- nuc offcodex - continue {common} 0 ok no codex - - - - disabled - 1m"),
+            format!(
+                "- nuc oncodex - continue {common} 1 ok no codex - - - - desired-not-running - 1m"
+            ),
+            format!(
+                "- nuc shellonly - continue {common} 1 ok no - - - - - desired-not-running - 1m"
+            ),
+            format!("- gpu stalecodex - continue {common} 1 ok ? (yes 2h ago) -* - - - - - - 2h"),
+            "? = stale report: RUN is what the last report said (see SNAP), not what runs now; ACTUAL -* = unknown then".to_owned(),
+        ];
+        assert_eq!(squeezed, expected, "{table}");
+        // the JSON is untouched by the table's `disabled`: it still carries the snapshot's
+        // own flag and program for the disabled row
+        let v: Vec<Value> = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
+        let offcodex = v.iter().find(|r| r["session"] == "offcodex").unwrap();
+        assert_eq!(offcodex["actual"]["program"], json!("codex"), "{v:?}");
+        assert_eq!(
+            offcodex["actual"]["flag"],
+            json!("desired-not-running"),
+            "{v:?}"
+        );
+        let stalecodex = v.iter().find(|r| r["session"] == "stalecodex").unwrap();
+        assert_eq!(stalecodex["actual"], Value::Null, "{v:?}");
+        assert_eq!(stalecodex["last_seen"]["program"], json!("codex"), "{v:?}");
     }
 
     /// A snapshot as an older macOS build pushes it: the desired report cannot be told there
@@ -5713,7 +5830,7 @@ mod tests {
 
         let out = render_sessions_table(&lines, LISTING_NOW);
         let shown = |host: &str| squeeze(out.lines().find(|l| l.contains(host)).unwrap());
-        assert!(shown("mac-run").contains(" yes 4242 "), "{out}");
+        assert!(shown("mac-run").contains(" yes - 4242 "), "{out}");
         assert!(
             shown("mac-stop").split_whitespace().any(|w| w == "no"),
             "{out}"
@@ -6541,7 +6658,7 @@ mod tests {
         // WAKE_ON `-` for none
         assert!(
             squeezed[1].contains(
-                " {} default - - - - - 1 ok yes 4242 1m compact-stuck cannot-wake - - 1m"
+                " {} default - - - - - 1 ok yes - 4242 1m compact-stuck cannot-wake - - 1m"
             ),
             "{out}"
         );
