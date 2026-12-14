@@ -474,6 +474,201 @@ fn first_line_version(out: &str) -> Option<String> {
     Some(printable(line).chars().take(MAX_VERSION_CHARS).collect())
 }
 
+/// The whole of one `--check-ssh` probe: one non-interactive ssh to one host, which asks for
+/// each tool the same `--version` its own probe asks (`version_of`). Past it the ssh child and
+/// its process group are killed (`run_bounded`): the probe is `timeout`, never a partial answer.
+pub(crate) const SSH_CHECK_BUDGET: Duration = Duration::from_secs(20);
+
+/// The tools an ssh check looks for over there, each with the version argument its own probe
+/// already uses (`version_of` asks every tool `--version`). A fixed list: nothing from outside
+/// this module is ever named in the remote script.
+pub(crate) const SSH_CHECK_TOOLS: [(&str, &str); 4] = [
+    ("codex", "--version"),
+    ("turso", "--version"),
+    ("wrangler", "--version"),
+    ("agy", "--version"),
+];
+
+/// One tool as a host's non-interactive ssh environment reports it: `ok` with the version's
+/// first line, `missing` where `command -v` found nothing there, `failed` where it was found
+/// but its version command exited nonzero (or told no first line). A path is never kept: the
+/// check answers whether the tool can be run over ssh, not where it lives.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SshToolCheck {
+    pub status: &'static str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// The result of one `--check-ssh` probe of one host, carried in that host's `fleet tools`
+/// row under `ssh_check`: `ok` when ssh ran the script to its end (each tool then tells its
+/// own status), `unreachable` when ssh itself failed (exit 255, or no ssh to run), and
+/// `timeout` when the probe was cut at `SSH_CHECK_BUDGET`. The last two tell no tool at all:
+/// an empty `tools`, never a row of guessed `missing`s.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SshCheck {
+    pub host: String,
+    pub status: &'static str,
+    pub tools: std::collections::BTreeMap<String, SshToolCheck>,
+}
+
+impl SshCheck {
+    /// Whether this probe makes `fleet tools --check-ssh` exit nonzero: the ssh side did not
+    /// complete, or some tool over ssh is missing or failed. The row's own red rules
+    /// (`tools_row_is_red`) apply on top of this, unchanged.
+    pub fn is_red(&self) -> bool {
+        self.status != "ok" || self.tools.values().any(|tool| tool.status != "ok")
+    }
+}
+
+/// What runs on the far side of one `--check-ssh`, as the single command the ssh program is
+/// given: a constant script over `SSH_CHECK_TOOLS` alone -- no value from the hosts table, no
+/// rc sourced, no login probe, no model asked. It is wrapped `sh -c '…'`, the patrol's own
+/// shape (`READY_COMMAND`): the login shells are zsh, which reads the script in single quotes,
+/// and the `sh` inside reads its expressions in double quotes, so the script itself holds no
+/// single quote. For each tool it prints one `SSH_TOOLS <name> …` line: the first line of
+/// `<tool> --version` where `command -v` found it and the command succeeded, `failed` where
+/// it exited nonzero, `missing` where it was not found.
+pub fn ssh_check_command() -> String {
+    let mut script = String::from(
+        "ssh_tools() { n=$1; v=$2; if command -v \"$n\" >/dev/null 2>&1; then \
+         if o=$(\"$n\" \"$v\" 2>/dev/null); then \
+         printf \"SSH_TOOLS %s ok %s\\n\" \"$n\" \"$(printf %s \"$o\" | head -n 1)\"; \
+         else printf \"SSH_TOOLS %s failed\\n\" \"$n\"; fi; \
+         else printf \"SSH_TOOLS %s missing\\n\" \"$n\"; fi; };",
+    );
+    for (name, version_arg) in SSH_CHECK_TOOLS {
+        script.push_str(&format!(" ssh_tools {name} {version_arg};"));
+    }
+    // the calls above end in `;` like a finished script's; the last one needs none
+    script.pop();
+    format!("sh -c '{script}'")
+}
+
+/// Read one ssh check's output: its `SSH_TOOLS <name> …` lines, one per tool of
+/// `SSH_CHECK_TOOLS`. A tool with no well-formed line is `missing` -- the script prints a
+/// line for every tool it ran, so none there means the tool was not found or the line was
+/// not the script's. Anything else on a line is ignored, and a version is kept the way a
+/// local probe keeps one (`first_line_version`: trimmed, printable, capped). An `ok` that
+/// told no version is a `failed`: found, but its version command told nothing usable.
+pub fn parse_ssh_check_output(out: &str) -> std::collections::BTreeMap<String, SshToolCheck> {
+    let mut tools: std::collections::BTreeMap<String, SshToolCheck> = SSH_CHECK_TOOLS
+        .iter()
+        .map(|(name, _)| {
+            (
+                (*name).to_owned(),
+                SshToolCheck {
+                    status: "missing",
+                    version: None,
+                },
+            )
+        })
+        .collect();
+    for line in out.lines() {
+        let Some(rest) = line.trim_end().strip_prefix("SSH_TOOLS ") else {
+            continue;
+        };
+        let Some((name, told)) = rest.split_once(' ') else {
+            continue;
+        };
+        if !SSH_CHECK_TOOLS.iter().any(|(known, _)| *known == name) {
+            continue;
+        }
+        let check = match told {
+            "missing" => SshToolCheck {
+                status: "missing",
+                version: None,
+            },
+            "failed" => SshToolCheck {
+                status: "failed",
+                version: None,
+            },
+            "ok" => SshToolCheck {
+                status: "failed",
+                version: None,
+            },
+            _ => match told.strip_prefix("ok ") {
+                Some(version) => match first_line_version(version) {
+                    Some(version) => SshToolCheck {
+                        status: "ok",
+                        version: Some(version),
+                    },
+                    None => SshToolCheck {
+                        status: "failed",
+                        version: None,
+                    },
+                },
+                None => continue,
+            },
+        };
+        tools.insert(name.to_owned(), check);
+    }
+    tools
+}
+
+/// One `--check-ssh` probe of `host` at its hosts-table address `ssh`, through `runner` (the
+/// bounded runner `collect_tools_with` takes, here asked to run `program`): the patrol's own
+/// ssh argv (`fleet_patrol::ssh_argv`, the destination and port as the table tells them) with
+/// `ssh_check_command` as its one command, taking at most `budget` for the whole probe. An
+/// address the patrol's rule refuses never reaches a runner: it is `unreachable`, as is ssh
+/// exiting nonzero for its own reasons (255: cannot connect, cannot authenticate) -- the
+/// script ends in a `printf`, so a completed run is exit 0 and its output is read line by
+/// line. `Failed` from the runner is the probe cut at its bound: `timeout`.
+pub fn ssh_check_with_runner(
+    runner: &dyn Fn(&str, &[&str], Duration) -> BoundedOutcome,
+    program: &str,
+    host: &str,
+    ssh: &str,
+    budget: Duration,
+) -> SshCheck {
+    let unreachable = SshCheck {
+        host: host.to_owned(),
+        status: "unreachable",
+        tools: std::collections::BTreeMap::new(),
+    };
+    let Ok(argv) = crate::fleet_patrol::ssh_argv(ssh, &ssh_check_command()) else {
+        return unreachable;
+    };
+    let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    match runner(program, &arg_refs, budget) {
+        BoundedOutcome::Ran(status, out) if status.success() => SshCheck {
+            host: host.to_owned(),
+            status: "ok",
+            tools: parse_ssh_check_output(&out),
+        },
+        BoundedOutcome::Ran(_, _) | BoundedOutcome::NotFound => unreachable,
+        BoundedOutcome::Failed => SshCheck {
+            status: "timeout",
+            ..unreachable
+        },
+    }
+}
+
+/// The ssh program a check runs: the tests' seam (`CLAUDECAT_SSH_PROGRAM`, the patrol's own,
+/// only under the tests' gate), else the `ssh` on this process's PATH.
+fn ssh_program() -> String {
+    if std::env::var("CLAUDECAT_TEST_SEAMS").as_deref() == Ok("1") {
+        if let Ok(program) = std::env::var("CLAUDECAT_SSH_PROGRAM") {
+            if !program.is_empty() {
+                return program;
+            }
+        }
+    }
+    "ssh".to_owned()
+}
+
+/// `ssh_check_with_runner` on the real bounded runner, within `budget`: the one ssh a
+/// `fleet tools --check-ssh` of one host makes.
+pub fn check_ssh(host: &str, ssh: &str, budget: Duration) -> SshCheck {
+    ssh_check_with_runner(
+        &|program, args, budget| run_bounded(program, args, budget),
+        &ssh_program(),
+        host,
+        ssh,
+        budget,
+    )
+}
+
 /// `codex login status` on the resolved `program` (the same one its version probe ran), bounded,
 /// its output discarded whole: logged in is exiting successfully. Anything else -- not there any
 /// more, failed to start, out of budget -- is unknown.
@@ -2001,6 +2196,169 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<ToolInfo>(serde_json::to_value(&told).unwrap()).unwrap(),
             told
+        );
+    }
+
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        Command::new("sh")
+            .args(["-c", &format!("exit {code}")])
+            .status()
+            .unwrap()
+    }
+
+    #[test]
+    fn ssh_check_output_parses_ok_missing_and_failed_per_tool() {
+        let out = "SSH_TOOLS codex ok codex-cli 0.177.4\n\
+                   SSH_TOOLS turso missing\n\
+                   SSH_TOOLS wrangler failed\n\
+                   SSH_TOOLS agy ok agy 1.2.3 extra words\n";
+        let parsed = parse_ssh_check_output(out);
+        assert_eq!(parsed["codex"].status, "ok");
+        assert_eq!(
+            parsed["codex"].version.as_deref(),
+            Some("codex-cli 0.177.4")
+        );
+        assert_eq!(parsed["turso"].status, "missing");
+        assert_eq!(parsed["turso"].version, None);
+        assert_eq!(parsed["wrangler"].status, "failed");
+        assert_eq!(parsed["agy"].status, "ok");
+        assert_eq!(
+            parsed["agy"].version.as_deref(),
+            Some("agy 1.2.3 extra words")
+        );
+        assert_eq!(parsed.len(), 4);
+    }
+
+    #[test]
+    fn ssh_check_output_of_nothing_or_garbage_tells_every_tool_missing() {
+        for out in [
+            "",
+            "hello\nSSH_TOOLS nobody ok x\nSSH_TOOLS codex sideways\n",
+        ] {
+            let parsed = parse_ssh_check_output(out);
+            assert_eq!(parsed.len(), 4, "{out:?}");
+            for (name, _) in SSH_CHECK_TOOLS {
+                assert_eq!(parsed[name].status, "missing", "{out:?} {name}");
+            }
+        }
+        // found, version command exited 0 but printed nothing: not an `ok` with a version
+        let parsed = parse_ssh_check_output("SSH_TOOLS codex ok\n");
+        assert_eq!(parsed["codex"].status, "failed");
+    }
+
+    #[test]
+    fn ssh_check_classifies_the_ssh_run_ok_unreachable_and_timeout() {
+        let budget = Duration::from_secs(5);
+        let ok = ssh_check_with_runner(
+            &|_, _, _| {
+                BoundedOutcome::Ran(
+                    exit_status(0),
+                    "SSH_TOOLS codex ok codex-cli 0.177.4\n\
+                     SSH_TOOLS turso ok turso version v1\n\
+                     SSH_TOOLS wrangler ok wrangler 4\n\
+                     SSH_TOOLS agy ok agy 1\n"
+                        .to_owned(),
+                )
+            },
+            "ssh",
+            "aaa",
+            "u@aaa.example",
+            budget,
+        );
+        assert_eq!(ok.status, "ok");
+        assert_eq!(ok.tools["codex"].status, "ok");
+        assert!(!ok.is_red());
+
+        let unreachable = ssh_check_with_runner(
+            &|_, _, _| BoundedOutcome::Ran(exit_status(255), String::new()),
+            "ssh",
+            "aaa",
+            "u@aaa.example",
+            budget,
+        );
+        assert_eq!(unreachable.status, "unreachable");
+        assert!(unreachable.tools.is_empty());
+        assert!(unreachable.is_red());
+
+        let not_found = ssh_check_with_runner(
+            &|_, _, _| BoundedOutcome::NotFound,
+            "ssh",
+            "aaa",
+            "u@aaa.example",
+            budget,
+        );
+        assert_eq!(not_found.status, "unreachable");
+
+        let timed_out = ssh_check_with_runner(
+            &|_, _, _| BoundedOutcome::Failed,
+            "ssh",
+            "aaa",
+            "u@aaa.example",
+            budget,
+        );
+        assert_eq!(timed_out.status, "timeout");
+        assert!(timed_out.tools.is_empty());
+        assert!(timed_out.is_red());
+    }
+
+    #[test]
+    fn ssh_check_command_is_one_fixed_script_over_the_four_tools() {
+        let command = ssh_check_command();
+        for (name, version_arg) in SSH_CHECK_TOOLS {
+            assert!(
+                command.contains(&format!("ssh_tools {name} {version_arg}")),
+                "{command}"
+            );
+        }
+        // report-only: the far side sources nothing and runs no login probe
+        assert!(!command.contains("source"), "{command}");
+        assert!(!command.contains("login"), "{command}");
+        assert!(command.starts_with("sh -c '"), "{command}");
+        assert!(command.ends_with('\''), "{command}");
+        assert_eq!(SSH_CHECK_BUDGET, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn ssh_check_runs_ssh_through_the_patrol_argv() {
+        use std::cell::RefCell;
+        let seen: RefCell<(String, Vec<String>)> = RefCell::new((String::new(), Vec::new()));
+        let check = ssh_check_with_runner(
+            &|program, args, _| {
+                *seen.borrow_mut() = (
+                    program.to_owned(),
+                    args.iter().map(|a| a.to_string()).collect(),
+                );
+                BoundedOutcome::Ran(exit_status(0), String::new())
+            },
+            "ssh",
+            "aaa",
+            "yang@aaa.example:2222",
+            Duration::from_secs(5),
+        );
+        assert_eq!(check.status, "ok");
+        let (program, args) = seen.into_inner();
+        assert_eq!(program, "ssh");
+        assert_eq!(
+            args,
+            vec![
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-o",
+                "ForwardAgent=no",
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=4",
+                "-p",
+                "2222",
+                "--",
+                "yang@aaa.example",
+                ssh_check_command().as_str(),
+            ]
         );
     }
 }

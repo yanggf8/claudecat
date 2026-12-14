@@ -117,6 +117,13 @@ pub struct Summary {
     /// its own not-told (`None`, no key) apart from not-installed (`Some(None)`, `null`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<crate::fleet_tools::Tools>,
+    /// The non-interactive-ssh probe of this host (`fleet tools --check-ssh`): only ever set
+    /// by that command, on the one row it asked about, and not written otherwise -- a row
+    /// that was not asked over ssh carries no `ssh_check` key, as a build before the field
+    /// did. It sits beside `tools`, never in place of it: a host logged in at home and
+    /// missing over ssh tells both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_check: Option<crate::fleet_tools::SshCheck>,
     /// What people call the machine (`fleet nick`): None where it has no nickname, or the
     /// nicknames could not be read; not written then.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -598,6 +605,7 @@ pub fn summarize_with_report_stale(row: &Row, now: u64, report_stale_secs: u64) 
             (!counts.is_empty()).then_some(counts)
         }),
         tools: snap.tools.clone(),
+        ssh_check: None,
         nick: None,
         asleep_expected: false,
         note: None,
@@ -976,7 +984,47 @@ pub fn render_tools_table(rows: &[Summary]) -> String {
             .collect(),
         );
     }
-    let mut out = align(&cells);
+    // A row carrying an ssh check tells it under its own line -- the tools its last report
+    // told above, and what a non-interactive ssh finds there now, side by side: a tool
+    // logged in at home and missing over ssh says both (`logged_in=true`, `ssh=missing`).
+    // Only rows the check was asked about carry lines, so an ordinary showing is unchanged.
+    let mut lines: Vec<String> = align(&cells).lines().map(str::to_owned).collect();
+    let mut insertions: Vec<(usize, Vec<String>)> = Vec::new();
+    for (i, row) in sorted.iter().enumerate() {
+        let Some(check) = &row.ssh_check else {
+            continue;
+        };
+        let mut block = vec![format!("  ssh check {}: {}", check.host, check.status)];
+        for column in &TOOL_COLUMNS {
+            let name = column.header.to_lowercase();
+            let Some(tool) = check.tools.get(&name) else {
+                continue;
+            };
+            let mut line = format!("    {name}: ssh={}", tool.status);
+            if let Some(version) = &tool.version {
+                line.push(' ');
+                line.push_str(version);
+            }
+            let logged_in = row
+                .tools
+                .as_ref()
+                .and_then(|tools| (column.get)(tools))
+                .and_then(|info| info)
+                .and_then(|info| info.logged_in);
+            if let Some(logged_in) = logged_in {
+                line.push_str(&format!(" logged_in={logged_in}"));
+            }
+            block.push(line);
+        }
+        insertions.push((i + 1, block));
+    }
+    for (at, block) in insertions.into_iter().rev() {
+        for (j, line) in block.into_iter().enumerate() {
+            lines.insert(at + j, line);
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
     let differs = TOOL_COLUMNS.iter().zip(&modals).any(|(column, modal)| {
         modal.as_deref().is_some_and(|modal| {
             rows.iter().any(|row| {
@@ -1649,6 +1697,61 @@ mod tests {
             "{row}"
         );
         assert!(!out.contains('*'), "one report differs from nothing: {out}");
+    }
+
+    #[test]
+    fn the_tools_table_shows_the_ssh_check_under_the_row_and_json_carries_it() {
+        let mut row = with_tools(
+            "aaa",
+            all_tools(
+                Some(tool_info(Some("codex-cli 0.177.4"), Some(true), None)),
+                Some(tool_info(Some("turso version v1.0.0"), Some(true), None)),
+                Some(tool_info(Some("wrangler 4.0.0"), Some(false), None)),
+                Some(Some(tool_info(Some("agy 1.2.3"), None, None))),
+            ),
+        );
+        // no ssh check asked: no key, no lines under the row
+        assert!(json_of(&row).get("ssh_check").is_none());
+        assert!(!render_tools_table(&[row.clone()]).contains("ssh check"));
+
+        let tool = |status: &'static str, version: Option<&str>| crate::fleet_tools::SshToolCheck {
+            status,
+            version: version.map(str::to_owned),
+        };
+        row.ssh_check = Some(crate::fleet_tools::SshCheck {
+            host: "aaa".to_owned(),
+            status: "ok",
+            tools: [
+                ("codex".to_owned(), tool("missing", None)),
+                ("turso".to_owned(), tool("ok", Some("turso version v1.0.0"))),
+                ("wrangler".to_owned(), tool("failed", None)),
+                ("agy".to_owned(), tool("ok", Some("agy 1.2.3"))),
+            ]
+            .into_iter()
+            .collect(),
+        });
+        // the row's own cell still says codex is in; the ssh lines under it say it is
+        // missing over ssh -- both told, neither covering the other
+        let out = render_tools_table(&[row.clone()]);
+        assert!(out.contains("ssh check aaa: ok"), "{out}");
+        assert!(out.contains("codex: ssh=missing"), "{out}");
+        assert!(out.contains("logged_in=true"), "{out}");
+        assert!(out.contains("turso: ssh=ok turso version v1.0.0"), "{out}");
+        assert!(out.contains("wrangler: ssh=failed"), "{out}");
+        assert!(out.contains("agy: ssh=ok agy 1.2.3"), "{out}");
+        assert_eq!(
+            json_of(&row)["ssh_check"],
+            serde_json::json!({
+                "host": "aaa",
+                "status": "ok",
+                "tools": {
+                    "codex": {"status": "missing"},
+                    "turso": {"status": "ok", "version": "turso version v1.0.0"},
+                    "wrangler": {"status": "failed"},
+                    "agy": {"status": "ok", "version": "agy 1.2.3"},
+                },
+            })
+        );
     }
 
     #[test]

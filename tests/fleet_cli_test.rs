@@ -1010,6 +1010,303 @@ fn fleet_tools_host_filter_hits_and_an_unknown_host_exits_1() {
     }
 }
 
+/// Record how `host` is reached over ssh, as `fleet hosts set` would leave it.
+fn put_ssh_host(db: &Sqlited, host: &str, ssh: &str) {
+    exec(db, claudecat::fleet_sessions::CREATE_HOSTS_SQL);
+    exec(
+        db,
+        &format!(
+            "INSERT INTO claudecat_fleet_hosts (host, ssh, updated_at) VALUES ({}, {}, '2026-01-01T00:00:00Z')",
+            sql_text(host),
+            sql_text(ssh)
+        ),
+    );
+}
+
+/// A fake `ssh` for `fleet tools --check-ssh`: it logs its argv, then runs the remote command
+/// the way the far side would -- a non-interactive `sh` whose PATH is a tools directory the
+/// test fills (`FAKE_TOOLS_BIN`), so which tools are "there" over ssh is the test's to say.
+/// `FAKE_SSH_TOOLS_MODE=unreachable` exits 255, `sleep` lingers past any bound.
+fn fake_ssh_for_tools(
+    root: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let bin = root.join("tools-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = root.join("ssh-calls");
+    let script = root.join("ssh");
+    write_program(
+        &script,
+        &format!(
+            "#!/bin/sh\n{{ for a; do printf '%s\\n' \"$a\"; done; printf -- '---\\n'; }} >> '{}'\n\
+             last=; for a; do last=$a; done\n\
+             [ \"$FAKE_SSH_TOOLS_MODE\" = sleep ] && sleep 30\n\
+             [ \"$FAKE_SSH_TOOLS_MODE\" = unreachable ] && {{ echo 'ssh: connect failed' >&2; exit 255; }}\n\
+             PATH=\"$FAKE_TOOLS_BIN:/usr/bin:/bin\"; export PATH\n\
+             exec sh -c \"$last\"\n",
+            log.display()
+        ),
+    );
+    (script, log, bin)
+}
+
+fn tools_ssh_vars<'a>(
+    script: &'a str,
+    bin: &'a str,
+    mode: &'a str,
+) -> Vec<(&'a str, Option<&'a str>)> {
+    vec![
+        ("CLAUDECAT_TEST_SEAMS", Some("1")),
+        ("CLAUDECAT_SSH_PROGRAM", Some(script)),
+        ("FAKE_TOOLS_BIN", Some(bin)),
+        ("FAKE_SSH_TOOLS_MODE", Some(mode)),
+    ]
+}
+
+#[test]
+fn fleet_tools_check_ssh_tells_missing_failed_and_ok_beside_the_login() {
+    let root = tempfile::tempdir().unwrap();
+    let (script, log, bin) = fake_ssh_for_tools(root.path());
+    // over ssh: codex is nowhere (the nvm PATH trap of #14), turso and agy run, wrangler fails
+    write_program(
+        &bin.join("turso"),
+        "#!/bin/sh\necho 'turso version v9.9.9'\n",
+    );
+    write_program(&bin.join("wrangler"), "#!/bin/sh\nexit 3\n");
+    write_program(&bin.join("agy"), "#!/bin/sh\necho 'agy 1.2.3'\n");
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_row_tools(&db, "aaa-tools", 5, Some(known_tools())); // codex told logged in
+    put_ssh_host(&db, "aaa-tools", "u@aaa-tools.example:2222");
+    let vars = tools_ssh_vars(script.to_str().unwrap(), bin.to_str().unwrap(), "ok");
+
+    let o = run_vars(
+        &db.stub,
+        &vars,
+        &["fleet", "tools", "--host", "aaa-tools", "--check-ssh"],
+    );
+    let out = text(&o.stdout);
+    // exit 1: a tool is missing and one failed over ssh, though the row itself is fresh
+    assert_eq!(o.status.code(), Some(1), "{out} {}", text(&o.stderr));
+    // the pushed row's login and the ssh finding stand side by side, neither covered
+    assert!(out.contains("0.174.0 in"), "{out}");
+    assert!(out.contains("codex: ssh=missing"), "{out}");
+    assert!(out.contains("logged_in=true"), "{out}");
+    assert!(out.contains("turso: ssh=ok turso version v9.9.9"), "{out}");
+    assert!(out.contains("wrangler: ssh=failed"), "{out}");
+    assert!(out.contains("agy: ssh=ok agy 1.2.3"), "{out}");
+
+    let o = run_vars(
+        &db.stub,
+        &vars,
+        &[
+            "fleet",
+            "tools",
+            "--host",
+            "aaa-tools",
+            "--check-ssh",
+            "--json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_str(&text(&o.stdout)).unwrap();
+    assert_eq!(
+        v[0]["ssh_check"],
+        json!({
+            "host": "aaa-tools",
+            "status": "ok",
+            "tools": {
+                "codex": {"status": "missing"},
+                "turso": {"status": "ok", "version": "turso version v9.9.9"},
+                "wrangler": {"status": "failed"},
+                "agy": {"status": "ok", "version": "agy 1.2.3"},
+            },
+        }),
+        "{v}"
+    );
+
+    // the destination and port came from the hosts table, through the patrol's ssh argv
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("u@aaa-tools.example"), "{calls}");
+    assert!(calls.contains("2222"), "{calls}");
+    assert!(calls.contains("SSH_TOOLS"), "{calls}");
+}
+
+#[test]
+fn fleet_tools_check_ssh_all_ok_exits_0() {
+    let root = tempfile::tempdir().unwrap();
+    let (script, _log, bin) = fake_ssh_for_tools(root.path());
+    for (name, version) in [
+        ("codex", "codex-cli 0.177.4"),
+        ("turso", "turso version v9.9.9"),
+        ("wrangler", "wrangler 4.0.0"),
+        ("agy", "agy 1.2.3"),
+    ] {
+        write_program(&bin.join(name), &format!("#!/bin/sh\necho '{version}'\n"));
+    }
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_row_tools(&db, "aaa-tools", 5, Some(known_tools()));
+    put_ssh_host(&db, "aaa-tools", "u@aaa-tools.example");
+    let vars = tools_ssh_vars(script.to_str().unwrap(), bin.to_str().unwrap(), "ok");
+    let o = run_vars(
+        &db.stub,
+        &vars,
+        &[
+            "fleet",
+            "tools",
+            "--host",
+            "aaa-tools",
+            "--check-ssh",
+            "--json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_str(&text(&o.stdout)).unwrap();
+    assert_eq!(v[0]["ssh_check"]["status"], "ok", "{v}");
+    for (name, version) in [
+        ("codex", "codex-cli 0.177.4"),
+        ("turso", "turso version v9.9.9"),
+        ("wrangler", "wrangler 4.0.0"),
+        ("agy", "agy 1.2.3"),
+    ] {
+        assert_eq!(v[0]["ssh_check"]["tools"][name]["status"], "ok", "{v}");
+        assert_eq!(v[0]["ssh_check"]["tools"][name]["version"], version, "{v}");
+    }
+}
+
+#[test]
+fn fleet_tools_check_ssh_unreachable_timeout_and_no_flag_no_ssh() {
+    let root = tempfile::tempdir().unwrap();
+    let (script, log, bin) = fake_ssh_for_tools(root.path());
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_row_tools(&db, "aaa-tools", 5, Some(known_tools()));
+    put_ssh_host(&db, "aaa-tools", "u@aaa-tools.example");
+
+    // unreachable: ssh exits 255
+    let vars = tools_ssh_vars(
+        script.to_str().unwrap(),
+        bin.to_str().unwrap(),
+        "unreachable",
+    );
+    let o = run_vars(
+        &db.stub,
+        &vars,
+        &[
+            "fleet",
+            "tools",
+            "--host",
+            "aaa-tools",
+            "--check-ssh",
+            "--json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_str(&text(&o.stdout)).unwrap();
+    assert_eq!(v[0]["ssh_check"]["status"], "unreachable", "{v}");
+    assert_eq!(v[0]["ssh_check"]["tools"], json!({}), "{v}");
+
+    // timeout: the fake ssh lingers past the test's small bound (a test seam, 300 ms)
+    let mut vars = tools_ssh_vars(script.to_str().unwrap(), bin.to_str().unwrap(), "sleep");
+    vars.push(("CLAUDECAT_TOOLS_SSH_CHECK_TIMEOUT_MS", Some("300")));
+    let began = std::time::Instant::now();
+    let o = run_vars(
+        &db.stub,
+        &vars,
+        &[
+            "fleet",
+            "tools",
+            "--host",
+            "aaa-tools",
+            "--check-ssh",
+            "--json",
+        ],
+    );
+    assert!(
+        began.elapsed() < std::time::Duration::from_secs(15),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    let v: Value = serde_json::from_str(&text(&o.stdout)).unwrap();
+    assert_eq!(v[0]["ssh_check"]["status"], "timeout", "{v}");
+    assert_eq!(v[0]["ssh_check"]["tools"], json!({}), "{v}");
+
+    // without --check-ssh -- and with it but no --host -- ssh is never run
+    let calls_before = std::fs::read_to_string(&log).unwrap_or_default();
+    let vars = tools_ssh_vars(script.to_str().unwrap(), bin.to_str().unwrap(), "ok");
+    let o = run_vars(&db.stub, &vars, &["fleet", "tools", "--host", "aaa-tools"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(text(&o.stdout).contains("aaa-tools"), "{}", text(&o.stdout));
+    assert!(
+        !text(&o.stdout).contains("ssh_check"),
+        "{}",
+        text(&o.stdout)
+    );
+    let o = run_vars(&db.stub, &vars, &["fleet", "tools", "--check-ssh"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    assert!(
+        text(&o.stderr).contains("--check-ssh needs --host"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap_or_default(),
+        calls_before,
+        "no ssh call without --host, and none without --check-ssh"
+    );
+}
+
+#[test]
+fn fleet_tools_check_ssh_of_this_host_uses_its_hosts_table_address() {
+    let Some(me) = claudecat::host::resolve_host() else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let (script, _log, bin) = fake_ssh_for_tools(root.path());
+    for (name, version) in [
+        ("codex", "codex-cli 0.177.4"),
+        ("turso", "turso version v9.9.9"),
+        ("wrangler", "wrangler 4.0.0"),
+        ("agy", "agy 1.2.3"),
+    ] {
+        write_program(&bin.join(name), &format!("#!/bin/sh\necho '{version}'\n"));
+    }
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    exec(&db, claudecat::fleet_sessions::CREATE_HOSTS_SQL);
+    let vars = tools_ssh_vars(script.to_str().unwrap(), bin.to_str().unwrap(), "ok");
+
+    // no address recorded for this host: an error naming it, never a guessed address
+    let o = run_vars(
+        &db.stub,
+        &vars,
+        &["fleet", "tools", "--host", ".", "--check-ssh"],
+    );
+    assert_eq!(o.status.code(), Some(1), "{:?}", text(&o.stdout));
+    assert!(
+        text(&o.stderr).contains(&format!(
+            "no ssh address recorded for host {me} in the hosts table"
+        )),
+        "{}",
+        text(&o.stderr)
+    );
+
+    // recorded: --host . resolves to this host's name and probes it over ssh like any other
+    put_ssh_host(&db, &me, "u@self.example");
+    let o = run_vars(
+        &db.stub,
+        &vars,
+        &["fleet", "tools", "--host", ".", "--check-ssh", "--json"],
+    );
+    let v: Value = serde_json::from_str(&text(&o.stdout))
+        .unwrap_or_else(|e| panic!("{}: {e}", text(&o.stderr)));
+    assert_eq!(v[0]["host"], me, "{v}");
+    assert_eq!(v[0]["ssh_check"]["host"], me, "{v}");
+    assert_eq!(v[0]["ssh_check"]["status"], "ok", "{v}");
+    assert_eq!(v[0]["ssh_check"]["tools"]["codex"]["status"], "ok", "{v}");
+}
+
 /// A `claudecat_fleet` row for `host`, `age` seconds old, as a machine that told its tools pushed it.
 fn put_row_tools(db: &Sqlited, host: &str, age: u64, tools: Option<claudecat::fleet_tools::Tools>) {
     let row = db_row_tools(host, age, Ok(new_status(0.5, 9000, 6.0, &[])), tools);

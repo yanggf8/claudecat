@@ -6030,6 +6030,7 @@ mod tests {
             variants: None,
             build: None,
             tools: None,
+            ssh_check: None,
             nick: None,
             asleep_expected: false,
             note: None,

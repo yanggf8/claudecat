@@ -1903,7 +1903,13 @@ fn show_tools(rows: &[Summary], json: bool, filtered: bool) -> i32 {
     } else {
         print!("{}", render_tools_table(rows));
     }
-    if rows.iter().any(|row| tools_row_is_red(row, filtered)) {
+    if rows.iter().any(|row| {
+        tools_row_is_red(row, filtered)
+            || row
+                .ssh_check
+                .as_ref()
+                .is_some_and(crate::fleet_tools::SshCheck::is_red)
+    }) {
         1
     } else {
         0
@@ -1922,12 +1928,26 @@ fn show_tools(rows: &[Summary], json: bool, filtered: bool) -> i32 {
 /// Exit 1 also where a shown host is red (see `tools_row_is_red`): stale, or its tools all
 /// unknown -- except that an expected-asleep host counts neither way while the whole fleet is
 /// shown, and counts both ways once it is named with `--host`. The table/JSON prints either way.
-pub fn tools_cmd(host: Option<String>, json: bool) -> i32 {
+///
+/// `--check-ssh` asks one more thing of the one host named with `--host` (`.` included): can
+/// it be reached and its tools run over a non-interactive ssh, the dispatch a coordinator
+/// would make? It is refused without `--host` -- given, it makes exactly one ssh to that host;
+/// not given, this command makes none, as it never did. The host's address is read from the
+/// hosts table, the same row the patrol reaches it by; a host with no usable row there is an
+/// error naming the host, never a guessed address. The answer rides in the row's `ssh_check`
+/// (beside `tools`, never over it), and `unreachable`/`timeout`, or any tool `missing` or
+/// `failed` over ssh, is red on top of the rules above.
+pub fn tools_cmd(host: Option<String>, json: bool, check_ssh: bool) -> i32 {
     let is_local = matches!(host.as_deref(), Some("."));
     let host = match host.map(|h| host_arg(&h)).transpose() {
         Ok(h) => h,
         Err(e) => return fail(&format!("fleet tools: {e}")),
     };
+    if check_ssh && host.is_none() {
+        return fail(
+            "fleet tools: --check-ssh needs --host <HOST> (`.` for this machine): it probes one host over ssh",
+        );
+    }
     if is_local {
         let snapshot = match crate::fleet::collect_within(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
         {
@@ -1939,7 +1959,22 @@ pub fn tools_cmd(host: Option<String>, json: bool) -> i32 {
             updated_at: snapshot.collected_at.clone(),
             snapshot,
         };
-        let rows = vec![summarize(&row, crate::gate::unix_now())];
+        let mut rows = vec![summarize(&row, crate::gate::unix_now())];
+        if check_ssh {
+            // `.` resolved to this machine's host name above (the snapshot's); the address
+            // it is reached by still comes from the hosts table, or there is no check.
+            let target = rows[0].host.clone();
+            match ssh_address_for(&target) {
+                Ok(ssh) => {
+                    rows[0].ssh_check = Some(crate::fleet_tools::check_ssh(
+                        &target,
+                        &ssh,
+                        ssh_check_budget(),
+                    ));
+                }
+                Err(e) => return fail(&e),
+            }
+        }
         return show_tools(&rows, json, true);
     }
     let filtered = host.is_some();
@@ -1964,8 +1999,53 @@ pub fn tools_cmd(host: Option<String>, json: bool) -> i32 {
     // the expected-asleep marks, as `fleet`'s own showing reads them (`with_asleep`): an
     // unfiltered showing neither counts a marked host's stale row nor its all-unknown tools
     // red; naming the host (`filtered`) answers for it as asked either way
-    let rows = with_asleep(rows);
+    let mut rows = with_asleep(rows);
+    if check_ssh {
+        let target = rows[0].host.clone();
+        match ssh_address_for(&target) {
+            Ok(ssh) => {
+                let check = crate::fleet_tools::check_ssh(&target, &ssh, ssh_check_budget());
+                for row in &mut rows {
+                    if row.host == target {
+                        row.ssh_check = Some(check.clone());
+                    }
+                }
+            }
+            Err(e) => return fail(&e),
+        }
+    }
     show_tools(&rows, json, filtered)
+}
+
+/// How long one `--check-ssh` probe may take: `SSH_CHECK_BUDGET`, or the tests' seam
+/// (`CLAUDECAT_TOOLS_SSH_CHECK_TIMEOUT_MS`, only under the tests' gate, as the patrol's own
+/// timeouts are told) -- so a test of the timeout need not wait out the real bound.
+fn ssh_check_budget() -> Duration {
+    if std::env::var("CLAUDECAT_TEST_SEAMS").as_deref() == Ok("1") {
+        if let Ok(ms) = std::env::var("CLAUDECAT_TOOLS_SSH_CHECK_TIMEOUT_MS") {
+            if let Ok(ms) = ms.parse::<u64>() {
+                return Duration::from_millis(ms);
+            }
+        }
+    }
+    crate::fleet_tools::SSH_CHECK_BUDGET
+}
+
+/// The address `host` is reached by, from the hosts table: the row the listing calls usable
+/// (`ListedHost::row`), whole. No such row is an error naming the host -- a check over ssh
+/// is never aimed at a guessed address.
+fn ssh_address_for(host: &str) -> Result<String, String> {
+    let rows = with_store("hosts", |s| s.list_hosts())?;
+    match rows
+        .iter()
+        .find(|row| row.host == host)
+        .and_then(|row| row.row())
+    {
+        Some(row) => Ok(row.ssh),
+        None => Err(format!(
+            "fleet tools: --check-ssh: no ssh address recorded for host {host} in the hosts table; add one with `claudecat fleet hosts set {host} user@addr[:port]`"
+        )),
+    }
 }
 
 /// An owner `HOST/SESSION` as given: exactly one `/`, both sides non-empty, the

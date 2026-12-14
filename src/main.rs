@@ -200,6 +200,10 @@ enum FleetAction {
         /// Only this host's tools (`.` is this machine)
         #[arg(long)]
         host: Option<String>,
+        /// Also probe the named host once over non-interactive ssh: can its tools be run
+        /// there at all (needs `--host`; without this flag no ssh is made)
+        #[arg(long)]
+        check_ssh: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1009,7 +1013,11 @@ fn main() {
                     ),
                 },
             },
-            Some(FleetAction::Tools { host, json }) => claudecat::fleet_cmd::tools_cmd(host, json),
+            Some(FleetAction::Tools {
+                host,
+                check_ssh,
+                json,
+            }) => claudecat::fleet_cmd::tools_cmd(host, json, check_ssh),
         }),
         Commands::Memory { action } => match action {
             MemoryAction::EvalReport { file, json } => match memory_eval::report(&file) {
