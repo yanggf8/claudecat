@@ -1459,6 +1459,7 @@ mod tests {
         let tools = crate::fleet_tools::Tools {
             codex: Some(crate::fleet_tools::ToolInfo {
                 version: Some("codex-cli 1".into()),
+                path: None,
                 logged_in: Some(false),
                 login_expires_at: None,
             }),
@@ -1472,6 +1473,7 @@ mod tests {
         let logged_in = crate::fleet_tools::Tools {
             codex: Some(crate::fleet_tools::ToolInfo {
                 version: Some("codex-cli 1".into()),
+                path: None,
                 logged_in: Some(true),
                 login_expires_at: None,
             }),

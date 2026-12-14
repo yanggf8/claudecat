@@ -36,6 +36,13 @@ pub struct ToolInfo {
     /// known prefixes); `None` where the probe failed, timed out, or printed nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The absolute path the tool was resolved from (`tool_program`/`agy_program`), where one was
+    /// resolved; `None` where it ran under its bare name and was not found there. Recorded so an
+    /// `absent` can be told apart after the fact from a tool that is on no PATH this collector
+    /// searches; the table does not show it, `--json` carries it. A row of a build before this
+    /// field has no such key and reads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Whether the tool is logged in, where that could be told. `None` is unknown, not logged out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logged_in: Option<bool>,
@@ -146,6 +153,8 @@ pub(crate) fn collect_tools_within(budget: Duration) -> Option<Tools> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
+    // `XDG_CONFIG_HOME` as given; `wrangler_config_path` takes it only where it is absolute.
+    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let base_path = std::env::var_os("PATH");
     Some(collect_tools_with_program_path(
         &|program, args, budget| {
@@ -161,6 +170,7 @@ pub(crate) fn collect_tools_within(budget: Duration) -> Option<Tools> {
         },
         home.as_deref(),
         std::env::var_os("PATH"),
+        xdg_config_home.as_deref(),
         crate::gate::unix_now(),
         budget.min(TOTAL_BUDGET),
     ))
@@ -244,6 +254,13 @@ fn tool_program(name: &str, path: Option<&std::ffi::OsStr>, home: Option<&Path>)
     name.to_owned()
 }
 
+/// The path a resolved program is recorded at on its `ToolInfo`: the program itself where it was
+/// resolved to an absolute path, `None` where resolution fell through to the bare name (the tool
+/// was found in none of the places searched, which is what `absent` is told from).
+fn resolved_path(program: &str) -> Option<String> {
+    Path::new(program).is_absolute().then(|| program.to_owned())
+}
+
 /// The `<rel>` file under the newest version directory in `base` (`bin/<name>` under an nvm
 /// version directory, `bin/codex` under a standalone release): versions are compared as dotted
 /// numbers (`version_key`), not as strings, so `0.177.4-…` beats `0.99.0-…` as `v24` beats `v9`.
@@ -303,7 +320,8 @@ fn find_codex_standalone(home: &Path) -> Option<PathBuf> {
 /// time with the fallback directories as its `PATH`, so no second lookup is invented here. A
 /// push, an ssh command or a launchd service on macOS often has no Homebrew directory on its
 /// `PATH` (where a terminal does), so there the fallback directories are the Homebrew ones and
-/// tmux is still found; on Linux there are none. Nowhere at all, the bare name is run, and the
+/// tmux is still found; on Linux the caller names `/usr/local/bin`. Nowhere at all, the bare
+/// name is run, and the
 /// runner's not-found is told as not told by its caller. No socket is named anywhere here: the
 /// program, found wherever it is, asks tmux's default server (in `$TMUX_TMPDIR` where the
 /// collecting process has one) exactly as the bare name on the `PATH` did.
@@ -339,16 +357,20 @@ pub fn collect_tools_with(
     now: u64,
     budget: Duration,
 ) -> Tools {
-    collect_tools_with_program_path(runner, home, None, now, budget)
+    collect_tools_with_program_path(runner, home, None, None, now, budget)
 }
 
 /// `collect_tools_with` with the `PATH` in effect given, searched first for every tool
 /// (`tool_program`; `agy` keeps its own `agy_program`): where that `PATH` names an executable,
-/// it is the program run, ahead of every directory under `home`.
+/// it is the program run, ahead of every directory under `home`. `xdg_config_home` is the
+/// `XDG_CONFIG_HOME` in effect, given as it stands: wrangler's login probe takes it only where
+/// it is absolute (see `wrangler_config_path`); `collect_tools_with` gives none, so its
+/// wrangler probe reads under `home` alone, as its tests are written.
 pub(crate) fn collect_tools_with_program_path(
     runner: &dyn Fn(&str, &[&str], Duration) -> BoundedOutcome,
     home: Option<&Path>,
     path: Option<std::ffi::OsString>,
+    xdg_config_home: Option<&Path>,
     now: u64,
     budget: Duration,
 ) -> Tools {
@@ -369,10 +391,12 @@ pub(crate) fn collect_tools_with_program_path(
     } else {
         None
     };
-    let agy_version = version_of(runner, &agy_program(path.as_deref(), home), remaining());
+    let agy_program = agy_program(path.as_deref(), home);
+    let agy_version = version_of(runner, &agy_program, remaining());
 
     let codex = codex_version.map(|version| ToolInfo {
         version,
+        path: resolved_path(&codex_program),
         logged_in: codex_logged_in,
         login_expires_at: None,
     });
@@ -384,18 +408,20 @@ pub(crate) fn collect_tools_with_program_path(
         };
         ToolInfo {
             version,
+            path: resolved_path(&turso_program),
             logged_in,
             login_expires_at,
         }
     });
     let wrangler = wrangler_version.map(|version| {
         let (logged_in, login_expires_at) = if version.is_some() {
-            wrangler_login(home)
+            wrangler_login(home, xdg_config_home)
         } else {
             (None, None)
         };
         ToolInfo {
             version,
+            path: resolved_path(&wrangler_program),
             logged_in,
             login_expires_at,
         }
@@ -403,6 +429,7 @@ pub(crate) fn collect_tools_with_program_path(
     // `agy` has no login probe to ask after its version: `logged_in` stays untold, never a guess.
     let agy = agy_version.map(|version| ToolInfo {
         version,
+        path: resolved_path(&agy_program),
         logged_in: None,
         login_expires_at: None,
     });
@@ -554,20 +581,34 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Where wrangler's config file is read from: under an absolute `xdg_config_home` where one is
+/// in effect (`$XDG_CONFIG_HOME/.wrangler/config/default.toml`), else under `home`
+/// (`~/.config/.wrangler/config/default.toml`). A relative `xdg_config_home` is ignored -- it
+/// names no place this collector can tell a config from. `None` where neither place can be named.
+fn wrangler_config_path(home: Option<&Path>, xdg_config_home: Option<&Path>) -> Option<PathBuf> {
+    let base = match xdg_config_home.filter(|p| p.is_absolute()) {
+        Some(xdg) => xdg.to_path_buf(),
+        None => home?.join(".config"),
+    };
+    Some(base.join(".wrangler/config/default.toml"))
+}
+
 /// Wrangler's login, from its config file alone: no subprocess, no network. Logged in is a
 /// `refresh_token` key holding a nonempty value; only that bool and the `expiration_time` string
 /// (quotes trimmed) are kept -- the token's value itself is read, checked for emptiness, and
-/// dropped. A missing file, or a present one with no `refresh_token`, is `Some(false)`: wrangler
-/// itself is installed (its version probe answered) and has no login to speak of. A file that
-/// cannot be read as UTF-8, or cannot be read at all for a reason other than absence, is unknown.
-fn wrangler_login(home: Option<&Path>) -> (Option<bool>, Option<String>) {
-    let Some(home) = home else {
+/// dropped. A present file with no `refresh_token` (or an empty one) is `Some(false)`. A file
+/// that is missing or cannot be read -- as UTF-8 or at all -- is unknown, as turso's probe tells
+/// a missing file: wrangler being installed says nothing of where its config lives, so a missing
+/// file at the one place looked cannot tell logged-out from configured elsewhere.
+fn wrangler_login(
+    home: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+) -> (Option<bool>, Option<String>) {
+    let Some(path) = wrangler_config_path(home, xdg_config_home) else {
         return (None, None);
     };
-    let path = home.join(".config/.wrangler/config/default.toml");
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Some(false), None),
         Err(_) => return (None, None),
     };
     let Ok(text) = String::from_utf8(bytes) else {
@@ -829,6 +870,7 @@ mod tests {
                 tool,
                 Some(ToolInfo {
                     version: None,
+                    path: None,
                     logged_in: None,
                     login_expires_at: None,
                 }),
@@ -839,6 +881,7 @@ mod tests {
             tools.agy,
             Some(Some(ToolInfo {
                 version: None,
+                path: None,
                 logged_in: None,
                 login_expires_at: None,
             })),
@@ -852,23 +895,23 @@ mod tests {
         // nothing was asked, so nothing can be told absent -- every tool is present with
         // everything unknown, exactly as a timed-out probe is told.
         let tools = collect_tools_within(Duration::ZERO).unwrap();
-        assert_eq!(
-            tools.agy,
-            Some(Some(ToolInfo {
-                version: None,
-                logged_in: None,
-                login_expires_at: None,
-            }))
-        );
-        for tool in [tools.codex, tools.turso, tools.wrangler] {
-            assert_eq!(
-                tool,
-                Some(ToolInfo {
-                    version: None,
-                    logged_in: None,
-                    login_expires_at: None,
-                }),
-                "out of time is cannot-be-told, never not installed"
+        // Resolution still happens with no budget left, so a tool this machine has may carry
+        // its resolved path; what no time cannot tell is its version or login, and nothing
+        // here is absent. The path, where told, is the absolute resolved one.
+        for info in [
+            tools.agy.clone().unwrap().expect("agy present"),
+            tools.codex.clone().expect("codex present"),
+            tools.turso.clone().expect("turso present"),
+            tools.wrangler.clone().expect("wrangler present"),
+        ] {
+            assert_eq!(info.version, None, "{info:?}");
+            assert_eq!(info.logged_in, None, "{info:?}");
+            assert_eq!(info.login_expires_at, None, "{info:?}");
+            assert!(
+                info.path
+                    .as_deref()
+                    .is_none_or(|p| Path::new(p).is_absolute()),
+                "out of time is cannot-be-told, never not installed: {info:?}"
             );
         }
     }
@@ -1016,10 +1059,11 @@ mod tests {
             Some(false)
         );
 
-        // no file at all: wrangler is installed and has no login, which is logged out
+        // no file at all: unknown, as turso's probe tells it -- a missing config file cannot
+        // tell a logged-out wrangler from one whose config lives elsewhere (XDG_CONFIG_HOME)
         let home = wrangler_home(None);
         let wrangler = tools_with(map.clone(), Some(home.path())).wrangler.unwrap();
-        assert_eq!(wrangler.logged_in, Some(false));
+        assert_eq!(wrangler.logged_in, None);
         assert_eq!(wrangler.login_expires_at, None);
 
         // no home to read under: unknown
@@ -1031,12 +1075,14 @@ mod tests {
         let tools = Tools {
             codex: Some(ToolInfo {
                 version: None,
+                path: None,
                 logged_in: None,
                 login_expires_at: None,
             }),
             turso: None,
             wrangler: Some(ToolInfo {
                 version: Some("4.131.2".into()),
+                path: None,
                 logged_in: Some(true),
                 login_expires_at: Some("2027-01-02T03:04:05Z".into()),
             }),
@@ -1078,6 +1124,7 @@ mod tests {
         let told = Tools {
             agy: Some(Some(ToolInfo {
                 version: Some("1.5.28".into()),
+                path: None,
                 logged_in: None,
                 login_expires_at: None,
             })),
@@ -1419,6 +1466,7 @@ mod tests {
             &recording_runner(map, std::rc::Rc::clone(&calls)),
             Some(home.path()),
             Some(bin.path().as_os_str().to_owned()),
+            None,
             NOW,
             Duration::from_secs(4),
         );
@@ -1462,6 +1510,7 @@ mod tests {
             &recording_runner(map, std::rc::Rc::clone(&calls)),
             Some(home.path()),
             Some(bin.path().as_os_str().to_owned()),
+            None,
             NOW,
             Duration::from_secs(4),
         );
@@ -1653,8 +1702,8 @@ mod tests {
         let v = serde_json::to_value(&tools).unwrap();
         assert_eq!(
             v["agy"],
-            serde_json::json!({}),
-            "probe failed, in the JSON: {v}"
+            serde_json::json!({"path": local.to_string_lossy()}),
+            "probe failed, in the JSON: its resolved path is told, its version is not: {v}"
         );
     }
 
@@ -1710,6 +1759,7 @@ mod tests {
             hung.agy,
             Some(Some(ToolInfo {
                 version: None,
+                path: Some(local.to_string_lossy().into_owned()),
                 logged_in: None,
                 login_expires_at: None,
             })),
@@ -1749,6 +1799,208 @@ mod tests {
         assert_eq!(
             tools.agy.unwrap().expect("present, not absent").version,
             None
+        );
+    }
+
+    #[test]
+    fn wrangler_config_path_honors_an_absolute_xdg_config_home_and_ignores_a_relative_one() {
+        let home = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        // an absolute XDG_CONFIG_HOME is the base, ahead of `~/.config`
+        assert_eq!(
+            wrangler_config_path(Some(home.path()), Some(xdg.path())),
+            Some(xdg.path().join(".wrangler/config/default.toml"))
+        );
+        // a relative one is not a place a config can be told from: it is ignored
+        assert_eq!(
+            wrangler_config_path(Some(home.path()), Some(Path::new("relative/xdg"))),
+            Some(home.path().join(".config/.wrangler/config/default.toml"))
+        );
+        // unset: `~/.config`, as before
+        assert_eq!(
+            wrangler_config_path(Some(home.path()), None),
+            Some(home.path().join(".config/.wrangler/config/default.toml"))
+        );
+        // no home and an absolute XDG: the XDG place still answers; neither: nothing to read
+        assert_eq!(
+            wrangler_config_path(None, Some(xdg.path())),
+            Some(xdg.path().join(".wrangler/config/default.toml"))
+        );
+        assert_eq!(wrangler_config_path(None, None), None);
+        assert_eq!(
+            wrangler_config_path(None, Some(Path::new("relative/xdg"))),
+            None
+        );
+    }
+
+    #[test]
+    fn wrangler_login_reads_the_xdg_config_and_a_missing_file_there_is_unknown() {
+        let mut map = HashMap::new();
+        map.insert("wrangler --version", Fake::Ran(true, "4.131.2\n".into()));
+        let home = wrangler_home(Some(
+            "refresh_token = \"home-token\"\nexpiration_time = \"2027-01-02T03:04:05Z\"\n",
+        ));
+        let xdg = tempfile::tempdir().unwrap();
+        let xdg_config = xdg.path().join(".wrangler/config");
+        fs::create_dir_all(&xdg_config).unwrap();
+        fs::write(
+            xdg_config.join("default.toml"),
+            "refresh_token = \"\"\nexpiration_time = \"2028-03-04T05:06:07Z\"\n",
+        )
+        .unwrap();
+        let collect = |xdg_home: Option<&Path>| {
+            collect_tools_with_program_path(
+                &fake_runner(map.clone()),
+                Some(home.path()),
+                None,
+                xdg_home,
+                NOW,
+                Duration::from_secs(4),
+            )
+            .wrangler
+            .unwrap()
+        };
+        // the XDG file is the one read: no refresh token there, its expiry -- not home's login
+        let wrangler = collect(Some(xdg.path()));
+        assert_eq!(wrangler.logged_in, Some(false), "the XDG file, read whole");
+        assert_eq!(
+            wrangler.login_expires_at.as_deref(),
+            Some("2028-03-04T05:06:07Z")
+        );
+        // a relative XDG_CONFIG_HOME is ignored: home's file answers
+        let wrangler = collect(Some(Path::new("relative/xdg")));
+        assert_eq!(wrangler.logged_in, Some(true));
+        assert_eq!(
+            wrangler.login_expires_at.as_deref(),
+            Some("2027-01-02T03:04:05Z")
+        );
+        // an absolute XDG with no file in it: unknown -- home's file is not fallen back to
+        let empty_xdg = tempfile::tempdir().unwrap();
+        let wrangler = collect(Some(empty_xdg.path()));
+        assert_eq!(wrangler.logged_in, None);
+        assert_eq!(wrangler.login_expires_at, None);
+    }
+
+    #[test]
+    fn a_resolved_program_path_is_recorded_on_its_toolinfo() {
+        // one resolved place per tool: codex on the PATH, turso in ~/.local/bin, wrangler in an
+        // nvm bin, agy in ~/.local/bin -- each path is told on its own ToolInfo, in the JSON too
+        let home = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let codex_on_path = bin.path().join("codex");
+        let turso_local = home.path().join(".local/bin/turso");
+        let wrangler_nvm = home.path().join(".nvm/versions/node/v24.3.0/bin/wrangler");
+        let agy_local = home.path().join(".local/bin/agy");
+        for path in [&codex_on_path, &turso_local, &wrangler_nvm, &agy_local] {
+            executable(path, "#!/bin/sh\necho x\n");
+        }
+        let mut map: HashMap<String, Fake> = HashMap::new();
+        for (path, version) in [
+            (&codex_on_path, "codex-cli 0.177.3\n"),
+            (&turso_local, "turso version v1.0.32\n"),
+            (&wrangler_nvm, "4.131.2\n"),
+            (&agy_local, "1.5.28\n"),
+        ] {
+            map.insert(
+                format!("{} --version", path.to_string_lossy()),
+                Fake::Ran(true, version.into()),
+            );
+        }
+        map.insert(
+            format!("{} login status", codex_on_path.to_string_lossy()),
+            Fake::Ran(true, String::new()),
+        );
+        let tools = collect_tools_with_program_path(
+            &recording_runner(map, std::rc::Rc::new(std::cell::RefCell::new(Vec::new()))),
+            Some(home.path()),
+            Some(bin.path().as_os_str().to_owned()),
+            None,
+            NOW,
+            Duration::from_secs(4),
+        );
+        let told = |path: &Path| Some(path.to_string_lossy().into_owned());
+        assert_eq!(tools.codex.as_ref().unwrap().path, told(&codex_on_path));
+        assert_eq!(tools.turso.as_ref().unwrap().path, told(&turso_local));
+        assert_eq!(tools.wrangler.as_ref().unwrap().path, told(&wrangler_nvm));
+        assert_eq!(tools.agy.clone().unwrap().unwrap().path, told(&agy_local));
+        let json = serde_json::to_string(&tools).unwrap();
+        assert!(
+            json.contains(&format!("\"path\":\"{}\"", codex_on_path.to_string_lossy())),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn a_codex_from_the_standalone_install_records_its_path() {
+        // the fourth resolved place: codex only, from `current` under the standalone install,
+        // ahead of the newest release -- its path is the one recorded
+        let home = tempfile::tempdir().unwrap();
+        let current = home
+            .path()
+            .join(".codex/packages/standalone/current/bin/codex");
+        let release = home.path().join(
+            ".codex/packages/standalone/releases/0.177.4-x86_64-unknown-linux-musl/bin/codex",
+        );
+        executable(&current, "#!/bin/sh\necho current\n");
+        executable(&release, "#!/bin/sh\necho release\n");
+        let mut map: HashMap<String, Fake> = HashMap::new();
+        map.insert(
+            format!("{} --version", current.to_string_lossy()),
+            Fake::Ran(true, "codex-cli 0.177.4\n".into()),
+        );
+        map.insert(
+            format!("{} login status", current.to_string_lossy()),
+            Fake::Ran(true, String::new()),
+        );
+        let tools = collect_tools_with(
+            &recording_runner(map, std::rc::Rc::new(std::cell::RefCell::new(Vec::new()))),
+            Some(home.path()),
+            NOW,
+            Duration::from_secs(4),
+        );
+        assert_eq!(
+            tools.codex.clone().unwrap().path,
+            Some(current.to_string_lossy().into_owned())
+        );
+    }
+
+    #[test]
+    fn an_unresolved_tool_records_no_path() {
+        // nowhere resolved: the bare name runs, its probe fails (present, not absent), and no
+        // path is told -- `None`, absent from the JSON, never the bare name dressed as a path
+        let tools = collect_tools_with_program_path(
+            &|_, _, _| BoundedOutcome::Failed,
+            None,
+            None,
+            None,
+            NOW,
+            Duration::from_secs(4),
+        );
+        for info in [
+            tools.codex.clone().unwrap(),
+            tools.turso.clone().unwrap(),
+            tools.wrangler.clone().unwrap(),
+            tools.agy.clone().unwrap().unwrap(),
+        ] {
+            assert_eq!(info.path, None, "{info:?}");
+        }
+        let json = serde_json::to_string(&tools).unwrap();
+        assert!(!json.contains("\"path\""), "{json}");
+    }
+
+    #[test]
+    fn a_toolinfo_without_a_path_reads_as_none_and_a_path_round_trips() {
+        // a row of a build before `path` was told has no such key: it reads as None, and
+        // writing it back writes none, so the row is unchanged
+        let old: ToolInfo = serde_json::from_str(r#"{"version":"1.2.3"}"#).unwrap();
+        assert_eq!(old.path, None);
+        assert!(serde_json::to_value(&old).unwrap().get("path").is_none());
+        let told: ToolInfo =
+            serde_json::from_str(r#"{"version":"1.2.3","path":"/opt/x/bin/codex"}"#).unwrap();
+        assert_eq!(told.path.as_deref(), Some("/opt/x/bin/codex"));
+        assert_eq!(
+            serde_json::from_value::<ToolInfo>(serde_json::to_value(&told).unwrap()).unwrap(),
+            told
         );
     }
 }

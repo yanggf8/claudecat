@@ -602,16 +602,29 @@ pub fn assemble(
     }
 }
 
-/// The tmux program a collect runs: the one `fleet_tools::tmux_program` finds on the `PATH` in
-/// effect, then (macOS only) Homebrew's places, which a push, an ssh command or a launchd
-/// service's `PATH` often has not -- see there, whose lookup this is. A test names its own
-/// program instead (`collect_inner`'s argument), so it never asks the host's tmux.
-fn tmux_program() -> String {
+/// The directories a collect's tmux lookup falls back on where its `PATH` has no tmux: on
+/// macOS Homebrew's places, on Linux `/usr/local/bin` -- the places a push, an ssh command or a
+/// service's `PATH` often has not (see `fleet_tools::tmux_program`, whose lookup this feeds).
+fn tmux_fallback_dirs() -> Vec<&'static Path> {
     #[cfg(target_os = "macos")]
-    let fallback: [&Path; 2] = [Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")];
-    #[cfg(not(target_os = "macos"))]
-    let fallback: [&Path; 0] = [];
-    crate::fleet_tools::tmux_program(std::env::var_os("PATH").as_deref(), &fallback)
+    {
+        vec![Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        vec![Path::new("/usr/local/bin")]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+/// The tmux program a collect runs: the one `fleet_tools::tmux_program` finds on the `PATH` in
+/// effect, then this platform's fallback directories (`tmux_fallback_dirs`). A test names its
+/// own program instead (`collect_inner`'s argument), so it never asks the host's tmux.
+fn tmux_program() -> String {
+    crate::fleet_tools::tmux_program(std::env::var_os("PATH").as_deref(), &tmux_fallback_dirs())
 }
 
 /// tmux's pane pid -> session name table, and whether the list could be read at all.
@@ -1439,17 +1452,20 @@ mod tests {
             tools: Some(Tools {
                 codex: Some(ToolInfo {
                     version: Some("codex-cli 0.174.0".into()),
+                    path: None,
                     logged_in: Some(true),
                     login_expires_at: None,
                 }),
                 turso: None,
                 wrangler: Some(ToolInfo {
                     version: None,
+                    path: None,
                     logged_in: None,
                     login_expires_at: None,
                 }),
                 agy: Some(Some(ToolInfo {
                     version: Some("1.5.28".into()),
+                    path: None,
                     logged_in: None,
                     login_expires_at: None,
                 })),
@@ -1484,6 +1500,7 @@ mod tests {
                 r#"{"codex":null,"turso":null,"wrangler":null,"agy":{}}"#,
                 Some(Some(crate::fleet_tools::ToolInfo {
                     version: None,
+                    path: None,
                     logged_in: None,
                     login_expires_at: None,
                 })),
@@ -1501,6 +1518,19 @@ mod tests {
                 Some(Some(_)) => assert_eq!(v["tools"]["agy"], serde_json::json!({}), "{v}"),
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_linux_tmux_lookup_falls_back_to_usr_local_bin() {
+        // a Linux collect (an ssh command, a service) whose PATH has no tmux still finds one
+        // in /usr/local/bin, where the pure lookup (`tmux_program` in fleet_tools, told by its
+        // own test) then runs it
+        assert!(
+            tmux_fallback_dirs().contains(&Path::new("/usr/local/bin")),
+            "{:?}",
+            tmux_fallback_dirs()
+        );
     }
 
     #[test]

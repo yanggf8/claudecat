@@ -1378,6 +1378,7 @@ mod tests {
     ) -> crate::fleet_tools::ToolInfo {
         crate::fleet_tools::ToolInfo {
             version: version.map(str::to_owned),
+            path: None,
             logged_in,
             login_expires_at: login_expires_at.map(str::to_owned),
         }

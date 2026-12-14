@@ -7,11 +7,12 @@ use crate::fleet_sessions::{
     UNIQUE_FAILED,
 };
 use crate::fleet_store::{
-    resolve_config, Config, FailKind, Store, StoreError, UreqHttp, NO_CONFIG,
+    resolve_config, Config, FailKind, Row, Store, StoreError, UreqHttp, NO_CONFIG,
 };
 use crate::fleet_view::{
     attach_sleep, format_age, pick, render_table, render_tools_table, sleep_line, stale_secs,
-    summarize_with_report_stale, Need, PickAsk, Pool, PushFailed, Routes, Summary,
+    summarize, summarize_with_report_stale, Need, PickAsk, Pool, PushFailed, Routes, State,
+    Summary,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1860,15 +1861,88 @@ pub fn hosts_cmd(json: bool) -> i32 {
     0
 }
 
+/// Whether one shown row makes `fleet tools` exit nonzero: the host is stale past the report
+/// limit, or its tools are all unknown -- a row that told no tools at all, or one where no
+/// tool's version was told (absent, untold and probe-failed all count alike here: nothing of
+/// the tools is known). An expected-asleep host is exempt from both -- asleep is itself the
+/// reason there is no fresh row, and its AGE carries the marking -- but only while the whole
+/// fleet is shown (`filtered` false): a host named with `--host` is answered for as asked,
+/// asleep or not, so it stays red on either count.
+fn tools_row_is_red(row: &Summary, filtered: bool) -> bool {
+    if !filtered && row.asleep_expected {
+        return false;
+    }
+    let stale_red = row.state == State::Stale && (filtered || !row.asleep_expected);
+    let all_unknown = match &row.tools {
+        None => true,
+        Some(tools) => {
+            let told = |info: &Option<crate::fleet_tools::ToolInfo>| {
+                info.as_ref()
+                    .and_then(|info| info.version.as_deref())
+                    .is_some()
+            };
+            !told(&tools.codex)
+                && !told(&tools.turso)
+                && !told(&tools.wrangler)
+                && !matches!(&tools.agy, Some(Some(info)) if info.version.is_some())
+        }
+    };
+    stale_red || all_unknown
+}
+
+/// Show `rows` as the tools table or JSON, then the exit code: 1 where any shown row is red
+/// (`tools_row_is_red`), else 0. The showing is the same either way; only the code differs.
+/// `filtered` is whether one host was named (`--host`, `.` included): it lifts the
+/// expected-asleep exemption described there.
+fn show_tools(rows: &[Summary], json: bool, filtered: bool) -> i32 {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(rows).unwrap_or_else(|_| "[]".into())
+        );
+    } else {
+        print!("{}", render_tools_table(rows));
+    }
+    if rows.iter().any(|row| tools_row_is_red(row, filtered)) {
+        1
+    } else {
+        0
+    }
+}
+
 /// Every machine's codex, turso, wrangler and agy versions and login states (agy's login is
-/// never probed), or only one host's
-/// (`.` is this machine): a table, or JSON. A host that has not pushed, or no machine at all, is
-/// exit 1 with the remedy, as `hosts` answers an empty store.
+/// never probed), or only one host's: a table, or JSON.
+///
+/// `--host .` collects this machine now -- the same collect `fleet push` runs
+/// (`fleet::collect_within`, under push's own deadline), summarized as a pushed row is -- so it
+/// answers though this machine has never pushed, and needs no Turso config for the reading.
+/// Any other host is read from the last row it pushed; a host that has not pushed, or no
+/// machine at all, is exit 1 with the remedy, as `hosts` answers an empty store.
+///
+/// Exit 1 also where a shown host is red (see `tools_row_is_red`): stale, or its tools all
+/// unknown -- except that an expected-asleep host counts neither way while the whole fleet is
+/// shown, and counts both ways once it is named with `--host`. The table/JSON prints either way.
 pub fn tools_cmd(host: Option<String>, json: bool) -> i32 {
+    let is_local = matches!(host.as_deref(), Some("."));
     let host = match host.map(|h| host_arg(&h)).transpose() {
         Ok(h) => h,
         Err(e) => return fail(&format!("fleet tools: {e}")),
     };
+    if is_local {
+        let snapshot = match crate::fleet::collect_within(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+        {
+            Ok(snap) => snap,
+            Err(e) => return fail(&format!("fleet tools: {e}")),
+        };
+        let row = Row {
+            host: snapshot.host.clone(),
+            updated_at: snapshot.collected_at.clone(),
+            snapshot,
+        };
+        let rows = vec![summarize(&row, crate::gate::unix_now())];
+        return show_tools(&rows, json, true);
+    }
+    let filtered = host.is_some();
     let rows = match summaries(report_stale_limit_secs) {
         Ok(mut r) => {
             if let Some(host) = &host {
@@ -1887,15 +1961,11 @@ pub fn tools_cmd(host: Option<String>, json: bool) -> i32 {
                 .to_owned(),
         });
     }
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
-        );
-    } else {
-        print!("{}", render_tools_table(&rows));
-    }
-    0
+    // the expected-asleep marks, as `fleet`'s own showing reads them (`with_asleep`): an
+    // unfiltered showing neither counts a marked host's stale row nor its all-unknown tools
+    // red; naming the host (`filtered`) answers for it as asked either way
+    let rows = with_asleep(rows);
+    show_tools(&rows, json, filtered)
 }
 
 /// An owner `HOST/SESSION` as given: exactly one `/`, both sides non-empty, the

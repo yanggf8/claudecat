@@ -93,6 +93,7 @@ fn tool_info(
 ) -> claudecat::fleet_tools::ToolInfo {
     claudecat::fleet_tools::ToolInfo {
         version: version.map(str::to_owned),
+        path: None,
         logged_in,
         login_expires_at: login_expires_at.map(str::to_owned),
     }
@@ -796,7 +797,8 @@ fn a_hung_tool_probe_is_killed_inside_a_push_that_ends_at_its_deadline() {
         1,
         "the request still went out in the margin after collecting ended itself"
     );
-    // And the timed-out probe is told as unknown (`{}`), never as absent (null).
+    // And the timed-out probe is told as unknown (its resolved path, no version), never as
+    // absent (null).
     let payload: Value = serde_json::from_str(
         s.requests.lock().unwrap()[0].1["requests"][1]["stmt"]["args"][2]["value"]
             .as_str()
@@ -805,7 +807,7 @@ fn a_hung_tool_probe_is_killed_inside_a_push_that_ends_at_its_deadline() {
     .unwrap();
     assert_eq!(
         payload["tools"]["codex"],
-        json!({}),
+        json!({"path": fakebin.join("codex").to_string_lossy().into_owned()}),
         "a probe that ran out of time is cannot-be-told, not not-installed: {payload}"
     );
     let pid = hung_pid(&pid_file);
@@ -917,7 +919,8 @@ fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
     let s = stub(vec![told, silent, notold], 200);
 
     let o = run(&s, &["fleet", "tools"]);
-    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    // bbb-tools told no tools and ccc-tools told no version: shown, and red, so exit 1
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
     let out = text(&o.stdout);
     assert!(out.contains("HOST"), "{out}");
     assert!(out.contains("CODEX"), "{out}");
@@ -940,7 +943,7 @@ fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
     );
 
     let o = run(&s, &["fleet", "tools", "--json"]);
-    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
     let v: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v.len(), 3, "{v:?}");
     let aaa = v.iter().find(|r| r["host"] == "aaa-tools").unwrap();
@@ -1005,6 +1008,186 @@ fn fleet_tools_host_filter_hits_and_an_unknown_host_exits_1() {
             text(&o.stderr)
         );
     }
+}
+
+/// A `claudecat_fleet` row for `host`, `age` seconds old, as a machine that told its tools pushed it.
+fn put_row_tools(db: &Sqlited, host: &str, age: u64, tools: Option<claudecat::fleet_tools::Tools>) {
+    let row = db_row_tools(host, age, Ok(new_status(0.5, 9000, 6.0, &[])), tools);
+    let v = |i: usize| row[i]["value"].as_str().unwrap().to_owned();
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO claudecat_fleet (host, updated_at, payload) VALUES (?, ?, ?)",
+            rusqlite::params![v(0), v(1), v(2)],
+        )
+        .unwrap();
+}
+
+/// Tools with a version told for codex: not all-unknown.
+fn known_tools() -> claudecat::fleet_tools::Tools {
+    claudecat::fleet_tools::Tools {
+        codex: Some(tool_info(Some("codex-cli 0.174.0"), Some(true), None)),
+        turso: None,
+        wrangler: None,
+        agy: Some(None),
+    }
+}
+
+/// Mark `host` expected asleep in the stub's host-meta table, as `fleet asleep set` would leave it.
+fn mark_asleep(db: &Sqlited, host: &str) {
+    exec(db, claudecat::fleet_host_meta::CREATE_HOST_META_SQL);
+    db.conn
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO claudecat_fleet_host_meta (host, note, updated_at) VALUES (?, '', '2026-01-01T00:00:00Z')",
+            rusqlite::params![host],
+        )
+        .unwrap();
+}
+
+#[test]
+fn fleet_tools_exits_nonzero_when_the_shown_host_is_stale_or_all_unknown() {
+    // fresh and known: exit 0
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_row_tools(&db, "aaa-tools", 5, Some(known_tools()));
+    let o = run(&db.stub, &["fleet", "tools", "--host", "aaa-tools"]);
+    assert_eq!(o.status.code(), Some(0), "fresh+known: {}", text(&o.stderr));
+
+    // stale (past the 30-minute default report limit) and not expected asleep: exit 1
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_row_tools(&db, "aaa-tools", 7200, Some(known_tools()));
+    let o = run(&db.stub, &["fleet", "tools", "--host", "aaa-tools"]);
+    assert_eq!(o.status.code(), Some(1), "stale: {}", text(&o.stderr));
+    assert!(
+        text(&o.stdout).contains("aaa-tools"),
+        "the table is still shown: {}",
+        text(&o.stdout)
+    );
+
+    // the same stale row, expected asleep, but named with --host: asked for by name, it is
+    // answered for as asked -- still exit 1 (the asleep exemption is the unfiltered showing's)
+    mark_asleep(&db, "aaa-tools");
+    let o = run(&db.stub, &["fleet", "tools", "--host", "aaa-tools"]);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "--host names the expected-asleep stale host: {}",
+        text(&o.stderr)
+    );
+
+    // all unknown: a row that told no tools at all is exit 1, table still shown
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_row_tools(&db, "aaa-tools", 5, None);
+    let o = run(&db.stub, &["fleet", "tools", "--host", "aaa-tools"]);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "untold tools: {}",
+        text(&o.stderr)
+    );
+
+    // all unknown the other way: every tool present-to-none / version none
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_row_tools(
+        &db,
+        "aaa-tools",
+        5,
+        Some(claudecat::fleet_tools::Tools {
+            codex: Some(tool_info(None, None, None)),
+            turso: Some(tool_info(None, None, None)),
+            wrangler: Some(tool_info(None, None, None)),
+            agy: Some(Some(tool_info(None, None, None))),
+        }),
+    );
+    let o = run(&db.stub, &["fleet", "tools", "--host", "aaa-tools"]);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "every version unknown: {}",
+        text(&o.stderr)
+    );
+}
+
+#[test]
+fn fleet_tools_unfiltered_exits_nonzero_when_any_shown_host_is_red_and_expected_asleep_does_not_count(
+) {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_row_tools(&db, "fresh-tools", 5, Some(known_tools()));
+    put_row_tools(&db, "sleepy-tools", 7200, Some(known_tools()));
+    mark_asleep(&db, "sleepy-tools");
+    // one fresh+known and one expected-asleep stale: nothing red, exit 0
+    let o = run(&db.stub, &["fleet", "tools"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "expected-asleep stale is not red: {}",
+        text(&o.stderr)
+    );
+    // an unexpected stale host joins the shown rows: exit 1
+    put_row_tools(&db, "stale-tools", 7200, Some(known_tools()));
+    let o = run(&db.stub, &["fleet", "tools"]);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "one unexpected stale among those shown: {}",
+        text(&o.stderr)
+    );
+    assert!(
+        text(&o.stdout).contains("fresh-tools"),
+        "{}",
+        text(&o.stdout)
+    );
+
+    // an expected-asleep host whose old row is also all-unknown: unfiltered it counts neither
+    // way (asleep is why there is no fresh row, and its AGE is starred), so still exit 0 --
+    // otherwise a normally-sleeping host would keep the unfiltered showing red forever. Named
+    // with --host it is red on both counts: exit 1.
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    put_row_tools(&db, "fresh-tools", 5, Some(known_tools()));
+    put_row_tools(&db, "sleepy-tools", 7200, None);
+    mark_asleep(&db, "sleepy-tools");
+    let o = run(&db.stub, &["fleet", "tools"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "expected-asleep stale all-unknown, unfiltered: {}",
+        text(&o.stderr)
+    );
+    let o = run(&db.stub, &["fleet", "tools", "--host", "sleepy-tools"]);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "the same host named: {}",
+        text(&o.stderr)
+    );
+}
+
+#[test]
+fn fleet_tools_host_dot_collects_this_machine_live_when_it_has_never_pushed() {
+    // no row of this machine (or any machine) in the store at all
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    let o = run(&db.stub, &["fleet", "tools", "--host", "."]);
+    let out = text(&o.stdout);
+    assert!(
+        out.contains(&this_host()),
+        "this machine's live row is shown though it never pushed: {out} (stderr: {})",
+        text(&o.stderr)
+    );
+    assert!(out.contains("CODEX"), "{out}");
+    assert!(
+        !text(&o.stderr).contains("no such host"),
+        "not the no-pushed-row answer: {}",
+        text(&o.stderr)
+    );
 }
 
 #[test]
