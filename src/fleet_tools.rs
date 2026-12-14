@@ -23,7 +23,7 @@
 //! machines whose token `exp` was up to a month past yet `turso db list` still exited 0, so
 //! acceptance does not follow JWT exp and the decoded date is informational only.
 use crate::fleet_sessions::printable;
-use crate::fleet_tmux::{run_bounded, BoundedOutcome};
+use crate::fleet_tmux::{run_bounded, run_bounded_with_path, BoundedOutcome};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -146,13 +146,43 @@ pub(crate) fn collect_tools_within(budget: Duration) -> Option<Tools> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
+    let base_path = std::env::var_os("PATH");
     Some(collect_tools_with_program_path(
-        &|program, args, budget| run_bounded(program, args, budget),
+        &|program, args, budget| {
+            // A resolved absolute program in a bin directory this process's PATH does not name
+            // (an nvm `env node` shim) runs with its own directory first on its child's PATH,
+            // or it cannot start and the probe reads unknown on a host that has the tool.
+            let child_path = path_for_program(program, base_path.as_deref());
+            if child_path.is_empty() {
+                run_bounded(program, args, budget)
+            } else {
+                run_bounded_with_path(program, args, budget, &child_path)
+            }
+        },
         home.as_deref(),
         std::env::var_os("PATH"),
         crate::gate::unix_now(),
         budget.min(TOTAL_BUDGET),
     ))
+}
+
+/// The `PATH` a probe of `program` runs its child with: an absolute program's own directory
+/// first (the bin directory of the nvm shim that needs its sibling `node`), then the PATH in
+/// effect `base`. A bare name, or a relative one, has no directory to add, so `base` stands;
+/// no base and nothing to add is the empty PATH, which the caller runs without an override.
+fn path_for_program(program: &str, base: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let mut out = parent.as_os_str().to_owned();
+            if let Some(base) = base.filter(|b| !b.is_empty()) {
+                out.push(":");
+                out.push(base);
+            }
+            return out;
+        }
+    }
+    base.map(|b| b.to_owned()).unwrap_or_default()
 }
 
 /// Where `agy` is run from, given the `PATH` in effect and this machine's home: the executable
@@ -176,7 +206,8 @@ fn agy_program(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> String {
 
 /// Where one of `codex`, `turso` or `wrangler` is run from, given the `PATH` in effect and this
 /// machine's home: the executable named `name` on that `PATH` first, else a file under home in
-/// this order -- `~/.local/bin/<name>`, `~/.cargo/bin/<name>`, an nvm install's
+/// this order -- `~/.local/bin/<name>`, `~/.cargo/bin/<name>`, `~/.turso/turso` (turso's own
+/// installer, for turso only), an nvm install's
 /// `~/.nvm/versions/node/*/bin/<name>` (newest version first), and, for `codex` only, the
 /// standalone install's `~/.codex/packages/standalone/current/bin/codex` (else the newest
 /// `releases/<version>/bin/codex`). This is `agy_program`'s pattern generalized: collectors run
@@ -195,6 +226,11 @@ fn tool_program(name: &str, path: Option<&std::ffi::OsStr>, home: Option<&Path>)
         let refs: Vec<&str> = rels.iter().map(String::as_str).collect();
         if let Some(found) = crate::gate::find_under_home(home, &refs, false) {
             return found.to_string_lossy().into_owned();
+        }
+        if name == "turso" {
+            if let Some(found) = crate::gate::find_under_home(home, &[".turso/turso"], false) {
+                return found.to_string_lossy().into_owned();
+            }
         }
         if let Some(found) = find_in_nvm_bins(home, name) {
             return found.to_string_lossy().into_owned();
@@ -1316,6 +1352,48 @@ mod tests {
         assert_eq!(
             tool_program("codex", None, Some(home.path())),
             current.to_string_lossy().into_owned()
+        );
+    }
+
+    #[test]
+    fn turso_in_the_turso_dir_is_found() {
+        // turso's own installer puts the binary at ~/.turso/turso and the PATH export in a
+        // shell rc file -- under an ssh collector neither is in effect (the same trap as nvm).
+        let home = tempfile::tempdir().unwrap();
+        let installed = home.path().join(".turso/turso");
+        executable(&installed, "#!/bin/sh\necho turso\n");
+        assert_eq!(
+            tool_program("turso", None, Some(home.path())),
+            installed.to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            tool_program("codex", None, Some(home.path())),
+            "codex",
+            "the .turso directory is turso's alone"
+        );
+    }
+
+    #[test]
+    fn path_for_program_puts_an_absolute_programs_dir_first() {
+        // An nvm-installed codex is an `env node` shim: its bin directory (which holds node)
+        // must lead the child's PATH or the shim cannot start. A bare name has no directory to
+        // add, so the PATH in effect stands unchanged.
+        let base = "PATH".to_owned();
+        assert_eq!(
+            path_for_program(
+                "/home/x/.nvm/versions/node/v24.15.0/bin/codex",
+                Some(std::ffi::OsStr::new(&base))
+            )
+            .to_string_lossy(),
+            "/home/x/.nvm/versions/node/v24.15.0/bin:PATH"
+        );
+        assert_eq!(
+            path_for_program("codex", Some(std::ffi::OsStr::new(&base))).to_string_lossy(),
+            "PATH"
+        );
+        assert_eq!(
+            path_for_program("/home/x/.local/bin/codex", None).to_string_lossy(),
+            "/home/x/.local/bin"
         );
     }
 

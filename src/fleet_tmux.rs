@@ -466,6 +466,7 @@ fn run_bounded_inner(
     args: &[&str],
     budget: Duration,
     keep_stderr: bool,
+    path: Option<&std::ffi::OsStr>,
 ) -> BoundedInner {
     use std::os::unix::process::CommandExt;
     if budget.is_zero() {
@@ -483,6 +484,12 @@ fn run_bounded_inner(
             Stdio::null()
         })
         .process_group(0);
+    // A caller that resolved `program` to a file in a bin directory the collector's PATH has
+    // not (an nvm shim whose `#!/usr/bin/env node` lives beside it) puts that directory first
+    // on the child's PATH here; with no override the child inherits this process's PATH.
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BoundedInner::NotFound,
@@ -602,7 +609,23 @@ fn run_bounded_inner(
 /// whole group is killed past the budget, as the patrol kills its children, so nothing it started
 /// is left behind.
 pub fn run_bounded(program: &str, args: &[&str], budget: Duration) -> BoundedOutcome {
-    match run_bounded_inner(program, args, budget, false) {
+    match run_bounded_inner(program, args, budget, false, None) {
+        BoundedInner::Ran(status, out, _, _) => BoundedOutcome::Ran(status, out),
+        BoundedInner::NotFound => BoundedOutcome::NotFound,
+        BoundedInner::Failed => BoundedOutcome::Failed,
+    }
+}
+
+/// [`run_bounded`] with the child's `PATH` replaced by `path`: for a resolved program that is a
+/// shim (`#!/usr/bin/env node`) whose interpreter sits in its own bin directory, which the PATH
+/// in effect for this process does not name -- the run then finds it there first.
+pub fn run_bounded_with_path(
+    program: &str,
+    args: &[&str],
+    budget: Duration,
+    path: &std::ffi::OsStr,
+) -> BoundedOutcome {
+    match run_bounded_inner(program, args, budget, false, Some(path)) {
         BoundedInner::Ran(status, out, _, _) => BoundedOutcome::Ran(status, out),
         BoundedInner::NotFound => BoundedOutcome::NotFound,
         BoundedInner::Failed => BoundedOutcome::Failed,
@@ -624,7 +647,7 @@ pub fn run_bounded_with_stderr(
     args: &[&str],
     budget: Duration,
 ) -> Option<(std::process::ExitStatus, String, String, bool)> {
-    match run_bounded_inner(program, args, budget, true) {
+    match run_bounded_inner(program, args, budget, true, None) {
         BoundedInner::Ran(status, out, err, cut) => Some((status, out, err, cut)),
         _ => None,
     }
@@ -1249,6 +1272,40 @@ mod tests {
             run_bounded("sleep", &["30"], Duration::ZERO),
             BoundedOutcome::Failed
         ));
+    }
+
+    #[test]
+    fn an_env_node_shim_runs_when_its_own_dir_is_put_on_the_child_path() {
+        // The nvm shape of issue #11: the installed `codex` is a `#!/usr/bin/env node` script
+        // whose `node` sits beside it in the same bin directory. Under a collector PATH with no
+        // nvm bin on it the shim cannot start (`env: node: No such file`), so the probe reads
+        // unknown on a host that has the tool. Putting that directory first on the child's PATH
+        // is what lets it run.
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let bin = t.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for (name, text) in [
+            ("codex", "#!/usr/bin/env node\n"),
+            ("node", "#!/bin/sh\necho codex-cli 0.177.4\n"),
+        ] {
+            let p = bin.join(name);
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let program = bin.join("codex");
+        match run_bounded_with_path(
+            &program.to_string_lossy(),
+            &["--version"],
+            Duration::from_secs(5),
+            bin.as_os_str(),
+        ) {
+            BoundedOutcome::Ran(status, out) => {
+                assert!(status.success(), "the shim ran: {out}");
+                assert_eq!(out, "codex-cli 0.177.4\n");
+            }
+            other => panic!("ran the shim: {other:?}"),
+        }
     }
 
     /// `run_bounded_with_stderr` keeps stderr apart from stdout, capped as stdout is, and a
