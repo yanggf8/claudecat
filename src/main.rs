@@ -194,7 +194,9 @@ enum FleetAction {
         #[command(subcommand)]
         action: CoordinatorAction,
     },
-    /// The codex, turso, wrangler and agy versions each machine reports, and whether codex,
+    /// Track a cort target or apply it on this machine
+    Cort(claudecat::fleet_cort::Rollout),
+    /// The cort, codex, turso, wrangler and agy versions each machine reports, and whether codex,
     /// turso and wrangler are logged in
     Tools {
         /// Only this host's tools (`.` is this machine)
@@ -354,6 +356,8 @@ enum CoordinatorSourceAction {
 
 #[derive(Subcommand)]
 enum CoordinatorItemsAction {
+    /// Run a command and report its exit to this open item and its aib board
+    Run(claudecat::fleet_item_run::ReportRun),
     /// Record an item (a repeated source+ref reports the stored row instead)
     Add {
         /// The squad (1-32 of a-z 0-9 -)
@@ -977,6 +981,7 @@ fn main() {
                         },
                 } => claudecat::fleet_cmd::coordinator_source_set(squad, source, ok, error),
                 CoordinatorAction::Items { action } => match action {
+                    CoordinatorItemsAction::Run(run) => run.run(),
                     CoordinatorItemsAction::Add {
                         squad,
                         source,
@@ -1013,6 +1018,7 @@ fn main() {
                     ),
                 },
             },
+            Some(FleetAction::Cort(action)) => claudecat::fleet_cmd::cort_rollout(action),
             Some(FleetAction::Tools {
                 host,
                 check_ssh,

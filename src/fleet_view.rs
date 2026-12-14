@@ -991,6 +991,25 @@ pub fn render_tools_table(rows: &[Summary]) -> String {
     let mut lines: Vec<String> = align(&cells).lines().map(str::to_owned).collect();
     let mut insertions: Vec<(usize, Vec<String>)> = Vec::new();
     for (i, row) in sorted.iter().enumerate() {
+        if let Some(cort) = row.tools.as_ref().and_then(|t| t.cort.as_ref()) {
+            let describe = |s: &crate::fleet_tools::cort::Skill| {
+                format!(
+                    "{} stamp={}",
+                    s.sha256.as_deref().unwrap_or("?"),
+                    s.stamp_matches
+                )
+            };
+            insertions.push((
+                i + 1,
+                vec![format!(
+                    "  cort {} path={} Claude={} Codex={}",
+                    cort.version.as_deref().unwrap_or("?"),
+                    cort.path.as_deref().unwrap_or("?"),
+                    describe(&cort.claude),
+                    describe(&cort.codex)
+                )],
+            ));
+        }
         let Some(check) = &row.ssh_check else {
             continue;
         };
@@ -1442,6 +1461,7 @@ mod tests {
             codex,
             turso,
             wrangler,
+            cort: None,
             agy,
         })
     }

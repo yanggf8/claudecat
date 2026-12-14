@@ -900,6 +900,7 @@ fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
                 Some("2026-01-02T03:04:05Z"),
             )),
             wrangler: None,
+            cort: None,
             agy: Some(Some(tool_info(Some("1.5.28"), None, None))),
         }),
     );
@@ -912,6 +913,7 @@ fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
             codex: None,
             turso: None,
             wrangler: None,
+            cort: None,
             agy: None,
         }),
     );
@@ -979,6 +981,7 @@ fn fleet_tools_host_filter_hits_and_an_unknown_host_exits_1() {
             codex: Some(tool_info(Some("codex-cli 0.174.0"), Some(true), None)),
             turso: None,
             wrangler: None,
+            cort: None,
             agy: Some(None),
         }),
     );
@@ -1327,6 +1330,7 @@ fn known_tools() -> claudecat::fleet_tools::Tools {
         codex: Some(tool_info(Some("codex-cli 0.174.0"), Some(true), None)),
         turso: None,
         wrangler: None,
+        cort: None,
         agy: Some(None),
     }
 }
@@ -1399,6 +1403,7 @@ fn fleet_tools_exits_nonzero_when_the_shown_host_is_stale_or_all_unknown() {
             codex: Some(tool_info(None, None, None)),
             turso: Some(tool_info(None, None, None)),
             wrangler: Some(tool_info(None, None, None)),
+            cort: None,
             agy: Some(Some(tool_info(None, None, None))),
         }),
     );
@@ -15758,6 +15763,7 @@ fn push_program_snapshot(db: &Sqlited, host: &str, program: &str, codex_logged_i
         codex: Some(tool_info(Some("codex-cli 1"), Some(codex_logged_in), None)),
         turso: None,
         wrangler: None,
+        cort: None,
         agy: None,
     });
     let payload = serde_json::to_string(&snap).unwrap();
@@ -15900,4 +15906,170 @@ fn coordinator_transfer_swaps_the_flagship_and_reassigns_open_items() {
     let (code, out, err) = coord(&db, &["transfer", "--squad", "bsr", "--to", "nuc/alt"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains("reassigned 0"), "{out}");
+}
+
+#[test]
+fn cort_alone_is_known_and_keeps_both_skill_results() {
+    use claudecat::fleet_tools::{
+        cort::{Cort, Skill},
+        Tools,
+    };
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    let skill = Skill {
+        sha256: Some("a".repeat(64)),
+        stamp_matches: true,
+    };
+    put_row_tools(
+        &db,
+        "aaa-tools",
+        5,
+        Some(Tools {
+            codex: None,
+            turso: None,
+            wrangler: None,
+            agy: None,
+            cort: Some(Cort {
+                rollout: None,
+                path: Some("/bin/cort".into()),
+                version: Some("cort 0.1.0 (rust, d0711ad9)".into()),
+                claude: skill.clone(),
+                codex: Skill {
+                    stamp_matches: false,
+                    ..skill
+                },
+            }),
+        }),
+    );
+    let out = run(&db.stub, &["fleet", "tools", "--host", "aaa-tools"]);
+    assert!(out.status.success());
+    let printed = text(&out.stdout);
+    for expected in ["d0711ad9", "path=/bin/cort", "stamp=true", "stamp=false"] {
+        assert!(printed.contains(expected), "{printed}");
+    }
+    let out = run(
+        &db.stub,
+        &["fleet", "tools", "--json", "--host", "aaa-tools"],
+    );
+    let rows: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cort = &rows[0]["tools"]["cort"];
+    assert_eq!(cort["claude"]["stamp_matches"], true);
+    assert_eq!(cort["codex"]["stamp_matches"], false);
+    assert_eq!(cort["codex"]["sha256"], "a".repeat(64));
+}
+
+#[test]
+fn coordinator_run_reports_once_and_never_sends_child_output() {
+    let db = sqlited();
+    coord_squad(&db);
+    let (code, _, err) = coord(
+        &db,
+        &[
+            "items",
+            "add",
+            "--squad",
+            "bsr",
+            "--source",
+            "aib:trial",
+            "--ref",
+            "42",
+            "--title",
+            "trial",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().to_str().unwrap();
+    let stub = tmp.path().join("aib");
+    let run_stage = |code: &str| {
+        run_vars(
+            &db.stub,
+            &[("PATH", Some(path))],
+            &[
+                "fleet",
+                "coordinator",
+                "items",
+                "run",
+                "--squad",
+                "bsr",
+                "--source",
+                "aib:trial",
+                "--ref",
+                "42",
+                "--to",
+                "NUC",
+                "--author",
+                "gpu",
+                "--stage",
+                "suite",
+                "--next",
+                "review",
+                "--",
+                "/bin/sh",
+                "-c",
+                code,
+            ],
+        )
+    };
+    write_program(
+        &stub,
+        &format!("#!/bin/sh\necho \"$*\" >> '{path}/posts'\necho '{{\"id\":123}}'\n"),
+    );
+    for code in [0, 1, 75] {
+        let o = run_stage(&format!("echo PRIVATE; exit {code}"));
+        assert_eq!(o.status.code(), Some(code), "{}", text(&o.stderr));
+        assert!(text(&o.stderr).contains("board_id=Some(123)"));
+    }
+    let body = std::fs::read_to_string(tmp.path().join("posts")).unwrap();
+    assert_eq!(body.lines().count(), 3);
+    assert!(!body.contains("PRIVATE"));
+    assert!(body.contains("coordinator_verified=true"));
+    let (_, list, _) = coord(&db, &["items", "list", "--squad", "bsr"]);
+    for code in [0, 1, 75] {
+        assert!(list.contains(&format!("exit={code}")), "{list}");
+    }
+    // The command only finishes once the coordinator has changed the row.
+    for (n, update, expected) in [
+        (1, "next_step='operator'", 0),
+        (2, "owner='other/one'", 74),
+        (3, "status='accepted'", 74),
+    ] {
+        std::thread::scope(|scope| {
+            let cmd=format!("echo start > '{path}/start{n}'; while [ ! -f '{path}/finish{n}' ]; do /bin/sleep 0.05; done");
+            let job = scope.spawn(move || run_stage(&cmd));
+            let start = tmp.path().join(format!("start{n}"));
+            for _ in 0..100 {
+                if start.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            exec(
+                &db,
+                &format!(
+                    "UPDATE claudecat_fleet_coordinator_items SET {update} WHERE source_ref='42'"
+                ),
+            );
+            std::fs::write(tmp.path().join(format!("finish{n}")), "").unwrap();
+            let output = job.join().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(expected),
+                "{}",
+                text(&output.stderr)
+            );
+            assert!(start.exists());
+        });
+        let (_, list, _) = coord(&db, &["items", "list", "--squad", "bsr", "--all"]);
+        assert!(list.contains("next=operator"), "{list}");
+        assert_eq!(list.matches("exit=").count(), 4, "{list}");
+    }
+    assert_eq!(run_stage("exit 0").status.code(), Some(2));
+    exec(
+        &db,
+        "UPDATE claudecat_fleet_coordinator_items SET status='working' WHERE source_ref='42'",
+    );
+    write_program(&stub, "#!/bin/sh\nexit 3\n");
+    assert_eq!(run_stage("exit 0").status.code(), Some(74));
+    assert_eq!(run_stage("exit 75").status.code(), Some(75));
 }

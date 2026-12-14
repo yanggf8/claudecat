@@ -1091,6 +1091,29 @@ pub fn transfer<H: Http>(
     })
 }
 
+/// Append a worker receipt without changing the owner's status or losing a concurrent receipt.
+/// A handoff, acceptance or a coordinator changing the next step takes precedence.
+pub fn append_receipt<H: Http>(
+    store: &Store<'_, H>,
+    item: &CoordinatorItem,
+    receipt: &str,
+    next: &str,
+    now: i64,
+) -> Result<(), String> {
+    let sql = "UPDATE claudecat_fleet_coordinator_items SET evidence=COALESCE(evidence || char(10),'') || ?, next_step=CASE WHEN next_step IS ? THEN ? ELSE next_step END, updated_at=? WHERE squad=? AND source=? AND source_ref=? AND owner=? AND status!='accepted' AND created_at=?";
+    let update = json!({"type":"execute","stmt":{"sql":sql,"args":[text_arg(receipt),opt_text_arg(&item.next_step),text_arg(next),int_arg(now),text_arg(&item.squad),text_arg(&item.source),text_arg(&item.source_ref),text_arg(&item.owner),int_arg(item.created_at)]}});
+    store.pipeline(vec![update])?;
+    let row = get_item(store, &item.squad, &item.source, &item.source_ref)?;
+    if row
+        .and_then(|r| r.evidence)
+        .is_some_and(|e| e.lines().any(|line| line == receipt))
+    {
+        Ok(())
+    } else {
+        Err("receipt not confirmed; check ownership and item status".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1680,6 +1703,7 @@ mod tests {
             }),
             turso: None,
             wrangler: None,
+            cort: None,
             agy: None,
         };
         let text = render_show("bsr", None, Some(&view), &[], &[], &[], Some(&tools), false);

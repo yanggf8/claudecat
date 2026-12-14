@@ -832,3 +832,29 @@ claudecat fleet pick --checkout ~/c/oec-bsr-revamp-tpm --cap heavy
 ```
 
 `fleet hosts set <host> <ssh> [--cap NAME]...` 以指定 capability 完整取代該列，未指定則清空；名稱為小寫英數開頭，後接小寫英數或 `-`，最多 32 字元，不可重複。`fleet hosts` 的 CAPS 欄以逗號分隔，JSON 欄位為 `caps`。
+
+### cort 版本與升級
+
+`claudecat fleet tools --host . --json` 即時讀本機，省略 `--host .` 則看艦隊最近的快照。舊快照沒有 `tools.cort`。新版回報解析到的 cort 執行路徑、版本、Claude 與 Codex 各自的 SKILL.md SHA-256，以及 .cortexyoung-managed 簽名和雜湊是否符合。只讀現有檔案，不傳設定或技能內容。
+
+```sh
+target=$(git -C "$repo" rev-parse HEAD)
+skill=$(git -C "$repo" show HEAD:skills/cort/SKILL.md | shasum -a 256 | cut -d' ' -f1)
+claudecat fleet cort --target "$target" --skill "$skill"
+# 逐台確認 status 與 gate。僅在授權的主機、本機可信且乾淨的 cortexyoung checkout 執行
+claudecat status
+claudecat gate check --kind build
+claudecat fleet cort --target "$target" --skill "$skill" --apply "$repo"
+```
+
+清單來自 fleet 快照，應與 `fleet hosts` 對照，未報過快照的主機要另查。預期睡眠的舊快照列為 pending-asleep，等醒來再做同一目標。只有明確指定 --apply 才會在本機透過 build gate 跑該 checkout 的 install.sh。既有安裝由 cort_upgrade 處理。已符合時省略安裝。cort 版本只顯示八碼，因此另外核對來源完整 SHA 和兩份 skill。以有核准網路的環境在專案內執行，最後用 cort role who 唯讀驗證。ProbeFailed 僅代表本次探測未通過。結果與時間會寫入本機資料目錄的 cort-rollout.json，並用 fleet push 同步。若推送中斷，可重新 fleet push。已載入舊 skill 的 session 於下次重新載入時生效，不自動重啟。
+
+### 工單執行結束時自動回報
+
+```sh
+claudecat fleet coordinator items run --squad bsr --source aib:agent-portal-tpm \
+  --ref "$item" --to NUC --author bsrgpu --stage "$revision 後端測試" --next "交總管複審" \
+  -- claudecat gate run --kind test -- ./gradlew test
+```
+
+僅對已授權回報的開放工單使用。命令會在前景執行一次。請把 gate 放在雙橫線後，拒絕也能回報。階段、下一步、作者、工單編號及結束碼會送至指定看板，勿填敏感值。子命令參數和輸出不會自動上傳。會追加協調工單證據並讀回，保留原狀態與執行中被改過的下一步。已換人或已驗收時不追加。aib post --json 讀回相同內容才提供 id。任一回執失敗時，子命令成功則回 74，子命令失敗則保留其結束碼。先核對兩邊再單獨補回報，勿重跑工作。若工作程序連同本工具遭強制終止，須另查結果。這個命令不會替總管驗收。

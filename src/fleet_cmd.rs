@@ -1862,6 +1862,32 @@ pub fn hosts_cmd(json: bool) -> i32 {
     0
 }
 
+pub fn cort_rollout(action: crate::fleet_cort::Rollout) -> i32 {
+    if !action.valid() {
+        return fail("expected lowercase full commit and skill SHA256");
+    }
+    if let Some(dir) = &action.apply {
+        return action.install(dir);
+    }
+    let rows = match summaries(report_stale_limit_secs) {
+        Ok(rows) => with_asleep(rows),
+        Err(e) => return fail(&e),
+    };
+    println!("target={} skill={}", action.target, action.skill);
+    let mut incomplete = rows.is_empty();
+    for row in rows {
+        let c = row.tools.as_ref().and_then(|t| t.cort.as_ref());
+        let status = action.status(
+            c,
+            matches!(row.state, State::Stale | State::Idle),
+            row.asleep_expected,
+        );
+        println!("{} {}", row.host, status);
+        incomplete |= !status.starts_with("Verified ") && status != "pending-asleep";
+    }
+    i32::from(incomplete)
+}
+
 /// Whether one shown row makes `fleet tools` exit nonzero: the host is stale past the report
 /// limit, or its tools are all unknown -- a row that told no tools at all, or one where no
 /// tool's version was told (absent, untold and probe-failed all count alike here: nothing of
@@ -1882,7 +1908,8 @@ fn tools_row_is_red(row: &Summary, filtered: bool) -> bool {
                     .and_then(|info| info.version.as_deref())
                     .is_some()
             };
-            !told(&tools.codex)
+            !tools.cort.as_ref().is_some_and(|c| c.version.is_some())
+                && !told(&tools.codex)
                 && !told(&tools.turso)
                 && !told(&tools.wrangler)
                 && !matches!(&tools.agy, Some(Some(info)) if info.version.is_some())
