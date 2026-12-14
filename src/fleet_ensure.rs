@@ -976,6 +976,9 @@ struct View<'a> {
 enum Judged {
     Invalid(String),
     ClaudeHere,
+    /// A codex runs in front of a pane of the session: settled like a busy claude (no
+    /// start is typed over it), and the board wake may type into it (`fleet_wake`).
+    CodexHere,
     /// The pid, and the tmux session it is in (`None`: none).
     Elsewhere(u32, Option<String>),
     /// The pid of a claude whose directory cannot be read, below no pane of this session: the
@@ -1070,6 +1073,14 @@ impl View<'_> {
         {
             return Judged::ClaudeHere;
         }
+        // a codex in front of one of its panes is running its session, not a shell to start
+        // over: settled (busy), and only the board wake goes there (`fleet_wake`)
+        if session
+            .iter()
+            .any(|p| codex_in_front_of(self.procs, p.pane_pid))
+        {
+            return Judged::CodexHere;
+        }
         // 5.4 then the host: claude in this directory, below no pane of this session
         let key = dir_key(&row.dir, self.home);
         for (pid, cwd) in self.procs.claudes() {
@@ -1116,6 +1127,18 @@ impl View<'_> {
             pane_pid: pane.pane_pid,
         }))
     }
+}
+
+/// Whether the process in front of `pane_pid`'s terminal classifies as codex: the
+/// foreground process below the pane where one runs, else the pane's own process (a pane
+/// started with codex as its command). By comm alone here — no hint to tell an nvm
+/// `node` codex — `fleet_wake` rejudges with the hint before it types; a missed routing
+/// only leaves the pane as busy as it was.
+fn codex_in_front_of(procs: &ProcSnapshot, pane_pid: u32) -> bool {
+    let cand = procs.foreground_pid(pane_pid).unwrap_or(pane_pid);
+    procs.comm(cand).is_some_and(|comm| {
+        crate::fleet_actual::classify_program(comm, None).as_deref() == Some("codex")
+    })
 }
 
 /// 4.2 for the pane's process tree alone, from one reading: the pane's process is a shell the
@@ -1181,6 +1204,7 @@ fn settled(outcome: &mut RowOutcome, judged: &Judged) -> bool {
         Judged::Start(_) => return false,
         Judged::Invalid(reason) => (INVALID, reason.clone()),
         Judged::ClaudeHere => (OK, "claude runs in the session".to_owned()),
+        Judged::CodexHere => (BUSY, "codex runs in the session".to_owned()),
         Judged::Elsewhere(pid, session) => (
             ELSEWHERE,
             format!(
@@ -1528,8 +1552,9 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         if outcome.state == OK {
             remote_control_now(env, &row, &mut outcome);
         }
-        // a Claude that stopped is woken, or said not to be wakeable; a dry run types nothing
-        if matches!(judged, Judged::ClaudeHere) && row.enabled && !env.dry_run {
+        // a Claude that stopped is woken, or said not to be wakeable; a codex gets its
+        // board wake alone (`fleet_wake::wake_row` branches); a dry run types nothing
+        if matches!(judged, Judged::ClaudeHere | Judged::CodexHere) && row.enabled && !env.dry_run {
             crate::fleet_wake::wake_row(env, state, &row, &mut outcome);
         }
         return outcome;
@@ -3085,6 +3110,7 @@ fn state_name(
         }
         Judged::ClaudeHere if remote_control_off(tree, view, &row, sessions).is_some() => NO_RC,
         Judged::ClaudeHere => OK,
+        Judged::CodexHere => BUSY,
         Judged::Elsewhere(..) => ELSEWHERE,
         Judged::Indeterminate(_) => INDETERMINATE,
         Judged::Attended => ATTENDED,
@@ -3505,6 +3531,11 @@ mod tests {
         /// of its own submits it. `esc to interrupt` is in the screen's footer once it was.
         input: RefCell<Vec<String>>,
         working: Cell<bool>,
+        /// The screen is a codex's (`›` box, Working line above it) instead of Claude
+        /// Code's; `codex_working_left` counts the captures the Working line still shows
+        /// for before the fake goes idle again (an Enter that works sets it to 2).
+        codex_screen: Cell<bool>,
+        codex_working_left: Cell<i64>,
         /// The presses of `send_keys`, in order: `C-u`, `type <text>`, `Enter`.
         keys: RefCell<Vec<String>>,
         /// The Enter of a press does nothing (Claude never takes it).
@@ -3567,6 +3598,8 @@ mod tests {
                 readings: RefCell::new(Vec::new()),
                 input: RefCell::new(Vec::new()),
                 working: Cell::new(false),
+                codex_screen: Cell::new(false),
+                codex_working_left: Cell::new(0),
                 keys: RefCell::new(Vec::new()),
                 swallow_enter: Cell::new(false),
                 enter_works_on_screen: Cell::new(false),
@@ -3592,6 +3625,9 @@ mod tests {
         fn screen_text(&self) -> String {
             if let Some(s) = self.screen.borrow().as_ref() {
                 return s.clone();
+            }
+            if self.codex_screen.get() {
+                return self.codex_screen_text();
             }
             let rule = "\u{2500}".repeat(40);
             // the top rule carries the session's name in grey, its colour reset at the start of
@@ -3621,6 +3657,37 @@ mod tests {
                 "  \u{23f5}\u{23f5} auto mode on (shift+tab to cycle)\n"
             };
             out.push_str(&format!("{rule}\n{footer}"));
+            out
+        }
+
+        /// A codex pane's screen as `capture-pane -p -e` gives it (spike, codex-cli
+        /// 0.177.4): the Working line above the top rule while it works, then the `›`
+        /// box between rules, the dim placeholder where the box is empty.
+        fn codex_screen_text(&self) -> String {
+            let working = if self.working.get() && self.codex_working_left.get() > 0 {
+                self.codex_working_left
+                    .set(self.codex_working_left.get() - 1);
+                true
+            } else {
+                self.working.set(false);
+                false
+            };
+            let rule = "\u{2500}".repeat(40);
+            let mut out = String::from("\u{203a} an older prompt\n\n");
+            if working {
+                out.push_str("\u{2022} Working (1s \u{2022} esc to interrupt)\n");
+            }
+            out.push_str(&format!("{rule}\n"));
+            let input = self.input.borrow();
+            if input.is_empty() {
+                out.push_str("\u{203a} \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n");
+            }
+            for (i, line) in input.iter().enumerate() {
+                out.push_str(if i == 0 { "\u{203a} " } else { "  " });
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str(&format!("{rule}\n  ? for shortcuts\n"));
             out
         }
 
@@ -4045,6 +4112,12 @@ mod tests {
                 Keys::Enter => {
                     if self.0.enter_works_on_screen.get() {
                         self.0.working.set(true);
+                        self.0.codex_working_left.set(2);
+                        // a codex empties its box as it takes the submit in (spike); a
+                        // claude's fake box is left as it was, working footer or not
+                        if self.0.codex_screen.get() {
+                            self.0.input.borrow_mut().clear();
+                        }
                     } else if !self.0.swallow_enter.get() {
                         self.0.input.borrow_mut().clear();
                     }
@@ -9963,6 +10036,7 @@ mod tests {
                 cursor: 8166,
                 pending: None,
                 told: None,
+                notify_at: None,
             })
         );
         assert_eq!(wake_actions(&h), ["board-cursor-set"]);
@@ -9990,6 +10064,7 @@ mod tests {
                 cursor: 7,
                 pending: None,
                 told: None,
+                notify_at: None,
             })
         );
     }
@@ -10066,6 +10141,148 @@ mod tests {
         }
         assert!(
             said.iter().all(|l| !l.contains("SECRET-BOARD-BODY")),
+            "{said:?}"
+        );
+    }
+
+    /// A codex in front of `bsr`'s pane, its screen a codex's: the board wake setup for a
+    /// session that runs codex (registered launcher aside). Returns the pane id.
+    #[cfg(target_os = "linux")]
+    fn codex_on_board(h: &H) -> String {
+        let dir = format!("{}/bsr", h.home());
+        let pane = h.w.pane("bsr", "0", "zsh", Some(&dir));
+        h.w.prog(pane, "codex", Some(&dir));
+        h.w.codex_screen.set(true);
+        h.w.panes.borrow().last().unwrap().pane_id.clone()
+    }
+
+    /// `board_cells` with a notify target: the rows the codex fallback posts to.
+    #[cfg(target_os = "linux")]
+    fn board_cells_notify(session: &str, wake_on: &str, notify: &str) -> Vec<Value> {
+        let mut c = wake_cells(session, None, Some(notify));
+        c.push(json!({"type": "null"}));
+        c.push(json!({"type": "null"}));
+        c.push(text(wake_on));
+        c
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_codex_with_a_board_message_is_typed_entered_and_seen_responding() {
+        let h = H::new();
+        let pane_id = codex_on_board(&h);
+        // its Enter goes in and it works a moment, then is idle again at the box
+        h.w.enter_works_on_screen.set(true);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        assert_eq!(
+            wake_run(&h, row()).0,
+            3,
+            "a codex row settles busy, as before"
+        );
+        assert_eq!(board_state(&h).unwrap().cursor, 100);
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 3, "still busy-settled, no error: {said:?}");
+        // the text and the Enter are two presses of their own, into the codex's pane
+        assert_eq!(h.w.sent(), [(pane_id.clone(), board_nudge(101, "catgpu"))]);
+        assert_eq!(
+            h.w.keys(),
+            [
+                format!("type {}", board_nudge(101, "catgpu")),
+                "Enter".to_owned()
+            ]
+        );
+        assert_eq!(
+            h.w.guards()[0].3,
+            "codex",
+            "tmux's guard names the program in front of the pane"
+        );
+        let b = board_state(&h).unwrap();
+        assert_eq!((b.cursor, b.pending.is_none()), (101, true));
+        assert_eq!(
+            wake_actions(&h),
+            [
+                "board-cursor-set",
+                "board-receipt-none",
+                "board-responded:#101"
+            ]
+        );
+        assert!(
+            said.iter().any(|l| l.contains("; board: responded #101")),
+            "{said:?}"
+        );
+        assert!(h.posts.borrow().is_empty(), "responded: no fallback post");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_codex_is_not_typed_into_and_its_batch_waits() {
+        let h = H::new();
+        codex_on_board(&h);
+        h.w.working.set(true);
+        h.w.codex_working_left.set(1_000_000);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (_, said) = wake_run(&h, row());
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        assert_eq!(
+            board_state(&h).unwrap().cursor,
+            100,
+            "the batch waits: cursor unmoved"
+        );
+        assert!(
+            wake_actions(&h).iter().any(|a| a == "skip:codex-busy"),
+            "{:?}",
+            wake_actions(&h)
+        );
+        assert!(h.posts.borrow().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_codex_wake_with_no_response_posts_the_notify_fallback() {
+        let h = H::new();
+        codex_on_board(&h);
+        // the Enter is taken (the box empties) but no Working line ever shows and no
+        // prompt echoes: nothing a response can be told from
+        let row = || board_cells_notify("bsr", "aib:claude-code:catgpu", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (_, said) = wake_run(&h, row());
+        assert_eq!(
+            h.w.keys(),
+            [
+                format!("type {}", board_nudge(101, "catgpu")),
+                "Enter".to_owned()
+            ],
+            "{said:?}"
+        );
+        let posts = h.posts.borrow();
+        assert_eq!(
+            posts.len(),
+            1,
+            "the notify fallback, not silence: {posts:?}"
+        );
+        assert_eq!(
+            (posts[0].0.as_str(), posts[0].1.as_str()),
+            ("claude-code", "catgpu")
+        );
+        assert!(posts[0].3.contains("no response"), "{}", posts[0].3);
+        drop(posts);
+        let actions = wake_actions(&h);
+        assert!(
+            actions.iter().any(|a| a == "board-no-response:#101"),
+            "{actions:?}"
+        );
+        assert!(actions.iter().any(|a| a == "notified"), "{actions:?}");
+        // dealt with under the cursor alone: never typed again for the same batch
+        assert_eq!(board_state(&h).unwrap().cursor, 101);
+        assert!(
+            said.iter().any(|l| l.contains("; board: no-response #101")),
             "{said:?}"
         );
     }
@@ -10768,6 +10985,7 @@ mod tests {
                     nudge: board_nudge(101, "catgpu"),
                 }),
                 told: None,
+                notify_at: None,
             })),
             "the try was saved before the first key"
         );
@@ -11395,6 +11613,7 @@ mod tests {
                     at: 42,
                     reminders: 1,
                 }),
+                notify_at: None,
             },
         );
         let json = serde_json::to_string(&state).unwrap();
@@ -12080,6 +12299,7 @@ mod tests {
                     nudge: String::new(),
                 }),
                 told: None,
+                notify_at: None,
             },
         );
         let back: StateFile =

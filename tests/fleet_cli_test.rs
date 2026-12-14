@@ -15781,15 +15781,15 @@ fn coordinator_show_flags_a_launcher_actual_mismatch() {
     assert!(out.contains("gpu/main"), "{out}");
     assert!(out.contains("不符"), "the mismatch is named: {out}");
     assert!(out.contains("codex"), "{out}");
-    assert!(out.contains("僅通知"), "{out}");
     assert!(
-        out.contains("aib:board:gpu"),
-        "the standby notify is named: {out}"
+        out.contains("可喚醒"),
+        "a codex pane is wakeable now: {out}"
     );
+    assert!(!out.contains("僅通知"), "{out}");
     let (code, out, err) = coord(&db, &["show", "--squad", "bsr", "--json"]);
     assert_eq!(code, 0, "{err}");
     let v: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["wake_capability"], "notify-only", "{v}");
+    assert_eq!(v["wake_capability"], "board-wake", "{v}");
     assert_eq!(v["mismatch"], true, "{v}");
     assert_eq!(v["flagship"]["actual_program"], "codex", "{v}");
     assert_eq!(v["flagship"]["launcher"], "claude", "{v}");

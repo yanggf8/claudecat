@@ -481,7 +481,7 @@ pub struct CoordinatorItem {
 /// registers against what actually runs in front of it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WakeCapability {
-    /// An actual claude: a board wake can be typed into its pane.
+    /// An actual claude or codex: a board wake can be typed into its pane.
     BoardWake,
     /// Something else runs there: notice only, a person wakes it.
     NotifyOnly,
@@ -515,9 +515,10 @@ pub fn capability_mismatch(launcher: &str, actual: Option<&str>, actual_known_fr
         && actual != Some(launcher)
 }
 
-/// Wakeable exactly where an actual claude runs; notice-only where a known
-/// other program runs; otherwise unconfirmed. `backup` takes no part in the
-/// classification (it names who is told instead, in `describe_capability`).
+/// Wakeable exactly where an actual claude or codex runs (the board wake types
+/// into both panes); notice-only where a known other program runs; otherwise
+/// unconfirmed. `backup` takes no part in the classification (it names who is
+/// told instead, in `describe_capability`).
 pub fn wake_capability(
     launcher: &str,
     actual: Option<&str>,
@@ -528,7 +529,7 @@ pub fn wake_capability(
         return WakeCapability::Unknown;
     }
     match actual {
-        Some("claude") => WakeCapability::BoardWake,
+        Some("claude" | "codex") => WakeCapability::BoardWake,
         Some(program) if known_program(program) && known_program(launcher) => {
             WakeCapability::NotifyOnly
         }
@@ -549,7 +550,10 @@ pub fn describe_capability(
     match capability {
         WakeCapability::BoardWake => {
             if capability_mismatch(launcher, actual, actual_known_fresh) {
-                format!("可喚醒（board wake）；⚠️ 不符：登記 launcher {launcher}、實際程式 claude")
+                format!(
+                    "可喚醒（board wake）；⚠️ 不符：登記 launcher {launcher}、實際程式 {}",
+                    actual.unwrap_or("-")
+                )
             } else {
                 "可喚醒（board wake）".to_owned()
             }
@@ -1323,12 +1327,12 @@ mod tests {
         assert!(!capability_mismatch("claude", Some("claude"), true));
         assert_eq!(
             wake_capability("claude", Some("codex"), backup, true),
-            WakeCapability::NotifyOnly
+            WakeCapability::BoardWake
         );
         assert!(capability_mismatch("claude", Some("codex"), true));
         assert_eq!(
             wake_capability("codex", Some("codex"), backup, true),
-            WakeCapability::NotifyOnly
+            WakeCapability::BoardWake
         );
         assert!(!capability_mismatch("codex", Some("codex"), true));
         // the reverse mismatch: registered codex, a claude actually runs
@@ -1360,11 +1364,22 @@ mod tests {
                 "an unconfirmed actual is never called a mismatch: {actual:?}"
             );
         }
-        // the mismatch line names the backup standing in for the wake
+        // a wakeable mismatch still says so, naming the actual program; a
+        // notify-only mismatch line names the backup standing in for the wake
+        let line = describe_capability(
+            WakeCapability::BoardWake,
+            "claude",
+            Some("codex"),
+            backup,
+            true,
+        );
+        assert!(line.contains("可喚醒"), "{line}");
+        assert!(line.contains("不符"), "{line}");
+        assert!(line.contains("codex"), "{line}");
         let line = describe_capability(
             WakeCapability::NotifyOnly,
             "claude",
-            Some("codex"),
+            Some("vim"),
             backup,
             true,
         );
@@ -1382,6 +1397,23 @@ mod tests {
         assert!(text.contains("尚無法確認"), "{text}");
         assert!(text.contains("codex*"), "stale actual marked *: {text}");
         assert!(!text.contains("不符"), "never claimed a mismatch: {text}");
+    }
+
+    #[test]
+    fn show_says_a_registered_claude_actually_running_codex_is_wakeable_but_mismatched() {
+        let view = flagship("claude", Some("codex"), true);
+        let text = render_show("bsr", None, Some(&view), &[], &[], &[], None, false);
+        assert!(text.contains("可喚醒（board wake）"), "{text}");
+        assert!(
+            text.contains("不符"),
+            "the registration is still wrong: {text}"
+        );
+        assert!(text.contains("codex"), "{text}");
+        assert!(!text.contains("僅通知"), "no longer notify-only: {text}");
+        let matching = flagship("codex", Some("codex"), true);
+        let text = render_show("bsr", None, Some(&matching), &[], &[], &[], None, false);
+        assert!(text.contains("可喚醒（board wake）"), "{text}");
+        assert!(!text.contains("不符"), "{text}");
     }
 
     #[test]
@@ -1518,9 +1550,9 @@ mod tests {
             false,
         );
         assert_eq!(v["squad"], "bsr");
-        assert_eq!(v["wake_capability"], "notify-only");
+        assert_eq!(v["wake_capability"], "board-wake");
         assert_eq!(v["mismatch"], true);
-        assert_eq!(v["flagship"]["wake_capability"], "notify-only");
+        assert_eq!(v["flagship"]["wake_capability"], "board-wake");
         assert_eq!(v["flagship"]["actual_program"], "codex");
         assert_eq!(v["flagship"]["launcher"], "claude");
         assert!(

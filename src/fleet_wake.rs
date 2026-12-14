@@ -15,7 +15,10 @@
 //! last, to the board the row names (`notify`), through `llm4cc`; a post that fails is tried
 //! again by the next round and never fails ensure.
 //!
-//! A row with `wake_on` has its idle claude woken for the board messages addressed to it
+//! A row with `wake_on` has its idle claude — or the codex in front of its pane, whose box
+//! and Working line `submit_codex_nudge` reads instead of a pid file, with a typed /
+//! responded / no-response grading and the row's `notify` as the fallback where no response
+//! is seen — woken for the board messages addressed to it
 //! (`board_round`): the board is read from a cursor kept in the state file, history is never
 //! woken for, and the nudge says only the board, the first id and the row's `to`. Every read
 //! ensure makes carries `--reader claudecat-ensure`, a receipt of its own nobody uses, so a
@@ -43,10 +46,10 @@
 //! its deadline.
 use crate::fleet::rfc3339_utc;
 use crate::fleet_actual::{
-    at_prompt, cap_unknown_status, claude_files, claudes_below, cwd_of, outermost, own_pid_file,
-    quota_resets_at, status_of, stuck_compact_minutes, transcript_path, unknown_status,
-    wakeable_idle, ClaudeFiles, API_ERROR, BUSY, COMPACT_STUCK, DIALOG, IDLE, IDLE_SHELLS,
-    STATUS_BUSY,
+    at_prompt, cap_unknown_status, classify_program, claude_files, claudes_below, cwd_of,
+    outermost, own_pid_file, quota_resets_at, status_of, stuck_compact_minutes, transcript_path,
+    unknown_status, wakeable_idle, ClaudeFiles, API_ERROR, BUSY, COMPACT_STUCK, DIALOG, IDLE,
+    IDLE_SHELLS, STATUS_BUSY,
 };
 use crate::fleet_afk::Supervisor;
 use crate::fleet_ensure::{append_log, write_private, Env, RowOutcome, StateFile};
@@ -182,6 +185,11 @@ const BOARD_RECEIPT_NONE: &str = "board-receipt-none";
 const BOARD_RECEIPT_FAILED: &str = "board-receipt-failed";
 const BOARD_RECEIPT_BEHIND: &str = "board-receipt-behind";
 const BOARD_UNREAD: &str = "board-unread";
+/// A codex board wake that was typed and entered but never seen responding within the
+/// watch window (`:#<first id>`), and one seen responding and back at idle
+/// (`board-responded:#<first id>`). Claude's confirmed wake keeps `board-woken`.
+const BOARD_NO_RESPONSE: &str = "board-no-response";
+const BOARD_RESPONDED: &str = "board-responded";
 /// The reader every `board read` of ensure carries: its receipt is its own and nobody uses
 /// it, so an ensure read marks nothing read for a real name — whatever `AIB_NAME` ensure's
 /// environment or `~/.secrets` would otherwise name (removing the variable is not enough:
@@ -403,6 +411,11 @@ pub struct BoardState {
     pub pending: Option<PendingBoardWake>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub told: Option<ToldBoardWake>,
+    /// When the board was last told a codex wake could not be delivered or was not
+    /// answered (`notify_board_fallback`'s throttle, as an episode's `notified_at`): a
+    /// file from before this has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_at: Option<u64>,
 }
 
 impl WakeState {
@@ -832,9 +845,15 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
     let procs = env.procs.snapshot();
     let pane_pids: Vec<u32> = session_panes.iter().map(|p| p.pane_pid).collect();
     // the session's own claude: the outermost; where several run, whose health is the session's
-    // cannot be told, and nothing is done
+    // cannot be told, and nothing is done. Where none runs but a codex is in front of a pane,
+    // the board wake alone may still be typed into it (`codex_wake_row`): no stuck, dialog or
+    // boot wake ever applies to a codex.
     let pid = match outermost(&procs, &claudes_below(&procs, &pane_pids)).as_slice() {
         [one] => *one,
+        [] => {
+            codex_wake_row(env, state, row, &pane_pids, &procs, outcome);
+            return;
+        }
         _ => return,
     };
     let now = env.clock.now();
@@ -931,7 +950,7 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             // the row's board messages, only now that the claude is idle and no episode or
             // dialog is live: the stuck wake acts in its own arms and never in this round
             if row.wake_on.is_some() {
-                board_said = board_round(env, state, row, &claude, &log);
+                board_said = board_round(env, state, row, &claude, &log, BoardWaker::Claude);
             }
         }
         // a claude at work: any dialog is gone; the episode stays, for it may stop again at the
@@ -956,6 +975,91 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
     // a board wake is never an outcome of the wake column or of the exit code: it says itself
     // in the row's detail, as the stuck wake does
     if let Some(action) = board_said {
+        outcome
+            .detail
+            .push_str(&printable(&format!("; board: {action}")));
+    }
+}
+
+/// Whether a board wake may type into a codex where `can_type` (the claude's own checks:
+/// its pid-file status at the prompt) cannot judge one: the process in front of a pane is
+/// classified codex (`fleet_actual::classify_program`, the hint telling an nvm `node` from
+/// any other node). The claude and codex are the only programs the board wake types into;
+/// anything else keeps its `notify`-only answer.
+fn is_codex(env: &Env, procs: &ProcSnapshot, pid: u32) -> bool {
+    procs.comm(pid).is_some_and(|comm| {
+        classify_program(comm, env.procs.program_hint(pid).as_deref()).as_deref() == Some("codex")
+    })
+}
+
+/// The codex processes in front of the panes `pane_pids` — the foreground process of a
+/// pane, or the pane's own where it is the codex (a pane started with codex as its
+/// command) — each once, lowest pid first.
+fn codex_pids(env: &Env, procs: &ProcSnapshot, pane_pids: &[u32]) -> Vec<u32> {
+    let mut found: Vec<u32> = Vec::new();
+    for &pane_pid in pane_pids {
+        let candidates = [procs.foreground_pid(pane_pid), Some(pane_pid)];
+        for cand in candidates.into_iter().flatten() {
+            if cand == pane_pid && !procs.is_foreground(cand) {
+                continue;
+            }
+            if is_codex(env, procs, cand) && !found.contains(&cand) {
+                found.push(cand);
+            }
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+/// The board wake of a row whose session runs a codex instead of a claude
+/// (`Judged::CodexHere`): only the `wake_on` round, through `board_round` with a codex
+/// waker. No episode or dialog of a claude's is kept for it — a kept one of another
+/// process is dropped, as a restarted claude's is in `wake_row`. The outcome's `wake`
+/// column is untouched, as every board wake's is; what was decided says itself in the
+/// row's detail (`; board: …`).
+fn codex_wake_row(
+    env: &Env,
+    state: &mut StateFile,
+    row: &SessionRow,
+    pane_pids: &[u32],
+    procs: &ProcSnapshot,
+    outcome: &mut RowOutcome,
+) {
+    if row.wake_on.is_none() {
+        return;
+    }
+    let pid = match codex_pids(env, procs, pane_pids).as_slice() {
+        [one] => *one,
+        _ => return,
+    };
+    let codex = ClaudeId {
+        pid,
+        start: procs.procs.get(&pid).and_then(|p| p.start),
+    };
+    let key = StateFile::key(&row.session, row.window.as_deref(), &row.updated_at);
+    let log = Log {
+        env,
+        session: &row.session,
+        health: "codex",
+    };
+    if let Some(entry) = state.rows.get_mut(&key) {
+        let wake = &mut entry.wake;
+        let other = wake
+            .episode
+            .as_ref()
+            .is_some_and(|e| e.claude != Some(codex))
+            || wake
+                .dialog
+                .as_ref()
+                .is_some_and(|d| d.claude != Some(codex));
+        if other {
+            wake.episode = None;
+            wake.dialog = None;
+            log.line(None, "codex-changed");
+        }
+    }
+    if let Some(action) = board_round(env, state, row, &codex, &log, BoardWaker::Codex) {
         outcome
             .detail
             .push_str(&printable(&format!("; board: {action}")));
@@ -1868,6 +1972,98 @@ fn is_for_row((_, author, body): &BoardMessage, to: &str) -> bool {
     })
 }
 
+/// Which program a board wake is typed into: the row's claude, or the codex in front of
+/// its pane. Only `board_round` branches on it; the cursor, receipt and pending rules are
+/// the same for both.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoardWaker {
+    Claude,
+    Codex,
+}
+
+/// The pane to type into for `waker`, from a reading made now (`fresh_target` /
+/// `fresh_codex_target`).
+fn fresh_board_target(
+    env: &Env,
+    row: &SessionRow,
+    id: &ClaudeId,
+    waker: BoardWaker,
+) -> Result<(String, u32, String), String> {
+    match waker {
+        BoardWaker::Claude => fresh_target(env, row, id),
+        BoardWaker::Codex => fresh_codex_target(env, row, id),
+    }
+}
+
+/// `fresh_target` for a codex: the same process still classified codex and alone in front
+/// of its session's panes (no claude below them), the session not held and not attended,
+/// the pane its own, not in a mode and not dead, the codex in its foreground — and its
+/// screen shows the input box and no work in progress (the `esc to interrupt` line above
+/// the box: a busy codex is not typed into, and the batch waits for a later round). The
+/// comm handed to tmux's guard is the raw one (an nvm codex's is `node`, which is what
+/// `pane_current_command` reads back).
+fn fresh_codex_target(
+    env: &Env,
+    row: &SessionRow,
+    codex: &ClaudeId,
+) -> Result<(String, u32, String), String> {
+    let pid = codex.pid;
+    let look = Look::now(env, &row.session);
+    let pane_pids: Vec<u32> = look.panes.iter().map(|p| p.pane_pid).collect();
+    let same = look.procs.procs.get(&pid).and_then(|p| p.start) == codex.start
+        && look.claudes.is_empty()
+        && codex_pids(env, &look.procs, &pane_pids) == [pid];
+    if !same {
+        return Err("skip:changed-since-board-read".to_owned());
+    }
+    let mine = look.panes();
+    if mine.iter().any(|p| p.held) {
+        return Err("skip:held".to_owned());
+    }
+    let session = mine.first().map(|p| p.session.as_str()).unwrap_or_default();
+    if attended(env, session)? {
+        return Err("skip:attended".to_owned());
+    }
+    let Some(pane) = pane_of(&look.procs, &mine, pid) else {
+        return Err("skip:no-single-pane".to_owned());
+    };
+    if pane.in_mode || pane.dead {
+        return Err("skip:pane-busy".to_owned());
+    }
+    if pane.pane_pid != pid && !look.procs.is_foreground(pid) {
+        return Err("skip:codex-not-in-foreground".to_owned());
+    }
+    let screen = match env.tmux.capture(&pane.pane_id) {
+        Ok(c) => parse_codex_screen(&c),
+        Err(_) => return Err("skip:input-unreadable".to_owned()),
+    };
+    if screen.input.is_none() {
+        return Err("skip:input-unreadable".to_owned());
+    }
+    if screen.working {
+        return Err("skip:codex-busy".to_owned());
+    }
+    let comm = look.procs.comm(pid).unwrap_or_default();
+    Ok((pane.pane_id.clone(), pane.pane_pid, comm.to_owned()))
+}
+
+/// Tell the board the row's `notify` names that a codex board wake could not be
+/// delivered or was not answered, throttled by the board state's `notify_at` as an
+/// episode's notice is (`notify`): visible in the log either way, never silent.
+fn notify_board_fallback(
+    env: &Env,
+    state: &mut StateFile,
+    log: &Log,
+    row: &SessionRow,
+    text: &str,
+) {
+    let mut at = state.boards.get(&row.session).and_then(|b| b.notify_at);
+    notify(env, log, row, None, text, &mut at);
+    if let Some(b) = state.boards.get_mut(&row.session) {
+        b.notify_at = at;
+    }
+}
+
 /// The pane to type into, from a reading of the machine made now: the same claude (`pid`) alone
 /// in its session, idle, and `can_type`'s checks (the session not held, not attended, the pane
 /// its own and the claude in its foreground). `Err` is the reason to skip, as it is logged.
@@ -2044,6 +2240,7 @@ fn board_round(
     row: &SessionRow,
     claude: &ClaudeId,
     log: &Log,
+    waker: BoardWaker,
 ) -> Option<String> {
     let target = row.wake_on.as_deref()?;
     let Ok((board, to)) = parse_wake_on(target) else {
@@ -2079,6 +2276,7 @@ fn board_round(
                 cursor: highest.unwrap_or(0),
                 pending: None,
                 told: None,
+                notify_at: None,
             },
         );
         log.line(None, BOARD_CURSOR_SET);
@@ -2297,11 +2495,20 @@ fn board_round(
     {
         set(state, past, None, None);
         log.line(None, &format!("{BOARD_GAVE_UP}:#{first}"));
+        if waker == BoardWaker::Codex {
+            notify_board_fallback(
+                env,
+                state,
+                log,
+                row,
+                &format!("codex board wake #{first} could not be delivered"),
+            );
+        }
         save_outcome(env, state, log);
         return Some(format!("gave-up #{first}"));
     }
     // the machine as it is now, after the read: a skip is no try and the batch waits
-    if let Err(why) = fresh_target(env, row, claude) {
+    if let Err(why) = fresh_board_target(env, row, claude, waker) {
         log.line(None, &why);
         return Some(why);
     }
@@ -2325,7 +2532,7 @@ fn board_round(
         return Some(why);
     }
     // the last reading before the keys, after the file was synced (which is slow)
-    let (pane_id, pane_pid, comm) = match fresh_target(env, row, claude) {
+    let (pane_id, pane_pid, comm) = match fresh_board_target(env, row, claude, waker) {
         Ok(found) => found,
         Err(why) => {
             // the try was saved before this check and no key went: take it back on disk too,
@@ -2337,51 +2544,84 @@ fn board_round(
         }
     };
     let guard = guard_of(env, pane_pid, comm);
-    let sent = submit_over_boot_text(
-        env,
-        state,
-        session,
-        &pane_id,
-        claude,
-        &nudge,
-        also_own.as_deref(),
-        SEND_BOARD,
-        &guard,
-    );
-    let (action, keys_went, confirmed) = match sent {
-        Ok(WOKEN) => (format!("{WOKEN} #{first}"), true, true),
-        Ok(_) => (NOT_SUBMITTED.to_owned(), true, false),
-        Err(stop) => (stop.action, !stop.revert, false),
+    // `no_response` is the codex outcome between typed and responded: the keys went and
+    // the box emptied (the nudge was taken in), but no Working line and no echoed prompt
+    // were seen within the watch — dealt with below by the notify fallback, never silently
+    let (action, keys_went, confirmed, no_response) = match waker {
+        BoardWaker::Claude => {
+            let sent = submit_over_boot_text(
+                env,
+                state,
+                session,
+                &pane_id,
+                claude,
+                &nudge,
+                also_own.as_deref(),
+                SEND_BOARD,
+                &guard,
+            );
+            match sent {
+                Ok(WOKEN) => (format!("{WOKEN} #{first}"), true, true, false),
+                Ok(_) => (NOT_SUBMITTED.to_owned(), true, false, false),
+                Err(stop) => (stop.action, !stop.revert, false, false),
+            }
+        }
+        BoardWaker::Codex => {
+            match submit_codex_nudge(env, &pane_id, claude, &nudge, session, &guard) {
+                CodexOutcome::Responded => (format!("responded #{first}"), true, true, false),
+                CodexOutcome::NotSubmitted => (NOT_SUBMITTED.to_owned(), true, false, false),
+                CodexOutcome::NoResponse => (format!("no-response #{first}"), true, false, true),
+                CodexOutcome::Skip { action, keys_went } => (action, keys_went, false, false),
+            }
+        }
+    };
+    // where a confirmed (or, for a codex, a typed-but-unanswered) batch leaves the cursor
+    // and `told`: judged by a receipt it sets `told` and the cursor stays, so the messages
+    // stay readable until they are read (a reminder of the same unread messages counts
+    // up); under the cursor alone the cursor moves past everything read, as before
+    let (set_cursor, set_told) = if receipt.is_none() {
+        (past, None)
+    } else if reminder {
+        let kept_told = told.clone().expect("a reminder has a told");
+        (
+            cursor,
+            Some(ToldBoardWake {
+                highest: kept_told.highest,
+                at: now,
+                reminders: kept_told.reminders + 1,
+            }),
+        )
+    } else {
+        (
+            cursor,
+            Some(ToldBoardWake {
+                highest: batch_highest,
+                at: now,
+                reminders: 0,
+            }),
+        )
     };
     if confirmed {
-        // the batch is told of, and no wake waits. Judged by a receipt it sets `told` and
-        // the cursor stays, so the messages stay readable until they are read (a reminder
-        // of the same unread messages counts up); under the cursor alone the cursor moves
-        // past everything read, as before
-        let (set_cursor, set_told) = if receipt.is_none() {
-            (past, None)
-        } else if reminder {
-            let kept_told = told.clone().expect("a reminder has a told");
-            (
-                cursor,
-                Some(ToldBoardWake {
-                    highest: kept_told.highest,
-                    at: now,
-                    reminders: kept_told.reminders + 1,
-                }),
-            )
-        } else {
-            (
-                cursor,
-                Some(ToldBoardWake {
-                    highest: batch_highest,
-                    at: now,
-                    reminders: 0,
-                }),
-            )
-        };
         set(state, set_cursor, None, set_told);
-        log.line(None, &format!("{BOARD_WOKEN}:#{first}"));
+        let word = if waker == BoardWaker::Codex {
+            BOARD_RESPONDED
+        } else {
+            BOARD_WOKEN
+        };
+        log.line(None, &format!("{word}:#{first}"));
+        save_outcome(env, state, log);
+        return Some(action);
+    }
+    if no_response {
+        log.line(None, &format!("{BOARD_NO_RESPONSE}:#{first}"));
+        notify_board_fallback(
+            env,
+            state,
+            log,
+            row,
+            &format!("codex board wake #{first} typed but no response seen"),
+        );
+        set(state, set_cursor, None, set_told);
         save_outcome(env, state, log);
         return Some(action);
     }
@@ -2390,9 +2630,18 @@ fn board_round(
     let tried = tries_before + u32::from(keys_went);
     if tried >= BOARD_WAKE_MAX {
         // the max is used: these messages are given up on, the cursor moves past them, and
-        // nothing is posted
+        // nothing is posted (a codex's notify fallback just above is the exception)
         set(state, past, None, None);
         log.line(None, &format!("{BOARD_GAVE_UP}:#{first}"));
+        if waker == BoardWaker::Codex {
+            notify_board_fallback(
+                env,
+                state,
+                log,
+                row,
+                &format!("codex board wake #{first} could not be delivered"),
+            );
+        }
         save_outcome(env, state, log);
         return Some(format!("gave-up #{first}"));
     }
@@ -2972,6 +3221,336 @@ pub(crate) fn parse_screen(capture: &str) -> Screen {
     }
 }
 
+/// The prompt of the codex input box at the start of its first line: `›` (or a `❯`) and a
+/// space. Measured on codex-cli 0.177.4 (spike for this wake): the box is between the same
+/// `─` rules as Claude Code's, its placeholder dim text, and its working line — `• Working
+/// (1s • esc to interrupt)` — above the top rule, where Claude's `esc to interrupt` sits in
+/// the footer below the box.
+const CODEX_PROMPTS: [char; 2] = ['\u{203a}', '\u{276f}'];
+
+/// The screen of a codex pane, as `Screen` (`parse_screen`'s shape): the box between the
+/// last two rules, its first line at column 0 the codex prompt and a space, the dim
+/// placeholder not input. Working is `esc to interrupt` in the few lines above the top
+/// rule (the Working line), or in the footer just below the box, and likewise the
+/// `esc cancel` of the `Waiting for startup` footer seen right after a submit. A menu in
+/// or below the box, or no box at all, is a dialog / unreadable — never typed into.
+pub(crate) fn parse_codex_screen(capture: &str) -> Screen {
+    let lines: Vec<Vec<(char, bool)>> = capture.lines().map(styled).collect();
+    let text = |l: &[(char, bool)]| l.iter().map(|(c, _)| *c).collect::<String>();
+    let plain: Vec<String> = lines.iter().map(|l| text(l)).collect();
+    let is_rule = |l: &String| {
+        let t = l.trim();
+        !t.contains('\u{276f}')
+            && !t.contains('\u{203a}')
+            && t.chars().take_while(|&c| c == '\u{2500}').count() >= RULE_MIN
+    };
+    let rules: Vec<usize> = (0..plain.len()).filter(|&i| is_rule(&plain[i])).collect();
+    let none = Screen {
+        input: None,
+        working: false,
+        dialog: false,
+    };
+    let [.., top, bottom] = rules.as_slice() else {
+        return none;
+    };
+    let (top, bottom) = (*top, *bottom);
+    let inside = &lines[top + 1..bottom];
+    let first_two: Vec<char> = plain
+        .get(top + 1)
+        .map(|l| l.chars().take(2).collect())
+        .unwrap_or_default();
+    let prompt_at_column_0 = first_two.len() == 2
+        && CODEX_PROMPTS.contains(&first_two[0])
+        && (first_two[1] == ' ' || first_two[1] == '\u{a0}');
+    let below = bottom + 1..plain.len().min(bottom + 1 + FOOTER_LINES);
+    let unprompted: String = plain
+        .get(top + 1)
+        .map(|l| l.chars().skip(2).collect())
+        .unwrap_or_default();
+    let menu = menu_line(&unprompted)
+        || (top + 1..bottom)
+            .chain(below.clone())
+            .any(|i| menu_line(&plain[i]));
+    if !prompt_at_column_0 || menu {
+        return Screen {
+            dialog: true,
+            ..none
+        };
+    }
+    let mut input = Vec::new();
+    for (i, l) in (top + 1..bottom).zip(inside) {
+        let from = if i == top + 1 { 2 } else { 0 };
+        let typed: String = l
+            .iter()
+            .skip(from)
+            .filter(|(_, p)| *p)
+            .map(|(c, _)| *c)
+            .collect();
+        if !typed.trim().is_empty() {
+            input.push(typed.trim().to_owned());
+        }
+    }
+    let above_lo = top.saturating_sub(4);
+    let working = (above_lo..top).any(|i| plain[i].contains(WORKING))
+        || below
+            .clone()
+            .any(|i| plain[i].contains(WORKING) || plain[i].contains("esc cancel"));
+    Screen {
+        input: Some(input),
+        working,
+        dialog: false,
+    }
+}
+
+/// The plain lines of `capture` above the input box's top rule: where a submitted user
+/// message stands once it has been taken in (`› <text>`).
+fn above_box_lines(capture: &str) -> Vec<String> {
+    let plain: Vec<String> = capture
+        .lines()
+        .map(|l| styled(l).iter().map(|(c, _)| *c).collect())
+        .collect();
+    let is_rule = |l: &String| {
+        let t = l.trim();
+        !t.contains('\u{276f}')
+            && !t.contains('\u{203a}')
+            && t.chars().take_while(|&c| c == '\u{2500}').count() >= RULE_MIN
+    };
+    let rules: Vec<usize> = (0..plain.len()).filter(|&i| is_rule(&plain[i])).collect();
+    match rules.as_slice() {
+        [.., top, _] => plain[..*top].to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether the nudge already stands above the box as a submitted message: the prompt a
+/// codex echoes when it has taken a submit in, seen even where its Working line came and
+/// went between two polls.
+fn codex_echo(capture: &str, nudge: &str) -> bool {
+    flat(&above_box_lines(capture).join(" ")).contains(&flat(nudge))
+}
+
+/// Whether `codex` (pid and start) is still that very process and still a codex: the pid
+/// is there, its start is the one it was read with (where a start is known), and it
+/// classifies codex. As `same_claude_status`, the check before every key.
+fn same_codex(env: &Env, codex: &ClaudeId) -> bool {
+    let procs = env.procs.snapshot();
+    let Some(proc) = procs.procs.get(&codex.pid) else {
+        return false;
+    };
+    if codex.start.is_some() && proc.start != codex.start {
+        return false;
+    }
+    is_codex(env, &procs, codex.pid)
+}
+
+/// What one `submit_codex_nudge` came to.
+#[derive(Debug, PartialEq, Eq)]
+enum CodexOutcome {
+    /// Typed (or already in the box), entered, seen working or echoed, and back at an
+    /// idle box: the codex responded.
+    Responded,
+    /// Enter pressed `1 + ENTER_RETRIES` times and the text is still in the box.
+    NotSubmitted,
+    /// The box emptied — the nudge was taken in — but within the watch no Working line
+    /// and no echoed prompt was seen, so no response can be told.
+    NoResponse,
+    /// Nothing further was pressed; `keys_went` where a key had already gone.
+    Skip { action: String, keys_went: bool },
+}
+
+/// One press of the codex wake: the process identity verified immediately before it, as
+/// `submit_nudge`'s presses.
+fn codex_press(
+    env: &Env,
+    pane_id: &str,
+    codex: &ClaudeId,
+    keys: Keys,
+    guard: &Guard,
+    went: &mut bool,
+) -> Result<(), CodexOutcome> {
+    if !same_codex(env, codex) {
+        return Err(CodexOutcome::Skip {
+            action: CHANGED_MID_WAKE.to_owned(),
+            keys_went: *went,
+        });
+    }
+    match env.tmux.send_keys(pane_id, keys, guard) {
+        Ok(Sent::Typed) => {
+            *went = true;
+            Ok(())
+        }
+        Ok(Sent::Refused) => Err(CodexOutcome::Skip {
+            action: "skip:guard".to_owned(),
+            keys_went: *went,
+        }),
+        Err(e) => Err(CodexOutcome::Skip {
+            action: format!("skip:send-failed ({e})"),
+            keys_went: true,
+        }),
+    }
+}
+
+/// One capture of the codex pane, parsed; a failed capture after keys went counts as tried.
+fn codex_read(env: &Env, pane_id: &str, went: bool) -> Result<(String, Screen), CodexOutcome> {
+    match env.tmux.capture(pane_id) {
+        Ok(c) => {
+            let screen = parse_codex_screen(&c);
+            Ok((c, screen))
+        }
+        Err(e) => Err(CodexOutcome::Skip {
+            action: format!("skip:send-failed ({e})"),
+            keys_went: went,
+        }),
+    }
+}
+
+/// The board nudge into a codex's box, submitted and watched for its response — the
+/// codex counterpart of `submit_nudge`, smaller on purpose (spike, codex-cli 0.177.4):
+/// text and Enter are separate presses of their own (a burst is a paste), the box is read
+/// before the typing and again after it, a person's draft and several copies of our own
+/// text are never cleared or typed over (codex clearing keys were not measured; a copy
+/// an earlier try left gets the Enter only). After each Enter the screen is read every
+/// `POLL`, up to `CONFIRM_POLLS` times and `ENTER_RETRIES` Enters in all: the Working
+/// line seen and then gone, or the submitted prompt echoed above the box, is the
+/// response; the box still holding the text at the end is `NotSubmitted`; the box empty
+/// with neither seen is `NoResponse`. A busy codex (Working line on the first reading)
+/// gets no key at all. One record of the sending goes to the wake-send record.
+#[allow(clippy::too_many_arguments)]
+fn submit_codex_nudge(
+    env: &Env,
+    pane_id: &str,
+    codex: &ClaudeId,
+    nudge: &str,
+    session: &str,
+    guard: &Guard,
+) -> CodexOutcome {
+    let outcome = submit_codex_nudge_inner(env, pane_id, codex, nudge, guard);
+    let word = match &outcome {
+        CodexOutcome::Responded | CodexOutcome::NoResponse => "submitted",
+        CodexOutcome::NotSubmitted => "not-submitted",
+        CodexOutcome::Skip { .. } => "given-up",
+    };
+    record_send(env, session, SEND_BOARD, None, word);
+    outcome
+}
+
+fn submit_codex_nudge_inner(
+    env: &Env,
+    pane_id: &str,
+    codex: &ClaudeId,
+    nudge: &str,
+    guard: &Guard,
+) -> CodexOutcome {
+    let mut went = false;
+    let skip = |action: &str, keys_went: bool| CodexOutcome::Skip {
+        action: action.to_owned(),
+        keys_went,
+    };
+    // the first reading, before any key: the same codex, a box that can be read, not working
+    let first = match env.tmux.capture(pane_id) {
+        Ok(c) => parse_codex_screen(&c),
+        Err(_) => return skip("skip:input-unreadable", went),
+    };
+    if !same_codex(env, codex) {
+        return skip(CHANGED_MID_WAKE, went);
+    }
+    if first.input.is_none() {
+        return skip("skip:input-unreadable", went);
+    }
+    if first.working {
+        return skip("skip:codex-busy", went);
+    }
+    match first.held(nudge) {
+        // a person's draft, or several copies of our own text (never cleared here)
+        Some(Held::Draft | Held::Nudges(0 | 2..)) => {
+            return skip("skip:input-has-draft", went);
+        }
+        Some(Held::Nudges(1)) => {}
+        Some(Held::Empty) => {
+            if let Err(stop) =
+                codex_press(env, pane_id, codex, Keys::Literal(nudge), guard, &mut went)
+            {
+                return stop;
+            }
+            env.clock.sleep(SETTLE);
+            let (_, screen) = match codex_read(env, pane_id, went) {
+                Ok(found) => found,
+                Err(stop) => return stop,
+            };
+            match screen.held(nudge) {
+                Some(Held::Draft) => return skip("skip:input-has-draft", went),
+                Some(Held::Nudges(1))
+                    if screen.input.is_some() && !screen.working && !screen.dialog => {}
+                _ => return skip("skip:typed-not-seen", went),
+            }
+        }
+        None => return skip("skip:input-unreadable", went),
+    }
+    let mut saw_working = false;
+    let mut emptied = false;
+    for _retry in 0..=ENTER_RETRIES {
+        let (raw, screen) = match codex_read(env, pane_id, went) {
+            Ok(found) => found,
+            Err(stop) => return stop,
+        };
+        if screen.working {
+            saw_working = true;
+        } else {
+            match screen.held(nudge) {
+                Some(Held::Empty) => {
+                    emptied = true;
+                    if saw_working || codex_echo(&raw, nudge) {
+                        return CodexOutcome::Responded;
+                    }
+                }
+                Some(Held::Nudges(1)) if screen.input.is_some() && !screen.dialog => {
+                    if let Err(stop) =
+                        codex_press(env, pane_id, codex, Keys::Enter, guard, &mut went)
+                    {
+                        return stop;
+                    }
+                }
+                Some(Held::Draft) | Some(Held::Nudges(_)) => {
+                    return skip("skip:input-has-draft", went);
+                }
+                None => return skip("skip:input-unreadable", went),
+            }
+        }
+        for _ in 0..CONFIRM_POLLS {
+            env.clock.sleep(POLL);
+            let (raw, screen) = match codex_read(env, pane_id, went) {
+                Ok(found) => found,
+                Err(stop) => return stop,
+            };
+            if screen.working {
+                saw_working = true;
+                continue;
+            }
+            match screen.held(nudge) {
+                Some(Held::Empty) => {
+                    emptied = true;
+                    if saw_working || codex_echo(&raw, nudge) {
+                        return CodexOutcome::Responded;
+                    }
+                }
+                Some(Held::Nudges(_)) => {}
+                Some(Held::Draft) => return skip("skip:input-has-draft", went),
+                None => {
+                    if saw_working {
+                        return CodexOutcome::Responded;
+                    }
+                    return skip("skip:input-unreadable", went);
+                }
+            }
+        }
+    }
+    if emptied {
+        CodexOutcome::NoResponse
+    } else {
+        CodexOutcome::NotSubmitted
+    }
+}
+
 /// What the trim of the wake-send record keeps: the old half goes, so the whole lines after
 /// the first newline at or past the middle. With no newline from the middle on there is no
 /// whole line there to keep, and nothing is kept.
@@ -3346,7 +3925,7 @@ mod tests {
         assert_eq!(prefixed(DEFAULT_NUDGE), DEFAULT_NUDGE);
         assert_eq!(prefixed(DEFAULT_NUDGE).matches("claudecat wake").count(), 1);
     }
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
     use std::fs;
 
@@ -5042,6 +5621,356 @@ mod tests {
         assert!(
             matches!(&watch.look(&env), Seen::Refused(r) if r.error == "overloaded"),
             "an API error alone, idle, is a refusal"
+        );
+    }
+
+    // ---- codex board wake (`submit_codex_nudge`) -------------------------------------
+
+    /// A codex pane as capture-pane draws it: the Working line above the box while it
+    /// works, the `›` box, and the dim placeholder where nothing is typed.
+    fn codex_screen(input: &str, working: bool, above: &[String]) -> String {
+        let rule = "\u{2500}".repeat(40);
+        let mut out = String::new();
+        for line in above {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if working {
+            out.push_str("\u{2022} Working (1s \u{2022} esc to interrupt)\n");
+        }
+        out.push_str(&format!("{rule}\n"));
+        if input.is_empty() {
+            out.push_str("\u{203a} \u{1b}[2mAsk Codex to do anything\u{1b}[0m\n");
+        } else {
+            out.push_str(&format!("\u{203a} {input}\n"));
+        }
+        out.push_str(&format!("{rule}\n"));
+        out.push_str("  ? for shortcuts\n");
+        out
+    }
+
+    #[test]
+    fn codex_screen_reads_its_box_and_the_working_line_above_it() {
+        let idle = parse_codex_screen(&codex_screen("", false, &[]));
+        assert_eq!(idle.input, Some(Vec::new()), "the placeholder is not input");
+        assert!(!idle.working && !idle.dialog, "{idle:?}");
+        let typed = parse_codex_screen(&codex_screen("hello codex", false, &[]));
+        assert_eq!(typed.input, Some(vec!["hello codex".to_owned()]));
+        let busy = parse_codex_screen(&codex_screen("", true, &[]));
+        assert!(busy.working, "esc to interrupt above the box: {busy:?}");
+        assert_eq!(busy.input, Some(Vec::new()));
+        let dialog = parse_codex_screen("  Hooks need review\n\n\u{203a} 1. Review hooks\n");
+        assert!(dialog.input.is_none(), "no box: {dialog:?}");
+    }
+
+    /// A tmux whose pane is a codex: the box holds `input`, an Enter submits it (unless
+    /// swallowed), and the Working line shows for `working_after_enter` captures after it.
+    struct ScriptTmux {
+        input: RefCell<String>,
+        above: RefCell<Vec<String>>,
+        working_polls: Cell<i64>,
+        working_after_enter: Cell<i64>,
+        swallow_enter: Cell<bool>,
+        echo: Cell<bool>,
+        keys: RefCell<Vec<String>>,
+    }
+
+    impl ScriptTmux {
+        fn new() -> ScriptTmux {
+            ScriptTmux {
+                input: RefCell::new(String::new()),
+                above: RefCell::new(Vec::new()),
+                working_polls: Cell::new(0),
+                working_after_enter: Cell::new(0),
+                swallow_enter: Cell::new(false),
+                echo: Cell::new(false),
+                keys: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn screen(&self) -> String {
+            let working = self.working_polls.get() > 0;
+            if working {
+                self.working_polls.set(self.working_polls.get() - 1);
+            }
+            codex_screen(&self.input.borrow(), working, &self.above.borrow().clone())
+        }
+    }
+
+    impl crate::fleet_tmux::Tmux for ScriptTmux {
+        fn is_default_socket(&self) -> bool {
+            false
+        }
+
+        fn server_pid(&self) -> Result<Option<u32>, String> {
+            Ok(None)
+        }
+
+        fn panes(&self) -> Result<Vec<Pane>, String> {
+            Ok(Vec::new())
+        }
+
+        fn clients(&self) -> Result<Vec<crate::fleet_tmux::Client>, String> {
+            Ok(Vec::new())
+        }
+
+        fn start_session(&self, _session: &str, _dir: &str) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn new_window(&self, _session_id: &str, _window: &str, _dir: &str) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn send(&self, _pane_id: &str, _line: &str, _guard: &Guard) -> Result<Sent, String> {
+            Err("unused".to_owned())
+        }
+
+        fn send_keys(&self, _pane_id: &str, keys: Keys, guard: &Guard) -> Result<Sent, String> {
+            assert_eq!(guard.comm, "codex", "the guard names the pane's program");
+            let name = match keys {
+                Keys::ClearLine => "C-u".to_owned(),
+                Keys::Literal(text) => {
+                    self.input.borrow_mut().push_str(text);
+                    format!("type {text}")
+                }
+                Keys::Enter => {
+                    if !self.swallow_enter.get() {
+                        let echoed = format!("\u{203a} {}", self.input.borrow());
+                        if self.echo.get() {
+                            self.above.borrow_mut().push(echoed);
+                        }
+                        self.input.borrow_mut().clear();
+                        self.working_polls.set(self.working_after_enter.get());
+                    }
+                    "Enter".to_owned()
+                }
+            };
+            self.keys.borrow_mut().push(name);
+            Ok(Sent::Typed)
+        }
+
+        fn capture(&self, _pane_id: &str) -> Result<String, String> {
+            Ok(self.screen())
+        }
+
+        fn set_hold(&self, _session_id: &str, _on: bool) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+
+        fn kill_session(&self, _session: &str) -> Result<(), String> {
+            Err("unused".to_owned())
+        }
+    }
+
+    /// The least `Env` a codex submit test needs: a shell pane (pid 100) with a codex
+    /// (pid 4242, started at 777) in its foreground.
+    struct CodexHarness {
+        _tmp: tempfile::TempDir,
+        home: String,
+        procs: crate::fleet_proc::Fixed,
+        clock: WatchClock,
+        allow: crate::fleet_allow::Allow,
+        paths: crate::fleet_ensure::Paths,
+        systemd: NoSystemd,
+        board: NoBoard,
+    }
+
+    impl CodexHarness {
+        fn new() -> CodexHarness {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().join("home");
+            let sessions = home.join(".claude").join("sessions");
+            fs::create_dir_all(&sessions).unwrap();
+            let proc = |comm: &str, pgid: u32, tpgid: u32| crate::fleet_proc::Proc {
+                comm: comm.to_owned(),
+                pgid,
+                tpgid: Some(tpgid),
+                cwd: Some("/work".to_owned()),
+                default_socket_tmux: false,
+                start: Some(777),
+            };
+            let mut procs = BTreeMap::new();
+            procs.insert(100, proc("zsh", 100, 4242));
+            procs.insert(4242, proc("codex", 4242, 4242));
+            let ppids = BTreeMap::from([(100, 1), (4242, 100)]);
+            let paths = crate::fleet_ensure::Paths {
+                runtime_dir: None,
+                runtime_base: tmp.path().join("run"),
+                uid: 0,
+                data_dir: tmp.path().join("data"),
+                state_dir: tmp.path().join("state"),
+                claude_json: tmp.path().join("home/.claude.json"),
+                claude_sessions: sessions,
+            };
+            CodexHarness {
+                home: home.to_string_lossy().into_owned(),
+                procs: crate::fleet_proc::Fixed(ProcSnapshot::new(procs, ppids)),
+                clock: WatchClock(std::cell::Cell::new(2_000_000)),
+                allow: crate::fleet_allow::Allow::default(),
+                paths,
+                systemd: NoSystemd,
+                board: NoBoard,
+                _tmp: tmp,
+            }
+        }
+
+        fn env<'a>(&'a self, tmux: &'a ScriptTmux) -> Env<'a> {
+            Env {
+                os: "linux",
+                boot: false,
+                dry_run: false,
+                include_disabled: false,
+                hold: None,
+                release: None,
+                retry: None,
+                restart: None,
+                paths: self.paths.clone(),
+                home: self.home.clone(),
+                allow: &self.allow,
+                self_host: Some("me".to_owned()),
+                procs: &self.procs,
+                tmux,
+                systemd: &self.systemd,
+                clock: &self.clock,
+                timing: crate::fleet_ensure::Timing::default(),
+                rows: &no_rows,
+                wsl_boot: &no_wsl_boot,
+                patrol_notify: &no_patrol_notify,
+                push: None,
+                keys: None,
+                say: &no_say,
+                wake: WakeConfig::default(),
+                board: &self.board,
+                supervisor: Supervisor::Present,
+            }
+        }
+
+        fn submit(&self, tmux: &ScriptTmux, nudge: &str) -> CodexOutcome {
+            let env = self.env(tmux);
+            submit_codex_nudge(
+                &env,
+                "%1",
+                &ClaudeId {
+                    pid: 4242,
+                    start: Some(777),
+                },
+                nudge,
+                "bsr",
+                &Guard {
+                    pane_pid: 100,
+                    idle_since: 0,
+                    comm: "codex".to_owned(),
+                },
+            )
+        }
+    }
+
+    const CODEX_NUDGE: &str = "[claudecat wake] 看 claude-code 板 #101 起給 catgpu 的新訊息";
+
+    #[test]
+    fn a_codex_nudge_is_typed_then_entered_as_its_own_press_and_seen_responding() {
+        let h = CodexHarness::new();
+        let tmux = ScriptTmux::new();
+        tmux.working_after_enter.set(2);
+        let outcome = h.submit(&tmux, CODEX_NUDGE);
+        assert_eq!(outcome, CodexOutcome::Responded);
+        assert_eq!(
+            tmux.keys.borrow().as_slice(),
+            [format!("type {CODEX_NUDGE}"), "Enter".to_owned()],
+            "text and Enter are separate presses, in that order"
+        );
+    }
+
+    #[test]
+    fn a_busy_codex_gets_no_key() {
+        let h = CodexHarness::new();
+        let tmux = ScriptTmux::new();
+        tmux.working_polls.set(1_000_000);
+        let outcome = h.submit(&tmux, CODEX_NUDGE);
+        assert_eq!(
+            outcome,
+            CodexOutcome::Skip {
+                action: "skip:codex-busy".to_owned(),
+                keys_went: false
+            }
+        );
+        assert!(
+            tmux.keys.borrow().is_empty(),
+            "nothing typed into a busy codex"
+        );
+    }
+
+    #[test]
+    fn a_codex_draft_is_never_touched() {
+        let h = CodexHarness::new();
+        let tmux = ScriptTmux::new();
+        tmux.input.borrow_mut().push_str("a person's own words");
+        let outcome = h.submit(&tmux, CODEX_NUDGE);
+        assert!(matches!(
+            outcome,
+            CodexOutcome::Skip { ref action, keys_went: false } if action == "skip:input-has-draft"
+        ));
+        assert!(tmux.keys.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_codex_nudge_left_in_the_box_by_an_earlier_try_gets_enter_only() {
+        let h = CodexHarness::new();
+        let tmux = ScriptTmux::new();
+        tmux.input.borrow_mut().push_str(CODEX_NUDGE);
+        tmux.working_after_enter.set(1);
+        let outcome = h.submit(&tmux, CODEX_NUDGE);
+        assert_eq!(outcome, CodexOutcome::Responded);
+        assert_eq!(
+            tmux.keys.borrow().as_slice(),
+            ["Enter".to_owned()],
+            "our own copy already there: never typed twice"
+        );
+    }
+
+    #[test]
+    fn a_codex_nudge_taken_with_no_working_seen_but_its_prompt_echoed_is_responded() {
+        let h = CodexHarness::new();
+        let tmux = ScriptTmux::new();
+        tmux.echo.set(true);
+        let outcome = h.submit(&tmux, CODEX_NUDGE);
+        assert_eq!(outcome, CodexOutcome::Responded);
+        assert_eq!(
+            tmux.keys.borrow().as_slice(),
+            [format!("type {CODEX_NUDGE}"), "Enter".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_codex_nudge_submitted_but_never_seen_responding_is_no_response() {
+        let h = CodexHarness::new();
+        let tmux = ScriptTmux::new();
+        // the Enter clears the box (taken) but no Working line and no echo ever show
+        let outcome = h.submit(&tmux, CODEX_NUDGE);
+        assert_eq!(outcome, CodexOutcome::NoResponse);
+        assert_eq!(
+            tmux.keys.borrow().as_slice(),
+            [format!("type {CODEX_NUDGE}"), "Enter".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_codex_nudge_whose_enter_is_swallowed_is_not_submitted() {
+        let h = CodexHarness::new();
+        let tmux = ScriptTmux::new();
+        tmux.swallow_enter.set(true);
+        let outcome = h.submit(&tmux, CODEX_NUDGE);
+        assert_eq!(outcome, CodexOutcome::NotSubmitted);
+        assert_eq!(
+            tmux.keys.borrow().as_slice(),
+            [
+                format!("type {CODEX_NUDGE}"),
+                "Enter".to_owned(),
+                "Enter".to_owned(),
+                "Enter".to_owned()
+            ],
+            "Enters only, retries included, never a retype"
         );
     }
 }
