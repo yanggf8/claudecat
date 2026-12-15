@@ -331,6 +331,29 @@ enum CoordinatorAction {
         #[command(subcommand)]
         action: CoordinatorItemsAction,
     },
+    /// Watch this workstation for the supervisor's return (Windows+WSL, opt-in via
+    /// ~/.config/claudecat/fleet-return.toml) and deliver a summary to the flagship once
+    /// per return; `--simulate-return` injects one event for testing (not a detection result)
+    ReturnWatch {
+        /// The squad to report on (defaults to the config file's squad)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: Option<String>,
+        /// Inject one return event now instead of sampling (test entry point)
+        #[arg(long)]
+        simulate_return: bool,
+    },
+    /// Assemble and print the supervisor-return summary (reads only: writes no state)
+    ReturnPreview {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+    },
+    /// Confirm the delivered return summary was reported (delivered -> acked)
+    ReturnAck {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1012,6 +1035,16 @@ fn main() {
                         squad, source, source_ref, evidence,
                     ),
                 },
+                CoordinatorAction::ReturnWatch {
+                    squad,
+                    simulate_return,
+                } => claudecat::fleet_cmd::coordinator_return_watch(squad, simulate_return),
+                CoordinatorAction::ReturnPreview { squad } => {
+                    claudecat::fleet_cmd::coordinator_return_preview(squad)
+                }
+                CoordinatorAction::ReturnAck { squad } => {
+                    claudecat::fleet_cmd::coordinator_return_ack(squad)
+                }
             },
             Some(FleetAction::Tools {
                 host,

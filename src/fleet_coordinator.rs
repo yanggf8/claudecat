@@ -9,7 +9,26 @@ use crate::fleet_store::{execute, int_arg, text_arg, Http, Store};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-pub const CREATE_COORDINATORS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_coordinators (squad TEXT PRIMARY KEY, runbook_text TEXT, runbook_hash TEXT, runbook_updated_at INTEGER, runbook_updated_by TEXT, backup TEXT, role TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)";
+pub const CREATE_COORDINATORS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_coordinators (squad TEXT PRIMARY KEY, runbook_text TEXT, runbook_hash TEXT, runbook_updated_at INTEGER, runbook_updated_by TEXT, backup TEXT, role TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_return_event_id TEXT, last_return_at INTEGER, last_return_summary TEXT, last_return_summary_at INTEGER, last_return_status TEXT)";
+/// The `claudecat_fleet_coordinators` columns added after the table was first made, each with
+/// what `ADD COLUMN` adds (the supervisor-return state, #16): a table made before them has
+/// none, and every statement naming them would be refused until they are added. Read the
+/// columns (`pragma_table_info`, as the sessions/wake tables read their own) and add each
+/// missing one; a writer too old to know them never names them and leaves them standing.
+pub const RETURN_COLUMNS: [(&str, &str); 5] = [
+    ("last_return_event_id", "last_return_event_id TEXT"),
+    ("last_return_at", "last_return_at INTEGER"),
+    ("last_return_summary", "last_return_summary TEXT"),
+    ("last_return_summary_at", "last_return_summary_at INTEGER"),
+    ("last_return_status", "last_return_status TEXT"),
+];
+const SELECT_RETURN_SQL: &str = "SELECT last_return_event_id, last_return_at, last_return_summary, last_return_summary_at, last_return_status FROM claudecat_fleet_coordinators WHERE squad = ?";
+const UPSERT_RETURN_SQL: &str = "INSERT INTO claudecat_fleet_coordinators (squad, created_at, updated_at, last_return_event_id, last_return_at, last_return_summary, last_return_summary_at, last_return_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(squad) DO UPDATE SET last_return_event_id = excluded.last_return_event_id, last_return_at = excluded.last_return_at, last_return_summary = excluded.last_return_summary, last_return_summary_at = excluded.last_return_summary_at, last_return_status = excluded.last_return_status, updated_at = excluded.updated_at";
+const UPDATE_RETURN_STATUS_SQL: &str = "UPDATE claudecat_fleet_coordinators SET last_return_status = ?, updated_at = ? WHERE squad = ? AND last_return_event_id = ?";
+/// Where the supervisor-return delivery stands (`last_return_status`).
+pub const RETURN_PENDING: &str = "pending";
+pub const RETURN_DELIVERED: &str = "delivered";
+pub const RETURN_ACKED: &str = "acked";
 pub const CREATE_SOURCES_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_coordinator_sources (squad TEXT NOT NULL, source TEXT NOT NULL, last_ok_at INTEGER, last_error_at INTEGER, last_error_kind TEXT, PRIMARY KEY (squad, source))";
 pub const CREATE_ITEMS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_coordinator_items (squad TEXT NOT NULL, source TEXT NOT NULL, source_ref TEXT NOT NULL, title TEXT NOT NULL, owner TEXT NOT NULL, status TEXT NOT NULL, next_step TEXT, due_at INTEGER, evidence TEXT, last_seen_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (squad, source, source_ref))";
 /// The runbook as the caller hands it over in a patch: the longest text that is stored.
@@ -88,6 +107,11 @@ fn parse_coordinator(row: &Value) -> Option<Coordinator> {
         role: cell_text(row, 6),
         created_at: cell_int(row, 7)?,
         updated_at: cell_int(row, 8)?,
+        last_return_event_id: None,
+        last_return_at: None,
+        last_return_summary: None,
+        last_return_summary_at: None,
+        last_return_status: None,
     })
 }
 
@@ -473,6 +497,134 @@ pub struct Coordinator {
     pub role: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The supervisor-return state (#16), read by `get_return_state` and merged
+    /// in by the caller: `parse_coordinator` (the old column order) leaves
+    /// these `None`, so an old binary's row shape still parses.
+    pub last_return_event_id: Option<String>,
+    pub last_return_at: Option<i64>,
+    pub last_return_summary: Option<String>,
+    pub last_return_summary_at: Option<i64>,
+    pub last_return_status: Option<String>,
+}
+
+/// One squad's last supervisor-return event and where its delivery stands:
+/// `pending` (queued, not yet typed into a pane), `delivered` (typed into the
+/// flagship pane = 已通知） or `acked` (the flagship agent confirmed it
+/// reported it, via `fleet coordinator return-ack`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReturnState {
+    pub event_id: String,
+    pub event_at: i64,
+    pub summary: String,
+    pub summary_at: i64,
+    pub status: String,
+}
+
+/// Add each missing return column of `claudecat_fleet_coordinators` (the
+/// sessions/wake tables' idempotent-ALTER idiom): the column names are read
+/// (`pragma_table_info`) and each missing one is added in a call of its own;
+/// a refusal as a duplicate column is another writer having added it a
+/// moment before, and the column is there.
+pub fn ensure_return_columns<H: Http>(store: &Store<'_, H>) -> Result<(), String> {
+    let results = store.pipeline(vec![
+        execute(CREATE_COORDINATORS_SQL),
+        execute("SELECT name FROM pragma_table_info('claudecat_fleet_coordinators')"),
+    ])?;
+    let rows = results[1]["response"]["result"]["rows"]
+        .as_array()
+        .ok_or_else(|| "Turso reply is missing the rows of the coordinators table".to_owned())?;
+    let present: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            crate::fleet_sessions::cell(row, 0)
+                .text()
+                .map(str::to_owned)
+        })
+        .collect();
+    for (column, definition) in RETURN_COLUMNS {
+        if present.iter().any(|p| p == column) {
+            continue;
+        }
+        match store.pipeline(vec![execute(&format!(
+            "ALTER TABLE claudecat_fleet_coordinators ADD COLUMN {definition}"
+        ))]) {
+            Ok(_) => {}
+            Err(e) if e.contains("duplicate column") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn parse_return_state(row: &Value) -> Option<ReturnState> {
+    Some(ReturnState {
+        event_id: cell_text(row, 0)?,
+        event_at: cell_int(row, 1)?,
+        summary: cell_text(row, 2).unwrap_or_default(),
+        summary_at: cell_int(row, 3).unwrap_or(0),
+        status: match cell_text(row, 4).as_deref() {
+            Some(s @ (RETURN_PENDING | RETURN_DELIVERED | RETURN_ACKED)) => s.to_owned(),
+            _ => RETURN_PENDING.to_owned(),
+        },
+    })
+}
+
+/// The squad's last supervisor-return state, where one stands (ensuring the
+/// return columns first, as every return read/write does).
+pub fn get_return_state<H: Http>(
+    store: &Store<'_, H>,
+    squad: &str,
+) -> Result<Option<ReturnState>, String> {
+    ensure_return_columns(store)?;
+    let results = store.pipeline(vec![
+        execute(CREATE_COORDINATORS_SQL),
+        json!({"type": "execute", "stmt": {
+            "sql": SELECT_RETURN_SQL, "args": [text_arg(squad)],
+        }}),
+    ])?;
+    Ok(rows_of(&results[1]).first().and_then(parse_return_state))
+}
+
+/// Record `state` as squad `squad`'s last supervisor-return event (creating
+/// the coordinator row where there is none, touching no other column of an
+/// existing one).
+pub fn record_return_state<H: Http>(
+    store: &Store<'_, H>,
+    squad: &str,
+    state: &ReturnState,
+    now: i64,
+) -> Result<(), String> {
+    ensure_return_columns(store)?;
+    store
+        .pipeline(vec![json!({"type": "execute", "stmt": {
+            "sql": UPSERT_RETURN_SQL,
+            "args": [
+                text_arg(squad), int_arg(now), int_arg(now),
+                text_arg(&state.event_id), int_arg(state.event_at),
+                text_arg(&state.summary), int_arg(state.summary_at),
+                text_arg(&state.status),
+            ],
+        }})])
+        .map(|_| ())
+}
+
+/// Move the delivery status of the return event `event_id` of `squad` to
+/// `status`; whether a row matched (the event is still the squad's last one).
+pub fn mark_return_status<H: Http>(
+    store: &Store<'_, H>,
+    squad: &str,
+    event_id: &str,
+    status: &str,
+    now: i64,
+) -> Result<bool, String> {
+    ensure_return_columns(store)?;
+    let results = store.pipeline(vec![json!({"type": "execute", "stmt": {
+        "sql": UPDATE_RETURN_STATUS_SQL,
+        "args": [
+            text_arg(status), int_arg(now), text_arg(squad), text_arg(event_id),
+        ],
+    }})])?;
+    Ok(affected_rows(&results[0])? > 0)
 }
 
 /// One source's health as reported for a squad.
@@ -896,6 +1048,28 @@ pub fn render_show(
         ));
     }
     out.push_str(&format!("accepted: {accepted}（不列出）\n"));
+    out.push_str("監督回來:\n");
+    match coordinator {
+        Some(c) if c.last_return_event_id.is_some() => {
+            out.push_str(&format!(
+                "  狀態: {}\n",
+                c.last_return_status.as_deref().unwrap_or("-")
+            ));
+            out.push_str(&format!(
+                "  事件: {}（{}）\n",
+                c.last_return_event_id.as_deref().unwrap_or("-"),
+                fmt_epoch(c.last_return_at)
+            ));
+            out.push_str(&format!(
+                "  更新時間: {}\n",
+                fmt_epoch(c.last_return_summary_at)
+            ));
+            for line in c.last_return_summary.as_deref().unwrap_or_default().lines() {
+                out.push_str(&format!("  {line}\n"));
+            }
+        }
+        _ => out.push_str("  （無回來事件摘要）\n"),
+    }
     out
 }
 
@@ -995,6 +1169,13 @@ pub fn render_show_json(
             "updated_at": i.updated_at,
         })).collect::<Vec<_>>(),
         "accepted_count": accepted,
+        "return": json!({
+            "event_id": coordinator.and_then(|c| c.last_return_event_id.as_deref()),
+            "event_at": coordinator.and_then(|c| c.last_return_at),
+            "summary": coordinator.and_then(|c| c.last_return_summary.as_deref()),
+            "summary_at": coordinator.and_then(|c| c.last_return_summary_at),
+            "status": coordinator.and_then(|c| c.last_return_status.as_deref()),
+        }),
         "tools": tools.map(serde_json::to_value).transpose().ok().flatten()
             .unwrap_or(Value::Null),
     })
@@ -1588,6 +1769,11 @@ mod tests {
             role: Some("coordinator".into()),
             created_at: 1_700_000_000,
             updated_at: 1_700_000_000,
+            last_return_event_id: None,
+            last_return_at: None,
+            last_return_summary: None,
+            last_return_summary_at: None,
+            last_return_status: None,
         };
         let text = render_show("bsr", Some(&coordinator), None, &[], &[], &[], None, false);
         assert!(text.contains("此隊無旗艦"), "{text}");
@@ -1720,6 +1906,11 @@ mod tests {
             role: None,
             created_at: 1_700_000_000,
             updated_at: 1_700_000_000,
+            last_return_event_id: None,
+            last_return_at: None,
+            last_return_summary: None,
+            last_return_summary_at: None,
+            last_return_status: None,
         };
         let items = vec![item(ItemStatus::Working, "T-open")];
         let v = render_show_json(
@@ -1755,6 +1946,163 @@ mod tests {
         assert_eq!(full["runbook"]["runbook_text"], "the runbook");
         assert_eq!(full["accepted_count"], 0);
         assert_eq!(full["items"].as_array().unwrap().len(), 1);
+    }
+
+    fn pragma_reply(with_return_columns: bool) -> Value {
+        let mut names = vec![
+            "squad",
+            "runbook_text",
+            "runbook_hash",
+            "runbook_updated_at",
+            "runbook_updated_by",
+            "backup",
+            "role",
+            "created_at",
+            "updated_at",
+        ];
+        if with_return_columns {
+            names.extend(RETURN_COLUMNS.iter().map(|(n, _)| *n));
+        }
+        let rows: Vec<Value> = names.iter().map(|n| json!([text(n)])).collect();
+        reply(vec![ok(json!([])), ok(Value::Array(rows))])
+    }
+
+    fn return_row(status: &str) -> Value {
+        json!([
+            text("1700000000"),
+            int(1_700_000_000),
+            text("監督回來摘要"),
+            int(1_700_000_100),
+            text(status)
+        ])
+    }
+
+    #[test]
+    fn ensure_return_columns_adds_only_the_missing_ones_idempotently() {
+        // an old table (no return columns): each missing column gets its ALTER
+        let (store, http) = queue_store(vec![
+            pragma_reply(false),
+            reply(vec![ok(json!([]))]),
+            reply(vec![ok(json!([]))]),
+            reply(vec![ok(json!([]))]),
+            reply(vec![ok(json!([]))]),
+            reply(vec![ok(json!([]))]),
+        ]);
+        ensure_return_columns(&store).unwrap();
+        let calls = http.calls.borrow();
+        assert_eq!(calls.len(), 6, "pragma read, then one ALTER per column");
+        for (i, (column, _)) in RETURN_COLUMNS.iter().enumerate() {
+            let sql = sqls(&calls[i + 1]);
+            assert!(
+                sql[0].contains(&format!(
+                    "ALTER TABLE claudecat_fleet_coordinators ADD COLUMN {column}"
+                )),
+                "{sql:?}"
+            );
+        }
+        // a table already carrying them (a fresh CREATE): no ALTER at all
+        let (store, http) = queue_store(vec![pragma_reply(true)]);
+        ensure_return_columns(&store).unwrap();
+        assert_eq!(http.calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn return_state_round_trips_and_status_marks_only_its_event() {
+        let state = ReturnState {
+            event_id: "1700000000".into(),
+            event_at: 1_700_000_000,
+            summary: "監督回來摘要".into(),
+            summary_at: 1_700_000_100,
+            status: RETURN_PENDING.into(),
+        };
+        let (store, http) = queue_store(vec![
+            pragma_reply(true),
+            reply(vec![ok(json!([]))]),
+            pragma_reply(true),
+            reply(vec![
+                ok(json!([])),
+                ok(json!([return_row(RETURN_DELIVERED)])),
+            ]),
+            pragma_reply(true),
+            reply(vec![ok_affected(1)]),
+        ]);
+        record_return_state(&store, "bsr", &state, 1_700_000_100).unwrap();
+        let got = get_return_state(&store, "bsr").unwrap().expect("a state");
+        assert_eq!(got.status, RETURN_DELIVERED);
+        assert_eq!(got.event_id, "1700000000");
+        assert!(mark_return_status(&store, "bsr", "1700000000", RETURN_ACKED, 200).unwrap());
+        let calls = http.calls.borrow();
+        let upsert = sqls(&calls[1]);
+        assert!(
+            upsert[0].contains("last_return_event_id"),
+            "the return upsert names the new columns: {upsert:?}"
+        );
+        let update = sqls(&calls[5]);
+        assert!(
+            update[0].contains("last_return_event_id = ?"),
+            "a status mark is scoped to its event: {update:?}"
+        );
+    }
+
+    #[test]
+    fn show_carries_the_supervisor_return_block_in_all_three_states() {
+        let view = flagship("claude", Some("claude"), true);
+        let mut coordinator = Coordinator {
+            squad: "bsr".into(),
+            runbook_text: None,
+            runbook_hash: None,
+            runbook_updated_at: None,
+            runbook_updated_by: None,
+            backup: None,
+            role: None,
+            created_at: 1,
+            updated_at: 1,
+            last_return_event_id: Some("1700000000".into()),
+            last_return_at: Some(1_700_000_000),
+            last_return_summary: Some("監督回來摘要正文".into()),
+            last_return_summary_at: Some(1_700_000_100),
+            last_return_status: Some(RETURN_PENDING.into()),
+        };
+        for status in [RETURN_PENDING, RETURN_DELIVERED, RETURN_ACKED] {
+            coordinator.last_return_status = Some(status.into());
+            let text = render_show(
+                "bsr",
+                Some(&coordinator),
+                Some(&view),
+                &[],
+                &[],
+                &[],
+                None,
+                false,
+            );
+            assert!(text.contains("監督回來:"), "{text}");
+            assert!(text.contains(&format!("狀態: {status}")), "{text}");
+            assert!(text.contains("監督回來摘要正文"), "{text}");
+            let v = render_show_json(
+                "bsr",
+                Some(&coordinator),
+                Some(&view),
+                &[],
+                &[],
+                &[],
+                None,
+                false,
+            );
+            assert_eq!(v["return"]["status"], status);
+            assert_eq!(v["return"]["event_id"], "1700000000");
+        }
+        coordinator.last_return_event_id = None;
+        let text = render_show(
+            "bsr",
+            Some(&coordinator),
+            Some(&view),
+            &[],
+            &[],
+            &[],
+            None,
+            false,
+        );
+        assert!(text.contains("（無回來事件摘要）"), "{text}");
     }
 
     fn ok_affected(n: u64) -> Value {

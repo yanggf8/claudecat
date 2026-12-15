@@ -15797,6 +15797,70 @@ fn coordinator_show_flags_a_launcher_actual_mismatch() {
 }
 
 #[test]
+fn coordinator_return_preview_assembles_a_summary_and_writes_no_state() {
+    // #16: preview prints the facts-only summary (a source in error leads
+    // 需要人決定） and changes nothing: no return event is recorded, no
+    // status is marked, and acking a squad with no summary says so.
+    let db = sqlited();
+    coord_squad(&db);
+    let (code, _, err) = coord(
+        &db,
+        &[
+            "items",
+            "add",
+            "--squad",
+            "bsr",
+            "--source",
+            "jira",
+            "--ref",
+            "T-9",
+            "--title",
+            "回來前仍開著的事",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = coord(
+        &db,
+        &[
+            "source",
+            "set",
+            "--squad",
+            "bsr",
+            "--source",
+            "jira",
+            "--error",
+            "login_expired",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = coord(&db, &["return-preview", "--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("監督回來摘要"), "{out}");
+    assert!(out.contains("需要人決定"), "the source error leads: {out}");
+    assert!(out.contains("login_expired"), "{out}");
+    assert!(out.contains("T-9"), "{out}");
+    assert!(
+        out.contains("fleet coordinator return-ack --squad bsr"),
+        "the ack instruction tails the summary: {out}"
+    );
+    // nothing was written: show's return block stays empty in text and JSON
+    let (code, out, err) = coord(&db, &["show", "--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("監督回來:"), "{out}");
+    assert!(out.contains("（無回來事件摘要）"), "{out}");
+    let (code, out, err) = coord(&db, &["show", "--squad", "bsr", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v["return"]["event_id"].is_null(),
+        "preview recorded no event: {v}"
+    );
+    let (code, out, err) = coord(&db, &["return-ack", "--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("無回來事件摘要"), "{out}");
+}
+
+#[test]
 fn coordinator_transfer_swaps_the_flagship_and_reassigns_open_items() {
     let db = sqlited();
     coord_squad(&db);

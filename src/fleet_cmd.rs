@@ -2402,7 +2402,16 @@ pub fn coordinator_show(squad: String, full: bool, json: bool) -> i32 {
     let stale_secs = report_stale_limit_secs();
     let now_secs = crate::gate::unix_now();
     let outcome = with_store(what, |s| {
-        let coordinator = crate::fleet_coordinator::get_coordinator(s, &squad)?;
+        let mut coordinator = crate::fleet_coordinator::get_coordinator(s, &squad)?;
+        if let Some(state) = crate::fleet_coordinator::get_return_state(s, &squad)? {
+            if let Some(c) = coordinator.as_mut() {
+                c.last_return_event_id = Some(state.event_id);
+                c.last_return_at = Some(state.event_at);
+                c.last_return_summary = Some(state.summary);
+                c.last_return_summary_at = Some(state.summary_at);
+                c.last_return_status = Some(state.status);
+            }
+        }
         let (rows, _doubled) = s.squad_rows()?;
         let mine: Vec<_> = rows
             .into_iter()
@@ -2530,6 +2539,302 @@ pub fn coordinator_transfer(squad: String, to: String, note: Option<String>) -> 
             0
         }
         Err(e) => fail(&e),
+    }
+}
+
+/// The facts a return summary is built from: the squad's coordinator items
+/// (accepted included, for what completed) and source health.
+fn return_facts<H: crate::fleet_store::Http>(
+    s: &Store<'_, H>,
+    squad: &str,
+) -> Result<crate::fleet_return::ReturnFacts, String> {
+    Ok((
+        crate::fleet_coordinator::list_items(s, squad, true)?,
+        crate::fleet_coordinator::list_sources(s, squad)?,
+    ))
+}
+
+/// The production typer of `return-watch`: type the summary into the
+/// squad's flagship pane on this machine, through `fleet_wake`'s claude /
+/// codex delivery paths. The flagship row is re-read on every attempt (a
+/// handover is picked up), and a flagship elsewhere is refused — never
+/// typed into from the wrong machine.
+fn make_return_typer(
+    squad: String,
+    home: String,
+    self_host: String,
+) -> impl Fn(&str) -> Result<(), String> {
+    move |text: &str| {
+        let store = open_store()?;
+        let (rows, _doubled) = store.squad_rows()?;
+        let listed = rows
+            .iter()
+            .find(|r| r.squad.as_deref() == Some(squad.as_str()) && r.flagship)
+            .ok_or_else(|| format!("squad {squad} has no flagship"))?;
+        if listed.host != self_host {
+            return Err(format!(
+                "flagship {}/{} is not on this host {self_host}",
+                listed.host, listed.session
+            ));
+        }
+        let row = listed
+            .row()
+            .ok_or_else(|| "the flagship row cannot be read whole".to_owned())?;
+        // SAFETY: `geteuid` has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let allow = load_allow(&allow_path(&home), uid)?;
+        let procs = crate::fleet_proc::ProcFs {
+            root: PathBuf::from("/proc"),
+            uid,
+        };
+        let clock = crate::fleet_ensure::SystemClock::starting_at(None);
+        let systemd =
+            crate::fleet_tmux::SystemdHost::new("systemctl".into(), PathBuf::from("/run"));
+        let scope = crate::fleet_ensure::scope_runner(
+            crate::fleet_tmux::Systemd::present(&systemd),
+            PathBuf::from("systemd-run"),
+        );
+        let tmux = crate::fleet_tmux::RealTmux {
+            program: PathBuf::from("tmux"),
+            socket: Vec::new(),
+            scope: scope.as_ref(),
+            child: crate::fleet_tmux::ChildWatch::new(),
+        };
+        let board = crate::fleet_wake::Llm4cc {
+            program: PathBuf::from(crate::fleet_wake::LLM4CC),
+            search: vec![
+                PathBuf::from(&home).join(".local/bin"),
+                PathBuf::from(&home).join(".cargo/bin"),
+            ],
+        };
+        let state_dir = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| Path::new(&home).join(".local/state"))
+            .join("claudecat");
+        let paths = crate::fleet_ensure::Paths {
+            runtime_base: PathBuf::from("/run/user"),
+            uid,
+            runtime_dir: std::env::var_os("XDG_RUNTIME_DIR")
+                .map(PathBuf::from)
+                .filter(|dir| dir.is_absolute()),
+            data_dir: crate::data_dir::data_dir(),
+            state_dir,
+            claude_json: PathBuf::from(&home).join(".claude.json"),
+            claude_sessions: crate::fleet_ensure::claude_sessions_dir(
+                &home,
+                std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+            ),
+        };
+        let no_rows = || -> Result<Vec<Vec<serde_json::Value>>, String> { Ok(Vec::new()) };
+        let no_patrol = || -> Result<Option<String>, String> { Ok(None) };
+        let no_wsl_boot = || None;
+        let no_board_sync = |_: &crate::fleet_coordinator::BoardSync| Ok(());
+        let env = crate::fleet_ensure::Env {
+            os: std::env::consts::OS,
+            boot: false,
+            dry_run: false,
+            include_disabled: false,
+            hold: None,
+            release: None,
+            retry: None,
+            restart: None,
+            paths,
+            home: home.clone(),
+            allow: &allow,
+            self_host: Some(self_host.clone()),
+            procs: &procs,
+            tmux: &tmux,
+            systemd: &systemd,
+            clock: &clock,
+            timing: crate::fleet_ensure::Timing::default(),
+            rows: &no_rows,
+            patrol_notify: &no_patrol,
+            wsl_boot: &no_wsl_boot,
+            push: None,
+            keys: None,
+            say: &|line: &str| println!("{line}"),
+            wake: crate::fleet_wake::WakeConfig::from_env(&|k| std::env::var(k).ok(), &|line| {
+                eprintln!("{line}")
+            }),
+            board: &board,
+            coordinator_board: &no_board_sync,
+            supervisor: crate::fleet_afk::Supervisor::Present,
+        };
+        crate::fleet_wake::deliver_return_text(&env, &row, text)
+    }
+}
+
+/// `fleet coordinator return-watch`: the foreground supervisor-return watch
+/// on this machine (Windows+WSL, opt-in via `fleet-return.toml`). With
+/// `--simulate-return` it injects one return event instead of sampling —
+/// a test entry point, not a detection result.
+pub fn coordinator_return_watch(squad: Option<String>, simulate_return: bool) -> i32 {
+    let what = "coordinator return-watch";
+    let home = match home() {
+        Ok(home) => home,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    let path = crate::fleet_return::config_path(&home);
+    let config = match crate::fleet_return::load_config(&path) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            println!(
+                "fleet coordinator return-watch: 未啟用（無 {}；建立 enable=true 的設定後啟用）",
+                path.display()
+            );
+            return 1;
+        }
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    if !config.enable {
+        println!(
+            "fleet coordinator return-watch: 未啟用（{} 的 enable=false）",
+            path.display()
+        );
+        return 1;
+    }
+    let Some(self_host) = crate::host::resolve_host() else {
+        return fail(&format!(
+            "fleet {what}: this machine's host name cannot be determined"
+        ));
+    };
+    let squad = match squad.or_else(|| config.squad.clone()) {
+        Some(squad) => squad,
+        None => {
+            return fail(&format!(
+                "fleet {what}: needs --squad or a squad in {}",
+                path.display()
+            ))
+        }
+    };
+    let store = match open_store() {
+        Ok(store) => store,
+        Err(e) => return fail(&format!("fleet {what}: {e}")),
+    };
+    let typer = make_return_typer(squad.clone(), home.clone(), self_host.clone());
+    let simulate = simulate_return;
+    let outcome = (|| -> Result<(), String> {
+        if simulate {
+            let now = crate::gate::unix_now() as i64;
+            let (items, sources) = return_facts(&store, &squad)?;
+            let cort = crate::fleet_return::read_cort_open();
+            let supervisor = crate::fleet_afk::read_at(now.max(0) as u64);
+            let mut local =
+                crate::fleet_return::load_watch_state(&crate::fleet_return::state_path());
+            let event = crate::fleet_return::simulated_event(now.max(0) as u64);
+            let result = crate::fleet_return::handle_event(
+                &store,
+                &squad,
+                &event,
+                &items,
+                &sources,
+                &cort,
+                &supervisor,
+                &typer,
+                now,
+                now - config.threshold_secs() as i64,
+                &mut local,
+                &crate::fleet_return::state_path(),
+            )?;
+            println!(
+                "return-watch --simulate-return (測試注入，非偵測結果): squad {squad} event {} -> {}",
+                event.event_id,
+                match result {
+                    crate::fleet_return::ReturnOutcome::Duplicate => "duplicate（同一事件已處理）",
+                    crate::fleet_return::ReturnOutcome::Pending => "pending（已排隊待交付）",
+                    crate::fleet_return::ReturnOutcome::Delivered => "delivered（已打字進旗艦 pane）",
+                }
+            );
+            return Ok(());
+        }
+        let sampler_obj = crate::fleet_return::live_sampler()?;
+        let deps = crate::fleet_return::WatchDeps {
+            sampler: &|| sampler_obj.sample(),
+            typer: &typer,
+            supervisor: &|| crate::fleet_afk::read_at(crate::gate::unix_now()),
+            cort_open: &crate::fleet_return::read_cort_open,
+            facts: &|squad: &str| return_facts(&store, squad),
+            sleep: &|d: Duration| std::thread::sleep(d),
+            now: &crate::gate::unix_now,
+        };
+        println!(
+            "fleet coordinator return-watch: 監督回來監看中（squad {squad}，idle 門檻 {} 分鐘，poll {} 秒，Ctrl-C 離開）",
+            config.idle_threshold_minutes, config.poll_interval_secs
+        );
+        let handled = crate::fleet_return::watch_loop(
+            &store,
+            &squad,
+            &config,
+            &deps,
+            &crate::fleet_return::state_path(),
+            None,
+        )?;
+        println!("fleet coordinator return-watch: 結束，共處理 {handled} 次回來事件");
+        Ok(())
+    })();
+    match outcome {
+        Ok(()) => 0,
+        Err(e) => fail(&format!("fleet {what}: {e}")),
+    }
+}
+
+/// `fleet coordinator return-preview`: assemble and print the summary for
+/// the squad. Reads only — no state is written and nothing is marked delivered.
+pub fn coordinator_return_preview(squad: String) -> i32 {
+    let what = "coordinator return-preview";
+    let now = crate::gate::unix_now() as i64;
+    let outcome = with_store(what, |s| {
+        let (items, sources) = return_facts(s, &squad)?;
+        let cort = crate::fleet_return::read_cort_open();
+        let supervisor = crate::fleet_afk::read_at(crate::gate::unix_now());
+        let threshold_secs = home()
+            .ok()
+            .and_then(|home| {
+                crate::fleet_return::load_config(&crate::fleet_return::config_path(&home)).ok()
+            })
+            .flatten()
+            .map_or(
+                crate::fleet_return::DEFAULT_IDLE_THRESHOLD_MINUTES * 60,
+                |config| config.threshold_secs(),
+            );
+        let fallback_since = now - threshold_secs as i64;
+        crate::fleet_return::preview_summary(
+            s,
+            &squad,
+            &items,
+            &sources,
+            &cort,
+            &supervisor,
+            now,
+            fallback_since,
+        )
+    });
+    match outcome {
+        Ok(text) => {
+            println!("{text}");
+            0
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+/// `fleet coordinator return-ack`: the flagship agent confirms it reported
+/// the delivered return summary.
+pub fn coordinator_return_ack(squad: String) -> i32 {
+    let what = "coordinator return-ack";
+    let now = crate::gate::unix_now() as i64;
+    let outcome = with_store(what, |s| crate::fleet_return::ack_return(s, &squad, now));
+    match outcome {
+        Ok(true) => {
+            println!("squad {squad} 回來摘要已確認（acked）");
+            0
+        }
+        Ok(false) => {
+            println!("squad {squad} 無回來事件摘要");
+            0
+        }
+        Err(e) => fail(&format!("fleet {what}: {e}")),
     }
 }
 

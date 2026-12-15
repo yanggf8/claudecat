@@ -100,6 +100,8 @@ pub const WAKE_SENDS_MAX_BYTES: u64 = 1 << 20;
 pub const SEND_STUCK: &str = "stuck";
 pub const SEND_BOARD: &str = "board";
 pub const SEND_BOOT: &str = "boot";
+/// Which wake a supervisor-return sending belongs to (#16), as the wake-send record says it.
+pub const SEND_RETURN: &str = "return";
 
 /// The text typed for one wake: `base` under the fixed prefix and, where the supervisor is
 /// AFK (`（監督 AFK，自 HH:MM，自己決定，不行就放 cort question，不要停下來等）`) or cannot be told
@@ -1074,6 +1076,84 @@ fn codex_wake_row(
         outcome
             .detail
             .push_str(&printable(&format!("; board: {action}")));
+    }
+}
+
+/// Type the supervisor-return summary `text` into `row`'s pane, where that can safely be
+/// done (#16): the same typing paths as a board wake — a claude through `can_type` +
+/// `submit_nudge`, a codex (the manual-takeover case) through `fresh_codex_target` +
+/// `submit_codex_nudge` — idle and alone in front of its pane, the session not held and
+/// not attended. `Ok(())` is 已通知： the text went into the box and was submitted
+/// (a claude `woken`; a codex responded or its box emptied with the prompt taken in).
+/// Anything else is `Err` with the skip as it is logged, and nothing is retried here:
+/// the caller keeps the summary pending and tries again on a later tick. No `wake_on`
+/// is required of the row, and no board is read.
+pub fn deliver_return_text(env: &Env, row: &SessionRow, text: &str) -> Result<(), String> {
+    let panes = env
+        .tmux
+        .panes()
+        .map_err(|e| format!("skip:panes-unreadable ({e})"))?;
+    let session_panes: Vec<&Pane> = panes.iter().filter(|p| p.session == row.session).collect();
+    if session_panes.iter().any(|p| p.held) {
+        return Err("skip:held".to_owned());
+    }
+    if attended(env, &row.session)? {
+        return Err("skip:attended".to_owned());
+    }
+    let procs = env.procs.snapshot();
+    let pane_pids: Vec<u32> = session_panes.iter().map(|p| p.pane_pid).collect();
+    // a claude below the panes: exactly one, idle, through `can_type`
+    let claudes = outermost(&procs, &claudes_below(&procs, &pane_pids));
+    if let [pid] = claudes.as_slice() {
+        let pid = *pid;
+        let files = files_of(env, &procs, pid);
+        let (pane, comm) = can_type(env, &session_panes, &procs, pid, &files)?;
+        let claude = ClaudeId {
+            pid,
+            start: procs.procs.get(&pid).and_then(|p| p.start),
+        };
+        let guard = guard_of(env, pane.pane_pid, comm);
+        return match submit_nudge(
+            env,
+            &pane.pane_id,
+            &claude,
+            text,
+            &mut None,
+            None,
+            &row.session,
+            SEND_RETURN,
+            &guard,
+        ) {
+            Ok(WOKEN) => Ok(()),
+            Ok(other) => Err(format!("skip:{other}")),
+            Err(stop) => Err(stop.action),
+        };
+    }
+    if !claudes.is_empty() {
+        return Err("skip:several-claudes".to_owned());
+    }
+    // a codex in front of a pane (the #17 path)
+    match codex_pids(env, &procs, &pane_pids).as_slice() {
+        [pid] => {
+            let pid = *pid;
+            let codex = ClaudeId {
+                pid,
+                start: procs.procs.get(&pid).and_then(|p| p.start),
+            };
+            let (pane_id, pane_pid, comm) = fresh_codex_target(env, row, &codex)?;
+            let guard = Guard {
+                pane_pid,
+                idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
+                comm,
+            };
+            match submit_codex_nudge(env, &pane_id, &codex, text, &row.session, &guard) {
+                CodexOutcome::Responded | CodexOutcome::NoResponse => Ok(()),
+                CodexOutcome::NotSubmitted => Err("skip:not-submitted".to_owned()),
+                CodexOutcome::Skip { action, .. } => Err(action),
+            }
+        }
+        [] => Err("skip:no-claude-or-codex".to_owned()),
+        _ => Err("skip:several-codex".to_owned()),
     }
 }
 
@@ -5813,6 +5893,7 @@ mod tests {
         swallow_enter: Cell<bool>,
         echo: Cell<bool>,
         keys: RefCell<Vec<String>>,
+        panes: RefCell<Vec<Pane>>,
     }
 
     impl ScriptTmux {
@@ -5825,6 +5906,7 @@ mod tests {
                 swallow_enter: Cell::new(false),
                 echo: Cell::new(false),
                 keys: RefCell::new(Vec::new()),
+                panes: RefCell::new(Vec::new()),
             }
         }
 
@@ -5847,7 +5929,7 @@ mod tests {
         }
 
         fn panes(&self) -> Result<Vec<Pane>, String> {
-            Ok(Vec::new())
+            Ok(self.panes.borrow().clone())
         }
 
         fn clients(&self) -> Result<Vec<crate::fleet_tmux::Client>, String> {
@@ -6093,6 +6175,81 @@ mod tests {
         assert_eq!(
             tmux.keys.borrow().as_slice(),
             [format!("type {CODEX_NUDGE}"), "Enter".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_return_summary_is_delivered_into_a_manual_takeover_codex_pane() {
+        // #16/#17: the flagship row registers claude but a codex actually runs in
+        // front of its pane (the manual-takeover case): the return summary goes
+        // through the codex typing path, text and Enter as separate presses.
+        let h = CodexHarness::new();
+        let tmux = ScriptTmux::new();
+        tmux.working_after_enter.set(1);
+        *tmux.panes.borrow_mut() = vec![Pane {
+            session: "main".to_owned(),
+            session_id: "$1".to_owned(),
+            window_id: "@1".to_owned(),
+            pane_id: "%1".to_owned(),
+            pane_pid: 100,
+            in_mode: false,
+            dead: false,
+            attached: 0,
+            held: false,
+            window_index: 0,
+            active: true,
+            window: "w".to_owned(),
+        }];
+        let env = h.env(&tmux);
+        let row = SessionRow {
+            host: "me".to_owned(),
+            session: "main".to_owned(),
+            window: None,
+            dir: "/work".to_owned(),
+            name: "flagship".to_owned(),
+            start: crate::fleet_sessions::Start::Continue,
+            launcher: "claude".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            nudge: None,
+            notify: None,
+            wake_on: None,
+            group: None,
+            aib_aliases: Vec::new(),
+            enabled: true,
+            updated_at: "2026-12-14T00:00:00Z".to_owned(),
+            squad: Some("bsr".to_owned()),
+        };
+        let text = "監督回來摘要（bsr）：進行中 T-1";
+        assert_eq!(deliver_return_text(&env, &row, text), Ok(()));
+        assert_eq!(
+            tmux.keys.borrow().as_slice(),
+            [format!("type {text}"), "Enter".to_owned()],
+            "the summary is typed, then entered as its own press"
+        );
+        // a busy codex: nothing typed, the caller keeps the summary pending
+        let tmux = ScriptTmux::new();
+        tmux.working_polls.set(1_000_000);
+        *tmux.panes.borrow_mut() = vec![Pane {
+            session: "main".to_owned(),
+            session_id: "$1".to_owned(),
+            window_id: "@1".to_owned(),
+            pane_id: "%1".to_owned(),
+            pane_pid: 100,
+            in_mode: false,
+            dead: false,
+            attached: 0,
+            held: false,
+            window_index: 0,
+            active: true,
+            window: "w".to_owned(),
+        }];
+        let env = h.env(&tmux);
+        let err = deliver_return_text(&env, &row, text).unwrap_err();
+        assert!(err.contains("codex-busy"), "{err}");
+        assert!(
+            tmux.keys.borrow().is_empty(),
+            "nothing typed into a busy codex"
         );
     }
 
