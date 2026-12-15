@@ -16394,7 +16394,9 @@ fn wrangler_local_upgrade_uses_matching_nvm_prefix_and_gate_and_is_idempotent() 
         r#"#!/bin/sh
 echo "$*" >> "$HOME/npm-log"
 echo 'npm-internal-secret'
-[ "$*" = "install --global --prefix $HOME/.nvm/versions/node/v24.1.0 --no-audit --no-fund --engine-strict wrangler@4.173.1" ] || exit 2
+# The installer resolves symlinks, including /var -> /private/var on macOS.
+prefix=$(cd "$HOME/.nvm/versions/node/v24.1.0" && pwd -P) || exit 2
+[ "$*" = "install --global --prefix $prefix --no-audit --no-fund --engine-strict wrangler@4.173.1" ] || exit 2
 echo 4.173.1 > "$HOME/current-version"
 "#,
     );
