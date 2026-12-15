@@ -1463,6 +1463,7 @@ mod tests {
                     logged_in: None,
                     login_expires_at: None,
                 }),
+                cort: None,
                 agy: Some(Some(ToolInfo {
                     version: Some("1.5.28".into()),
                     path: None,

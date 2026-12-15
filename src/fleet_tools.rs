@@ -22,6 +22,8 @@
 //! For turso the bool tracks token presence, not the JWT `exp`: 2026-12-08 ssh probes found four
 //! machines whose token `exp` was up to a month past yet `turso db list` still exited 0, so
 //! acceptance does not follow JWT exp and the decoded date is informational only.
+#[path = "fleet_tools_cort.rs"]
+pub mod cort;
 use crate::fleet_sessions::printable;
 use crate::fleet_tmux::{run_bounded, run_bounded_with_path, BoundedOutcome};
 use serde::{Deserialize, Serialize};
@@ -60,6 +62,8 @@ pub struct ToolInfo {
 /// key at all, and reading one back writes none.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Tools {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cort: Option<cort::Cort>,
     pub codex: Option<ToolInfo>,
     pub turso: Option<ToolInfo>,
     pub wrangler: Option<ToolInfo>,
@@ -156,7 +160,9 @@ pub(crate) fn collect_tools_within(budget: Duration) -> Option<Tools> {
     // `XDG_CONFIG_HOME` as given; `wrangler_config_path` takes it only where it is absolute.
     let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
     let base_path = std::env::var_os("PATH");
-    Some(collect_tools_with_program_path(
+    let begin = Instant::now();
+    let cort = cort::collect(home.as_deref(), base_path.as_deref(), budget);
+    let mut tools = collect_tools_with_program_path(
         &|program, args, budget| {
             // A resolved absolute program in a bin directory this process's PATH does not name
             // (an nvm `env node` shim) runs with its own directory first on its child's PATH,
@@ -172,8 +178,10 @@ pub(crate) fn collect_tools_within(budget: Duration) -> Option<Tools> {
         std::env::var_os("PATH"),
         xdg_config_home.as_deref(),
         crate::gate::unix_now(),
-        budget.min(TOTAL_BUDGET),
-    ))
+        budget.min(TOTAL_BUDGET).saturating_sub(begin.elapsed()),
+    );
+    tools.cort = Some(cort);
+    Some(tools)
 }
 
 /// The `PATH` a probe of `program` runs its child with: an absolute program's own directory
@@ -437,6 +445,7 @@ pub(crate) fn collect_tools_with_program_path(
         codex,
         turso,
         wrangler,
+        cort: None,
         agy: Some(agy),
     }
 }
@@ -1281,6 +1290,7 @@ mod tests {
                 logged_in: Some(true),
                 login_expires_at: Some("2027-01-02T03:04:05Z".into()),
             }),
+            cort: None,
             agy: Some(None),
         };
         let v = serde_json::to_value(&tools).unwrap();
@@ -1294,6 +1304,7 @@ mod tests {
 
         // agy not told at all (a build before it): no key here, and none read back
         let untold = Tools {
+            cort: None,
             agy: None,
             ..tools.clone()
         };
@@ -1317,6 +1328,7 @@ mod tests {
             wrangler: Option<ToolInfo>,
         }
         let told = Tools {
+            cort: None,
             agy: Some(Some(ToolInfo {
                 version: Some("1.5.28".into()),
                 path: None,
