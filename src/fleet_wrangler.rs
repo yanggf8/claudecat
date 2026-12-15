@@ -25,7 +25,7 @@ pub enum Action {
         #[arg(value_parser=version)]
         version: String,
     },
-    /// Upgrade existing nvm global Wrangler installations, one host at a time
+    /// Upgrade existing npm global Wrangler installations, one host at a time
     Upgrade {
         tool: Tool,
         /// Only this host (. means local)
@@ -113,7 +113,14 @@ fn identity(host: &str, path: &str) -> String {
         .collect()
 }
 
-// A project node_modules/.bin, npx cache or a shim outside nvm is never a target.
+// Project node_modules/.bin and npx caches are never targets.
+fn global_prefix(path: &Path) -> Option<&Path> {
+    if path == Path::new("/opt/homebrew/bin/wrangler") {
+        return Some(Path::new("/opt/homebrew"));
+    }
+    nvm_prefix(path)
+}
+
 fn nvm_prefix(path: &Path) -> Option<&Path> {
     let prefix = path.parent()?.parent()?;
     let node = prefix.file_name()?.to_str()?.strip_prefix('v')?;
@@ -131,13 +138,19 @@ fn resolved() -> Result<(String, PathBuf), &'static str> {
         std::env::var_os("PATH").as_deref(),
         Some(Path::new(&home)),
     );
-    let prefix = nvm_prefix(Path::new(&path)).ok_or("unsupported-source")?;
+    let prefix = global_prefix(Path::new(&path)).ok_or("unsupported-source")?;
     let real = prefix.canonicalize().map_err(|_| "missing-prefix")?;
-    let base = Path::new(&home)
-        .join(".nvm/versions/node")
-        .canonicalize()
-        .map_err(|_| "missing-nvm")?;
-    if real.parent() != Some(base.as_path())
+    let trusted_prefix = if prefix == Path::new("/opt/homebrew") {
+        cfg!(target_os = "macos") && real == prefix
+    } else {
+        let base = Path::new(&home)
+            .join(".nvm/versions/node")
+            .canonicalize()
+            .map_err(|_| "missing-nvm")?;
+        real.parent() == Some(base.as_path())
+    };
+    // A Homebrew formula links into Cellar and fails the npm entrypoint check.
+    if !trusted_prefix
         || !prefix.join("bin/node").is_file()
         || !prefix.join("bin/npm").is_file()
         || !Path::new(&path)
@@ -341,7 +354,7 @@ fn upgrade(host: Option<String>, to: Option<String>, dry: bool) -> Result<(), St
             skipped += 1;
             continue;
         }
-        if nvm_prefix(Path::new(path)).is_none() {
+        if global_prefix(Path::new(path)).is_none() {
             println!(
                 "{prefix} unsupported-or-unknown-source path={}",
                 printable(path)
@@ -411,12 +424,17 @@ mod tests {
             .contains("EXPIRING"));
         assert!(expiry(Some(&tools), end).unwrap().contains("EXPIRED"));
         assert!(expiry(None, end).is_none());
+        assert_eq!(
+            global_prefix(Path::new("/opt/homebrew/bin/wrangler")),
+            Some(Path::new("/opt/homebrew"))
+        );
         for path in [
+            "/tmp/opt/homebrew/bin/wrangler",
             "/project/node_modules/.bin/wrangler",
             "/home/me/.npm/_npx/hash/node_modules/.bin/wrangler",
             "/usr/bin/wrangler",
         ] {
-            assert!(nvm_prefix(Path::new(path)).is_none());
+            assert!(global_prefix(Path::new(path)).is_none());
         }
     }
 }

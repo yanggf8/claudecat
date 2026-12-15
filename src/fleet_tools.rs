@@ -266,6 +266,17 @@ pub(crate) fn tool_program(
             }
         }
     }
+    // launchd and non-login ssh on Apple Silicon can omit the npm
+    // global bin directory even when interactive shells see Wrangler.
+    #[cfg(target_os = "macos")]
+    if name == "wrangler" && path.is_some() {
+        if let Some(found) = crate::gate::find_executable_on_path(
+            name,
+            Some(std::ffi::OsStr::new("/opt/homebrew/bin")),
+        ) {
+            return found.to_string_lossy().into_owned();
+        }
+    }
     name.to_owned()
 }
 
