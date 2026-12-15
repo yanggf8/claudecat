@@ -897,7 +897,7 @@ claudecat gate check --kind build
 claudecat fleet cort --target "$target" --skill "$skill" --apply "$repo"
 ```
 
-清單來自 fleet 快照，應與 `fleet hosts` 對照，未報過快照的主機要另查。預期睡眠的舊快照列為 pending-asleep，等醒來再做同一目標。只有明確指定 --apply 才會在本機透過 build gate 跑該 checkout 的 install.sh。既有安裝由 cort_upgrade 處理。已符合時省略安裝。cort 版本只顯示八碼，因此另外核對來源完整 SHA 和兩份 skill。以有核准網路的環境在專案內執行，最後用 cort role who 唯讀驗證。ProbeFailed 僅代表本次探測未通過。結果與時間會寫入本機資料目錄的 cort-rollout.json，並用 fleet push 同步。若推送中斷，可重新 fleet push。已載入舊 skill 的 session 於下次重新載入時生效，不自動重啟。
+清單來自 fleet 快照，應與 `fleet hosts` 對照，未報過快照的主機要另查。預期睡眠的舊快照列為 pending-asleep，等醒來再做同一目標。`fleet cort` 的 exit 0 表示無醒著的主機未通過：pending-asleep 不算失敗，不會讓 exit code 變非零（嚴格模式不在此版，沒有把 pending-asleep 計為未完成的開關）。只有明確指定 --apply 才會在本機透過 build gate 跑該 checkout 的 install.sh。既有安裝由 cort_upgrade 處理。已符合時省略安裝。cort 版本只顯示八碼，因此另外核對來源完整 SHA 和兩份 skill。以有核准網路的環境在專案內執行，最後用 cort role who 唯讀驗證。ProbeFailed 僅代表本次探測未通過。結果與時間會寫入本機資料目錄的 cort-rollout.json，並用 fleet push 同步。若推送中斷，可重新 fleet push。已載入舊 skill 的 session 於下次重新載入時生效，不自動重啟。
 
 ### 工單執行結束時自動回報
 

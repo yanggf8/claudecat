@@ -49,9 +49,13 @@ const INSERT_ITEM_SQL: &str = "INSERT INTO claudecat_fleet_coordinator_items (sq
 const SELECT_ITEM_SQL: &str = "SELECT squad, source, source_ref, title, owner, status, next_step, due_at, evidence, last_seen_at, created_at, updated_at FROM claudecat_fleet_coordinator_items WHERE squad = ? AND source = ? AND source_ref = ?";
 const SELECT_ITEMS_SQL: &str = "SELECT squad, source, source_ref, title, owner, status, next_step, due_at, evidence, last_seen_at, created_at, updated_at FROM claudecat_fleet_coordinator_items WHERE squad = ? ORDER BY CASE status WHEN 'waiting-evidence' THEN 0 WHEN 'received' THEN 1 WHEN 'read' THEN 2 WHEN 'working' THEN 3 ELSE 4 END, due_at IS NULL, due_at, source, source_ref";
 const SELECT_ITEMS_OPEN_SQL: &str = "SELECT squad, source, source_ref, title, owner, status, next_step, due_at, evidence, last_seen_at, created_at, updated_at FROM claudecat_fleet_coordinator_items WHERE squad = ? AND status != 'accepted' ORDER BY CASE status WHEN 'waiting-evidence' THEN 0 WHEN 'received' THEN 1 WHEN 'read' THEN 2 WHEN 'working' THEN 3 ELSE 4 END, due_at IS NULL, due_at, source, source_ref";
-/// Evidence is bound directly (the caller read the row to decide it, see
-/// `update_item`); every other field moves only where its flag is 1.
-const UPDATE_ITEM_SQL: &str = "UPDATE claudecat_fleet_coordinator_items SET status = CASE WHEN ? = 1 THEN ? ELSE status END, title = CASE WHEN ? = 1 THEN ? ELSE title END, next_step = CASE WHEN ? = 1 THEN ? ELSE next_step END, due_at = CASE WHEN ? = 1 THEN ? ELSE due_at END, evidence = ?, owner = CASE WHEN ? = 1 THEN ? ELSE owner END, updated_at = ? WHERE squad = ? AND source = ? AND source_ref = ?";
+/// Evidence moves only off the snapshot the caller read (`update_item`):
+/// the `CASE` leaves a concurrently appended receipt standing, the trailing
+/// `evidence IS ?` makes the whole update match nothing instead of washing
+/// that receipt away with the snapshot value, and the caller checks the
+/// affected count and the read-back. Every other field moves only where its
+/// flag is 1.
+const UPDATE_ITEM_SQL: &str = "UPDATE claudecat_fleet_coordinator_items SET status = CASE WHEN ? = 1 THEN ? ELSE status END, title = CASE WHEN ? = 1 THEN ? ELSE title END, next_step = CASE WHEN ? = 1 THEN ? ELSE next_step END, due_at = CASE WHEN ? = 1 THEN ? ELSE due_at END, evidence = CASE WHEN evidence IS ? THEN ? ELSE evidence END, owner = CASE WHEN ? = 1 THEN ? ELSE owner END, updated_at = ? WHERE squad = ? AND source = ? AND source_ref = ? AND evidence IS ?";
 const REASSIGN_ITEMS_SQL: &str = "UPDATE claudecat_fleet_coordinator_items SET owner = ?, updated_at = ? WHERE squad = ? AND owner = ? AND owner != ? AND status != 'accepted'";
 
 fn creates() -> Vec<Value> {
@@ -448,19 +452,32 @@ pub fn update_item<H: Http>(
             opt_text_arg(&next_step.flatten()),
             flag(due_at.is_some()),
             opt_int_arg(due_at.flatten()),
+            opt_text_arg(&existing.evidence),
             opt_text_arg(&evidence),
             flag(patch.owner.is_some()),
             opt_text_arg(&patch.owner),
             int_arg(now),
             text_arg(squad), text_arg(source), text_arg(source_ref),
+            opt_text_arg(&existing.evidence),
         ],
     }});
-    store.pipeline(vec![update])?;
+    let results = store.pipeline(vec![update])?;
+    if affected_rows(&results[0])? == 0 {
+        return Err(format!(
+            "item {source}/{source_ref} evidence changed concurrently; the update was not stored, read it again and retry"
+        ));
+    }
     let results = store.pipeline(vec![select_item_request(squad, source, source_ref)])?;
-    rows_of(&results[0])
+    let got = rows_of(&results[0])
         .first()
         .and_then(parse_item)
-        .ok_or_else(|| "the item just updated cannot be read back".to_owned())
+        .ok_or_else(|| "the item just updated cannot be read back".to_owned())?;
+    if got.evidence != evidence {
+        return Err(format!(
+            "item {source}/{source_ref} evidence changed concurrently; not reported as stored"
+        ));
+    }
+    Ok(got)
 }
 
 /// Hand every not-accepted item of `squad` owned by `from_owner` to `to_owner`;
@@ -1274,24 +1291,29 @@ pub fn transfer<H: Http>(
 
 /// Append a worker receipt without changing the owner's status or losing a concurrent receipt.
 /// A handoff, acceptance or a coordinator changing the next step takes precedence.
+/// On success, the item's stored `next_step` as read back (`None` where it
+/// stores none): the caller's `next` only lands where nothing moved it, so a
+/// caller reporting the next step must use this confirmed value, never its own.
 pub fn append_receipt<H: Http>(
     store: &Store<'_, H>,
     item: &CoordinatorItem,
     receipt: &str,
     next: &str,
     now: i64,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let sql = "UPDATE claudecat_fleet_coordinator_items SET evidence=COALESCE(evidence || char(10),'') || ?, next_step=CASE WHEN next_step IS ? THEN ? ELSE next_step END, updated_at=? WHERE squad=? AND source=? AND source_ref=? AND owner=? AND status!='accepted' AND created_at=?";
     let update = json!({"type":"execute","stmt":{"sql":sql,"args":[text_arg(receipt),opt_text_arg(&item.next_step),text_arg(next),int_arg(now),text_arg(&item.squad),text_arg(&item.source),text_arg(&item.source_ref),text_arg(&item.owner),int_arg(item.created_at)]}});
     store.pipeline(vec![update])?;
     let row = get_item(store, &item.squad, &item.source, &item.source_ref)?;
-    if row
-        .and_then(|r| r.evidence)
-        .is_some_and(|e| e.lines().any(|line| line == receipt))
-    {
-        Ok(())
-    } else {
-        Err("receipt not confirmed; check ownership and item status".into())
+    match row {
+        Some(r)
+            if r.evidence
+                .as_ref()
+                .is_some_and(|e| e.lines().any(|line| line == receipt)) =>
+        {
+            Ok(r.next_step)
+        }
+        _ => Err("receipt not confirmed; check ownership and item status".into()),
     }
 }
 
@@ -2213,6 +2235,115 @@ mod tests {
         assert_eq!(report.from, None, "already the flagship");
         assert_eq!(report.reassigned, 0);
         assert_eq!(http.calls.borrow().len(), 3);
+    }
+
+    #[test]
+    fn append_receipt_returns_the_stored_next_step_not_the_callers() {
+        // the coordinator moved next_step while the worker ran: the CASE in the
+        // append keeps it, and the read-back hands that stored value back
+        let mut stored = item_row("working", Some("worker done exit=0 at=1 pid=2"));
+        stored[6] = text("coordinator changed next");
+        let (store, _http) = queue_store(vec![
+            reply(vec![ok(json!([]))]),
+            reply(vec![
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([stored])),
+            ]),
+        ]);
+        let item = sample_item();
+        let got = append_receipt(
+            &store,
+            &item,
+            "worker done exit=0 at=1 pid=2",
+            "caller next",
+            200,
+        )
+        .unwrap();
+        assert_eq!(got.as_deref(), Some("coordinator changed next"));
+    }
+
+    #[test]
+    fn append_receipt_errors_when_the_receipt_cannot_be_read_back() {
+        // no row comes back: the receipt is not confirmed, so no next step is
+        // handed back as if it were synced
+        let (store, _http) = queue_store(vec![
+            reply(vec![ok(json!([]))]),
+            reply(vec![
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([])),
+            ]),
+        ]);
+        let item = sample_item();
+        let err = append_receipt(
+            &store,
+            &item,
+            "worker done exit=0 at=1 pid=2",
+            "caller next",
+            200,
+        )
+        .unwrap_err();
+        assert!(err.contains("receipt not confirmed"), "{err}");
+    }
+
+    #[test]
+    fn update_item_cas_refuses_when_evidence_moved_concurrently() {
+        // evidence moved between the read and the write (a receipt append):
+        // the CAS matches nothing and the update must not pretend it stored
+        let (store, http) = queue_store(vec![
+            reply(vec![
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([item_row("working", Some("old proof"))])),
+            ]),
+            reply(vec![ok_affected(0)]),
+        ]);
+        let patch = ItemPatch {
+            title: Some("new title".into()),
+            ..ItemPatch::default()
+        };
+        let err = update_item(&store, "bsr", "jira", "T-1", &patch, 200).unwrap_err();
+        assert!(err.contains("evidence"), "{err}");
+        let calls = http.calls.borrow();
+        assert_eq!(calls.len(), 2, "read, then the refused CAS update");
+        let sent = sqls(&calls[1]);
+        assert!(
+            sent[0].contains("evidence IS ?"),
+            "evidence is compared against the snapshot: {sent:?}"
+        );
+        assert!(
+            sent[0].contains("CASE WHEN evidence IS ?"),
+            "evidence only moves off the snapshot: {sent:?}"
+        );
+    }
+
+    #[test]
+    fn update_item_errors_when_the_readback_evidence_is_not_what_it_stored() {
+        // the write landed but the read-back carries a concurrent receipt on
+        // top: reporting the snapshot as stored would wash that receipt away
+        let (store, _http) = queue_store(vec![
+            reply(vec![
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([])),
+                ok(json!([item_row("working", Some("old proof"))])),
+            ]),
+            reply(vec![ok_affected(1)]),
+            reply(vec![ok(json!([item_row(
+                "working",
+                Some("old proof\nconcurrent receipt")
+            )]))]),
+        ]);
+        let patch = ItemPatch {
+            title: Some("new title".into()),
+            ..ItemPatch::default()
+        };
+        let err = update_item(&store, "bsr", "jira", "T-1", &patch, 200).unwrap_err();
+        assert!(err.contains("evidence"), "{err}");
     }
 
     #[test]

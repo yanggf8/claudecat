@@ -1924,7 +1924,7 @@ fn tools_row_is_red(row: &Summary, filtered: bool) -> bool {
                     .and_then(|info| info.version.as_deref())
                     .is_some()
             };
-            !tools.cort.as_ref().is_some_and(|c| c.version.is_some())
+            tools.cort.as_ref().is_none_or(|c| c.version.is_none())
                 && !told(&tools.codex)
                 && !told(&tools.turso)
                 && !told(&tools.wrangler)

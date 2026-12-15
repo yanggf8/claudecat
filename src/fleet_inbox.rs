@@ -33,9 +33,9 @@ pub(crate) fn safe_name(name: &str) -> bool {
 fn current_session() -> Result<String, String> {
     let err = "cannot identify tmux session, use --session NAME";
     let pane = std::env::var("TMUX_PANE").map_err(|_| err)?;
-    if !pane
+    if pane
         .strip_prefix('%')
-        .is_some_and(|p| p.parse::<u32>().is_ok())
+        .is_none_or(|p| p.parse::<u32>().is_err())
     {
         return Err(err.into());
     }
