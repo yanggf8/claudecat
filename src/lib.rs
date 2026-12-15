@@ -10,6 +10,7 @@ pub mod fleet_coordinator;
 pub mod fleet_ensure;
 pub mod fleet_host_meta;
 pub mod fleet_keys;
+mod fleet_lease;
 pub mod fleet_nicks;
 pub mod fleet_patrol;
 pub mod fleet_proc;

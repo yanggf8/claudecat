@@ -26,7 +26,7 @@ enum Commands {
         #[command(subcommand)]
         action: GateAction,
     },
-    /// Every machine's resource and Claude session report from Turso (`fleet push` writes this host)
+    /// Fleet reports and 旗艦交接 (fleet coordinator transfer --squad NAME --to HOST/SESSION)
     Fleet {
         #[command(subcommand)]
         action: Option<FleetAction>,
@@ -305,6 +305,9 @@ enum CoordinatorAction {
         /// The squad (1-32 of a-z 0-9 -)
         #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
         squad: String,
+        /// Override the local squad directory for the cort coordinator lease check
+        #[arg(long, value_name = "DIR")]
+        cort_root: Option<String>,
         /// Print the runbook text whole (the hash stands without it)
         #[arg(long)]
         full: bool,
@@ -988,8 +991,13 @@ fn main() {
                     backup,
                     role,
                 } => claudecat::fleet_cmd::coordinator_set(squad, file, backup, role),
-                CoordinatorAction::Show { squad, full, json } => {
-                    claudecat::fleet_cmd::coordinator_show(squad, full, json)
+                CoordinatorAction::Show {
+                    squad,
+                    full,
+                    json,
+                    cort_root,
+                } => {
+                    claudecat::fleet_cmd::coordinator_show(squad, full, json, cort_root.as_deref())
                 }
                 CoordinatorAction::Transfer { squad, to, note } => {
                     claudecat::fleet_cmd::coordinator_transfer(squad, to, note)
