@@ -498,6 +498,7 @@ fn board_messages(rows: &[serde_json::Value], why: &str) -> Result<Vec<BoardMess
 
 /// `llm4cc`, the program that posts and reads (under the PATH of a systemd user unit it is not
 /// on, so `search` is put in front of the PATH: `~/.local/bin` and `~/.cargo/bin`).
+#[derive(Clone)]
 pub struct Llm4cc {
     pub program: PathBuf,
     pub search: Vec<PathBuf>,
@@ -506,7 +507,7 @@ pub struct Llm4cc {
 impl Llm4cc {
     /// The command as it is run: its stdio closed but for what the caller opens, and the search
     /// path in front of the PATH.
-    fn command(&self, args: &[&str]) -> Command {
+    pub(crate) fn command(&self, args: &[&str]) -> Command {
         let mut path: Vec<PathBuf> = self.search.clone();
         if let Some(rest) = std::env::var_os("PATH") {
             path.extend(std::env::split_paths(&rest));
@@ -533,7 +534,7 @@ impl Llm4cc {
 /// `llm4cc` run to its end, its stdout as `command` has it: `Ok` what it wrote there (nothing,
 /// where it is closed); `Err` why its answer cannot be used. Over `POST_TIMEOUT` it is killed
 /// and the read is tried again by the next round.
-fn run(mut command: Command) -> Result<Vec<u8>, String> {
+pub(crate) fn run(mut command: Command) -> Result<Vec<u8>, String> {
     let mut child = command
         .spawn()
         .map_err(|e| format!("llm4cc cannot be run: {e}"))?;
@@ -2009,7 +2010,7 @@ pub fn prefixed(base: &str) -> String {
 /// the first, trimmed, is exactly `Re #<digits>` and the second starts with `To:`; no other
 /// shape. `To:` is read in any case, a BOM at the start of the body is skipped and a CRLF line
 /// end is a line end. The names are the comma-separated ones, trimmed, the empty ones left out.
-fn to_names(body: &str) -> Vec<&str> {
+pub(crate) fn to_names(body: &str) -> Vec<&str> {
     let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     let mut lines = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
     let after_to = |line: &'_ str| -> Option<usize> {
@@ -2816,6 +2817,28 @@ fn board_round(
             }),
         )
     };
+    let save_delivery = |status| {
+        if row.squad.is_none() {
+            return;
+        }
+        let ids: Vec<_> = messages
+            .iter()
+            .filter(|m| unread.contains(&m.0) && crate::fleet_dispatch::explicit(&m.2))
+            .map(|m| m.0)
+            .collect();
+        if !ids.is_empty()
+            && (env.dispatch_delivery)(&crate::fleet_dispatch::Delivery {
+                board: &board,
+                host: &row.host,
+                session,
+                status,
+                ids,
+            })
+            .is_err()
+        {
+            log.line(None, "board-dispatch-delivery-failed");
+        }
+    };
     if confirmed {
         set(state, set_cursor, None, set_told);
         let word = if waker == BoardWaker::Codex {
@@ -2825,6 +2848,11 @@ fn board_round(
         };
         log.line(None, &format!("{word}:#{first}"));
         save_outcome(env, state, log);
+        save_delivery(if waker == BoardWaker::Codex {
+            "responded"
+        } else {
+            "woken"
+        });
         return Some(action);
     }
     if no_response {
@@ -2838,6 +2866,7 @@ fn board_round(
         );
         set(state, set_cursor, None, set_told);
         save_outcome(env, state, log);
+        save_delivery("no-response");
         return Some(action);
     }
     log.line(None, &action);
@@ -2858,6 +2887,7 @@ fn board_round(
             );
         }
         save_outcome(env, state, log);
+        save_delivery("gave-up");
         return Some(format!("gave-up #{first}"));
     }
     set(
@@ -2871,6 +2901,7 @@ fn board_round(
         told,
     );
     save_outcome(env, state, log);
+    save_delivery(if keys_went { "typed" } else { "not-submitted" });
     Some(action)
 }
 
@@ -5716,6 +5747,7 @@ mod tests {
                 say: &no_say,
                 wake: WakeConfig::default(),
                 board: &self.board,
+                dispatch_delivery: &|_| Ok(()),
                 coordinator_board: &no_coordinator_board,
                 supervisor: Supervisor::Present,
             }
@@ -6064,6 +6096,7 @@ mod tests {
                 say: &no_say,
                 wake: WakeConfig::default(),
                 board: &self.board,
+                dispatch_delivery: &|_| Ok(()),
                 coordinator_board: &no_coordinator_board,
                 supervisor: Supervisor::Present,
             }

@@ -54,6 +54,8 @@ enum Commands {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum FleetAction {
+    /// Check the local session's AIB inbox or start a manual Codex with its own reader
+    Inbox(claudecat::fleet_inbox::Inbox),
     /// Collect this machine's snapshot and upsert its row in Turso
     Push {
         /// HTTP timeout in seconds
@@ -791,6 +793,7 @@ fn main() {
         Commands::Status { json } => std::process::exit(gate::status(json)),
         Commands::Fleet { action, json } => std::process::exit(match action {
             None => claudecat::fleet_cmd::show(json),
+            Some(FleetAction::Inbox(args)) => args.run(),
             // a plain push retakes the Windows sleep reading when due (at most once an
             // hour, `fleet_cmd::refresh_sleep_reading`), unless it is the gate's
             // automatic background push, marked at its spawn (`fleet_cmd::push_with`)

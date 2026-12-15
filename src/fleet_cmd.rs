@@ -1606,6 +1606,14 @@ pub fn sessions_cmd(host: Option<String>, squad: Option<String>, json: bool) -> 
     } else {
         println!("{}", supervisor.line(now));
         print!("{}", render_sessions_table(&lines, now));
+        for line in &lines {
+            if line.actual.as_ref().and_then(|a| a.program.as_deref()) == Some("codex")
+                && line.row.is_some()
+                && crate::fleet_inbox::safe_name(&line.session)
+            {
+                println!("  {}/{} Codex：在該主機核對收件名與待讀信 → claudecat fleet inbox --session {}",printable(&line.host),line.session,line.session);
+            }
+        }
     }
     0
 }
@@ -2734,6 +2742,7 @@ fn make_return_typer(
                 eprintln!("{line}")
             }),
             board: &board,
+            dispatch_delivery: &|_| Ok(()),
             coordinator_board: &no_board_sync,
             supervisor: crate::fleet_afk::Supervisor::Present,
         };

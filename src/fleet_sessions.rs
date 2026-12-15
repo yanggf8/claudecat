@@ -1393,7 +1393,7 @@ pub const AIB_NAME_KEY: &str = "AIB_NAME";
 pub const AIB_AUTHOR_KEY: &str = "AIB_AUTHOR";
 
 /// A name aib takes as a reader (`llm4cc`'s own rule): 1-64 of ASCII letters, digits, `-_.@`.
-fn is_aib_name(s: &str) -> bool {
+pub(crate) fn is_aib_name(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))

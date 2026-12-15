@@ -2527,6 +2527,7 @@ pub fn cmd_run() -> i32 {
     }
     // Advisory only, after the heartbeat. Reuse the round's snapshots and
     // never change its status, history or routing based on a cort lease.
+    let mut dispatch_rows = Vec::new();
     if let Ok((rows, _)) = store.squad_rows() {
         let groups = crate::fleet_sessions::squads(&rows);
         if !groups.is_empty() {
@@ -2542,6 +2543,7 @@ pub fn cmd_run() -> i32 {
                 println!("{line}");
             }
         }
+        dispatch_rows = rows;
     }
     // After the result, the history and the heartbeat, before the sleep-state posting:
     // every host this round did not reach is asked once to push, all at the same time,
@@ -2556,7 +2558,7 @@ pub fn cmd_run() -> i32 {
         &push_plan,
         seams.push_timeout.unwrap_or(PUSH_TIMEOUT),
     );
-    // The very end of the round, after the result, the history and the heartbeat succeeded:
+    // After the result, the history and the heartbeat succeeded, before dispatch checks:
     // a change of an always-on host's sleep state is posted once to the patrol watcher, so
     // a round that exits 0 still tells somebody (the lines above stay in this log alone).
     // Nothing of it can delay or lose the writes above, and `code` was decided before it
@@ -2581,11 +2583,12 @@ pub fn cmd_run() -> i32 {
     // never changes.
     post_sleep_changes_bounded(
         store,
-        board,
+        board.clone(),
         me,
         SLEEP_POST_BUDGET,
         sleep_post_outer_timeout(SLEEP_POST_BUDGET),
     );
+    crate::fleet_dispatch::patrol(dispatch_rows, board);
     code
 }
 
@@ -7178,17 +7181,17 @@ mod tests {
     }
 
     /// A round that ran out of budget (`SKIPPED` hosts) asks nobody to push afterwards,
-    /// and says so when it is asked; the push and sleep steps together stay well inside
+    /// and says so when it is asked; the push, sleep and dispatch steps together stay inside
     /// the round's margin.
     #[test]
     fn a_round_out_of_budget_asks_no_host_to_push() {
         assert_eq!(PUSH_TIMEOUT, Duration::from_secs(30));
         assert!(
-            PUSH_TIMEOUT + sleep_post_outer_timeout(SLEEP_POST_BUDGET) < ROUND_MARGIN,
-            "the push step and the sleep posting's outer deadline together ({:?} + {:?}) \
-             are well inside the round's margin ({ROUND_MARGIN:?})",
-            PUSH_TIMEOUT,
-            sleep_post_outer_timeout(SLEEP_POST_BUDGET)
+            PUSH_TIMEOUT
+                + sleep_post_outer_timeout(SLEEP_POST_BUDGET)
+                + crate::fleet_dispatch::BUDGET
+                < ROUND_MARGIN,
+            "push, sleep posting and dispatch checks must fit the round margin"
         );
         let hosts = vec![host_row("mac", "u@mac", true)];
         let mut round = Round::default();

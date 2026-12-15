@@ -263,6 +263,8 @@ pub struct Env<'a> {
     pub wake: crate::fleet_wake::WakeConfig,
     /// Where a notice of a row that cannot be woken is posted.
     pub board: &'a dyn crate::fleet_wake::Board,
+    /// Best-effort delivery metadata after a directed wake. Never an acceptance.
+    pub dispatch_delivery: &'a dyn Fn(&crate::fleet_dispatch::Delivery) -> Result<(), String>,
     /// Mirrors one board wake read into the coordinator tables
     /// (`fleet_coordinator::sync_board` over Turso in production): the source
     /// health (`aib:<board>`, ok or the error kind) and, on a successful read,
@@ -3412,6 +3414,7 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
             eprintln!("{line}")
         }),
         board: &board,
+        dispatch_delivery: &|d| crate::fleet_dispatch::record(&store()?, d),
         coordinator_board: &coordinator_board,
         // read once per ensure run, not per row
         supervisor: crate::fleet_afk::read_at(clock.now()),
@@ -4491,6 +4494,7 @@ mod tests {
         /// that a test of anything else of a boot sees no key and no wait of the wake.
         boot_wakes: Cell<bool>,
         /// Every board-wake coordinator mirror a run attempted, in order.
+        deliveries: RefCell<Vec<(Vec<u64>, &'static str)>>,
         coordinator_syncs: RefCell<Vec<crate::fleet_coordinator::BoardSync>>,
         /// The coordinator mirror fails (Turso cannot be written).
         coordinator_fails: Cell<bool>,
@@ -4602,6 +4606,7 @@ mod tests {
                 aib_env_allow: Cell::new(false),
                 on_board_read: RefCell::new(None),
                 boot_wakes: Cell::new(false),
+                deliveries: RefCell::default(),
                 coordinator_syncs: RefCell::new(Vec::new()),
                 coordinator_fails: Cell::new(false),
             }
@@ -4760,6 +4765,10 @@ mod tests {
                 say: &|l| said.borrow_mut().push(l.to_owned()),
                 wake: self.wake_config.get(),
                 board: &FakeBoard(self),
+                dispatch_delivery: &|d| {
+                    self.deliveries.borrow_mut().push((d.ids.clone(), d.status));
+                    Ok(())
+                },
                 coordinator_board: &|sync: &crate::fleet_coordinator::BoardSync| {
                     if self.coordinator_fails.get() {
                         return Err("cannot reach Turso".to_owned());
@@ -10358,6 +10367,26 @@ mod tests {
         c.push(json!({"type": "null"}));
         c.push(text(wake_on));
         c
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn manual_dispatch_records_codex_delivery_only_for_explicit_jobs() {
+        let h = H::new();
+        codex_on_board(&h);
+        h.w.enter_works_on_screen.set(true);
+        let row = || board_cells_squad("bsr", "aib:claude-code:catgpu", "bsr");
+        board_reply(&h, vec![board_msg(100, "boss", "other")]);
+        wake_run(&h, row());
+        board_reply(
+            &h,
+            vec![
+                (101, "boss".into(), "To: catgpu\n[dispatch] task".into()),
+                board_msg(102, "boss", "catgpu"),
+            ],
+        );
+        wake_run(&h, row());
+        assert_eq!(*h.deliveries.borrow(), [(vec![101], "responded")]);
     }
 
     #[cfg(target_os = "linux")]

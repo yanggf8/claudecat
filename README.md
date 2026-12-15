@@ -416,6 +416,28 @@ aib 的讀取紀錄用 `AIB_NAME` 的**第一個**名字當讀者，所以 sessi
   - 只看：不重啟、不 signal 任何程序。改了名字設定要套用，還是等那個 session 由人工（或它結束後由 ensure）重起。
 - **儲存與遷移**：表多兩欄 `group_name TEXT`（`group` 是 SQL 關鍵字，不能當欄名）與 `aib_aliases TEXT NOT NULL DEFAULT '[]'`（JSON 陣列，順序照給的）。新建的表直接就有；舊表在 `fleet sessions`、`fleet sessions set` 或 `fleet` 時走 squad 同一條 ALTER 路徑補上，舊列讀成無群組、`[]`。`fleet ensure` 讀這兩欄（本機副本多這兩格），表上還沒有時它自己補——和 `env` 一樣，不碰 `squad`／`flagship`、不建一隊一旗艦索引。儲存格不合規（`group_name` 不是文字（NULL 除外，NULL 是沒有群組）、或 `aib_aliases` 是 NULL、不是文字、不是字串的 JSON 陣列）時該列 `invalid` 並指名是哪一欄；文字讀得出來但違反群組／alias 名稱規則的（`group_name` 有大寫、`aib_aliases` 含逗號之類），讀取端驗證時一樣是 `invalid` 並指名規則。舊版 binary 的 UPSERT 不 `SET` 這兩欄，所以在舊版機器上 `set` 同一列**不會清掉**已存的 group／alias；它新增的列是無群組、`[]`。
 
+### 手動啟動 Codex 與查信
+
+在已登記的 tmux pane 內可省略 `--session`。在已經開好的 Codex 內執行第一行，或在 shell 執行第二行啟動 Codex。
+
+```sh
+claudecat fleet inbox --session bsrthink --json
+claudecat fleet inbox --session bsrthink --codex -- resume
+```
+
+`inbox` 會查本機登記，包含停用自啟的列。它用 AIB 自己的 `pending --to-me` 核對主機別名，併入目前的 `AIB_NAME`、session、群組、別名、列上的收件設定與 wake-on 地址，排除同機其他 session 的名字。stderr 列出目前程序的有效名稱、缺少的名稱、合併結果及可直接執行的 `aib pending` 指令。請在要檢查的 Codex 內執行，外部 shell 只能看到自己的環境。
+
+預設查所有板，可用 `--board agent-portal-tpm` 限定一板。合併後一次查詢，由 AIB 去重，固定用 session 名當 reader，查詢不寫已讀。若無法核對主機別名，會印出警告。已開啟的 Codex 保留原環境。`--codex` 只為新程序設定 `AIB_NAME`（session 排第一）和 `AIB_AUTHOR`（session 名），不改全機設定或自啟狀態。
+
+### 明確派工的逾時通知
+
+當值的 `fleet patrol` 每輪在心跳後掃描各小隊 `--wake-on` 指定的板。首次以板尾建立基準，之後用專用 reader `claudecat-dispatch` 追蹤新訊息。小隊中停用自啟的 session 也納入，巡檢不會因此開啟或操作該 pane。主備巡檢程序可各設 `CLAUDECAT_DISPATCH_TIMEOUT_SECS`（正整數，預設 1800），從發文時計算，最早於逾時後的下一輪通知。
+
+- `To:` 必須能唯一對應小隊成員的 session、別名或該板的 wake-on 收件名。首行內文用 `[dispatch]`、`[派工]`、`派工：` 或 `NUC 派工給 bsrthink` 等明確格式。一般公告與 `all`、`*` 廣播略過。
+- 收件人以 session 名或可辨識的身分回覆 `Re #訊息ID` 並附內文，即停止追蹤。原派工者可同樣回覆，內文以 `[cancel]`、`取消` 或 `撤回` 開頭。同機多個 session 請用 `aib post ... --author bsrthink --reply-to 9708` 明示作者。打字、畫面回應、idle、讀取進度都不算回覆。
+- 通知前重查該小隊的旗艦。沒有唯一且啟用的旗艦就保留待辦。通知送到旗艦 wake-on 的第一個有效地址，未設定時用原板與旗艦 session 名。通知含板名、訊息 ID、收件名、最後一次喚醒結果和讀取進度，無紀錄時標示 `unknown`。
+- 共用 Turso 的 `claudecat_fleet_dispatch_watch` 保存游標與待回覆資料，`claudecat_fleet_dispatch_delivery` 保存送達狀態，兩者都不保存內文。巡檢讀完分頁才告警。發送前以條件更新取得唯一發送權，避免重啟、主備重疊或交接重送。若發送結果不明，巡檢記錄 `dispatch notice unconfirmed`，不自動重送。取得發送權後若程序中斷，這次通知可能漏送。
+
 ### 分隊（squad）
 
 期望清單的每一列可以屬於一個隊（例如 bsr 隊、saleslead 隊），每隊最多一個旗艦。隊**只是編組資訊**：`fleet ensure` 與巡檢照舊只看 `enabled`，隊與旗艦不影響誰被補起、怎麼補。

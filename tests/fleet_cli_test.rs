@@ -16434,3 +16434,193 @@ echo 4.173.1 > "$HOME/current-version"
     assert!(rc == 0 && out.contains("already-current"), "{out}");
     assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
 }
+
+#[test]
+fn manual_inbox_scopes_codex_and_keeps_two_disabled_sessions_separate() {
+    let rig = PatrolRig::new();
+    for session in ["alpha", "beta"] {
+        let (rc, _, err) = set_in(
+            &rig.db,
+            &this_host(),
+            session,
+            &["--disable", "--group", "bsr", "--aib-alias", "thinkpad"],
+        );
+        assert_eq!(rc, 0, "{err}");
+    }
+    write_program(
+        &rig.path_of("bin/llm4cc"),
+        r#"#!/bin/sh
+[ "$1 $2 $3" = "board pending --all-boards" ] || exit 8
+[ -z "$AIB_NAME" ] || exit 9
+if [ "$4" = --to-me ]; then echo '{"to":["thinkpad","Thinkpade15"]}'; exit; fi
+[ "$4 $6 $8" = "--to --reader --json" ] || exit 10
+[ "$5" = "$7,bsr,thinkpad,Thinkpade15" ] || exit 11
+# One pending call per reader. #1 is broadcast, #2 is To: alpha,thinkpad-team.
+echo "$7" >> "$HOME/readers"
+case "$7" in
+alpha) if [ -f "$HOME/alpha-read" ]; then echo '[]'; else echo '[1,2]'; fi;;
+beta) echo '[1]';;
+*) exit 12;;
+esac
+"#,
+    );
+    write_program(
+        &rig.path_of("bin/codex"),
+        "#!/bin/sh\necho \"$AIB_NAME $AIB_AUTHOR $*\"\n",
+    );
+    write_program(
+        &rig.path_of("bin/tmux"),
+        r#"#!/bin/sh
+[ "$*" = "display-message -p -t %23 #{session_name}" ] || exit 3
+echo beta
+"#,
+    );
+    let pane = rig
+        .command(&rig.db.stub.url, &["fleet", "inbox", "--codex"])
+        .env("TMUX_PANE", "%23")
+        .env_remove("AIB_NAME")
+        .output()
+        .unwrap();
+    assert_eq!(code(&pane), 0, "{}", text(&pane.stderr));
+    assert_eq!(
+        text(&pane.stdout).trim(),
+        "beta,bsr,thinkpad,Thinkpade15 beta"
+    );
+    let query = |name: &str, args: &[&str]| {
+        let o = rig
+            .command(&rig.db.stub.url, &["fleet", "inbox", "--session", name])
+            .args(args)
+            .env(
+                "AIB_NAME",
+                if name == "alpha" {
+                    "thinkpad,beta"
+                } else {
+                    "thinkpad,alpha"
+                },
+            )
+            .output()
+            .unwrap();
+        assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+        assert!(text(&o.stderr).contains(&format!("missing={name},bsr,Thinkpade15")));
+        assert!(text(&o.stderr).contains(&format!("--reader {name} --json")));
+        text(&o.stdout).trim().to_owned()
+    };
+    assert_eq!(query("alpha", &["--json"]), "[1,2]");
+    std::fs::write(rig.path_of("alpha-read"), "2").unwrap();
+    assert_eq!(query("alpha", &["--json"]), "[]");
+    assert_eq!(query("beta", &["--json"]), "[1]");
+    assert_eq!(
+        query("beta", &["--codex", "--", "resume"]),
+        "beta,bsr,thinkpad,Thinkpade15 beta resume"
+    );
+    assert_eq!(
+        std::fs::read_to_string(rig.path_of("readers")).unwrap(),
+        "alpha\nalpha\nbeta\n"
+    );
+}
+
+#[test]
+fn manual_dispatch_patrol_follows_transfer_and_reserves_a_single_notice() {
+    let rig = PatrolRig::new();
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    assert_eq!(code(&rig.assign(".", "gpu")), 0);
+    for (host, session, opts) in [
+        (
+            "nuc",
+            "leader",
+            &["--squad", "bsr", "--flagship", "--wake-on", "aib:work:NUC"][..],
+        ),
+        (
+            "gpu",
+            "next",
+            &["--squad", "bsr", "--wake-on", "aib:work:GPU"],
+        ),
+        (&me, "alpha", &["--squad", "bsr", "--disable"]),
+        (&me, "beta", &["--squad", "bsr", "--disable"]),
+    ] {
+        let (rc, _, err) = set_in(&rig.db, host, session, opts);
+        assert_eq!(rc, 0, "{err}");
+    }
+    let bin = rig.path_of("bin/llm4cc");
+    write_program(
+        &bin,
+        r#"#!/bin/sh
+case "$2" in
+read)
+[ "$6 $7 $8" = "--reader claudecat-dispatch --json" ] || exit 1
+case "$4 $5" in
+"--last 1") echo '{"board":"work","messages":[],"truncated":false}';;
+"--since 0") cat "$HOME/page";;
+"--since 5") cat "$HOME/replies";;
+"--since 9") echo '{"board":"work","messages":[],"truncated":false}';;
+*) exit 3;;
+esac;;
+pending) echo '{"boards":[{"board":"work","receipt":99}]}';;
+post) echo "$*" >> "$HOME/posts";;
+*) exit 4;;
+esac
+"#,
+    );
+    let patrol = |timeout: &str| {
+        let o = rig
+            .command(&rig.db.stub.url, &["fleet", "patrol"])
+            .env("CLAUDECAT_LLM4CC", &bin)
+            .env("CLAUDECAT_DISPATCH_TIMEOUT_SECS", timeout)
+            .output()
+            .unwrap();
+        assert_eq!(code(&o), 0, "{} {}", text(&o.stdout), text(&o.stderr));
+        assert!(
+            !text(&o.stderr).contains("dispatch check"),
+            "{}",
+            text(&o.stderr)
+        );
+    };
+    patrol("1");
+    let messages: Vec<_> = [
+        ("boss", "To: alpha\nNUC 派工給 alpha（Codex）"),
+        ("boss", "To: beta\n[dispatch] do it"),
+        ("boss", "To: alpha\n派工：測試"),
+        ("boss", "To: all\n[dispatch] everyone"),
+        ("boss", "To: alpha\n公告 派工給大家"),
+        ("beta", "To: boss\nRe #2\n收到"),
+        ("boss", "Re #3\nTo: alpha\n取消"),
+        ("beta", "Re #1\n已讀"),
+        ("claudecat@patrol", "Re #1\nresponded"),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (author, body))| json!({"id":i+1,"author":author,"body":body,"created_at":1000}))
+    .collect();
+    std::fs::write(
+        rig.path_of("page"),
+        json!({"board":"work","messages":&messages[..5],"truncated":true}).to_string(),
+    )
+    .unwrap();
+    patrol("1");
+    assert!(!rig.path_of("posts").exists());
+    std::fs::write(
+        rig.path_of("replies"),
+        json!({"board":"work","messages":&messages[5..],"truncated":false}).to_string(),
+    )
+    .unwrap();
+    patrol("9999999999");
+    rig.db.conn.lock().unwrap().execute(
+        "INSERT INTO claudecat_fleet_dispatch_delivery VALUES ('work','1',?,'alpha','responded')",
+        [&me]).unwrap();
+    assert!(!rig.path_of("posts").exists());
+    let (rc, _, err) = coord(&rig.db, &["transfer", "--squad", "bsr", "--to", "gpu/next"]);
+    assert_eq!(rc, 0, "{err}");
+    patrol("1");
+    patrol("1");
+    let posts = std::fs::read_to_string(rig.path_of("posts")).unwrap();
+    assert_eq!(posts.lines().count(), 1, "{posts}");
+    assert!(
+        posts.contains("board post work --to GPU")
+            && posts.contains("work #1 收件名=alpha")
+            && posts.contains("delivery=responded receipt=read"),
+        "{posts}"
+    );
+}
