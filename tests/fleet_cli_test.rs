@@ -16259,3 +16259,176 @@ echo '{report}'
         "{out}"
     );
 }
+
+fn wrangler_inventory(path: &str) -> claudecat::fleet_tools::Tools {
+    let mut tools = known_tools();
+    let mut wrangler = tool_info(Some("4.85.0"), Some(true), Some("2020-01-02T03:04:05.123Z"));
+    wrangler.path = Some(path.into());
+    tools.wrangler = Some(wrangler);
+    tools
+}
+
+#[test]
+fn wrangler_pin_preview_is_read_only_and_one_failed_host_does_not_block_another() {
+    let rig = PatrolRig::new();
+    for host in ["a", "b", "sleeping"] {
+        rig.host(host, &format!("u@{host}"));
+        put_row_tools(
+            &rig.db,
+            host,
+            if host == "sleeping" { 999999 } else { 1 },
+            Some(wrangler_inventory(
+                "/home/u/.nvm/versions/node/v24.3.0/bin/wrangler",
+            )),
+        );
+    }
+    mark_asleep(&rig.db, "sleeping");
+    put_row_tools(&rig.db, "mac", 1, Some(known_tools()));
+    let ssh = rig.path_of("bin/upgrade-ssh");
+    write_program(
+        &ssh,
+        r#"#!/bin/sh
+echo "$*" >> "$HOME/upgrade-log"
+case "$*" in
+  *"u@a "*) echo 'SECRET-SSH-OUTPUT'; exit 255;;
+  *"u@b ~/.cargo/bin/claudecat fleet tools apply-wrangler 4.123.4 "*) echo 'WRANGLER {"before":"4.85.0","after":"4.123.4","status":"verified"}';;
+  *) exit 1;;
+esac
+"#,
+    );
+    let run = |args: &[&str]| {
+        rig.command(&rig.db.stub.url, args)
+            .env("CLAUDECAT_SSH_PROGRAM", &ssh)
+            .output()
+            .unwrap()
+    };
+    let upgrade = &["fleet", "tools", "upgrade", "wrangler"];
+    assert_ne!(code(&run(upgrade)), 0);
+    for bad in ["latest", "1.1.1;id", "1.1.1-rc", "04.0.0"] {
+        assert_ne!(code(&run(&["fleet", "tools", "pin", "wrangler", bad])), 0);
+    }
+    assert_eq!(
+        code(&run(&["fleet", "tools", "pin", "wrangler", "4.123.4"])),
+        0
+    );
+    let o = run(&["fleet", "tools", "upgrade", "wrangler", "--dry-run"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    assert!(
+        out.contains("target=4.123.4")
+            && out.contains("pending-asleep")
+            && out.contains("skipped-absent"),
+        "{out}"
+    );
+    assert!(!rig.path_of("upgrade-log").exists());
+    let o = run(upgrade);
+    assert_eq!(code(&o), 1);
+    let out = text(&o.stdout);
+    assert!(
+        out.contains("ssh-failed")
+            && out.contains("after=4.123.4 verified")
+            && out.contains("ok=1 skipped=2 failed=1"),
+        "{out}"
+    );
+    assert!(!out.contains("SECRET"));
+    assert_eq!(
+        std::fs::read_to_string(rig.path_of("upgrade-log"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn wrangler_expiry_surfaces_in_tools_and_patrol_without_hiding_ensure_failures() {
+    let rig = PatrolRig::new();
+    rig.host(&this_host(), "u@me");
+    rig.host("gpu", "u@gpu");
+    put_row_tools(&rig.db, "gpu", 1, Some(wrangler_inventory("/x")));
+    rig.session("gpu", "work", 1);
+    let out = text(&rig.run(&["fleet", "tools"]).stdout);
+    assert!(out.contains("gpu: Wrangler EXPIRED 2020-01-02"), "{out}");
+    let json: Value =
+        serde_json::from_slice(&rig.run(&["fleet", "tools", "--json"]).stdout).unwrap();
+    assert!(json[0]["wrangler_attention"]
+        .as_str()
+        .unwrap()
+        .contains("EXPIRED"));
+    assert_eq!(code(&rig.assign(".", "gpu")), 0);
+    let o = rig.run(&["fleet", "patrol"]);
+    let out = text(&o.stdout);
+    assert_eq!(code(&o), 0, "{out}");
+    assert!(
+        out.contains("gpu: attention") && out.contains("owner:") && out.contains("wrangler login"),
+        "{out}"
+    );
+    assert_eq!(said_of(&rig.result(), "gpu").unwrap().0, json!("attention"));
+    std::fs::write(rig.ssh.join("exit/u@gpu"), "1\n").unwrap();
+    let o = rig.run(&["fleet", "patrol"]);
+    assert_eq!(code(&o), 1);
+    assert!(text(&o.stdout).contains("EXPIRED"));
+    assert_ne!(said_of(&rig.result(), "gpu").unwrap().0, json!("attention"));
+}
+
+#[test]
+fn wrangler_local_upgrade_uses_matching_nvm_prefix_and_gate_and_is_idempotent() {
+    use std::os::unix::fs::symlink;
+    let rig = PatrolRig::new();
+    let root = rig.path_of(".nvm/versions/node/v24.1.0");
+    let bin = root.join("bin");
+    let lib = root.join("lib/node_modules/wrangler/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    let program = bin.join("wrangler");
+    let v = rig.path_of("current-version");
+    std::fs::write(&v, "4.85.0\n").unwrap();
+    write_program(
+        &lib.join("wrangler.js"),
+        "#!/bin/sh\n[ \"$*\" = --version ] || exit 2\ncat \"$HOME/current-version\"\n",
+    );
+    symlink("../lib/node_modules/wrangler/bin/wrangler.js", &program).unwrap();
+    write_program(&bin.join("node"), "#!/bin/sh\nexit 1\n");
+    write_program(
+        &bin.join("npm"),
+        r#"#!/bin/sh
+echo "$*" >> "$HOME/npm-log"
+echo 'npm-internal-secret'
+[ "$*" = "install --global --prefix $HOME/.nvm/versions/node/v24.1.0 --no-audit --no-fund --engine-strict wrangler@4.173.1" ] || exit 2
+echo 4.173.1 > "$HOME/current-version"
+"#,
+    );
+    put_row_tools(
+        &rig.db,
+        &this_host(),
+        1,
+        Some(wrangler_inventory(program.to_str().unwrap())),
+    );
+    let run = |minimum: &str| {
+        let o = rig
+            .command(
+                &rig.db.stub.url,
+                &[
+                    "fleet", "tools", "upgrade", "wrangler", "--host", ".", "--to", "4.173.1",
+                ],
+            )
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("CLAUDECAT_MIN_AVAILABLE_MB", minimum)
+            .env("CLAUDECAT_MAX_LOAD", "100000")
+            .env("CLAUDECAT_MAX_MEM_PRESSURE", "100")
+            .output()
+            .unwrap();
+        let out = format!("{} {}", text(&o.stdout), text(&o.stderr));
+        assert!(!out.contains("npm-internal-secret"));
+        (code(&o), out)
+    };
+    let log = rig.path_of("npm-log");
+    let (rc, out) = run("999999999");
+    assert!(rc == 1 && out.contains("gate-denied"), "{out}");
+    assert!(!log.exists());
+    let (rc, out) = run("1");
+    assert!(rc == 0 && out.contains("after=4.173.1 verified"), "{out}");
+    let (rc, out) = run("1");
+    assert!(rc == 0 && out.contains("already-current"), "{out}");
+    assert_eq!(std::fs::read_to_string(log).unwrap().lines().count(), 1);
+}

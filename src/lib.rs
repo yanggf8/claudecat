@@ -24,6 +24,7 @@ pub mod fleet_tools;
 pub mod fleet_view;
 pub mod fleet_wake;
 pub mod fleet_wake_timer;
+pub mod fleet_wrangler;
 pub mod fleet_wsl;
 pub mod gate;
 pub mod gate_cpu_busy;

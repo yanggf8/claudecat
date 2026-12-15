@@ -198,7 +198,10 @@ enum FleetAction {
     Cort(claudecat::fleet_cort::Rollout),
     /// The cort, codex, turso, wrangler and agy versions each machine reports, and whether codex,
     /// turso and wrangler are logged in
+    #[command(args_conflicts_with_subcommands = true)]
     Tools {
+        #[command(subcommand)]
+        action: Option<claudecat::fleet_wrangler::Action>,
         /// Only this host's tools (`.` is this machine)
         #[arg(long)]
         host: Option<String>,
@@ -1061,6 +1064,11 @@ fn main() {
             },
             Some(FleetAction::Cort(action)) => claudecat::fleet_cmd::cort_rollout(action),
             Some(FleetAction::Tools {
+                action: Some(action),
+                ..
+            }) => action.run(),
+            Some(FleetAction::Tools {
+                action: None,
                 host,
                 check_ssh,
                 json,

@@ -1068,6 +1068,15 @@ pub fn render_tools_table(rows: &[Summary]) -> String {
     if any(State::Stale) {
         out.push_str("STALE = no report for longer than the limit, nothing is known of now\n");
     }
+    let now = crate::gate::unix_now();
+    for row in sorted {
+        if let Some(note) = crate::fleet_wrangler::expiry(row.tools.as_ref(), now) {
+            out.push_str(&format!(
+                "{}: {note}\n",
+                crate::fleet_sessions::printable(&row.host)
+            ));
+        }
+    }
     out
 }
 
@@ -1486,7 +1495,7 @@ mod tests {
                 Some(tool_info(
                     Some("4.131.2"),
                     Some(false),
-                    Some("2027-01-02T03:04:05Z"),
+                    Some("2020-01-02T03:04:05Z"),
                 )),
                 Some(Some(tool_info(Some("1.5.28"), None, None))),
             ),
@@ -1506,7 +1515,11 @@ mod tests {
         );
         let out = render_tools_table(&[mixed, unsure, old]);
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 4, "{out}");
+        assert_eq!(lines.len(), 5, "{out}");
+        assert!(
+            lines[4].contains("b-mixed: Wrangler EXPIRED 2020-01-02"),
+            "{out}"
+        );
         assert_eq!(
             lines[0].split_whitespace().collect::<Vec<_>>(),
             ["HOST", "AGE", "CODEX", "TURSO", "WRANGLER", "AGY"]
@@ -1519,7 +1532,7 @@ mod tests {
         assert!(lines[2].contains("0.174.0 in"), "{}", lines[2]);
         assert!(lines[2].contains("absent"), "{}", lines[2]);
         assert!(
-            lines[2].contains("4.131.2 out exp 2027-01-02"),
+            lines[2].contains("4.131.2 out exp 2020-01-02"),
             "{}",
             lines[2]
         );

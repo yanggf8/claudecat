@@ -188,7 +188,10 @@ pub(crate) fn collect_tools_within(budget: Duration) -> Option<Tools> {
 /// first (the bin directory of the nvm shim that needs its sibling `node`), then the PATH in
 /// effect `base`. A bare name, or a relative one, has no directory to add, so `base` stands;
 /// no base and nothing to add is the empty PATH, which the caller runs without an override.
-fn path_for_program(program: &str, base: Option<&std::ffi::OsStr>) -> std::ffi::OsString {
+pub(crate) fn path_for_program(
+    program: &str,
+    base: Option<&std::ffi::OsStr>,
+) -> std::ffi::OsString {
     let path = Path::new(program);
     if path.is_absolute() {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -235,7 +238,11 @@ fn agy_program(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> String {
 /// probe that failed, where a file in none of the places is absent. Nowhere at all, the bare name
 /// is run, and the runner's not-found is the absent above. The result is resolved once per tool
 /// and shared by its version and login probes, so the two can never disagree about the binary.
-fn tool_program(name: &str, path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> String {
+pub(crate) fn tool_program(
+    name: &str,
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> String {
     if let Some(found) = crate::gate::find_executable_on_path(name, path) {
         return found.to_string_lossy().into_owned();
     }
@@ -655,7 +662,7 @@ pub fn ssh_check_with_runner(
 
 /// The ssh program a check runs: the tests' seam (`CLAUDECAT_SSH_PROGRAM`, the patrol's own,
 /// only under the tests' gate), else the `ssh` on this process's PATH.
-fn ssh_program() -> String {
+pub(crate) fn ssh_program() -> String {
     if std::env::var("CLAUDECAT_TEST_SEAMS").as_deref() == Ok("1") {
         if let Ok(program) = std::env::var("CLAUDECAT_SSH_PROGRAM") {
             if !program.is_empty() {

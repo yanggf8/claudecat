@@ -550,7 +550,7 @@ pub(crate) fn run_phase<T: Send + 'static>(
 /// Every machine's last row. `limit` tells the report stale limit in seconds; it is asked only
 /// once the rows are there. `fleet pick` gives the default without reading the setting: it takes
 /// a STALE row exactly as an IDLE one, so the limit changes nothing it says.
-fn summaries(limit: fn() -> u64) -> Result<Vec<Summary>, String> {
+pub(crate) fn summaries(limit: fn() -> u64) -> Result<Vec<Summary>, String> {
     let config = config()?;
     let store = Store {
         config,
@@ -1496,7 +1496,7 @@ pub(crate) fn host_arg(host: &str) -> Result<String, String> {
 }
 
 /// `updated_at`, the same clock `fleet push` stamps `collected_at` with.
-fn now() -> String {
+pub(crate) fn now() -> String {
     crate::fleet::rfc3339_utc(crate::gate::unix_now())
 }
 
@@ -1932,9 +1932,20 @@ fn tools_row_is_red(row: &Summary, filtered: bool) -> bool {
 /// expected-asleep exemption described there.
 fn show_tools(rows: &[Summary], json: bool, filtered: bool) -> i32 {
     if json {
+        let now = crate::gate::unix_now();
+        let rendered: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let mut value = serde_json::json!(row);
+                if let Some(note) = crate::fleet_wrangler::expiry(row.tools.as_ref(), now) {
+                    value["wrangler_attention"] = note.into();
+                }
+                value
+            })
+            .collect();
         println!(
             "{}",
-            serde_json::to_string_pretty(rows).unwrap_or_else(|_| "[]".into())
+            serde_json::to_string_pretty(&rendered).unwrap_or_else(|_| "[]".into())
         );
     } else {
         print!("{}", render_tools_table(rows));

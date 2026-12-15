@@ -217,7 +217,27 @@ ClaudeCat 不自動派工：`fleet pick` 只是「哪台放得下」的查詢，
 | `claudecat fleet pick --checkout DIR --cap NAME` | 可重複指定，每個 checkout 與 capability 都必須符合；checkout 使用 `~/…` 或本機 HOME 下的絕對路徑。未回報 checkout 或沒有可用 hosts 列的主機不符合；要求 capability 時 hosts 表讀不到則 exit 1。路徑不合法則 exit 2 |
 | `claudecat fleet pick --kind gradle\|other` | **已棄用，保留一個版本。** 等於 `--need-mb 3072 --need-load 1`（gradle）或 `--need-mb 1024 --need-load 0`（other）；明寫的 `--need-mb`／`--need-load` 蓋過對應的預設，並在 stderr 印一行提示改用哪兩個旗標。提示裡的是這次實際的需求值：被蓋過的那一個照旗標的值印，照著提示改寫不會改變需求 |
 | `claudecat fleet tools [--host H] [--check-ssh] [--json]` | 每台的 codex／turso／wrangler／agy 版本（前三者加登入狀態）一張表（只需回報；偵測到版本不一致只標 `*`，登入失效只顯示，不會自動升級或重新登入）。agy 只回報版本，不探測登入（沒有不花額度的探測法，`agy -p` 會跑模型），它的格子只有版本、沒有登入後綴。`--host .` 是本機即時收集（同 `fleet push` 的收集，本機還沒 push 過也看得到，不讀資料庫裡的舊列）。顯示中的主機過舊（`STALE`）、或該台的工具全都不知道（整列沒有 `tools`、或四個工具的版本全都沒回報出來）時 exit 1（表與 `--json` 照常印出）；其餘 exit 0。但未篩選（全部主機）時，期望睡眠（`fleet asleep`）的主機兩者都不算紅（睡著本身就是沒有新資料的原因，AGE 的 `*` 已標示）；明確以 `--host` 指定該主機時不豁免，照常算紅。沒這台主機或還沒有機器回報過時也 exit 1。`--check-ssh` 必須搭配 `--host`（`.` 同樣算）：它對該主機的 hosts 表位址發一次非互動 SSH（總逾時 20 秒），在遠端預設 shell 裡逐一 `command -v` 四個工具、找得到才跑 `--version`（不 source 任何 rc、不改遠端設定、不問登入、不送模型請求），結果寫進該列的 `ssh_check`（JSON）：`{"host": ..., "status": "ok"|"unreachable"|"timeout", "tools": {<工具>: {"status": "ok"|"missing"|"failed", "version": ...}}}`，表格則印在該主機列的下方。整體 `unreachable`（SSH 連不上／認證失敗，exit 255）或 `timeout`、或任一工具 `missing`／`failed` 時 exit 1（表與 JSON 照常印出），與上面的紅燈規則併計。工具在那台登入了、互動 shell 裡也有，但非互動 SSH 的 PATH 找不到它（nvm 只在互動 shell 初始化時就是這種）時，`tools` 的登入狀態與 `ssh_check` 的 `missing` 同時顯示。主機在 hosts 表沒有可用位址時錯誤退出並指出主機名，不猜位址。不給 `--check-ssh` 時不發任何 SSH 連線，行為與之前完全一致 |
+| `claudecat fleet tools pin wrangler X.Y.Z` | 把固定版本寫入艦隊共用設定，不安裝 |
+| `claudecat fleet tools upgrade wrangler [--host H] [--to X.Y.Z] [--dry-run]` | 預演或逐台更新已安裝的 nvm 全域 Wrangler，詳見下方 |
 | `claudecat fleet config install`、`claudecat fleet config status` | 把 binary 內嵌、repo `config/claude/` 裡的那些份（`CLAUDE.md`、`agents/` 下的 `agy-reviewer`、`fullstack-engineer`、`software-troubleshooter`，以及 CODER workflow skills `skills/coder-*/`）同步到本機 claude 設定目錄（`$CLAUDE_CONFIG_DIR` 絕對路徑，否則 `~/.claude`）：`install` 逐份寫入——不存在就寫、相同就報 `unchanged`、不同就先把舊檔按原相對路徑備份到 `<設定目錄>/backups/claudecat-config-<時間戳>/` 再寫入，一行一份；`status` 只讀比對（`ok`／`differ`／`missing`），全部 `ok` 才 exit 0，任何 drift 或缺少 exit 1。刻意不碰 `settings.json`、`settings.local.json`、`projects/` 與 hook（hook 歸 cort），也不刪任何額外檔案 |
+
+**Wrangler 版本與登入（#20）**
+
+先用 `claudecat fleet tools upgrade wrangler --dry-run --to 4.173.1` 檢查每台的來源、版本與計畫。預演只查快照與設定，不發 SSH、不啟動 npm、不修改目標版本。沒設定版本也沒給 `--to` 時，預演用 4.173.1 當範例，正式執行會拒絕。選定版本後可依序執行以下指令。
+
+```sh
+claudecat fleet tools pin wrangler 4.173.1
+claudecat fleet tools upgrade wrangler --host . --dry-run
+claudecat fleet tools upgrade wrangler --host .
+claudecat fleet tools upgrade wrangler
+claudecat fleet tools
+```
+
+- `pin` 寫入 `claudecat_fleet_settings` 的 `wrangler_version` 設定。`--to` 只覆蓋這一輪，兩者都只接受完整版本。正式執行會安裝指定版本，指定較舊版本也會生效。先在各機安裝支援此指令的 claudecat。
+- 清單來自 fleet 快照，包括本機。過期或狀態不明的主機不操作，預期睡眠者列為 `pending-asleep`，未安裝者列為 `skipped-absent`。用 `fleet push` 補齊新快照。可從 `fleet tools --json` 的 `tools.wrangler.path` 查探測來源。先找 PATH，再找家目錄的 .local/bin、.cargo/bin 和最新有 Wrangler 的 nvm bin。
+- 本機直接執行，遠端透過巡檢使用的 SSH 位址和固定命令。目標機比對主機名和完整路徑，只接受 `~/.nvm/versions/node/vX.Y.Z/bin/wrangler` 指向同一版 Node 的全域 Wrangler。專案 `node_modules/.bin`、npx 快取、其他來源都不處理。專案版本由自己的 lockfile 管理。
+- 同版回報 `already-current`，其餘透過 `gate run --kind build` 執行同一 prefix 的 npm 全域安裝，驗證版本並更新快照。個別失敗繼續下一台，結尾彙總，有失敗時 exit 1。若執行結果不明或快照更新失敗，先到目標機用 `fleet tools --host .` 核對，再執行 `fleet push`。
+- `fleet tools` 按快照的 UTC 到期日顯示 `EXPIRED` 或 30 天內的 `EXPIRING`，JSON 另有 `wrangler_attention`。巡檢將正常列改列為 `attention`，保留原有錯誤及退出碼。到期日無法判斷自動刷新是否成功，請 owner 在該主機確認登入，必要時自行執行 `wrangler login`。升級不代登入、不傳送憑證。
 
 表的欄位：
 

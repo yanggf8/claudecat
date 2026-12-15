@@ -2462,7 +2462,7 @@ pub fn cmd_run() -> i32 {
             crate::gate::unix_now(),
             silent_days,
         ),
-        previous,
+        previous: previous.clone(),
         runner: &SystemRunner,
         ssh: seams.ssh.clone().unwrap_or_else(|| PathBuf::from("ssh")),
         claudecat: std::env::current_exe()
@@ -2475,6 +2475,27 @@ pub fn cmd_run() -> i32 {
     // the ensures left it, and asked only after the heartbeat below.
     let push_plan = plan_push(&hosts, &me, &round);
     let mut results = round.hosts;
+    // Enrich the report after planning pushes. A login warning must never
+    // hide a failed ensure, change reachability or cause an extra dispatch.
+    let now = crate::gate::unix_now();
+    for snapshot in &snapshots {
+        let Some(note) = crate::fleet_wrangler::expiry(snapshot.snapshot.tools.as_ref(), now)
+        else {
+            continue;
+        };
+        if let Some(row) = results.iter_mut().find(|r| r.host == snapshot.host) {
+            if row.result == OK {
+                row.result = ATTENTION.into();
+                row.consecutive = consecutive(&previous, &row.host, ATTENTION);
+            }
+            row.reason.push_str(&format!("; {note}"));
+        } else {
+            println!(
+                "{}: attention — {note}",
+                crate::fleet_sessions::printable(&snapshot.host)
+            );
+        }
+    }
     annotate_sleep(&mut results, &sleep_readings, &always_on);
     for h in &results {
         println!("{}: {} — {}", h.host, h.result, h.reason);
