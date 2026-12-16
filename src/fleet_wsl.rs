@@ -1448,6 +1448,22 @@ fn last_reboots(budget: Duration) -> Result<String, String> {
     output("last", &["-x", "--time-format", "iso", "reboot"], budget)
 }
 
+/// PID 1 restarts with the distro, whereas WSL2's kernel may be shared.
+/// Keep the wall-clock estimate out of the identity: sleep can shift btime.
+pub(crate) fn distro_boot() -> Option<(String, u64)> {
+    let kernel = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let pid = fs::read_to_string("/proc/1/stat").ok()?;
+    let ticks: u64 = pid
+        .rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()?;
+    let at = distro_started_at()?;
+    Some((format!("wsl-{}-{ticks}", kernel.trim()), at))
+}
+
 fn distro_started_at() -> Option<u64> {
     // SAFETY: `sysconf` reads a constant of the system; it has no preconditions.
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as i64;

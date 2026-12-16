@@ -81,10 +81,13 @@ pub const BOOT_SESSION: &str = "claudecat-boot";
 
 /// Where ensure reads and writes. The runtime directory is `$XDG_RUNTIME_DIR`
 /// (`/run/user/<uid>`): the lock, the boot marker and the boot identity live in its `claudecat/`
-/// and nowhere else. `None` where there is none: ensure then refuses.
+/// on systemd. A systemd-less WSL uses a private directory in /dev/shm
+/// and the distro's PID 1 instead. Neither path trusts a WSLg directory.
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub runtime_dir: Option<PathBuf>,
+    /// Only set on WSL booted without systemd.
+    pub wsl_boot: Option<(String, u64)>,
     /// `/run/user` on a machine: the runtime directory has to be exactly `<root>/<uid>`.
     pub runtime_base: PathBuf,
     pub uid: u32,
@@ -98,6 +101,27 @@ pub struct Paths {
 }
 
 impl Paths {
+    fn identity(&self, runtime: &Path) -> io::Result<(String, u64)> {
+        match &self.wsl_boot {
+            Some(boot) => Ok(boot.clone()),
+            None => boot_identity(runtime),
+        }
+    }
+
+    fn expected_runtime(&self) -> PathBuf {
+        self.runtime_base.join(if self.wsl_boot.is_some() {
+            format!("claudecat-wsl-{}", self.uid)
+        } else {
+            self.uid.to_string()
+        })
+    }
+
+    fn use_wsl_runtime(&mut self, base: PathBuf, boot: (String, u64)) {
+        self.runtime_base = base;
+        self.wsl_boot = Some(boot);
+        self.runtime_dir = Some(self.expected_runtime());
+    }
+
     pub fn cache(&self) -> PathBuf {
         self.data_dir.join(CACHE_FILE)
     }
@@ -587,12 +611,38 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     written
 }
 
-/// 4.1 step 2: the runtime directory is exactly `<runtime_base>/<uid>` and nothing else, is
-/// there already, is a directory (a link is not one), is this user's own and is 0700. It is never
-/// made: what makes it is systemd's tmpfiles, for the user's session; one ensure made for itself
-/// would be nobody's.
+/// The normal path must already be provisioned by the system. On WSL
+/// without systemd, never adopt a loose or foreign directory in shared memory.
+/// An absent directory is fine for a read-only dry run.
+fn prepare_runtime(paths: &Paths, dry: bool) -> Result<(), String> {
+    if paths.wsl_boot.is_some() {
+        let dir = paths.expected_runtime();
+        if paths.runtime_dir.as_ref() != Some(&dir) {
+            return Err("unexpected WSL runtime path".into());
+        }
+        let root = fs::symlink_metadata(&paths.runtime_base).map_err(|e| e.to_string())?;
+        if !root.is_dir()
+            || (root.uid() != 0 && root.uid() != paths.uid)
+            || (root.mode() & 0o022 != 0 && root.mode() & 0o1000 == 0)
+        {
+            return Err("unsafe WSL runtime parent".into());
+        }
+        if dry {
+            if matches!(fs::symlink_metadata(&dir),Err(e) if e.kind()==io::ErrorKind::NotFound) {
+                return Ok(());
+            }
+        } else if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir) {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(format!("cannot create {}: {e}", dir.display()));
+            }
+        }
+    }
+    runtime_directory(paths)
+}
+
+/// The selected runtime must be a real directory owned by this uid, mode 0700.
 pub fn runtime_directory(paths: &Paths) -> Result<(), String> {
-    let expected = paths.runtime_base.join(paths.uid.to_string());
+    let expected = paths.expected_runtime();
     let Some(dir) = paths.runtime_dir.as_deref().filter(|d| d.is_absolute()) else {
         return Err(format!(
             "is not set to an absolute path: it has to be {}",
@@ -1936,7 +1986,10 @@ fn prepare(
 ) -> Result<Option<Prepared>, String> {
     let timing = &env.timing;
     if !env.boot {
-        if !marker.exists() && env.clock.now().saturating_sub(booted_at) < timing.boot_grace {
+        if env.paths.wsl_boot.is_none()
+            && !marker.exists()
+            && env.clock.now().saturating_sub(booted_at) < timing.boot_grace
+        {
             let left = timing
                 .boot_grace
                 .saturating_sub(env.clock.now().saturating_sub(booted_at));
@@ -2109,7 +2162,7 @@ fn lock_held(env: &Env, runtime: &Path, marker: &Path, waited: u64) -> i32 {
         let cells: Vec<Value> = cells.into_iter().map(Value::Array).collect();
         read_cells(&cells, env.allow, &env.home, env.self_host.as_deref())
     });
-    let boot = boot_identity(runtime).ok();
+    let boot = env.paths.identity(runtime).ok();
     let before = boot.as_ref().and_then(|(identity, _)| {
         crate::fleet_report::before_boot(&env.paths.claude_panes(), identity)
     });
@@ -2171,11 +2224,14 @@ pub fn run(env: &Env) -> i32 {
         say("fleet ensure: no XDG_RUNTIME_DIR (an absolute /run/user/<uid>): the lock, the boot marker and the boot identity live there and nowhere else, so nothing is done.".to_owned());
         return gave_up(env, None, "no XDG_RUNTIME_DIR", Found::default());
     };
-    if let Err(why) = runtime_directory(&env.paths) {
-        say(format!(
-            "fleet ensure: XDG_RUNTIME_DIR {why}. Nothing is done."
-        ));
-        let why = format!("XDG_RUNTIME_DIR {why}");
+    if let Err(why) = prepare_runtime(&env.paths, env.dry_run) {
+        let label = if env.paths.wsl_boot.is_some() {
+            "WSL runtime"
+        } else {
+            "XDG_RUNTIME_DIR"
+        };
+        say(format!("fleet ensure: {label} {why}. Nothing is done."));
+        let why = format!("{label} {why}");
         return gave_up(env, None, &why, Found::default());
     }
     // 2. the lock, before anything else. A dry run makes nothing: no directory and no file, so
@@ -2196,7 +2252,7 @@ pub fn run(env: &Env) -> i32 {
                 "fleet ensure: {} cannot be made (or is not a directory): nothing is done.",
                 dir.display()
             ));
-            let booted_at = boot_identity(runtime).ok().map(|(_, at)| at);
+            let booted_at = env.paths.identity(runtime).ok().map(|(_, at)| at);
             let why = "the claudecat runtime directory cannot be made";
             return gave_up(env, booted_at, why, Found::default());
         }
@@ -2240,12 +2296,12 @@ pub fn run(env: &Env) -> i32 {
                 "fleet ensure: the lock {} cannot be taken: {e}. Nothing is done.",
                 lock.display()
             ));
-            let booted_at = boot_identity(runtime).ok().map(|(_, at)| at);
+            let booted_at = env.paths.identity(runtime).ok().map(|(_, at)| at);
             let why = format!("the lock cannot be taken: {e}");
             return gave_up(env, booted_at, &why, Found::default());
         }
     };
-    let (identity, booted_at) = match boot_identity(runtime) {
+    let (identity, booted_at) = match env.paths.identity(runtime) {
         Ok(boot) => boot,
         Err(e) => {
             say(format!(
@@ -3141,6 +3197,7 @@ pub fn collect_desired(
         .filter(|h| h.starts_with('/'))
         .ok_or("HOME is not set to an absolute path")?;
     let paths = Paths {
+        wsl_boot: None,
         runtime_dir: None,
         runtime_base: PathBuf::new(),
         // SAFETY: `geteuid` has no preconditions.
@@ -3328,13 +3385,15 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
         timing.tmux_wait = t;
     }
     let systemd = SystemdHost::new("systemctl".into(), PathBuf::from("/run"));
-    let scope = scope_runner(systemd.present(), PathBuf::from("systemd-run"));
-    let paths = Paths {
+    let booted = systemd.present();
+    let scope = scope_runner(booted, PathBuf::from("systemd-run"));
+    let mut paths = Paths {
         runtime_base: seams
             .runtime_root
             .clone()
             .unwrap_or_else(|| PathBuf::from("/run/user")),
         uid,
+        wsl_boot: None,
         runtime_dir: std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute()),
@@ -3346,6 +3405,20 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
             std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
         ),
     };
+    // One lock for wake-timer, SSH patrol and the interactive shell, even
+    // when their XDG_RUNTIME_DIR values differ. Do not export a fake XDG.
+    if !booted
+        && seams.runtime_root.is_none()
+        && cfg!(target_os = "linux")
+        && crate::fleet_wsl::is_wsl_this_machine()
+        && fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|s| s.to_ascii_lowercase().contains("microsoft"))
+    {
+        let Some(boot) = crate::fleet_wsl::distro_boot() else {
+            return fail("fleet ensure: cannot identify this WSL boot".into());
+        };
+        paths.use_wsl_runtime("/dev/shm".into(), boot);
+    }
     let store = || -> Result<Store<UreqHttp>, String> {
         Ok(Store {
             config: resolve_config(&|k| std::env::var(k).ok())?,
@@ -4623,6 +4696,7 @@ mod tests {
             }
             let base = self.tmp.path().join(self.runtime.borrow().as_str());
             Paths {
+                wsl_boot: None,
                 runtime_dir: (!o.no_runtime).then(|| base.join(uid_str())),
                 runtime_base: base,
                 uid: fs::metadata(self.tmp.path()).unwrap().uid(),
@@ -4853,6 +4927,61 @@ mod tests {
             "{said:?}"
         );
         assert!(said[0].contains("Mac"), "{said:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemdless_wsl_ensure_shares_one_lock_and_needs_no_boot_unit() {
+        let h = H::new();
+        let opts = Opts::default();
+        let mut paths = h.paths(&opts);
+        let shm = h.tmp.path().join("shm");
+        fs::DirBuilder::new().mode(0o700).create(&shm).unwrap();
+        let boot = ("wsl-test-123".to_string(), h.now.get());
+        paths.runtime_dir = None;
+        paths.use_wsl_runtime(shm.clone(), boot.clone());
+        let runtime = paths.runtime_dir.clone().unwrap();
+        h.push(my_rows(&["bsr"]));
+        let dry = Opts {
+            dry_run: true,
+            ..Opts::default()
+        };
+        let (code, said) = h.run_paths("linux", &dry, paths.clone());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(!runtime.exists() && h.w.sent().is_empty());
+        h.push(my_rows(&["bsr"]));
+        let (code, said) = h.run_paths("linux", &opts, paths.clone());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(states(&said), [("bsr".to_owned(), "started".to_owned())]);
+        assert_eq!(paths.identity(&runtime).unwrap(), boot);
+        assert_eq!(fs::metadata(&runtime).unwrap().mode() & 0o7777, 0o700);
+        let lock = runtime.join("claudecat").join(LOCK_FILE);
+        let _held = take_lock_that_is(&lock).unwrap().unwrap();
+        paths.runtime_dir = Some("/mnt/wslg/runtime-dir".into());
+        paths.use_wsl_runtime(shm, boot);
+        assert_eq!(paths.runtime_dir.as_ref().unwrap(), &runtime);
+        let (_, said) = h.run_paths("linux", &opts, paths);
+        assert_eq!(h.reads.get(), 0, "{said:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemdless_wsl_runtime_rejects_links_and_loose_modes_without_repair() {
+        let h = H::new();
+        let mut paths = h.paths(&Opts::default());
+        let base = h.tmp.path().join("shm");
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        paths.use_wsl_runtime(base, ("boot".into(), 100));
+        let path = paths.expected_runtime();
+        std::os::unix::fs::symlink(h.tmp.path(), &path).unwrap();
+        for dry in [true, false] {
+            assert!(prepare_runtime(&paths, dry).is_err());
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_runtime(&paths, false).is_err());
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o755);
     }
 
     #[cfg(target_os = "linux")]

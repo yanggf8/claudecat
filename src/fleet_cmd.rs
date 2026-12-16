@@ -2699,6 +2699,7 @@ fn make_return_typer(
         let paths = crate::fleet_ensure::Paths {
             runtime_base: PathBuf::from("/run/user"),
             uid,
+            wsl_boot: None,
             runtime_dir: std::env::var_os("XDG_RUNTIME_DIR")
                 .map(PathBuf::from)
                 .filter(|dir| dir.is_absolute()),

@@ -5699,6 +5699,7 @@ mod tests {
                 },
             );
             let paths = crate::fleet_ensure::Paths {
+                wsl_boot: None,
                 runtime_dir: None,
                 runtime_base: tmp.path().join("run"),
                 uid: 0,
@@ -6049,6 +6050,7 @@ mod tests {
             procs.insert(4242, proc("codex", 4242, 4242));
             let ppids = BTreeMap::from([(100, 1), (4242, 100)]);
             let paths = crate::fleet_ensure::Paths {
+                wsl_boot: None,
                 runtime_dir: None,
                 runtime_base: tmp.path().join("run"),
                 uid: 0,

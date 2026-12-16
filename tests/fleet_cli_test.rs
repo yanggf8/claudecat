@@ -16707,3 +16707,75 @@ esac
         .unwrap()
         .contains("u@offline"));
 }
+
+/// Opt in on WSL without systemd. Read actual Windows wake facts, but use a
+/// temporary HOME, an empty in-memory fleet and a private tmux socket.
+/// The runtime lock itself is real so interactive and scheduled paths agree.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires systemd-less WSL with Windows interop"]
+fn systemdless_wsl_round_records_windows_wake_and_finishes_real_ensure() {
+    assert!(!std::path::Path::new("/run/systemd/system").is_dir());
+    let db = sqlited();
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let data = dir.join("data");
+    let cmd = |args: &[&str], xdg: Option<&str>| {
+        let mut command = claudecat_command(dir);
+        command
+            .args(args)
+            .env("HOME", dir)
+            .env("CLAUDECAT_FLEET_URL", &db.stub.url)
+            .env("CLAUDECAT_FLEET_TOKEN", "test-only")
+            .env("CLAUDECAT_DATA_DIR", &data)
+            .env("CLAUDECAT_GATE_DIR", dir.join("gate"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("CLAUDECAT_TEST_SEAMS", "1")
+            .env_remove("CLAUDECAT_RUNTIME_ROOT")
+            .env(
+                "CLAUDECAT_TMUX_SOCKET_NAME",
+                format!("claudecat-test-wsl-{}", std::process::id()),
+            )
+            .env("CLAUDECAT_LLM4CC", dir.join("no-board"));
+        if let Some(xdg) = xdg {
+            command.env("XDG_RUNTIME_DIR", xdg);
+        } else {
+            command.env_remove("XDG_RUNTIME_DIR");
+        }
+        let result = command.output().unwrap();
+        assert_eq!(
+            code(&result),
+            0,
+            "{} {}",
+            text(&result.stdout),
+            text(&result.stderr)
+        );
+    };
+    cmd(&["fleet", "ensure", "--dry-run"], None);
+    cmd(
+        &["fleet", "ensure", "--dry-run"],
+        Some("/mnt/wslg/runtime-dir"),
+    );
+    assert!(!data.join(claudecat::fleet_ensure::STATE_FILE).exists());
+    cmd(
+        &["fleet", "wake-timer", "round"],
+        Some("/mnt/wslg/runtime-dir"),
+    );
+    let rows: i64 = db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM claudecat_fleet_wake WHERE host=? AND recorded_at IS NOT NULL",
+            [this_host()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert!(data.join(claudecat::fleet_ensure::CACHE_FILE).exists());
+    let state: Value = serde_json::from_slice(
+        &std::fs::read(data.join(claudecat::fleet_ensure::STATE_FILE)).unwrap(),
+    )
+    .unwrap();
+    assert!(state["boot"].as_str().unwrap().starts_with("wsl-"));
+}

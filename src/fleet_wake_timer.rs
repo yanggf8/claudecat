@@ -3,12 +3,13 @@
 //! written from any machine; `install` on the machine itself registers one Windows task
 //! that wakes it at `from` on the chosen days and repeats every N minutes until `to`, and
 //! runs `claudecat fleet wake-timer round` inside WSL, which records the last wake and
-//! starts one `claudecat fleet ensure` round in a transient unit of its own. Nothing keeps the machine awake and no power
+//! starts one `claudecat fleet ensure` round, directly when systemd is absent. Nothing keeps the machine awake and no power
 //! setting is changed. Everything of Windows goes through `Windows` (`fleet_wsl`).
 use crate::fleet_ensure::Clock;
 use crate::fleet_report::local_time;
 use crate::fleet_sessions::printable;
 use crate::fleet_store::WakeRecord;
+use crate::fleet_tmux::{Systemd, SystemdHost};
 use crate::fleet_wsl::Windows;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -592,17 +593,20 @@ fn script_answer(text: &str) -> Result<ScriptAnswer, String> {
         .map_err(|e| format!("the answer of the script is not the JSON asked for ({e})"))
 }
 
-/// Run the ensure in its unit and wait: `systemd-run`, the claudecat to run, the extra env, at
-/// most the budget.
-type EnsureRun<'a> = &'a dyn Fn(&str, &str, &[(String, String)], Duration) -> Result<(), String>;
+/// None runs the binary directly. Some names the systemd-run client.
+type EnsureRun<'a> =
+    &'a dyn Fn(Option<&str>, &str, &[(String, String)], Duration) -> Result<(), String>;
 
 /// Record one round's wake, shared so a round's writing thread owns its writer.
 type RecordWake = std::sync::Arc<dyn Fn(&WakeRecord) -> Result<(), String> + Send + Sync>;
 
 /// Everything one subcommand is given.
+#[cfg_attr(test, derive(Clone))]
 pub struct Ctx<'a> {
     /// Whether this machine is a WSL.
     pub wsl: bool,
+    /// Booted into systemd, irrespective of user manager reachability.
+    pub systemd: bool,
     /// This machine's host name.
     pub host: Option<String>,
     /// `$WSL_DISTRO_NAME`.
@@ -636,7 +640,7 @@ pub struct Ctx<'a> {
     /// the ensure from ever starting -- and the thread owns its share of the writer,
     /// so an abandoned write outlives nothing it borrows.
     pub record_wake: RecordWake,
-    /// Run the ensure in its unit and wait (`run_ensure_unit`).
+    /// Run ensure once with the remaining budget.
     /// `Err` on a failure or on time up (the client killed and reaped, never the unit).
     pub run_ensure: EnsureRun<'a>,
     pub say: &'a dyn Fn(&str),
@@ -2126,13 +2130,27 @@ pub fn run_ensure_unit(
     envs: &[(String, String)],
     budget: Duration,
 ) -> Result<(), String> {
+    run_ensure_process(Some(program), claudecat, envs, budget)
+}
+
+fn run_ensure_process(
+    client: Option<&str>,
+    claudecat: &str,
+    envs: &[(String, String)],
+    budget: Duration,
+) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
+    let program = client.unwrap_or(claudecat);
     if budget.is_zero() {
         return Err("timed out before it started".to_owned());
     }
     let mut command = std::process::Command::new(program);
     command
-        .args(ensure_unit_args(claudecat))
+        .args(if client.is_some() {
+            ensure_unit_args(claudecat)
+        } else {
+            vec!["fleet".into(), "ensure".into()]
+        })
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
@@ -2186,6 +2204,13 @@ pub fn run_ensure_unit(
     let began = Instant::now();
     loop {
         match child.try_wait() {
+            Ok(Some(status)) if client.is_none() && matches!(status.code(), Some(3..=5)) => {
+                return Ok(())
+            }
+            Ok(Some(status)) if client.is_none() && !status.success() => {
+                // A direct ensure can print session details to stderr. Keep them out of the timer log.
+                return Err(format!("direct `fleet ensure` ended with {status}"));
+            }
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
                 let first = first_line_rx
@@ -2210,6 +2235,12 @@ pub fn run_ensure_unit(
         }
         if began.elapsed() >= budget {
             kill_group(&mut child);
+            if client.is_none() {
+                return Err(format!(
+                    "timed out after {} s; direct fleet ensure was killed",
+                    budget.as_secs()
+                ));
+            }
             return Err(format!(
                 "timed out after {} s; the systemd-run client was killed (the unit itself was not stopped)",
                 budget.as_secs()
@@ -2305,7 +2336,7 @@ fn record_bounded(
 ///   never a fresh one, and none starts once it is spent. A record failure there is
 ///   one line on stderr and never stops the ensure -- and every write runs through
 ///   `record_bounded`, so a stuck store cannot hold the stage either.
-/// - the ensure unit then gets the rest of `total` (`ROUND_TOTAL`), and nothing of the
+/// - the ensure process then gets the rest of `total` (`ROUND_TOTAL`), and nothing of the
 ///   first stage beyond it.
 /// - after the ensure -- also when it failed or its time was up -- the last wake and
 ///   next start are read once more (the wake event is written a few seconds after the
@@ -2445,15 +2476,24 @@ fn round_within(ctx: &Ctx, total: Duration, record_for: Duration, after_for: Dur
         ));
         1
     } else {
-        // `wsl.exe -e` has no login environment: without an XDG_RUNTIME_DIR the user
-        // manager cannot be reached, so it is set for this call (and only this call)
-        // from the uid.
-        let xdg = (ctx.get_env)("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| format!("/run/user/{}", ctx.uid));
-        let envs = vec![("XDG_RUNTIME_DIR".to_owned(), xdg)];
-        let program = systemd_run_program_in(ctx.path_env.as_deref());
-        match (ctx.run_ensure)(&program, &claudecat, &envs, Duration::from_secs(remaining)) {
+        // Never retry a failed unit directly. Only a distro booted without
+        // systemd takes the direct path, and ensure owns its runtime selection.
+        let client = ctx
+            .systemd
+            .then(|| systemd_run_program_in(ctx.path_env.as_deref()));
+        let mut envs = Vec::new();
+        if ctx.systemd {
+            let xdg = (ctx.get_env)("XDG_RUNTIME_DIR")
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| format!("/run/user/{}", ctx.uid));
+            envs.push(("XDG_RUNTIME_DIR".to_owned(), xdg));
+        }
+        match (ctx.run_ensure)(
+            client.as_deref(),
+            &claudecat,
+            &envs,
+            Duration::from_secs(remaining),
+        ) {
             Ok(()) => 0,
             Err(e) => {
                 (ctx.warn)(&format!(
@@ -2917,6 +2957,7 @@ fn with_ctx(warn: &dyn Fn(&str), f: impl FnOnce(&Ctx) -> i32) -> i32 {
     let steady = crate::fleet_patrol::SystemClock(Instant::now());
     let ctx = Ctx {
         wsl: crate::fleet_wsl::is_wsl_this_machine(),
+        systemd: SystemdHost::new("systemctl".into(), "/run".into()).present(),
         host: crate::host::resolve_host(),
         distro_env: std::env::var("WSL_DISTRO_NAME")
             .ok()
@@ -2950,7 +2991,7 @@ fn with_ctx(warn: &dyn Fn(&str), f: impl FnOnce(&Ctx) -> i32) -> i32 {
                 None => Err(store_error.clone()),
             }
         }),
-        run_ensure: &run_ensure_unit,
+        run_ensure: &run_ensure_process,
         say: &|line| println!("{line}"),
         warn,
     };
@@ -3262,6 +3303,7 @@ mod tests {
         fn run(&self, f: impl Fn(&Ctx) -> i32) -> i32 {
             let ctx = Ctx {
                 wsl: self.wsl.get(),
+                systemd: true,
                 host: self.host.borrow().clone(),
                 distro_env: self.distro_env.borrow().clone(),
                 user: self.user.borrow().clone(),
@@ -3315,7 +3357,7 @@ mod tests {
                     assert_eq!(claudecat, PROGRAM);
                     self.order.lock().unwrap().push("ensure".to_owned());
                     self.ensured_with.borrow_mut().push((
-                        program.to_owned(),
+                        program.unwrap_or(claudecat).to_owned(),
                         envs.to_vec(),
                         budget,
                     ));
@@ -5172,6 +5214,66 @@ mod tests {
         )
         .unwrap();
         assert!(line.contains("沒有人登入"), "{line}");
+    }
+
+    #[test]
+    fn systemdless_wsl_round_records_then_executes_only_direct_ensure() {
+        let h = round_harness();
+        let exe = h.tmp.path().join("claudecat with spaces");
+        let log = h.tmp.path().join("args");
+        crate::fleet_tmux::write_program(
+            &exe,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nexit 0\n",
+                log.display()
+            ),
+        );
+        *h.xdg.borrow_mut() = Some("/mnt/wslg/runtime-dir".into());
+        let code = h.run(|ctx| {
+            let direct = |client: Option<&str>, cmd: &str, envs: &[(String, String)], budget| {
+                assert!(client.is_none() && envs.is_empty());
+                assert_eq!(h.order.lock().unwrap().as_slice(), ["record:alpha"]);
+                assert_eq!(budget, ROUND_TOTAL);
+                run_ensure_process(client, cmd, envs, budget)
+            };
+            round(&Ctx {
+                systemd: false,
+                program: Some(exe.to_string_lossy().into_owned()),
+                run_ensure: &direct,
+                ..ctx.clone()
+            })
+        });
+        assert_eq!(code, 0, "{}", h.warned());
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "fleet\nensure\n");
+        assert_eq!(h.record_attempts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn systemdless_wsl_direct_exit_and_timeout_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        for code in [0, 1, 2, 3, 4, 5, 6] {
+            let path = dir.path().join(format!("exit-{code}"));
+            crate::fleet_tmux::write_program(
+                &path,
+                &format!("#!/bin/sh\necho private >&2\nexit {code}\n"),
+            );
+            let result =
+                run_ensure_process(None, path.to_str().unwrap(), &[], Duration::from_secs(5));
+            assert_eq!(result.is_ok(), matches!(code, 0 | 3..=5), "{result:?}");
+            if let Err(e) = result {
+                assert!(!e.contains("private"));
+            }
+        }
+        let path = dir.path().join("slow");
+        crate::fleet_tmux::write_program(&path, "#!/bin/sh\nsleep 30\n");
+        let e = run_ensure_process(
+            None,
+            path.to_str().unwrap(),
+            &[],
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert!(e.contains("timed out") && e.contains("direct"), "{e}");
     }
 
     #[test]
