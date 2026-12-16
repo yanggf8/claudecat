@@ -1024,6 +1024,12 @@ fn push_failure_line(host: &str, outcome: &Outcome, timeout: Duration) -> Option
     ))
 }
 
+struct SshObservation {
+    host: String,
+    at: u64,
+    up: bool,
+}
+
 /// Ask every host of `plan` to push, all at the same time within `timeout` each. A
 /// failure is one log line per host and changes nothing of the round: this runs after
 /// the result file, the history and the heartbeat are written, and touches none of the
@@ -1039,24 +1045,44 @@ fn push_failure_line(host: &str, outcome: &Outcome, timeout: Duration) -> Option
 /// row until the next push. The same for a second hosts row that
 /// leads to this machine under another host name: `plan_push` keeps one call per host
 /// name, so it is asked too and pushes once more.
-fn ask_unreached_to_push(runner: &dyn Runner, ssh: &Path, plan: &PushPlan, timeout: Duration) {
+fn ask_unreached_to_push(
+    runner: &dyn Runner,
+    ssh: &Path,
+    plan: &PushPlan,
+    timeout: Duration,
+) -> Vec<SshObservation> {
+    let mut observations = Vec::new();
     if plan.budget_spent {
         eprintln!("fleet patrol: the round budget is spent: no host is asked to push");
-        return;
+        return observations;
     }
     for line in &plan.unusable {
         eprintln!("{line}");
     }
     if plan.calls.is_empty() {
-        return;
+        return observations;
     }
     let argvs: Vec<Vec<String>> = plan.calls.iter().map(|c| c.argv.clone()).collect();
+    let at = crate::gate::unix_now();
     let outcomes = runner.ssh_many(ssh, &argvs, timeout);
     for (call, outcome) in plan.calls.iter().zip(outcomes.iter()) {
+        let up = match outcome {
+            Outcome::Exited(Some(code)) => Some(*code != 255),
+            Outcome::TimedOut => Some(false),
+            Outcome::NotRun(_) | Outcome::Exited(None) => None,
+        };
+        if let Some(up) = up {
+            observations.push(SshObservation {
+                host: call.host.clone(),
+                at,
+                up,
+            });
+        }
         if let Some(line) = push_failure_line(&call.host, outcome, timeout) {
             eprintln!("{line}");
         }
     }
+    observations
 }
 
 /// The state the patrol watcher was last told of one always-on host's sleep setting, as
@@ -1518,6 +1544,7 @@ fn sync_wake_told<H: Http>(
 /// Once `bound` of the step is used no further post is started; what is left is told by
 /// the next round, said in one line.
 fn post_sleep_changes<H: Http>(
+    observations: &[SshObservation],
     store: &Store<'_, H>,
     board: &dyn crate::fleet_wake::Board,
     me: &str,
@@ -1693,6 +1720,39 @@ fn post_sleep_changes<H: Http>(
                     printable(&e)
                 ),
             }
+            let reporter = crate::fleet_ssh_health::Reporter {
+                store,
+                board,
+                me,
+                watcher: &watcher,
+            };
+            for probe in observations {
+                if clock.elapsed() >= bound {
+                    break;
+                }
+                if !settings.iter().any(|(host, _, _)| host == &probe.host) {
+                    continue;
+                }
+                // Only a recent round is evidence that the target should be awake.
+                // A successful login can clear a previous alert at any time.
+                if !probe.up
+                    && !wakes.iter().any(|r| {
+                        r.host == probe.host
+                            && crate::fleet_ssh_health::fresh(&r.recorded_at, probe.at)
+                    })
+                {
+                    continue;
+                }
+                if let Err(e) = reporter.observe(
+                    &probe.host,
+                    crate::fleet_ssh_health::Check::Patrol,
+                    probe.up,
+                    probe.at,
+                    || clock.elapsed() >= bound,
+                ) {
+                    eprintln!("fleet patrol: SSH check: {}", printable(&e));
+                }
+            }
         }
     }
 }
@@ -1717,6 +1777,7 @@ fn post_sleep_changes<H: Http>(
 /// recording a told row fails.
 /// `true` where the step ended within `outer`, `false` where it was cut off.
 fn post_sleep_changes_bounded<H, B>(
+    observations: Vec<SshObservation>,
     store: Store<'static, H>,
     board: B,
     me: String,
@@ -1729,6 +1790,7 @@ where
 {
     match crate::fleet_cmd::run_phase("sleep posting", outer, outer, move || {
         post_sleep_changes(
+            &observations,
             &store,
             &board,
             &me,
@@ -2453,6 +2515,7 @@ pub fn cmd_run() -> i32 {
     // read only here, when a round is actually run: an idle or standing-by round says nothing
     // about a limit it does not use
     let silent_days = silent_days(&|k| std::env::var(k).ok(), &|line| eprintln!("{line}"));
+    let started = crate::gate::unix_now();
     let round = run_round(&RoundEnv {
         targets: plan(
             &enabled,
@@ -2474,6 +2537,20 @@ pub fn cmd_run() -> i32 {
     // Who is asked to push once the round is written up: planned here, from the round as
     // the ensures left it, and asked only after the heartbeat below.
     let push_plan = plan_push(&hosts, &me, &round);
+    let mut observations = Vec::new();
+    for row in &round.hosts {
+        let up = round.reached_hosts.contains(&row.host);
+        if up
+            || (round.ssh_failed_hosts.contains(&row.host)
+                && matches!(row.result.as_str(), UNREACHABLE | TIMEOUT))
+        {
+            observations.push(SshObservation {
+                host: row.host.clone(),
+                at: started,
+                up,
+            });
+        }
+    }
     let mut results = round.hosts;
     // Enrich the report after planning pushes. A login warning must never
     // hide a failed ensure, change reachability or cause an extra dispatch.
@@ -2552,12 +2629,12 @@ pub fn cmd_run() -> i32 {
     // the writes above, and `code`, `reached` and `attempted_remote` were decided
     // before it and never change by it. Together with the sleep posting below it stays
     // well inside `ROUND_MARGIN` (asserted in the tests).
-    ask_unreached_to_push(
+    observations.extend(ask_unreached_to_push(
         &SystemRunner,
         &seams.ssh.clone().unwrap_or_else(|| PathBuf::from("ssh")),
         &push_plan,
         seams.push_timeout.unwrap_or(PUSH_TIMEOUT),
-    );
+    ));
     // After the result, the history and the heartbeat succeeded, before dispatch checks:
     // a change of an always-on host's sleep state is posted once to the patrol watcher, so
     // a round that exits 0 still tells somebody (the lines above stay in this log alone).
@@ -2582,6 +2659,7 @@ pub fn cmd_run() -> i32 {
     // lock (see `post_sleep_changes_bounded`); `code` above is already decided and
     // never changes.
     post_sleep_changes_bounded(
+        observations,
         store,
         board.clone(),
         me,
@@ -4335,7 +4413,7 @@ mod tests {
         let outer = bound + Duration::from_millis(50);
         let began = std::time::Instant::now();
         let finished =
-            post_sleep_changes_bounded(store, QuietBoard, "gpu".to_owned(), bound, outer);
+            post_sleep_changes_bounded(vec![], store, QuietBoard, "gpu".to_owned(), bound, outer);
         let elapsed = began.elapsed();
         BLOCK_RELEASED.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(
@@ -4761,13 +4839,101 @@ mod tests {
     }
 
     #[test]
+    fn ssh_health_patrol_only_warns_after_a_recent_round() {
+        let db = sleep_step_db(None, true, None, &[]);
+        db.stamp(crate::fleet_store::CREATE_WAKE_SQL);
+        let setting = crate::fleet_wake_timer::WakeTimerSetting::parse_args(
+            "mon-fri", "09:00", "18:00", "30",
+        )
+        .unwrap();
+        let now = crate::gate::unix_now();
+        let stamp = crate::fleet::rfc3339_utc(now);
+        db.stamp(&format!(
+            "INSERT INTO claudecat_fleet_settings VALUES ('wake_timer:jade', '{}', '{stamp}')",
+            setting.to_json_string()
+        ));
+        db.stamp(&format!("INSERT INTO claudecat_fleet_wake VALUES ('jade', NULL, NULL, NULL, NULL, NULL, '{stamp}', 1, 0)"));
+        let board = FakeBoard::new();
+        let clock = FakeClock::default();
+        let probe = |at, up| {
+            post_sleep_changes(
+                &[SshObservation {
+                    host: "jade".into(),
+                    at,
+                    up,
+                }],
+                &db.store(),
+                &board,
+                "nuc",
+                &clock,
+                Duration::from_secs(60),
+            )
+        };
+        probe(now - 1, false);
+        probe(now + 1800, false);
+        assert!(board.bodies().is_empty());
+        probe(now + 60, false);
+        probe(now + 120, false);
+        probe(now + 1800, true);
+        assert_eq!(board.bodies().len(), 2);
+        let posts = board.posts.borrow();
+        assert_eq!(posts[0].0, "fleet");
+        assert_eq!(posts[0].1, "watch");
+        assert!(posts[0].3.contains("jade"));
+        assert!(posts[1].3.contains("恢復"));
+    }
+
+    #[test]
+    fn ssh_health_notifies_once_per_failure_and_recovery_and_retries_posts() {
+        use crate::fleet_ssh_health::{Check, Reporter};
+        let db = sleep_step_db(None, true, None, &[]);
+        let board = FakeBoard::new();
+        let store = db.store();
+        let watcher = ("fleet".to_owned(), "watch".to_owned());
+        let reporter = Reporter {
+            store: &store,
+            board: &board,
+            watcher: &watcher,
+            me: "nuc",
+        };
+        let local = |up| reporter.observe("jade", Check::Listener(2222), up, 1800000000, || false);
+        local(true).unwrap();
+        assert!(board.bodies().is_empty());
+        board.fail.set(true);
+        assert!(local(false).is_err());
+        board.fail.set(false);
+        local(false).unwrap();
+        local(false).unwrap();
+        assert_eq!(board.bodies().len(), 2);
+        assert!(board.bodies()[1].contains("2222"));
+        assert!(board.bodies()[1].contains("sudo service ssh start"));
+        let remote = |up| reporter.observe("jade", Check::Patrol, up, 1800000000, || false);
+        remote(false).unwrap();
+        remote(false).unwrap();
+        local(true).unwrap();
+        local(true).unwrap();
+        remote(true).unwrap();
+        remote(true).unwrap();
+        assert_eq!(board.bodies().len(), 5);
+        assert!(board.bodies()[3].contains("恢復監聽"));
+        assert!(board.bodies()[4].contains("SSH 連線已恢復"));
+    }
+
+    #[test]
     fn the_last_step_tells_nothing_and_forgets_nothing_when_the_list_or_readings_cannot_be_read() {
         // the list does not parse: the told row there stays, and the change to `never`
         // that would have been posted is not
         let db = sleep_step_db(Some("not json"), true, Some((0, 0)), &[("nuc", "sleep")]);
         let board = FakeBoard::new();
         let clock = FakeClock::default();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert!(board.posts.borrow().is_empty(), "nothing posted");
         assert_eq!(
             told_states(&db),
@@ -4783,7 +4949,14 @@ mod tests {
         db.stamp("INSERT INTO claudecat_fleet_settings VALUES ('patrol_notify', 'aib:fleet:watch', '2026-12-10T00:00:00Z')");
         db.stamp("INSERT INTO claudecat_fleet_sleep_told VALUES ('nuc', 'sleep', '2026-12-10T00:00:00Z')");
         let board = FakeBoard::new();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert!(board.posts.borrow().is_empty(), "no post without readings");
         assert_eq!(
             told_states(&db),
@@ -4801,7 +4974,14 @@ mod tests {
         db.stamp("CREATE TABLE claudecat_fleet_wake (host TEXT)");
         let board = FakeBoard::new();
         let clock = FakeClock::default();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert_eq!(
             board.posts.borrow().len(),
             1,
@@ -4824,7 +5004,14 @@ mod tests {
         db.stamp("INSERT INTO claudecat_fleet_settings VALUES ('patrol_notify', 'aib:fleet:watch', '2026-12-10T00:00:00Z')");
         db.stamp("INSERT INTO claudecat_fleet_sleep_told VALUES ('nuc', 'sleep', '2026-12-10T00:00:00Z')");
         let board = FakeBoard::new();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert!(board.posts.borrow().is_empty(), "no post without readings");
         assert_eq!(
             told_states(&db),
@@ -4868,7 +5055,14 @@ mod tests {
         db.stamp("INSERT INTO claudecat_fleet_sleep_told VALUES ('nuc', 'sleep', '2026-12-10T00:00:00Z')");
         wake_owed(&db);
         let board = FakeBoard::new();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert_eq!(
             board.posts.borrow().len(),
             1,
@@ -4893,7 +5087,14 @@ mod tests {
         db.stamp("CREATE TABLE claudecat_fleet_sleep_told (host TEXT)");
         wake_owed(&db);
         let board = FakeBoard::new();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert_eq!(
             board.posts.borrow().len(),
             1,
@@ -4910,7 +5111,14 @@ mod tests {
         let db = sleep_step_db(None, true, Some((900, 0)), &[("nuc", "sleep")]);
         wake_owed(&db);
         let board = FakeBoard::new();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert_eq!(
             board.posts.borrow().len(),
             1,
@@ -4925,7 +5133,14 @@ mod tests {
         wake_owed(&db);
         db.stamp("CREATE TABLE claudecat_fleet_wake_told (host TEXT)");
         let board = FakeBoard::new();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert_eq!(
             board.posts.borrow().len(),
             1,
@@ -4965,7 +5180,14 @@ mod tests {
         ));
         let board = FakeBoard::new();
         let clock = FakeClock::default();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert_eq!(
             board.posts.borrow().len(),
             2,
@@ -5025,7 +5247,14 @@ mod tests {
         let db = old_db();
         let board = FakeBoard::new();
         let clock = FakeClock::default();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert_eq!(
             board.posts.borrow().len(),
             1,
@@ -5061,7 +5290,14 @@ mod tests {
         let db = old_db();
         let board = FakeBoard::new();
         let clock = FakeClock(Cell::new(Duration::from_secs(10)));
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(10));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(10),
+        );
         assert!(board.posts.borrow().is_empty());
         let sent = every_statement(&db);
         assert!(
@@ -5093,7 +5329,14 @@ mod tests {
         );
         let board = FakeBoard::new();
         let clock = FakeClock::default();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert!(board.posts.borrow().is_empty());
         assert_eq!(
             told_states(&db),
@@ -5112,7 +5355,14 @@ mod tests {
         );
         let board = FakeBoard::new();
         let clock = FakeClock::default();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert!(board.posts.borrow().is_empty());
         assert!(
             told_states(&db).is_empty(),
@@ -5142,7 +5392,14 @@ mod tests {
         ));
         let board = FakeBoard::new();
         let clock = FakeClock::default();
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert_eq!(
             board.posts.borrow().len(),
             1,
@@ -5150,7 +5407,14 @@ mod tests {
             board.bodies().join("\n")
         );
         assert!(board.bodies()[0].contains("[wake-timer] nuc"));
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(60));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(60),
+        );
         assert_eq!(board.posts.borrow().len(), 1, "told once, through the step");
     }
 
@@ -5204,7 +5468,14 @@ mod tests {
         let db = sleep_step_db(Some("[\"nuc\"]"), true, Some((900, 0)), &[]);
         let board = FakeBoard::new();
         let clock = FakeClock(Cell::new(Duration::from_secs(10)));
-        post_sleep_changes(&db.store(), &board, "gpu", &clock, Duration::from_secs(10));
+        post_sleep_changes(
+            &[],
+            &db.store(),
+            &board,
+            "gpu",
+            &clock,
+            Duration::from_secs(10),
+        );
         assert!(board.posts.borrow().is_empty());
         assert!(told_states(&db).is_empty());
     }
@@ -7273,7 +7544,10 @@ mod tests {
             Outcome::Exited(Some(0)),
             &[("u@badhost", Outcome::Exited(Some(255)))],
         );
-        ask_unreached_to_push(&fake, Path::new("ssh"), &plan, PUSH_TIMEOUT);
+        let probes = ask_unreached_to_push(&fake, Path::new("ssh"), &plan, PUSH_TIMEOUT);
+        assert_eq!(probes.len(), 2);
+        assert!(probes[0].up);
+        assert!(!probes[1].up);
         // both were asked, by ssh with the push argv, and nothing else was run
         assert_eq!(
             tape.0.borrow().clone(),

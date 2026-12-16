@@ -16720,6 +16720,19 @@ fn systemdless_wsl_round_records_windows_wake_and_finishes_real_ensure() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path();
     let data = dir.join("data");
+    // Bind a private ephemeral port, then drop it to model an outage.
+    // No changes to sshd, the real board, or the fleet's hosts table.
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    exec(&db, claudecat::fleet_sessions::CREATE_HOSTS_SQL);
+    exec(&db,&format!("INSERT INTO claudecat_fleet_hosts (host,ssh,updated_at) VALUES ({},'u@jade:{}','2026-12-16T00:00:00Z')",sql_text(&this_host()),addr.port()));
+    exec(&db, claudecat::fleet_settings::CREATE_SETTINGS_SQL);
+    exec(&db,"INSERT INTO claudecat_fleet_settings VALUES ('patrol_notify','aib:fixture:watch','2026-12-16T00:00:00Z')");
+    let board = dir.join("board-stub");
+    write_program(
+        &board,
+        "#!/bin/sh\nif [ \"$2\" = post ]; then echo \"$*\" >> \"$HOME/posts\"; fi\n",
+    );
     let cmd = |args: &[&str], xdg: Option<&str>| {
         let mut command = claudecat_command(dir);
         command
@@ -16736,7 +16749,7 @@ fn systemdless_wsl_round_records_windows_wake_and_finishes_real_ensure() {
                 "CLAUDECAT_TMUX_SOCKET_NAME",
                 format!("claudecat-test-wsl-{}", std::process::id()),
             )
-            .env("CLAUDECAT_LLM4CC", dir.join("no-board"));
+            .env("CLAUDECAT_LLM4CC", &board);
         if let Some(xdg) = xdg {
             command.env("XDG_RUNTIME_DIR", xdg);
         } else {
@@ -16761,6 +16774,22 @@ fn systemdless_wsl_round_records_windows_wake_and_finishes_real_ensure() {
         &["fleet", "wake-timer", "round"],
         Some("/mnt/wslg/runtime-dir"),
     );
+    let posts = dir.join("posts");
+    assert!(!posts.exists());
+    drop(socket);
+    for _ in 0..2 {
+        cmd(&["fleet", "wake-timer", "round"], None);
+    }
+    let _recovered = std::net::TcpListener::bind(addr).unwrap();
+    cmd(&["fleet", "wake-timer", "round"], None);
+    let messages = std::fs::read_to_string(posts).unwrap();
+    assert_eq!(messages.lines().count(), 2, "{messages}");
+    assert!(messages
+        .lines()
+        .next()
+        .unwrap()
+        .contains("sudo service ssh start"));
+    assert!(messages.lines().last().unwrap().contains("恢復監聽"));
     let rows: i64 = db
         .conn
         .lock()

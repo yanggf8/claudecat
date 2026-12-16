@@ -1,0 +1,37 @@
+#!/bin/sh
+# Optional Ubuntu WSL boot helper for a distro WITHOUT systemd. Install a
+# root-owned copy under /usr/local/sbin. Never run from a writable checkout.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+cd /
+if [ "$(id -u)" != 0 ] || [ -d /run/systemd/system ]; then
+    echo "Requires root and a distro without systemd" >&2
+    exit 1
+fi
+case "${1-}" in
+    "")
+        # Return control to WSL. Do not pass the lock or the caller's
+        # environment to the SSH daemon.
+        /usr/bin/env -i PATH="$PATH" /usr/bin/flock -n -o /run/claudecat-ssh-guard.lock \
+            /usr/local/sbin/claudecat-ssh-guard --watch </dev/null >/dev/null 2>&1 &
+        ;;
+    --watch)
+        while [ ! -e /etc/claudecat-ssh-guard.disabled ]; do
+            status=0
+            /usr/bin/timeout -k 2 10 /usr/sbin/service ssh status >/dev/null 2>&1 || status=$?
+            case "$status" in
+                0) ;;
+                # LSB status 1 = dead with pid file, 3 = not running.
+                1|3)
+                    /usr/bin/timeout -k 2 15 /usr/sbin/service ssh start ||
+                        /usr/bin/logger -t claudecat-ssh-guard 'ssh start failed' || :
+                    ;;
+                *) /usr/bin/logger -t claudecat-ssh-guard 'unknown ssh status, skipped' || : ;;
+            esac
+            sleep 60
+        done
+        ;;
+    *) exit 2 ;;
+esac

@@ -2349,7 +2349,7 @@ fn record_bounded(
 ///   stays below the task's execution time limit with room to spare (see the constants).
 ///
 /// The first record before the ensure stays either way, with the time its reading was
-/// taken as its `recorded_at`. This command itself never posts to the board.
+/// taken as its `recorded_at`. The CLI checks SSH separately after this function returns.
 fn round_within(ctx: &Ctx, total: Duration, record_for: Duration, after_for: Duration) -> i32 {
     let what = "round";
     if !ctx.wsl {
@@ -3015,7 +3015,17 @@ pub fn cmd_status(json: bool) -> i32 {
 /// line before the round and one line saying how it ended:
 /// `journalctl -t claudecat-wake-timer`.
 pub fn cmd_round() -> i32 {
-    cmd_round_at(Path::new(JOURNAL_SOCKET), |warn| with_ctx(warn, round))
+    cmd_round_at(Path::new(JOURNAL_SOCKET), |warn| {
+        with_ctx(warn, |ctx| {
+            let code = round(ctx);
+            if ctx.wsl {
+                if let Some(host) = ctx.host.clone() {
+                    crate::fleet_ssh_health::after_round(host, warn);
+                }
+            }
+            code
+        })
+    })
 }
 
 fn cmd_round_at(journal: &Path, run: impl FnOnce(&dyn Fn(&str)) -> i32) -> i32 {
@@ -5301,7 +5311,7 @@ mod tests {
             "with no XDG_RUNTIME_DIR in effect it is set from the uid"
         );
         assert_eq!(ensured[0].2, ROUND_TOTAL);
-        // no board is ever posted to: nothing of the round talks to a board
+        // the core round never posts, the CLI runs the listener check separately
         assert!(
             h.win.scripts().iter().all(|s| !s.contains("board")),
             "{:?}",
@@ -5550,7 +5560,11 @@ mod tests {
         // under the task's 20-minute execution limit, with a minute to spare besides
         let limit = Duration::from_secs(EXECUTION_LIMIT_MINS * 60);
         assert!(
-            ROUND_TOTAL + AFTER_ENSURE_FOR + Duration::from_secs(60) <= limit,
+            ROUND_TOTAL
+                + AFTER_ENSURE_FOR
+                + crate::fleet_ssh_health::CHECK_LIMIT
+                + Duration::from_secs(60)
+                <= limit,
             "{ROUND_TOTAL:?} + {AFTER_ENSURE_FOR:?} must stay below {limit:?} with room to spare"
         );
         assert!(
