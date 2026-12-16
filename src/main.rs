@@ -198,6 +198,8 @@ enum FleetAction {
     },
     /// Track a cort target or apply it on this machine
     Cort(claudecat::fleet_cort::Rollout),
+    /// Inspect or explicitly manage Codex defaults for the executing account
+    CodexAccess(claudecat::fleet_codex::Access),
     /// The cort, codex, turso, wrangler and agy versions each machine reports, and whether codex,
     /// turso and wrangler are logged in
     #[command(args_conflicts_with_subcommands = true)]
@@ -1066,6 +1068,7 @@ fn main() {
                 }
             },
             Some(FleetAction::Cort(action)) => claudecat::fleet_cmd::cort_rollout(action),
+            Some(FleetAction::CodexAccess(action)) => action.run(),
             Some(FleetAction::Tools {
                 action: Some(action),
                 ..

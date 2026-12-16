@@ -416,6 +416,26 @@ aib 的讀取紀錄用 `AIB_NAME` 的**第一個**名字當讀者，所以 sessi
   - 只看：不重啟、不 signal 任何程序。改了名字設定要套用，還是等那個 session 由人工（或它結束後由 ensure）重起。
 - **儲存與遷移**：表多兩欄 `group_name TEXT`（`group` 是 SQL 關鍵字，不能當欄名）與 `aib_aliases TEXT NOT NULL DEFAULT '[]'`（JSON 陣列，順序照給的）。新建的表直接就有；舊表在 `fleet sessions`、`fleet sessions set` 或 `fleet` 時走 squad 同一條 ALTER 路徑補上，舊列讀成無群組、`[]`。`fleet ensure` 讀這兩欄（本機副本多這兩格），表上還沒有時它自己補——和 `env` 一樣，不碰 `squad`／`flagship`、不建一隊一旗艦索引。儲存格不合規（`group_name` 不是文字（NULL 除外，NULL 是沒有群組）、或 `aib_aliases` 是 NULL、不是文字、不是字串的 JSON 陣列）時該列 `invalid` 並指名是哪一欄；文字讀得出來但違反群組／alias 名稱規則的（`group_name` 有大寫、`aib_aliases` 含逗號之類），讀取端驗證時一樣是 `invalid` 並指名規則。舊版 binary 的 UPSERT 不 `SET` 這兩欄，所以在舊版機器上 `set` 同一列**不會清掉**已存的 group／alias；它新增的列是無群組、`[]`。
 
+### 管理 Codex 預設執行權限
+
+`claudecat fleet codex-access` 預設只查看本機。加 `--host HOST` 可指定單機，`--all` 每次重讀登記主機和最新快照。遠端須已安裝支援這個子命令的 claudecat。主機未回報、快照過期或 SSH 失敗時，會列為 pending 並繼續處理其他主機。新機加入或離線主機回報後，重跑同一指令即可補套用。巡檢和一般更新不會自行放寬權限。
+
+```sh
+claudecat fleet codex-access status --all
+claudecat fleet codex-access apply --host Thinkpade15
+claudecat fleet codex-access restore --host Thinkpade15
+```
+
+**風險**　`apply` 會為該帳號補入 `sandbox_mode = "danger-full-access"` 和 `approval_policy = "never"`。未另設限制的 Codex 工作階段可直接使用該帳號的檔案與網路，執行命令不再要求逐次核准。只在確認授權的帳號執行。既有業務核准要求照常適用。
+
+- 每台在執行帳號的絕對路徑 `CODEX_HOME` 下操作 `config.toml`，未設定時使用 `~/.codex`。報告含主機、有效 UID 和實際路徑。若互動 shell 或 launcher 另設 `CODEX_HOME`，請在該環境執行本機命令，SSH 的環境不一定相同。
+- 只補缺值，原有明確限制、使用中的 profile 選擇、權限表或系統管理設定會保留並回報。工具不更動 profile、專案信任、核准規則或命令列參數。`profiles=review` 表示還要檢查所選 profile。管理設定、明確限制、寫入失敗或 pending 會回傳非零狀態。
+- 寫入時鎖住目錄並以 0600 檔案原子替換。重跑不會重複新增。`restore` 只移除完整的管理區塊，保留其他內容。若區塊已改動則停止並回報。原本已有的兩個設定不會被接管。已開啟的工作階段不會被重啟。
+- `fleet inbox --codex` 直接傳遞使用者給的參數。`fleet ensure` 只有在本機白名單允許且既有列明確指定 `codex` 時，才用 Codex 語法新開、`resume --last` 或 `resume -- NAME`。同目錄多個 session 建議指定名稱或 UUID。喚醒已開啟的 pane 不會替它切換權限。
+- `runtime=unverified` 表示只核對設定檔。逐機驗收時需從實際入口新開、恢復、重啟後再進入，核對權限並測試無副作用的檔案和網路讀取。若受到其他設定層限制，保留限制並記錄原因。可參考 [Codex 設定優先順序](https://developers.openai.com/codex/config-basic/) 和 [受管理的設定](https://developers.openai.com/codex/config-reference/)。
+
+開發時可跑 `python3 scripts/check-codex-access.py target/debug/claudecat`。它用暫存的 `CODEX_HOME` 和真實 Codex app-server 測試重複套用、新開、重啟、合成歷史恢復、工作區外測試檔、回環網路及回復。測試不讀取正式對話，也不送出模型請求。
+
 ### 手動啟動 Codex 與查信
 
 在已登記的 tmux pane 內可省略 `--session`。在已經開好的 Codex 內執行第一行，或在 shell 執行第二行啟動 Codex。

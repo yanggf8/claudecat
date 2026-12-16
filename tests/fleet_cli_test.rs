@@ -16624,3 +16624,86 @@ esac
         "{posts}"
     );
 }
+
+#[test]
+fn codex_access_uses_the_calling_accounts_codex_home_and_checks_identity() {
+    let rig = PatrolRig::new();
+    let dir = rig.path_of("custom home");
+    std::fs::create_dir(&dir).unwrap();
+    let config = dir.join("config.toml");
+    let profile = dir.join("work.config.toml");
+    let rule = "sandbox_mode='read-only'\n";
+    std::fs::write(&profile, rule).unwrap();
+    write_program(&rig.path_of("bin/codex"), "#!/bin/sh\nexit 5\n");
+    let call = |args: &[&str]| {
+        rig.command(&rig.db.stub.url, &["fleet", "codex-access"])
+            .args(args)
+            .env("CODEX_HOME", &dir)
+            .output()
+            .unwrap()
+    };
+    let status = call(&[]);
+    assert!(
+        text(&status.stdout).contains("profiles=review"),
+        "{}",
+        text(&status.stdout)
+    );
+    assert_ne!(code(&call(&["apply", "--expect", "other"])), 0);
+    assert!(!config.exists());
+    let applied = call(&["apply"]);
+    assert_eq!(
+        code(&applied),
+        0,
+        "{} {}",
+        text(&applied.stdout),
+        text(&applied.stderr)
+    );
+    assert!(text(&applied.stdout).contains("runtime=unverified"));
+    assert!(!rig.path_of(".codex/config.toml").exists());
+    assert!(text(&call(&["apply"]).stdout).contains("status=configured"));
+    assert_eq!(code(&call(&["restore"])), 0);
+    assert!(!config.exists());
+    assert_eq!(std::fs::read_to_string(profile).unwrap(), rule);
+}
+
+#[test]
+fn codex_access_fleet_rechecks_registration_and_skips_offline_hosts() {
+    let rig = PatrolRig::new();
+    rig.host("offline", "u@offline");
+    rig.host("new", "u@new");
+    put_snapshot(&rig.db, "new");
+    let fake = rig.path_of("bin/ssh-access");
+    write_program(
+        &fake,
+        r#"#!/bin/sh
+echo "$*" >> "$HOME/contacted"
+case "$*" in
+*"u@new "*"fleet codex-access status --expect "*) echo 'CODEX_ACCESS {"host":"new","uid":502,"home":"/Users/me/.codex","outcome":"configured","profiles":false}';;
+*) exit 255;;
+esac
+"#,
+    );
+    let call = || {
+        rig.command(&rig.db.stub.url, &["fleet", "codex-access", "--all"])
+            .env("CLAUDECAT_SSH_PROGRAM", &fake)
+            .output()
+            .unwrap()
+    };
+    let first = call();
+    let out = text(&first.stdout);
+    assert_eq!(code(&first), 1);
+    assert!(
+        out.contains("offline pending=offline-or-no-fresh-snapshot") && out.contains("new uid=502"),
+        "{out} {}",
+        text(&first.stderr)
+    );
+    assert!(!std::fs::read_to_string(rig.path_of("contacted"))
+        .unwrap()
+        .contains("u@offline"));
+    put_snapshot(&rig.db, "offline");
+    let next = call();
+    assert!(text(&next.stdout).contains("offline pending=ssh-or-remote-command-failed"));
+    assert!(std::fs::read_to_string(rig.path_of("contacted"))
+        .unwrap()
+        .contains("u@offline"));
+}

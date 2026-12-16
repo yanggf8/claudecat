@@ -1842,6 +1842,18 @@ pub fn pane_command(shell: Shell, row: &SessionRow, home: &str) -> Result<String
     } else {
         format!("env {} {}", env.join(" "), quote(&row.launcher))
     };
+    // Codex has a resume subcommand and no Claude -n/--continue flags.
+    // Keep the allowlisted arguments on every path, including explicit restrictions.
+    if row.launcher == "codex" {
+        let mut words = vec![program];
+        words.extend(row.args.iter().map(|arg| quote(arg)));
+        match row.start {
+            Start::New => {}
+            Start::Continue => words.extend([quote("resume"), quote("--last")]),
+            Start::Resume => words.extend([quote("resume"), quote("--"), quote(&row.name)]),
+        }
+        return Ok(format!("cd -- {dir} && {}", words.join(" ")));
+    }
     // the program, `-n`, the name, then each flag and its value: every word one `quote()`d string
     let call = |lead: Vec<String>| -> String {
         lead.into_iter()
@@ -3013,6 +3025,29 @@ mod tests {
                 ),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn codex_access_launch_keeps_restrictions_for_new_continue_and_resume() {
+        let mut r = SessionRow {
+            launcher: "codex".into(),
+            name: "work".into(),
+            args: vec!["--sandbox".into(), "read-only".into()],
+            ..base()
+        };
+        for (start, tail) in [
+            (Start::New, ""),
+            (Start::Continue, " 'resume' '--last'"),
+            (Start::Resume, " 'resume' '--' 'work'"),
+        ] {
+            r.start = start;
+            let line = pane_command(Shell::Bash, &r, "/home/u").unwrap();
+            assert!(
+                line.ends_with(&format!("'codex' '--sandbox' 'read-only'{tail}")),
+                "{line}"
+            );
+            assert!(!line.contains("danger-full-access"));
         }
     }
 
