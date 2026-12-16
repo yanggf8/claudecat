@@ -1033,6 +1033,20 @@ pub fn render_tools_table(rows: &[Summary]) -> String {
             if let Some(logged_in) = logged_in {
                 line.push_str(&format!(" logged_in={logged_in}"));
             }
+            if matches!(tool.status, "missing" | "off-path") {
+                if let Some(path) = row
+                    .tools
+                    .as_ref()
+                    .and_then(|tools| (column.get)(tools))
+                    .flatten()
+                    .and_then(|info| info.path.as_deref())
+                {
+                    line.push_str(&format!(
+                        " snapshot path={}",
+                        crate::fleet_sessions::printable(path)
+                    ));
+                }
+            }
             block.push(line);
         }
         insertions.push((i + 1, block));

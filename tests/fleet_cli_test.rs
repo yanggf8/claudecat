@@ -1044,7 +1044,7 @@ fn fake_ssh_for_tools(
              last=; for a; do last=$a; done\n\
              [ \"$FAKE_SSH_TOOLS_MODE\" = sleep ] && sleep 30\n\
              [ \"$FAKE_SSH_TOOLS_MODE\" = unreachable ] && {{ echo 'ssh: connect failed' >&2; exit 255; }}\n\
-             PATH=\"$FAKE_TOOLS_BIN:/usr/bin:/bin\"; export PATH\n\
+             HOME=\"$FAKE_TOOLS_BIN\"; export HOME; PATH=\"$FAKE_TOOLS_BIN:/usr/bin:/bin\"; export PATH\n\
              exec sh -c \"$last\"\n",
             log.display()
         ),
@@ -16807,4 +16807,184 @@ fn systemdless_wsl_round_records_windows_wake_and_finishes_real_ensure() {
     )
     .unwrap();
     assert!(state["boot"].as_str().unwrap().starts_with("wsl-"));
+    let history: Value =
+        serde_json::from_slice(&std::fs::read(data.join("wake-history.json")).unwrap()).unwrap();
+    assert_eq!(history[0]["transition"], "recovered");
+    assert_eq!(history[0]["ensure"], 0);
+    assert_eq!(history[1]["ssh"], "stopped");
+    assert_eq!(history[2]["transition"], "lost");
+    assert_eq!(history[3]["ssh"], "listening");
+}
+
+#[test]
+fn ops_ssh_status_uses_registered_port_and_separates_notify_unit() {
+    let rig = PatrolRig::new();
+    rig.host("jade", "u@jade:2222");
+    write_program(
+        &rig.path_of("bin/ssh"),
+        r#"#!/bin/sh
+case "$*" in *"-p 2222 -- u@jade"*"sport = :2222"*) printf 'connected\nlistening\nrunning\n';; *) exit 255;; esac
+"#,
+    );
+    let out = rig.run(&["fleet", "ssh", "status", "--host", "jade", "--json"]);
+    assert_eq!(code(&out), 0, "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["listener"], "listening");
+    assert_eq!(v["guard"], "running");
+    assert_eq!(v["notify_unit"], "absent");
+    write_program(&rig.path_of("bin/ssh"), "#!/bin/sh\nexit 255\n");
+    let out = rig.run(&["fleet", "ssh", "status", "--host", "jade", "--json"]);
+    assert_ne!(code(&out), 0);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["connected"], false);
+    assert_eq!(v["listener"], "unknown");
+}
+
+#[test]
+fn ops_rollout_requires_explicit_scope_and_full_sha_and_preview_makes_no_calls() {
+    let rig = PatrolRig::new();
+    rig.host("jade", "u@jade");
+    let sha = "a".repeat(40);
+    for bad in [
+        vec!["--all", "--apply"],
+        vec!["--all", "--sha", "-bad"],
+        vec!["--apply", "--sha", &sha],
+        vec!["--host", "jade", "--all"],
+    ] {
+        let mut args = vec!["fleet", "rollout"];
+        args.extend(bad);
+        assert_ne!(code(&rig.run(&args)), 0);
+    }
+    let out = rig.run(&["fleet", "rollout", "--all", "--sha", &sha, "--json"]);
+    assert_eq!(code(&out), 0, "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["status"], "preview");
+    assert!(rig.ssh_calls().is_empty());
+}
+
+#[test]
+fn ops_sudo_fixture_receives_exit_without_a_real_password_or_pane() {
+    let rig = PatrolRig::new();
+    rig.host(&this_host(), "u@local");
+    let script = rig.path_of("reviewed 'script'");
+    std::fs::write(&script, "exit 0\n").unwrap();
+    // Replace both boundaries. Never invoke a system sudo, including in CI.
+    write_program(
+        &rig.path_of("bin/tmux"),
+        r#"#!/bin/sh
+[ "$1 $2 $3 $4" = "split-window -h -t %4" ] || exit 3
+shift 4
+exec "$@"
+"#,
+    );
+    write_program(
+        &rig.path_of("bin/sudo"),
+        r#"#!/bin/sh
+[ "$1 $2 $3" = "-k -- /bin/sh" ] || exit 4
+echo called > "$HOME/receipt"
+exit 13
+"#,
+    );
+    let mut args = vec![
+        "fleet",
+        "sudo",
+        "--script",
+        script.to_str().unwrap(),
+        "--pane",
+        "%4",
+        "--host",
+        ".",
+        "--dry-run",
+    ];
+    let o = rig.run(&args);
+    assert_eq!(code(&o), 0, "{o:?}");
+    assert!(!rig.path_of("receipt").exists());
+    args.pop();
+    let o = rig.run(&args);
+    assert_ne!(code(&o), 0);
+    assert!(text(&o.stdout).contains("exit=13"), "{o:?}");
+    assert!(rig.path_of("receipt").exists());
+}
+
+#[test]
+fn ops_codex_upgrade_uses_resolved_nvm_not_the_first_npm_and_reports_verified_version() {
+    use std::os::unix::fs::symlink;
+    let rig = PatrolRig::new();
+    let root = rig.path_of(".nvm/versions/node/v23.11.1");
+    let bin = root.join("bin");
+    let lib = root.join("lib/node_modules/@openai/codex/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    write_program(&lib.join("codex.js"),"#!/bin/sh\n[ \"$*\" = --version ] || exit 1\necho codex-cli \"$(cat \"$HOME/version\")\"\n");
+    let program = bin.join("codex");
+    symlink("../lib/node_modules/@openai/codex/bin/codex.js", &program).unwrap();
+    write_program(&bin.join("node"), "#!/bin/sh\nexit 1\n");
+    write_program(
+        &bin.join("npm"),
+        r#"#!/bin/sh
+[ "$1 $2 $3" = "install --global --prefix" ] || exit 1
+[ "$4" = "$(cd "$HOME/.nvm/versions/node/v23.11.1" && pwd -P)" ] || exit 2
+[ "$8" = "@openai/codex@0.178.0" ] || exit 3
+echo 0.178.0 > "$HOME/version"
+echo installed >> "$HOME/npm-log"
+"#,
+    );
+    std::fs::write(rig.path_of("version"), "0.177.4").unwrap();
+    let mut tools = known_tools();
+    let mut codex = tool_info(Some("codex-cli 0.177.4"), Some(true), None);
+    codex.path = Some(program.to_str().unwrap().into());
+    tools.codex = Some(codex);
+    put_row_tools(&rig.db, &this_host(), 1, Some(tools));
+    let run = || {
+        rig.command(
+            &rig.db.stub.url,
+            &[
+                "fleet", "tools", "upgrade", "codex", "--host", ".", "--to", "0.178.0",
+            ],
+        )
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("CLAUDECAT_MIN_AVAILABLE_MB", "1")
+        .env("CLAUDECAT_MAX_LOAD", "100000")
+        .env("CLAUDECAT_MAX_MEM_PRESSURE", "100")
+        .output()
+        .unwrap()
+    };
+    let o = run();
+    assert_eq!(code(&o), 0, "{o:?}");
+    assert!(text(&o.stdout).contains("after=0.178.0 verified"));
+    let o = run();
+    assert!(text(&o.stdout).contains("already-current"), "{o:?}");
+    assert_eq!(
+        std::fs::read_to_string(rig.path_of("npm-log")).unwrap(),
+        "installed\n"
+    );
+}
+
+#[test]
+fn ops_history_reports_selected_host_without_running_a_round() {
+    let rig = PatrolRig::new();
+    rig.host("jade", "u@jade");
+    write_program(
+        &rig.path_of("bin/ssh"),
+        r#"#!/bin/sh
+case "$*" in *"fleet wake-timer history --json --limit 1"*) echo '[{"started":"a","ended":"b","woke_at":null,"recorded":true,"ensure":0,"ssh":"listening","transition":"recovered"}]';; *) exit 1;; esac
+"#,
+    );
+    let o = rig.run(&[
+        "fleet",
+        "wake-timer",
+        "history",
+        "--host",
+        "jade",
+        "--limit",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(code(&o), 0, "{o:?}");
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v[0]["transition"], "recovered");
+    assert_ne!(
+        code(&rig.run(&["fleet", "wake-timer", "history", "--limit", "101"])),
+        0
+    );
 }

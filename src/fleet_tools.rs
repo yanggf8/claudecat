@@ -555,14 +555,16 @@ impl SshCheck {
 /// and the `sh` inside reads its expressions in double quotes, so the script itself holds no
 /// single quote. For each tool it prints one `SSH_TOOLS <name> …` line: the first line of
 /// `<tool> --version` where `command -v` found it and the command succeeded, `failed` where
-/// it exited nonzero, `missing` where it was not found.
+/// it exited nonzero, `off-path` for an executable in a known fallback directory, and `missing` otherwise.
 pub fn ssh_check_command() -> String {
     let mut script = String::from(
         "ssh_tools() { n=$1; v=$2; if command -v \"$n\" >/dev/null 2>&1; then \
          if o=$(\"$n\" \"$v\" 2>/dev/null); then \
          printf \"SSH_TOOLS %s ok %s\\n\" \"$n\" \"$(printf %s \"$o\" | head -n 1)\"; \
          else printf \"SSH_TOOLS %s failed\\n\" \"$n\"; fi; \
-         else printf \"SSH_TOOLS %s missing\\n\" \"$n\"; fi; };",
+         else state=missing; for p in \"$HOME/.local/bin/$n\" \"$HOME/.cargo/bin/$n\" \"$HOME/.turso/$n\" \"$HOME/.nvm/versions/node/\"*/bin/\"$n\" \"$HOME/.codex/packages/standalone/current/bin/$n\" \"/opt/homebrew/bin/$n\"; do \
+         if test -f \"$p\" && test -x \"$p\"; then state=off-path; break; fi; done; \
+         printf \"SSH_TOOLS %s %s\\n\" \"$n\" \"$state\"; fi; };",
     );
     for (name, version_arg) in SSH_CHECK_TOOLS {
         script.push_str(&format!(" ssh_tools {name} {version_arg};"));
@@ -602,6 +604,10 @@ pub fn parse_ssh_check_output(out: &str) -> std::collections::BTreeMap<String, S
             continue;
         }
         let check = match told {
+            "off-path" => SshToolCheck {
+                status: "off-path",
+                version: None,
+            },
             "missing" => SshToolCheck {
                 status: "missing",
                 version: None,

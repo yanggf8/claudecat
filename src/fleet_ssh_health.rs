@@ -6,7 +6,7 @@ use crate::fleet_wake::{Board, Llm4cc};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-fn port(ssh: &str) -> Result<u16, String> {
+pub(crate) fn port(ssh: &str) -> Result<u16, String> {
     split_ssh(ssh)
         .map(|(_, _, port)| port.unwrap_or(22) as u16)
         .ok_or_else(|| "invalid SSH address".to_owned())
@@ -119,7 +119,7 @@ pub(crate) fn fresh(recorded_at: &str, probe: u64) -> bool {
         .is_some_and(|age| age <= 11 * 60)
 }
 
-fn local(host: &str) -> Result<(), String> {
+fn local(host: &str, observation: &std::sync::OnceLock<bool>) -> Result<(), String> {
     let start = Instant::now();
     let store = crate::fleet_cmd::open_store()?;
     let row = store
@@ -130,6 +130,7 @@ fn local(host: &str) -> Result<(), String> {
         .ok_or("no usable fleet hosts entry")?;
     let port = port(&row.ssh)?;
     let up = listening(port)?;
+    let _ = observation.set(up);
     let now = crate::gate::unix_now();
     if !up {
         eprintln!("fleet wake-timer: SSH port {port} is not listening");
@@ -162,9 +163,11 @@ fn local(host: &str) -> Result<(), String> {
 // Always after ensure. Leave room for llm4cc's 30s deadline and the receipt.
 pub(crate) const CHECK_LIMIT: Duration = Duration::from_secs(60);
 
-pub(crate) fn after_round(host: String, warn: &dyn Fn(&str)) {
+pub(crate) fn after_round(host: String, warn: &dyn Fn(&str)) -> String {
+    let result = std::sync::Arc::new(std::sync::OnceLock::new());
+    let value = result.clone();
     let limit = CHECK_LIMIT;
-    match crate::fleet_cmd::run_phase("SSH check", limit, limit, move || local(&host)) {
+    match crate::fleet_cmd::run_phase("SSH check", limit, limit, move || local(&host, &value)) {
         Ok(Ok(())) => (),
         Ok(Err(e)) => warn(&format!(
             "fleet wake-timer: SSH check: {}",
@@ -172,6 +175,12 @@ pub(crate) fn after_round(host: String, warn: &dyn Fn(&str)) {
         )),
         Err(_) => warn("fleet wake-timer: SSH check did not finish"),
     }
+    match result.get() {
+        Some(true) => "listening",
+        Some(false) => "stopped",
+        None => "unknown",
+    }
+    .into()
 }
 
 #[cfg(test)]

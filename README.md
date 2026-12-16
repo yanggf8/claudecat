@@ -203,6 +203,58 @@ Cargo 的 test／nextest／bench 為 `test`，build／check／clippy／doc／run
 
 安裝轉交需有 cort 的 `hook-gate` 子指令；`gate install` 與 `gate uninstall` 不直接修改 cort 設定檔。
 
+## 艦隊日常操作
+
+### 確認收件身分與連線
+
+`fleet inbox` 比對 `TMUX_PANE` 和本機註冊的專案目錄。以包含工作目錄的最深層目錄為準，同一目錄可有多個 session。兩者不一致時，在查收訊息或啟動 Codex 前停止，印出可選的 `--session`。不會跟著其他使用者切換的 tmux 前景視窗改收件人。
+
+```sh
+claudecat fleet inbox --session ccgpu --board claude-code --json
+claudecat fleet ssh status --host i5940R3070 --json
+claudecat fleet tools --host i5940R3070 --check-ssh
+claudecat fleet wake-timer history --host i5940R3070 --limit 10
+```
+
+- `ssh status` 用登錄的主機和埠實際登入，連線失敗回非零。未能檢查的狀態顯示 `unknown`。它分別列出監聽、WSL SSH 守護程序、通知單元檔案、兩種未解除告警。通知單元缺席不影響 SSH 連通判定，`patrol check` 才檢查能否擔任巡檢機。
+- `tools --check-ssh` 新增 `off-path`，代表在常見安裝路徑找到可執行檔，但非互動 SSH 找不到該命令。它與 `missing` 都會回非零。快照路徑來自上次回報。
+- `wake-timer history` 預設查本機，可用 `--json`。每輪結束在該機資料目錄的 `wake-history.json` 保留最近 256 筆。每次讀 1 到 100 筆，最新在前。遠端查詢需要 SSH 及支援此指令的版本。每筆有 UTC 起訖、Windows 上次喚醒、寫入結果、ensure 階段結果與當時 SSH 監聽。手動與排程執行都會留下紀錄，安裝前的資料不回填。恢復只表示兩次觀測之間由停聽轉為監聽，無法推斷誰啟動了服務。
+
+### 部署 claudecat
+
+在已同步的 claudecat 主工作目錄執行，先預覽再指定完整 SHA。先選一台驗證，再推全艦。
+
+```sh
+sha=$(git rev-parse origin/main)
+claudecat fleet rollout --all --json
+claudecat fleet rollout --host i5940R3070 --sha "$sha" --apply
+claudecat fleet rollout --all --sha "$sha" --apply
+```
+
+預覽只讀目標清單，不連各機。安裝要求本機乾淨且 HEAD、origin/main 和指定 SHA 相同。每台依序檢查主機名、`~/a/claudecat` 的 main 和乾淨狀態，只做 fast-forward。用 gate 編譯 release，核對暫存程式的版本後原子替換 `~/.cargo/bin/claudecat`，執行 `fleet push` 並讀回完整 SHA。已同版會略過編譯。個別失敗會繼續處理其他主機，最後回非零。編譯失敗時 checkout 可能已前進，原執行檔仍在。安裝後回報失敗不會回滾，修正後可重跑。
+
+- 目標機連不上 GitHub 時加 `--bundle`，傳送本機 main 的 Git bundle。
+- 目標機記憶體不足時，單機可加 `--binary /absolute/path/to/claudecat`。只指定自己信任、平台相容的產物。仍需同步 checkout，傳輸後會比對 SHA256，再執行版本檢查。兩個選項互斥。
+
+### 升級 Codex
+
+```sh
+claudecat fleet tools upgrade codex --to 0.178.0 --dry-run
+claudecat fleet tools upgrade codex --to 0.178.0 --host i5940R3070
+```
+
+版本為範例。可用 `fleet tools pin codex X.Y.Z` 保存全艦目標，之後省略 `--to`。未指定 `--host` 時沿用 Wrangler 的全艦範圍。正式執行前先將支援此命令的 claudecat 部署到目標機。每台核對快照的主機名與路徑後，只處理解析到的那份安裝。支援 nvm、/usr/local、Apple Silicon Homebrew 的 npm 全域安裝與官方 standalone。後者使用指定版本的 GitHub Release 安裝腳本，先比對該 release 的 SHA256。來源不符或無法驗證會報錯。工具透過 gate 安裝並重讀版本，不代登入、不重啟現有對話。
+
+### 在右側輸入 sudo 密碼
+
+```sh
+claudecat fleet sudo --host i5940R3070 --script /absolute/path/on/target.sh --dry-run
+claudecat fleet sudo --host i5940R3070 --script /absolute/path/on/target.sh --pane '%6'
+```
+
+指定目標機上已審閱的 POSIX sh 腳本，使用絕對路徑。預覽只驗語法和列出 SHA256。正式執行會重新計算摘要，右側窗比對私有副本後才透過 sudo 執行。密碼只在該視窗輸入。預設從目前 pane 向右切，專案不符時用 `tmux list-panes -a` 確認 pane ID 再明示 `--pane`。原命令最多等 15 分鐘，逾時代表結果未知，先看右窗再決定是否重跑。
+
+
 ## Fleet（各機器的容量與 Claude session 回報）
 
 派工前先問「哪台機器現在放得下」：每台機器把自己的快照寫進 cort 記憶用的同一個 Turso 資料庫，協調者一個指令看全局。

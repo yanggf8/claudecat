@@ -1,4 +1,4 @@
-//! Only the npm global installation that fleet tools resolved is eligible.
+//! Only recognized installations matching the reported host and path are eligible.
 //! The dispatcher never sends a path or an npm command over ssh.
 use crate::fleet_cmd::{self, fail, with_store};
 use crate::fleet_sessions::printable;
@@ -12,20 +12,41 @@ use std::time::Duration;
 const KEY: &str = "wrangler_version";
 const PREVIEW: &str = "4.173.1";
 
-#[derive(clap::ValueEnum, Clone)]
+#[derive(clap::ValueEnum, Clone, Copy, PartialEq)]
 pub enum Tool {
     Wrangler,
+    Codex,
+}
+impl Tool {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Wrangler => "wrangler",
+            Self::Codex => "codex",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Self::Wrangler => KEY,
+            Self::Codex => "codex_version",
+        }
+    }
+    fn package(self) -> &'static str {
+        match self {
+            Self::Wrangler => "wrangler",
+            Self::Codex => "@openai/codex",
+        }
+    }
 }
 
 #[derive(clap::Subcommand)]
 pub enum Action {
-    /// Pin the fleet's Wrangler version (exact X.Y.Z), without installing it
+    /// Pin the tool version (exact X.Y.Z), without installing it
     Pin {
         tool: Tool,
         #[arg(value_parser=version)]
         version: String,
     },
-    /// Upgrade existing npm global Wrangler installations, one host at a time
+    /// Upgrade existing npm global or Codex standalone installations, one host at a time
     Upgrade {
         tool: Tool,
         /// Only this host (. means local)
@@ -39,6 +60,12 @@ pub enum Action {
         dry_run: bool,
     },
     /// Fixed ssh endpoint, verifying the hostname and executable path against inventory.
+    #[command(hide = true)]
+    ApplyCodex {
+        #[arg(value_parser=version)]
+        target: String,
+        expected: String,
+    },
     #[command(hide = true)]
     ApplyWrangler {
         #[arg(value_parser=version)]
@@ -54,22 +81,30 @@ fn version(s: &str) -> Result<String, String> {
     {
         Ok(s.to_owned())
     } else {
-        Err("expected an exact Wrangler version X.Y.Z".into())
+        Err("expected an exact version X.Y.Z".into())
     }
 }
 
 impl Action {
     pub fn run(self) -> i32 {
         let result = match self {
-            Self::Pin { version, .. } => with_store("pin wrangler", |s| {
-                s.set_setting(KEY, &version, &fleet_cmd::now())
+            Self::Pin { tool, version } => with_store("pin tool", |s| {
+                s.set_setting(tool.key(), &version, &fleet_cmd::now())
             })
-            .map(|_| println!("wrangler pinned={version}")),
+            .map(|_| println!("{} pinned={version}", tool.name())),
             Self::Upgrade {
-                host, to, dry_run, ..
-            } => upgrade(host, to, dry_run),
+                host,
+                to,
+                dry_run,
+                tool,
+            } => upgrade(tool, host, to, dry_run),
+            Self::ApplyCodex { target, expected } => {
+                let receipt = apply(Tool::Codex, &target, &expected);
+                println!("CODEX {}", serde_json::to_string(&receipt).unwrap());
+                return i32::from(!receipt.success());
+            }
             Self::ApplyWrangler { target, expected } => {
-                let receipt = apply(&target, &expected);
+                let receipt = apply(Tool::Wrangler, &target, &expected);
                 println!("WRANGLER {}", serde_json::to_string(&receipt).unwrap());
                 return i32::from(!receipt.success());
             }
@@ -114,34 +149,50 @@ fn identity(host: &str, path: &str) -> String {
 }
 
 // Project node_modules/.bin and npx caches are never targets.
-fn global_prefix(path: &Path) -> Option<&Path> {
-    if path == Path::new("/opt/homebrew/bin/wrangler") {
-        return Some(Path::new("/opt/homebrew"));
+fn global_prefix(path: &Path, tool: Tool) -> Option<&Path> {
+    let bin = path.parent()?;
+    let prefix = bin.parent()?;
+    if !path.is_absolute() || path != prefix.join("bin").join(tool.name()) {
+        return None;
     }
-    nvm_prefix(path)
+    if prefix == Path::new("/opt/homebrew")
+        || (tool == Tool::Codex && prefix == Path::new("/usr/local"))
+    {
+        return Some(prefix);
+    }
+    version(prefix.file_name()?.to_str()?.strip_prefix('v')?).ok()?;
+    prefix
+        .parent()?
+        .ends_with(".nvm/versions/node")
+        .then_some(prefix)
 }
 
-fn nvm_prefix(path: &Path) -> Option<&Path> {
-    let prefix = path.parent()?.parent()?;
-    let node = prefix.file_name()?.to_str()?.strip_prefix('v')?;
-    version(node).ok()?;
-    (path.is_absolute()
-        && path == prefix.join("bin/wrangler")
-        && prefix.parent()?.ends_with(".nvm/versions/node"))
-    .then_some(prefix)
-}
-
-fn resolved() -> Result<(String, PathBuf), &'static str> {
+fn resolved(tool: Tool) -> Result<(String, PathBuf), &'static str> {
     let home = fleet_cmd::home().map_err(|_| "missing-home")?;
     let path = fleet_tools::tool_program(
-        "wrangler",
+        tool.name(),
         std::env::var_os("PATH").as_deref(),
         Some(Path::new(&home)),
     );
-    let prefix = global_prefix(Path::new(&path)).ok_or("unsupported-source")?;
+    let bin = Path::new(&path);
+    if tool == Tool::Codex && standalone(bin) {
+        let root = Path::new(&home).join(".codex/packages/standalone");
+        let entry = root.join("current/bin/codex");
+        let real = entry.canonicalize().map_err(|_| "missing-standalone")?;
+        if (bin != Path::new(&home).join(".local/bin/codex") && bin != entry)
+            || !bin.canonicalize().is_ok_and(|p| p == real)
+            || !real.starts_with(root.join("releases"))
+        {
+            return Err("unsupported-source");
+        }
+        return Ok((path, root));
+    }
+    let prefix = global_prefix(bin, tool).ok_or("unsupported-source")?;
     let real = prefix.canonicalize().map_err(|_| "missing-prefix")?;
     let trusted_prefix = if prefix == Path::new("/opt/homebrew") {
         cfg!(target_os = "macos") && real == prefix
+    } else if prefix == Path::new("/usr/local") {
+        real == prefix
     } else {
         let base = Path::new(&home)
             .join(".nvm/versions/node")
@@ -153,9 +204,13 @@ fn resolved() -> Result<(String, PathBuf), &'static str> {
     if !trusted_prefix
         || !prefix.join("bin/node").is_file()
         || !prefix.join("bin/npm").is_file()
-        || !Path::new(&path)
-            .canonicalize()
-            .is_ok_and(|p| p == real.join("lib/node_modules/wrangler/bin/wrangler.js"))
+        || !Path::new(&path).canonicalize().is_ok_and(|p| {
+            p == real.join(format!(
+                "lib/node_modules/{}/bin/{}.js",
+                tool.package(),
+                tool.name()
+            ))
+        })
     {
         return Err("unsupported-source");
     }
@@ -164,7 +219,9 @@ fn resolved() -> Result<(String, PathBuf), &'static str> {
 
 fn probe(path: &str, env: &std::ffi::OsStr) -> Option<String> {
     match run_bounded_with_path(path, &["--version"], Duration::from_secs(10), env) {
-        BoundedOutcome::Ran(s, out) if s.success() => version(out.lines().next()?.trim()).ok(),
+        BoundedOutcome::Ran(s, out) if s.success() => {
+            version(out.lines().next()?.trim().trim_start_matches("codex-cli ")).ok()
+        }
         _ => None,
     }
 }
@@ -188,17 +245,106 @@ impl Receipt {
     }
 }
 
-fn apply(target: &str, expected: &str) -> Receipt {
+fn standalone(bin: &Path) -> bool {
+    bin.is_absolute()
+        && (bin.ends_with(".local/bin/codex")
+            || bin.ends_with(".codex/packages/standalone/current/bin/codex"))
+}
+
+// Pin both the installer and its requested release. Only a matching digest
+// from the tagged GitHub release permits executing the downloaded installer.
+fn installer_digest(data: &[u8], target: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(data).ok()?;
+    if v["tag_name"] != format!("rust-v{target}") {
+        return None;
+    }
+    let digest = v["assets"]
+        .as_array()?
+        .iter()
+        .find(|a| a["name"] == "install.sh")?["digest"]
+        .as_str()?
+        .strip_prefix("sha256:")?;
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then(|| digest.into())
+}
+fn install_standalone(exe: &Path, target: &str) -> Result<(), &'static str> {
+    let tmp = crate::fleet_ops::Scratch::new().map_err(|_| "staging-failed")?;
+    let get = |url: &str, path: &Path| match run_bounded(
+        "/usr/bin/curl",
+        &[
+            "-q",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "-fsSL",
+            "--max-time",
+            "45",
+            "--max-filesize",
+            "4194304",
+            "-o",
+            path.to_str().ok_or("invalid-path")?,
+            url,
+        ],
+        Duration::from_secs(50),
+    ) {
+        BoundedOutcome::Ran(s, _) if s.success() => Ok(()),
+        _ => Err("download-failed"),
+    };
+    let meta = tmp.0.join("release.json");
+    get(
+        &format!("https://api.github.com/repos/openai/codex/releases/tags/rust-v{target}"),
+        &meta,
+    )?;
+    let digest = installer_digest(
+        &std::fs::read(meta).map_err(|_| "metadata-unavailable")?,
+        target,
+    )
+    .ok_or("missing-installer-digest")?;
+    let file = tmp.0.join("install.sh");
+    get(
+        &format!("https://github.com/openai/codex/releases/download/rust-v{target}/install.sh"),
+        &file,
+    )?;
+    if crate::fleet_ops::file_digest(&file).map_err(|_| "hash-failed")? != digest {
+        return Err("installer-digest-mismatch");
+    }
+    let home = fleet_cmd::home().map_err(|_| "missing-home")?;
+    let args = [
+        "gate",
+        "run",
+        "--kind",
+        "build",
+        "--",
+        "/usr/bin/env",
+        "-i",
+        &format!("HOME={home}"),
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
+        "/bin/sh",
+        file.to_str().ok_or("invalid-path")?,
+        "--release",
+        target,
+    ];
+    match run_bounded(&exe.to_string_lossy(), &args, Duration::from_secs(300)) {
+        BoundedOutcome::Ran(s, _) if s.success() => Ok(()),
+        BoundedOutcome::Ran(s, _) if s.code() == Some(75) => Err("gate-denied"),
+        BoundedOutcome::Ran(_, _) => Err("installer-failed"),
+        _ => Err("install-outcome-unknown"),
+    }
+}
+
+fn apply(tool: Tool, target: &str, expected: &str) -> Receipt {
     let mut receipt = Receipt::failed("probe-failed");
     let install = |r: &mut Receipt| -> Result<&'static str, &'static str> {
         let host = crate::host::resolve_host().ok_or("unknown-host")?;
-        let (path, prefix) = resolved()?;
+        let (path, prefix) = resolved(tool)?;
         if identity(&host, &path) != expected {
             return Err("host-or-path-changed");
         }
-        let _lock = crate::fleet_ensure::take_lock(&prefix.join(".claudecat-wrangler.lock"))
-            .map_err(|_| "lock-failed")?
-            .ok_or("busy")?;
+        let _lock = crate::fleet_ensure::take_lock(
+            &prefix.join(format!(".claudecat-{}.lock", tool.name())),
+        )
+        .map_err(|_| "lock-failed")?
+        .ok_or("busy")?;
         let env = fleet_tools::path_for_program(&path, std::env::var_os("PATH").as_deref());
         r.before = probe(&path, &env);
         let before = r.before.as_deref().ok_or("probe-failed")?;
@@ -207,6 +353,14 @@ fn apply(target: &str, expected: &str) -> Receipt {
             return Ok("already-current");
         }
         let exe = std::env::current_exe().map_err(|_| "missing-claudecat")?;
+        if tool == Tool::Codex && standalone(Path::new(&path)) {
+            install_standalone(&exe, target)?;
+            r.after = probe(&path, &env);
+            if r.after.as_deref() != Some(target) || resolved(tool)?.0 != path {
+                return Err("verification-failed");
+            }
+            return Ok("verified");
+        }
         let npm = prefix.join("bin/npm");
         let args = [
             "gate",
@@ -222,7 +376,7 @@ fn apply(target: &str, expected: &str) -> Receipt {
             "--no-audit",
             "--no-fund",
             "--engine-strict",
-            &format!("wrangler@{target}"),
+            &format!("{}@{target}", tool.package()),
         ];
         let verdict = match run_bounded_with_path(
             &exe.to_string_lossy(),
@@ -237,7 +391,7 @@ fn apply(target: &str, expected: &str) -> Receipt {
         };
         r.after = probe(&path, &env);
         verdict?;
-        if r.after.as_deref() != Some(target) || resolved()?.0 != path {
+        if r.after.as_deref() != Some(target) || resolved(tool)?.0 != path {
             return Err("verification-failed");
         }
         Ok("verified")
@@ -249,18 +403,22 @@ fn apply(target: &str, expected: &str) -> Receipt {
     receipt
 }
 
-fn remote(ssh: &str, target: &str, expected: &str) -> Receipt {
+fn remote(tool: Tool, ssh: &str, target: &str, expected: &str) -> Receipt {
     // Both interpolated values are generated locally: validated decimal triplet and hex.
-    let command = format!("~/.cargo/bin/claudecat fleet tools apply-wrangler {target} {expected}");
+    let command = format!(
+        "~/.cargo/bin/claudecat fleet tools apply-{} {target} {expected}",
+        tool.name()
+    );
+    let marker = format!("{} ", tool.name().to_uppercase());
     let Ok(argv) = crate::fleet_patrol::ssh_argv(ssh, &command) else {
         return Receipt::failed("invalid-ssh");
     };
     let args: Vec<_> = argv.iter().map(String::as_str).collect();
-    match run_bounded(&fleet_tools::ssh_program(), &args, Duration::from_secs(360)) {
+    match run_bounded(&fleet_tools::ssh_program(), &args, Duration::from_secs(420)) {
         BoundedOutcome::Ran(status, out) if status.code() != Some(255) => {
             let Some(mut r) = out
                 .lines()
-                .filter_map(|s| s.strip_prefix("WRANGLER "))
+                .filter_map(|s| s.strip_prefix(&marker))
                 .next_back()
                 .and_then(|s| serde_json::from_str::<Receipt>(s).ok())
             else {
@@ -285,24 +443,25 @@ fn remote(ssh: &str, target: &str, expected: &str) -> Receipt {
     }
 }
 
-fn upgrade(host: Option<String>, to: Option<String>, dry: bool) -> Result<(), String> {
+fn upgrade(tool: Tool, host: Option<String>, to: Option<String>, dry: bool) -> Result<(), String> {
     let me = crate::host::resolve_host().ok_or("cannot identify local host")?;
     let host = host.map(|h| if h == "." { me.clone() } else { h });
-    let target =
-        match to {
+    let target = match to {
+        Some(v) => version(&v)?,
+        None => match with_store("tool pin", |s| s.setting(tool.key()))? {
             Some(v) => version(&v)?,
-            None => match with_store("wrangler pin", |s| s.setting(KEY))? {
-                Some(v) => version(&v)?,
-                None if dry => {
-                    println!("No pin set. Preview only, example target {PREVIEW}");
-                    PREVIEW.into()
-                }
-                None => return Err(
-                    "set a pin with claudecat fleet tools pin wrangler X.Y.Z or specify --to X.Y.Z"
-                        .into(),
-                ),
-            },
-        };
+            None if dry && tool == Tool::Wrangler => {
+                println!("No pin set. Preview only, example target {PREVIEW}");
+                PREVIEW.into()
+            }
+            None => {
+                return Err(format!(
+                    "set a pin with claudecat fleet tools pin {} X.Y.Z or specify --to X.Y.Z",
+                    tool.name()
+                ))
+            }
+        },
+    };
     let mut rows = fleet_cmd::summaries(fleet_cmd::report_stale_limit_secs)?;
     let (asleep, _) = with_store("asleep", |s| s.list_asleep())?;
     for row in &mut rows {
@@ -320,10 +479,13 @@ fn upgrade(host: Option<String>, to: Option<String>, dry: bool) -> Result<(), St
     let (mut ok, mut skipped, mut failed) = (0, 0, 0);
     for row in rows {
         let name = printable(&row.host);
-        let info = row.tools.as_ref().and_then(|t| t.wrangler.as_ref());
+        let info = row.tools.as_ref().and_then(|t| match tool {
+            Tool::Codex => t.codex.as_ref(),
+            Tool::Wrangler => t.wrangler.as_ref(),
+        });
         let before = info
             .and_then(|i| i.version.as_deref())
-            .map(printable)
+            .map(|s| printable(s.trim_start_matches("codex-cli ")))
             .unwrap_or_else(|| {
                 if row.tools.is_some() && info.is_none() {
                     "absent".into()
@@ -354,7 +516,12 @@ fn upgrade(host: Option<String>, to: Option<String>, dry: bool) -> Result<(), St
             skipped += 1;
             continue;
         }
-        if global_prefix(Path::new(path)).is_none() {
+        let bin = Path::new(path);
+        let standalone = tool == Tool::Codex && standalone(bin);
+        if !standalone
+            && (bin.file_name().and_then(|v| v.to_str()) != Some(tool.name())
+                || global_prefix(bin, tool).is_none())
+        {
             println!(
                 "{prefix} unsupported-or-unknown-source path={}",
                 printable(path)
@@ -362,10 +529,15 @@ fn upgrade(host: Option<String>, to: Option<String>, dry: bool) -> Result<(), St
             failed += 1;
             continue;
         }
-        let method = format!(
-            "npm install --global wrangler@{target} path={}",
-            printable(path)
-        );
+        let method = if standalone {
+            format!("standalone --release {target} path={}", printable(path))
+        } else {
+            format!(
+                "npm install --global {}@{target} path={}",
+                tool.package(),
+                printable(path)
+            )
+        };
         if dry {
             let plan = if before == target {
                 "already-current"
@@ -378,13 +550,13 @@ fn upgrade(host: Option<String>, to: Option<String>, dry: bool) -> Result<(), St
         }
         let expected = identity(&row.host, path);
         let receipt = if row.host == me {
-            apply(&target, &expected)
+            apply(tool, &target, &expected)
         } else if let Some(address) = addresses
             .iter()
             .find(|a| a.host == row.host)
             .and_then(|a| a.row())
         {
-            remote(&address.ssh, &target, &expected)
+            remote(tool, &address.ssh, &target, &expected)
         } else {
             Receipt::failed("missing-ssh-address")
         };
@@ -400,7 +572,10 @@ fn upgrade(host: Option<String>, to: Option<String>, dry: bool) -> Result<(), St
             failed += 1;
         }
     }
-    println!("wrangler dry-run={dry} ok={ok} skipped={skipped} failed={failed}");
+    println!(
+        "{} dry-run={dry} ok={ok} skipped={skipped} failed={failed}",
+        tool.name()
+    );
     if failed > 0 {
         Err("one or more hosts failed".into())
     } else {
@@ -411,6 +586,26 @@ fn upgrade(host: Option<String>, to: Option<String>, dry: bool) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn codex_selection_and_digest_require_exact_matches() {
+        assert!(standalone(Path::new("/home/user/.local/bin/codex")));
+        assert!(global_prefix(Path::new("/usr/local/bin/codex"), Tool::Codex).is_some());
+        assert!(global_prefix(
+            Path::new("/home/u/.nvm/versions/node/v22.1.0/bin/codex"),
+            Tool::Codex
+        )
+        .is_some());
+        assert!(global_prefix(
+            Path::new("/home/u/project/node_modules/.bin/codex"),
+            Tool::Codex
+        )
+        .is_none());
+        let sha = "a".repeat(64);
+        let meta=serde_json::json!({"tag_name":"rust-v1.2.3","assets":[{"name":"install.sh","digest":format!("sha256:{sha}")}]}).to_string();
+        assert_eq!(installer_digest(meta.as_bytes(), "1.2.3"), Some(sha));
+        assert!(installer_digest(meta.as_bytes(), "1.2.4").is_none());
+        assert!(installer_digest(meta.replace("sha256", "md5").as_bytes(), "1.2.3").is_none());
+    }
     #[test]
     fn expiry_boundaries_and_sources() {
         let tools: Tools = serde_json::from_value(
@@ -425,7 +620,7 @@ mod tests {
         assert!(expiry(Some(&tools), end).unwrap().contains("EXPIRED"));
         assert!(expiry(None, end).is_none());
         assert_eq!(
-            global_prefix(Path::new("/opt/homebrew/bin/wrangler")),
+            global_prefix(Path::new("/opt/homebrew/bin/wrangler"), Tool::Wrangler),
             Some(Path::new("/opt/homebrew"))
         );
         for path in [
@@ -434,7 +629,7 @@ mod tests {
             "/home/me/.npm/_npx/hash/node_modules/.bin/wrangler",
             "/usr/bin/wrangler",
         ] {
-            assert!(global_prefix(Path::new(path)).is_none());
+            assert!(global_prefix(Path::new(path), Tool::Wrangler).is_none());
         }
     }
 }

@@ -2056,10 +2056,10 @@ fn readiness(outcome: Outcome, timeout: Duration) -> Result<(), String> {
         Outcome::Exited(Some(0)) => Ok(()),
         Outcome::Exited(Some(255)) => Err(format!("{UNREACHABLE}: ssh exited 255")),
         Outcome::Exited(Some(READY_UNIT_MISSING)) => Err(format!(
-            "not ready to notify: the notification unit {NOTIFY_UNIT} is not in ~/.config/systemd/user there"
+            "SSH connected, not ready to notify: the notification unit {NOTIFY_UNIT} is not in ~/.config/systemd/user there"
         )),
         Outcome::Exited(Some(READY_KEY_MISSING)) => Err(format!(
-            "not ready to notify: {SECRET_KEY} is not in ~/.secrets there"
+            "SSH connected, not ready to notify: {SECRET_KEY} is not in ~/.secrets there"
         )),
         Outcome::Exited(Some(c)) => Err(format!("the readiness check exited {c}")),
         Outcome::Exited(None) => Err("ssh was killed by a signal".to_owned()),

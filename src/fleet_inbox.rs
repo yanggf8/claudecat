@@ -30,7 +30,7 @@ pub(crate) fn safe_name(name: &str) -> bool {
     is_aib_name(name) && !name.starts_with('-') && !name.eq_ignore_ascii_case("all")
 }
 
-fn current_session() -> Result<String, String> {
+pub(crate) fn current_session() -> Result<String, String> {
     let err = "cannot identify tmux session, use --session NAME";
     let pane = std::env::var("TMUX_PANE").map_err(|_| err)?;
     if pane
@@ -47,6 +47,55 @@ fn current_session() -> Result<String, String> {
         crate::fleet_tmux::BoundedOutcome::Ran(s, out) if s.success() => Ok(out.trim().to_owned()),
         _ => Err(err.into()),
     }
+}
+
+// A long-lived Codex can execute in another checkout. The attached
+// client's foreground pane is not evidence of which session owns that job.
+pub(crate) fn check_project<'a>(
+    pane: &str,
+    cwd: &std::path::Path,
+    home: &std::path::Path,
+    sessions: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<(), String> {
+    let mut owners = Vec::new();
+    let mut depth = 0;
+    for (name, dir) in sessions {
+        let path = dir
+            .strip_prefix("~/")
+            .map(|d| home.join(d))
+            .unwrap_or_else(|| PathBuf::from(dir));
+        if !path.is_absolute() || !safe_name(name) {
+            continue;
+        }
+        let path = path.canonicalize().unwrap_or(path);
+        if !cwd.starts_with(&path) {
+            continue;
+        }
+        let n = path.components().count();
+        if n > depth {
+            owners.clear();
+            depth = n;
+        }
+        if n == depth {
+            owners.push(name);
+        }
+    }
+    if !owners.is_empty() && !owners.contains(&pane) {
+        return Err(format!("tmux session {pane} conflicts with the registered working directory. Choose explicitly: --session {} (or --session {pane})",owners.join(" or --session ")));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_context(session: &str, me: &str, rows: &[Listed]) -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|_| "cannot resolve current directory")?;
+    check_project(
+        session,
+        &cwd,
+        std::path::Path::new(&crate::fleet_cmd::home()?),
+        rows.iter()
+            .filter(|r| r.host == me)
+            .filter_map(|r| Some((r.session.as_str(), r.dir.as_deref()?))),
+    )
 }
 
 fn merge(names: &mut Vec<String>, csv: &str) -> Result<(), String> {
@@ -87,6 +136,7 @@ impl Inbox {
         }
     }
     fn start(self) -> Result<(), String> {
+        let inferred = self.session.is_none();
         let session = match self.session {
             Some(s) => s,
             None => current_session()?,
@@ -96,6 +146,9 @@ impl Inbox {
         }
         let me = crate::host::resolve_host().ok_or("cannot identify host")?;
         let (rows, _) = crate::fleet_cmd::with_store("inbox", |s| s.squad_rows())?;
+        if inferred {
+            check_context(&session, &me, &rows)?;
+        }
         let row = rows
             .iter()
             .find(|r| r.host == me && r.session == session)
@@ -172,5 +225,31 @@ impl Inbox {
             .stderr(Stdio::inherit())
             .exec();
         Err(format!("cannot run llm4cc: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn protect_cross_project_reader_but_respect_shared_dirs() {
+        let cwd = std::path::Path::new("/home/user/a/claudecat/src");
+        let check = |pane| {
+            check_project(
+                pane,
+                cwd,
+                std::path::Path::new("/home/user"),
+                [
+                    ("bsrgpu", "~/a"),
+                    ("ccgpu", "~/a/claudecat"),
+                    ("cat2", "~/a/claudecat"),
+                    ("wrong", "~/a/claude"),
+                ]
+                .into_iter(),
+            )
+        };
+        assert!(check("bsrgpu").unwrap_err().contains("--session ccgpu"));
+        assert!(check("ccgpu").is_ok());
+        assert!(check("cat2").is_ok());
     }
 }

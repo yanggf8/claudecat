@@ -2250,6 +2250,7 @@ fn run_ensure_process(
     }
 }
 
+#[cfg(test)]
 fn round(ctx: &Ctx) -> i32 {
     round_within(ctx, ROUND_TOTAL, RECORD_FOR, AFTER_ENSURE_FOR)
 }
@@ -2329,6 +2330,11 @@ fn record_bounded(
     }
 }
 
+#[cfg(test)]
+fn round_within(ctx: &Ctx, total: Duration, record_for: Duration, after_for: Duration) -> i32 {
+    traced_round(ctx, total, record_for, after_for, &mut Default::default())
+}
+
 /// One round, in three stages, each with one deadline of its own (kept by
 /// `ctx.steady`, never by the wall clock, which may be set right by hours just then):
 /// - before the ensure, the two Windows readings, the record and its retries share
@@ -2350,7 +2356,13 @@ fn record_bounded(
 ///
 /// The first record before the ensure stays either way, with the time its reading was
 /// taken as its `recorded_at`. The CLI checks SSH separately after this function returns.
-fn round_within(ctx: &Ctx, total: Duration, record_for: Duration, after_for: Duration) -> i32 {
+fn traced_round(
+    ctx: &Ctx,
+    total: Duration,
+    record_for: Duration,
+    after_for: Duration,
+    receipt: &mut crate::fleet_history::Receipt,
+) -> i32 {
     let what = "round";
     if !ctx.wsl {
         return not_wsl(ctx, what);
@@ -2461,6 +2473,8 @@ fn round_within(ctx: &Ctx, total: Duration, record_for: Duration, after_for: Dur
         }
     };
     let first_record_failed = failure.is_some() || !wake_readable;
+    receipt.woke_at = record.woke_at.clone();
+    receipt.recorded = !first_record_failed;
     if let Some(e) = &failure {
         (ctx.warn)(&format!(
             "fleet wake-timer {what}: cannot record the last wake: {}",
@@ -2504,6 +2518,7 @@ fn round_within(ctx: &Ctx, total: Duration, record_for: Duration, after_for: Dur
             }
         }
     };
+    receipt.ensure = (remaining > 0).then_some(ensure_code);
     // The second reading, after the ensure whatever its outcome: the wake event may
     // only have been written by now. It and the write it may cause share this stage's
     // one deadline (`after_for`), each call given what is left of it and none starting
@@ -2561,11 +2576,13 @@ fn round_within(ctx: &Ctx, total: Duration, record_for: Duration, after_for: Dur
             // again the record of a reading: its `recorded_at` is when that reading
             // was taken, before this one write of it
             let again = wake_record(&host, &second, ctx.clock.now());
+            receipt.woke_at = again.woke_at.clone();
             let failure = if after_left(ctx).is_zero() {
                 Err(after_spent())
             } else {
                 record_bounded(ctx, "record again", after_for, after_left(ctx), &again)
             };
+            receipt.recorded = failure.is_ok();
             if let Err(e) = failure {
                 (ctx.warn)(&format!(
                     "fleet wake-timer {what}: cannot record the last wake again: {}",
@@ -3017,10 +3034,20 @@ pub fn cmd_status(json: bool) -> i32 {
 pub fn cmd_round() -> i32 {
     cmd_round_at(Path::new(JOURNAL_SOCKET), |warn| {
         with_ctx(warn, |ctx| {
-            let code = round(ctx);
+            let mut receipt = crate::fleet_history::Receipt {
+                started: crate::fleet_cmd::now(),
+                ..Default::default()
+            };
+            let code = traced_round(ctx, ROUND_TOTAL, RECORD_FOR, AFTER_ENSURE_FOR, &mut receipt);
             if ctx.wsl {
                 if let Some(host) = ctx.host.clone() {
-                    crate::fleet_ssh_health::after_round(host, warn);
+                    receipt.ssh = crate::fleet_ssh_health::after_round(host, warn);
+                    receipt.ended = crate::fleet_cmd::now();
+                    if let Err(e) =
+                        crate::fleet_history::append(&crate::data_dir::data_dir(), receipt)
+                    {
+                        warn(&format!("fleet wake-timer history: {e}"));
+                    }
                 }
             }
             code

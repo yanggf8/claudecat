@@ -54,6 +54,13 @@ enum Commands {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum FleetAction {
+    /// Deploy a clean claudecat main commit, preview unless --apply
+    Rollout(claudecat::fleet_ops::Rollout),
+    /// Open a right-hand tmux pane for a reviewed script, with interactive sudo
+    Sudo(claudecat::fleet_ops::Sudo),
+    /// Inspect current SSH connectivity, listener, guard and alerts
+    #[command(subcommand)]
+    Ssh(claudecat::fleet_ops::Ssh),
     /// Check the local session's AIB inbox or start a manual Codex with its own reader
     Inbox(claudecat::fleet_inbox::Inbox),
     /// Collect this machine's snapshot and upsert its row in Turso
@@ -525,6 +532,8 @@ enum WslKeepaliveAction {
 
 #[derive(Subcommand)]
 enum WakeTimerAction {
+    /// Show recent round receipts on this host or a named host
+    History(claudecat::fleet_history::History),
     /// Show the setting (every host's, or one host's with HOST; `.` is this machine)
     Show {
         host: Option<String>,
@@ -673,7 +682,7 @@ enum PatrolAction {
         #[arg(long)]
         skip_check: bool,
     },
-    /// Ask each host (or one) to run `true` over ssh, by the road the patrol takes
+    /// Check SSH and patrol notification readiness (unit and key). For SSH alone use fleet ssh status
     Check {
         /// Only this host (`.` is this machine)
         #[arg(long)]
@@ -795,6 +804,9 @@ fn main() {
         Commands::Status { json } => std::process::exit(gate::status(json)),
         Commands::Fleet { action, json } => std::process::exit(match action {
             None => claudecat::fleet_cmd::show(json),
+            Some(FleetAction::Rollout(args)) => args.run(),
+            Some(FleetAction::Sudo(args)) => args.run(),
+            Some(FleetAction::Ssh(args)) => args.run(),
             Some(FleetAction::Inbox(args)) => args.run(),
             // a plain push retakes the Windows sleep reading when due (at most once an
             // hour, `fleet_cmd::refresh_sleep_reading`), unless it is the gate's
@@ -970,6 +982,7 @@ fn main() {
                 WslKeepaliveAction::Rm { print } => claudecat::fleet_wsl::cmd_rm(print),
             },
             Some(FleetAction::WakeTimer { action }) => match action {
+                WakeTimerAction::History(args) => args.run(),
                 WakeTimerAction::Show { host, json } => {
                     claudecat::fleet_wake_timer::cmd_show(host, json)
                 }
