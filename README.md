@@ -216,6 +216,34 @@ claudecat fleet tools --host i5940R3070 --check-ssh
 claudecat fleet wake-timer history --host i5940R3070 --limit 10
 ```
 
+#### 查漏收與指定工作視窗
+
+```sh
+claudecat fleet inbox doctor --session ccgpu --board claude-code
+claudecat fleet inbox doctor --host i514400RTX4060Ti --session ccgpu --json
+claudecat fleet inbox target --session ccgpu
+claudecat fleet inbox target --session ccgpu --pane %6
+```
+
+`doctor` 唯讀查登記、巡檢角色、收件名、reader、板與回條狀態，並列出工作 pane。指定遠端主機時才透過 SSH 到該機執行。別名比對取自執行指令的環境，無法據此推斷另一個 pane 的環境。未設 `wake_on` 只會手動收件。未設 squad 仍可直接收件，但沒有小隊總管可供升級。請先查 `fleet sessions --json`，避免用不完整的 `sessions set` 覆寫整列。
+
+在目標 Linux 主機先預覽，確認主機、session、視窗、程式與工作目錄後，才在 `target --session ccgpu --pane %6` 後加 `--apply`。範例的 `%6` 要換成該機當下的 pane ID。設定僅存本機，不改 Claude 自啟視窗，也不會開啟 `wake_on`。用 `fleet inbox target --session ccgpu --clear --apply` 解除綁定。自動選擇只接受與登記目錄相同的唯一候選，首次巡檢會記住身分。重建 pane、重啟程式或切換專案後若出現 `target-changed`，請重新預覽與指定。巡檢仍會避開使用中的 session、草稿和對話框。
+
+#### 唯讀輪詢與艦隊總覽
+
+```sh
+claudecat fleet inbox watch --session ccgpu --board claude-code --once
+claudecat fleet inbox watch --session ccgpu --board claude-code --interval 60 --max-backoff 600
+claudecat fleet inbox status --host .
+claudecat fleet inbox status --squad bsr --json
+```
+
+`watch` 在前景執行，用 Ctrl-C 停止，重跑即可恢復，無需 systemd。同一機器每個 session 只允許一個輪詢程序。預設查 `wake_on` 的板，若未設定則查所有板。每輪用 `llm4cc board pending` 補查並在本機記錄 ID 和時間，不移動已讀回條，不輸入終端、不發文。斷線後退避重試，已截斷的結果保留先前看過的待讀編號。尚無跨頁監聽游標、派工接單或逾時升級。通知仍依靠原有的 `fleet ensure` 巡檢，單獨開啟輪詢不會喚醒模型。
+
+`status` 不連線到其他主機。遠端摘要來自新版 `fleet push` 的既有快照，包含最近輪詢的收件目標、時間、未讀數和最舊訊息編號，不含板文或終端內容。舊版、缺少資料、快照過期、允許睡眠、回條缺失或結果截斷時，未讀數顯示 `?` 或 JSON `null`。已讀不代表接單。
+
+#### 連線與歷史
+
 - `ssh status` 用登錄的主機和埠實際登入，連線失敗回非零。未能檢查的狀態顯示 `unknown`。它分別列出監聽、WSL SSH 守護程序、通知單元檔案、兩種未解除告警。通知單元缺席不影響 SSH 連通判定，`patrol check` 才檢查能否擔任巡檢機。
 - `tools --check-ssh` 新增 `off-path`，代表在常見安裝路徑找到可執行檔，但非互動 SSH 找不到該命令。它與 `missing` 都會回非零。快照路徑來自上次回報。
 - `wake-timer history` 預設查本機，可用 `--json`。每輪結束在該機資料目錄的 `wake-history.json` 保留最近 256 筆。每次讀 1 到 100 筆，最新在前。遠端查詢需要 SSH 及支援此指令的版本。每筆有 UTC 起訖、Windows 上次喚醒、寫入結果、ensure 階段結果與當時 SSH 監聽。手動與排程執行都會留下紀錄，安裝前的資料不回填。恢復只表示兩次觀測之間由停聽轉為監聽，無法推斷誰啟動了服務。

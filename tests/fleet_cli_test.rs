@@ -16988,3 +16988,122 @@ case "$*" in *"fleet wake-timer history --json --limit 1"*) echo '[{"started":"a
         0
     );
 }
+
+#[test]
+fn inbox_doctor_and_poll_are_read_only_on_the_board_and_redact_content() {
+    let rig = PatrolRig::new();
+    let (rc, _, err) = set_in(
+        &rig.db,
+        &this_host(),
+        "alpha",
+        &["--group", "project", "--wake-on", "aib:work:alpha"],
+    );
+    assert_eq!(rc, 0, "{err}");
+    write_program(
+        &rig.path_of("bin/tmux"),
+        "#!/bin/sh\n[ \"$1\" = list-panes ] || touch \"$HOME/keys\"\nexit 1\n",
+    );
+    write_program(
+        &rig.path_of("bin/llm4cc"),
+        r#"#!/bin/sh
+[ "$*" = "board pending work --to alpha,project --reader alpha --json" ] || exit 17
+if [ -e "$HOME/fail" ]; then echo "permission denied PRIVATE" >&2; exit 3; fi
+echo '{"reader":"alpha","to":["alpha","project"],"boards":[{"board":"work","no_receipt":false,"truncated":false,"receipt":20,"pending":[{"id":23,"body":"PRIVATE","created_at":1797476965770},{"id":23,"author":"PRIVATE"}]}]}'
+"#,
+    );
+    let doctor = || {
+        let out = rig
+            .command(
+                &rig.db.stub.url,
+                &["fleet", "inbox", "doctor", "--session", "alpha", "--json"],
+            )
+            .env("AIB_NAME", "unrelated")
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+        assert!(!text(&out.stdout).contains("PRIVATE"));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let d = doctor();
+    assert_eq!(d["mode"], "ensure");
+    assert_eq!(d["scope"]["reader"], "alpha");
+    assert_eq!(d["missing_aliases"], json!(["alpha", "project"]));
+    assert_eq!(d["boards"][0]["pending"].as_array().unwrap().len(), 1);
+    let file = rig.path_of("data/inbox-watch-alpha.json");
+    assert!(!file.exists());
+    let poll = || rig.run(&["fleet", "inbox", "watch", "--session", "alpha", "--once"]);
+    assert_eq!(code(&poll()), 0);
+    assert_eq!(doctor()["watch"], "once");
+    std::fs::write(rig.path_of("fail"), "").unwrap();
+    assert_ne!(code(&poll()), 0);
+    let state = std::fs::read_to_string(file).unwrap();
+    assert!(!state.contains("PRIVATE"));
+    let obs: Value = serde_json::from_str(&state).unwrap();
+    assert_eq!(obs["error"], "permission-denied");
+    assert_eq!(obs["boards"][0]["pending"][0]["id"], 23);
+    assert_eq!(doctor()["watch"], "degraded");
+    assert!(!rig.path_of("keys").exists());
+    let o = rig.run(&["fleet", "inbox", "status", "--json"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let all: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(all[0]["unread"].is_null());
+    assert!(all[0]["in_progress"].is_null());
+    assert!(!text(&o.stdout).contains("PRIVATE"));
+}
+
+#[test]
+fn inbox_fleet_observations_require_a_recent_matching_snapshot_and_no_sleep_mark() {
+    let rig = PatrolRig::new();
+    exec(&rig.db, claudecat::fleet_store::CREATE_SQL);
+    mark_asleep(&rig.db, "sleeping");
+    let at = now();
+    for host in [
+        "recent", "sleeping", "stale", "old", "missing", "changed", "partial",
+    ] {
+        let (rc, _, err) = set_in(&rig.db, host, "alpha", &["--group", "project"]);
+        assert_eq!(rc, 0, "{err}");
+        if host == "missing" {
+            continue;
+        }
+        let mut snap = pushed_snapshot(
+            at,
+            host,
+            if host == "stale" { 86400 } else { 0 },
+            vec![],
+            vec![],
+        );
+        if host != "old" {
+            let registration: String = rig
+                .db
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT updated_at FROM claudecat_fleet_sessions_v2 WHERE host=?1",
+                    [host],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            snap.inbox.insert("alpha".into(),serde_json::from_value(json!({
+                "registration":if host=="changed"{"2020-01-01T00:00:00Z"}else{&registration},
+                "board":"work","checked":at,"success":at,"deadline":at+180,"once":false,
+                "target":"%7/codex","unread":2,"oldest":["work",{"id":7,"created_at":1797476965770_u64}],
+                "truncated":host=="partial","no_receipt":false
+            })).unwrap());
+        }
+        push_snapshot(&rig.db, &snap);
+    }
+    let o = rig.run(&["fleet", "inbox", "status", "--json"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let rows: Vec<Value> = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rows.len(), 7);
+    for r in rows {
+        if r["host"] == "recent" {
+            assert_eq!(r["unread"], 2, "{r}");
+            assert_eq!(r["target"], "%7/codex");
+        } else {
+            assert!(r["unread"].is_null(), "{r}")
+        }
+    }
+    assert!(!rig.ssh.join("calls").exists());
+}

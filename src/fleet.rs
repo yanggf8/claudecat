@@ -25,6 +25,8 @@ pub struct Session {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct FleetSnapshot {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub inbox: std::collections::BTreeMap<String, crate::fleet_inbox::Pulse>,
     pub host: String,
     pub os: String,
     pub collected_at: String,
@@ -584,6 +586,7 @@ pub fn assemble(
         Err(e) => (None, Some(e)),
     };
     FleetSnapshot {
+        inbox: Default::default(),
         host: host.to_owned(),
         os: os.to_owned(),
         collected_at: rfc3339_utc(now_secs),
@@ -832,6 +835,7 @@ fn collect_inner(
         crate::fleet_tools::collect_tools_within(budget.allow(crate::fleet_tools::TOTAL_BUDGET))
     };
     Ok(FleetSnapshot {
+        inbox: crate::fleet_inbox::snapshot(&host, desired_sessions.as_deref().unwrap_or_default()),
         panes_told,
         desired_sessions,
         undesired_sessions,

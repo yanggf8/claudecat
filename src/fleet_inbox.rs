@@ -7,8 +7,15 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+mod ops;
+pub(crate) use ops::snapshot;
+pub use ops::Pulse;
+pub(crate) mod route;
+
 #[derive(clap::Args)]
 pub struct Inbox {
+    #[command(subcommand)]
+    action: Option<ops::Action>,
     /// Local registered tmux session (defaults to the current pane's session)
     #[arg(long)]
     session: Option<String>,
@@ -136,6 +143,9 @@ impl Inbox {
         }
     }
     fn start(self) -> Result<(), String> {
+        if let Some(action) = self.action {
+            return action.run();
+        }
         let inferred = self.session.is_none();
         let session = match self.session {
             Some(s) => s,

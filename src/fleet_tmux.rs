@@ -232,6 +232,14 @@ pub fn guard_condition(guard: &Guard) -> String {
 }
 
 pub trait Tmux {
+    /// Only synthetic tmux implementations lack a server inventory.
+    #[cfg(test)]
+    fn inbox_inventory(&self, _session: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    #[cfg(not(test))]
+    fn inbox_inventory(&self, session: &str) -> Result<Option<String>, String>;
+
     /// Whether this is tmux's default socket. Only there can the socket be lost (4.1 step 4.2).
     fn is_default_socket(&self) -> bool;
     /// The server's pid; `None` when no server answers on the socket. Asking starts none.
@@ -858,6 +866,23 @@ impl RealTmux<'_> {
 }
 
 impl Tmux for RealTmux<'_> {
+    fn inbox_inventory(&self, session: &str) -> Result<Option<String>, String> {
+        let out = self.run(&[
+            "list-panes",
+            "-s",
+            "-t",
+            &format!("={session}"),
+            "-F",
+            crate::fleet_inbox::route::FORMAT,
+        ])?;
+        if !out.status.success() {
+            return Err("tmux session unavailable".into());
+        }
+        String::from_utf8(out.stdout)
+            .map(Some)
+            .map_err(|_| "invalid tmux inventory".into())
+    }
+
     fn is_default_socket(&self) -> bool {
         self.socket.is_empty()
     }

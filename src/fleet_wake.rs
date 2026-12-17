@@ -538,6 +538,29 @@ pub(crate) fn run(mut command: Command) -> Result<Vec<u8>, String> {
     let mut child = command
         .spawn()
         .map_err(|e| format!("llm4cc cannot be run: {e}"))?;
+    // Doctor opts into stderr only to classify access failures. Drain the pipe
+    // concurrently and never forward board diagnostics or credentials.
+    let denied = child.stderr.take().map(|mut stderr| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.by_ref().take(8192).read_to_end(&mut buf);
+            let text = String::from_utf8_lossy(&buf).to_lowercase();
+            let _ = tx.send(
+                [
+                    "permission denied",
+                    "unauthorized",
+                    "forbidden",
+                    "401 unauthorized",
+                    "403 forbidden",
+                ]
+                .iter()
+                .any(|s| text.contains(s)),
+            );
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        });
+        rx
+    });
     let deadline = Instant::now() + POST_TIMEOUT;
     // Its stdout is read while it runs: a reply past the pipe's buffer (a read of a board can be
     // 150 KB) blocks llm4cc on its write for as long as nobody reads, and it would never exit.
@@ -571,10 +594,14 @@ pub(crate) fn run(mut command: Command) -> Result<Vec<u8>, String> {
                 };
             }
             Ok(Some(status)) => {
+                if denied.is_some_and(|rx| rx.recv_timeout(Duration::from_millis(200)) == Ok(true))
+                {
+                    return Err("permission-denied".into());
+                }
                 return Err(match status.code() {
                     Some(code) => format!("llm4cc exited {code}"),
                     None => "llm4cc was killed by a signal".to_owned(),
-                })
+                });
             }
             Ok(None) => {}
             Err(e) => return Err(format!("llm4cc cannot be waited for: {e}")),
@@ -782,6 +809,22 @@ impl Look {
         }
     }
 
+    fn for_board(env: &Env, row: &SessionRow, pid: u32) -> Result<Self, String> {
+        let mut look = Self::now(env, &row.session);
+        if let Some(target) = crate::fleet_inbox::route::patrol(env, row, &look.procs, false)? {
+            if target.pid != pid || look.panes.iter().any(|p| p.held) {
+                return Err("skip:target-changed-or-held".into());
+            }
+            look.panes
+                .retain(|p| p.pane_id == target.pane && p.pane_pid == target.pane_pid);
+            if look.panes.len() != 1 {
+                return Err("skip:target-changed".into());
+            }
+            look.claudes = outermost(&look.procs, &claudes_below(&look.procs, &[target.pane_pid]));
+        }
+        Ok(look)
+    }
+
     fn panes(&self) -> Vec<&Pane> {
         self.panes.iter().collect()
     }
@@ -858,13 +901,59 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
     let session_panes: Vec<&Pane> = panes.iter().filter(|p| p.session == row.session).collect();
     let procs = env.procs.snapshot();
     let pane_pids: Vec<u32> = session_panes.iter().map(|p| p.pane_pid).collect();
-    // the session's own claude: the outermost; where several run, whose health is the session's
-    // cannot be told, and nothing is done. Where none runs but a codex is in front of a pane,
-    // the board wake alone may still be typed into it (`codex_wake_row`): no stuck, dialog or
-    // boot wake ever applies to a codex.
-    let pid = match outermost(&procs, &claudes_below(&procs, &pane_pids)).as_slice() {
+    // Recovery remains session-wide. Only the board may follow a separately
+    // pinned pane, even when the original Claude is still running.
+    let claudes = outermost(&procs, &claudes_below(&procs, &pane_pids));
+    let mut allow_board = row.wake_on.is_some();
+    if allow_board {
+        match crate::fleet_inbox::route::patrol(env, row, &procs, true) {
+            Err(reason) => {
+                outcome
+                    .detail
+                    .push_str(&printable(&format!("; board: skip:{reason}")));
+                allow_board = false;
+            }
+            Ok(Some(target))
+                if !claudes.is_empty() && (target.program == "codex" || claudes.len() > 1) =>
+            {
+                allow_board = false;
+                let waker = if target.program == "codex" {
+                    BoardWaker::Codex
+                } else {
+                    BoardWaker::Claude
+                };
+                let pid = target.pid;
+                if waker == BoardWaker::Codex
+                    || (claudes.contains(&pid)
+                        && wakeable_idle(files_of(env, &procs, pid).health.as_deref()))
+                {
+                    let id = ClaudeId {
+                        pid,
+                        start: procs.procs.get(&pid).and_then(|p| p.start),
+                    };
+                    let log = Log {
+                        env,
+                        session: &row.session,
+                        health: &target.program,
+                    };
+                    if let Some(action) = board_round(env, state, row, &id, &log, waker) {
+                        outcome
+                            .detail
+                            .push_str(&printable(&format!("; board: {action}")));
+                    }
+                }
+            }
+            Ok(Some(target)) if target.program == "codex" => {
+                codex_wake_row(env, state, row, &[target.pane_pid], &procs, outcome);
+                return;
+            }
+            Ok(Some(target)) => allow_board = claudes == [target.pid],
+            Ok(None) => {}
+        }
+    }
+    let pid = match claudes.as_slice() {
         [one] => *one,
-        [] => {
+        [] if allow_board => {
             codex_wake_row(env, state, row, &pane_pids, &procs, outcome);
             return;
         }
@@ -963,7 +1052,7 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             }
             // the row's board messages, only now that the claude is idle and no episode or
             // dialog is live: the stuck wake acts in its own arms and never in this round
-            if row.wake_on.is_some() {
+            if allow_board {
                 board_said = board_round(env, state, row, &claude, &log, BoardWaker::Claude);
             }
         }
@@ -1141,7 +1230,8 @@ pub fn deliver_return_text(env: &Env, row: &SessionRow, text: &str) -> Result<()
                 pid,
                 start: procs.procs.get(&pid).and_then(|p| p.start),
             };
-            let (pane_id, pane_pid, comm) = fresh_codex_target(env, row, &codex)?;
+            let (pane_id, pane_pid, comm) =
+                fresh_codex_target(env, &codex, Look::now(env, &row.session))?;
             let guard = Guard {
                 pane_pid,
                 idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
@@ -2083,7 +2173,7 @@ fn fresh_board_target(
 ) -> Result<(String, u32, String), String> {
     match waker {
         BoardWaker::Claude => fresh_target(env, row, id),
-        BoardWaker::Codex => fresh_codex_target(env, row, id),
+        BoardWaker::Codex => fresh_codex_target(env, id, Look::for_board(env, row, id.pid)?),
     }
 }
 
@@ -2096,11 +2186,10 @@ fn fresh_board_target(
 /// `pane_current_command` reads back).
 fn fresh_codex_target(
     env: &Env,
-    row: &SessionRow,
     codex: &ClaudeId,
+    look: Look,
 ) -> Result<(String, u32, String), String> {
     let pid = codex.pid;
-    let look = Look::now(env, &row.session);
     let pane_pids: Vec<u32> = look.panes.iter().map(|p| p.pane_pid).collect();
     let same = look.procs.procs.get(&pid).and_then(|p| p.start) == codex.start
         && look.claudes.is_empty()
@@ -2129,7 +2218,7 @@ fn fresh_codex_target(
         Ok(c) => parse_codex_screen(&c),
         Err(_) => return Err("skip:input-unreadable".to_owned()),
     };
-    if screen.input.is_none() {
+    if screen.input.is_none() || screen.dialog {
         return Err("skip:input-unreadable".to_owned());
     }
     if screen.working {
@@ -2167,7 +2256,7 @@ fn fresh_target(
     claude: &ClaudeId,
 ) -> Result<(String, u32, String), String> {
     let pid = claude.pid;
-    let look = Look::now(env, &row.session);
+    let look = Look::for_board(env, row, pid)?;
     let again = files_of(env, &look.procs, pid);
     let same = look.claudes == [pid]
         && look.procs.procs.get(&pid).and_then(|p| p.start) == claude.start

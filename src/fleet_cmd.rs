@@ -1510,7 +1510,7 @@ pub(crate) fn home() -> Result<String, String> {
 
 /// This machine's allowlist (4.6). A file that is malformed, or that someone else could have
 /// written, is an error: nothing is then checked against the defaults.
-fn allow(home: &str) -> Result<Allow, String> {
+pub(crate) fn allow(home: &str) -> Result<Allow, String> {
     // SAFETY: `geteuid` has no preconditions.
     let uid = unsafe { libc::geteuid() };
     load_allow(&allow_path(home), uid)

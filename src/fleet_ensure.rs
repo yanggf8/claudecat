@@ -3578,6 +3578,7 @@ mod tests {
 
     /// tmux and the processes as one world: what one does, the other shows.
     struct W {
+        inbox: RefCell<Option<String>>,
         panes: RefCell<Vec<Pane>>,
         clients: RefCell<Vec<Client>>,
         procs: RefCell<ProcSnapshot>,
@@ -3664,6 +3665,7 @@ mod tests {
     impl W {
         fn new() -> W {
             W {
+                inbox: RefCell::new(None),
                 panes: RefCell::new(Vec::new()),
                 clients: RefCell::new(Vec::new()),
                 procs: RefCell::new(ProcSnapshot::default()),
@@ -3980,6 +3982,10 @@ mod tests {
     struct FakeTmux(Rc<W>);
 
     impl Tmux for FakeTmux {
+        fn inbox_inventory(&self, _session: &str) -> Result<Option<String>, String> {
+            Ok(self.0.inbox.borrow().clone())
+        }
+
         fn is_default_socket(&self) -> bool {
             self.0.default_socket.get()
         }
@@ -10496,6 +10502,58 @@ mod tests {
         c.push(json!({"type": "null"}));
         c.push(text(wake_on));
         c
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mixed_inbox_only_delivers_to_the_bound_pane_and_rejects_recreation() {
+        let h = H::new();
+        let dir = format!("{}/bsr", h.home());
+        fs::create_dir_all(&dir).unwrap();
+        let codex = codex_on_board(&h);
+        idle_on_board(&h);
+        h.w.enter_works_on_screen.set(true);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        let lines =
+            h.w.panes
+                .borrow()
+                .iter()
+                .zip(["codex", "claude"])
+                .map(|(p, cmd)| {
+                    format!(
+                        "4242|10|bsr|{}|{}|{}|{}|0|{cmd}|{dir}|same",
+                        p.session_id, p.window_id, p.pane_id, p.pane_pid
+                    )
+                })
+                .collect::<Vec<_>>();
+        h.w.inbox.replace(Some(lines.join("\n")));
+        let (_, said) = wake_run(&h, row());
+        assert!(said.join(" ").contains("ambiguous"), "{said:?}");
+        assert!(h.w.sent().is_empty());
+        h.w.inbox.replace(Some(lines[0].clone()));
+        board_reply(&h, vec![board_msg(100, "boss", "other")]);
+        wake_run(&h, row());
+        let path = crate::fleet_inbox::route::path(&h.tmp.path().join("data"), "bsr");
+        let mut binding: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        binding["explicit"] = json!(true);
+        fs::write(&path, binding.to_string()).unwrap();
+        h.w.inbox.replace(Some(lines.join("\n")));
+        h.w.flag("bsr", |p| p.active = p.pane_id != codex);
+        board_reply(&h, vec![board_msg(101, "boss", "catgpu")]);
+        let (_, said) = wake_run(&h, row());
+        assert_eq!(
+            h.w.sent(),
+            [(codex, board_nudge(101, "catgpu"))],
+            "{said:?}"
+        );
+        board_reply(&h, vec![]);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+        h.w.inbox
+            .replace(Some(lines.join("\n").replace("4242|10", "4242|11")));
+        let (_, said) = wake_run(&h, row());
+        assert!(said.join(" ").contains("target-changed"), "{said:?}");
+        assert_eq!(h.w.sent().len(), 1);
     }
 
     #[cfg(target_os = "linux")]

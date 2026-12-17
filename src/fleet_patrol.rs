@@ -5636,6 +5636,7 @@ mod tests {
             host: host.into(),
             updated_at: updated_at.into(),
             snapshot: crate::fleet::FleetSnapshot {
+                inbox: Default::default(),
                 host: host.into(),
                 os: os.into(),
                 collected_at: updated_at.into(),
