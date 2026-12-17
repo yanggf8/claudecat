@@ -20163,7 +20163,17 @@ fn acceptance_31_a_wake_put_off_survives_the_patrols_first_sight_of_the_board() 
     desk.tmux(&["copy-mode", "-t", &pane]);
     desk.say(1, "To: alpha\nwork");
     assert!(desk.deliver("alpha").contains("target not ready"));
-    desk.ensure();
+    let state = || -> Value {
+        let path = desk.rig.path_of("data/fleet-ensure-state.json");
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    };
+    let kept = json!({"board": "work", "cursor": 0});
+    let board = |s: &Value| json!({"board": s["boards"]["alpha"]["board"], "cursor": s["boards"]["alpha"]["cursor"]});
+    assert_eq!(board(&state()), kept, "the receipt, not the newest message");
+    let o = desk.run(&["fleet", "ensure"]);
+    assert_eq!(code(&o), 0, "{} {}", text(&o.stdout), text(&o.stderr));
+    assert_eq!(board(&state()), kept, "{}", text(&o.stdout));
+    assert!(desk.lines("a").is_empty(), "the pane is still in a mode");
     desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
     for _ in 0..3 {
         desk.deliver("alpha");
