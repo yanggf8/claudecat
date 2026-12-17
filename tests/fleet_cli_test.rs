@@ -21673,6 +21673,10 @@ fn ssh_config_keeps_a_proxy_the_system_config_gives() {
             // lost once our HostName is an address
             format!("Match host boxb.*\n  {proxy}\n"),
             format!("Match exec \"true\" host boxb.*\n  {proxy}\n"),
+            // the same, seen only by `ssh ben@boxb.local`: whoever runs this is not called that
+            format!("Match host boxb.* user ben\n  {proxy}\n"),
+            format!("Match host boxb.* user ben\n  {proxy}\nHost boxb.local\n  User ben\n"),
+            format!("Match exec \"true\" user ben host boxb.*\n  {proxy}\n"),
             // brought in by it
             format!("Match originalhost BoxA host 192.0.2.10\n  {proxy}\n"),
         ] {
@@ -21685,6 +21689,17 @@ fn ssh_config_keeps_a_proxy_the_system_config_gives() {
                 assert!(!rig.dir().exists(), "{system}: {said}");
             }
         }
+        // registered with the local user, where the config logs `ssh <name>` in as another
+        let me = Command::new("id").arg("-un").output().unwrap();
+        let me = text(&me.stdout).trim().to_owned();
+        let rig = ssh_config_rig();
+        put_ssh_host(&rig.db, "boxc.local", &format!("{me}@192.0.2.12"));
+        let system = format!("Host *\n  User other\nMatch host boxc.* user {me}\n  {proxy}\n");
+        let o = run_with_system_config(&rig, &system, &system, &[]);
+        let said = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+        assert!(said.contains(&format!("{me}@boxc.local")), "{said}");
+
         // one for every host stays, and is no reason to refuse, on the next run either
         let rig = ssh_config_rig();
         let system = format!("Host *\n  {proxy}\n");

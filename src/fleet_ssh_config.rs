@@ -827,12 +827,36 @@ impl Answer {
 /// What to ask ssh.
 #[derive(Clone, Copy)]
 struct Question<'a> {
+    /// As typed: a name, or `user@name`.
     names: &'a [String],
     /// A `Match exec` may be in what it reads.
     has_exec: bool,
     /// The hosts whose registered values are given on the command line, where they come before
     /// any config: what ours will do to it, wherever it is.
     with: &'a [Entry],
+}
+
+/// The host that `typed`, a name or `user@name`, leads to.
+fn entry_of<'a>(entries: &'a [Entry], typed: &str) -> Option<&'a Entry> {
+    let name = typed.rsplit('@').next()?;
+    entries
+        .iter()
+        .find(|e| e.patterns.iter().any(|p| p == name))
+}
+
+/// `user@name` with the registered user, for each name where that may say more than the name
+/// alone: a `Match` may go by the user. It says the same where the registered user is the local
+/// one, whom ssh goes by until a `User` is read, and the one it ends up with, as it `said`.
+fn with_user(entries: &[Entry], local_user: Option<&str>, said: &[Answer]) -> Vec<String> {
+    let mut typed: Vec<String> = said
+        .iter()
+        .filter_map(|a| Some((a, &entry_of(entries, &a.name)?.to.user)))
+        .filter(|(a, user)| a.value("user") != *user || local_user != Some(user.as_str()))
+        .map(|(a, user)| format!("{user}@{}", a.name))
+        .collect();
+    // one name's answers stand together
+    typed.dedup();
+    typed
 }
 
 impl Ssh {
@@ -875,23 +899,27 @@ impl Ssh {
         } else {
             &["false"]
         };
+        let shells = shells
+            .iter()
+            .map(|shell| {
+                ["/usr/bin", "/bin"]
+                    .iter()
+                    .map(|dir| format!("SHELL={dir}/{shell}"))
+                    .find(|p| Path::new(&p["SHELL=".len()..]).exists())
+                    .ok_or_else(|| format!("this machine has no `{shell}` to ask ssh with"))
+            })
+            .collect::<Result<Vec<String>, String>>()?;
         let mut answers = Vec::new();
-        for shell in shells {
-            let shell = ["/usr/bin", "/bin"]
-                .iter()
-                .map(|dir| format!("SHELL={dir}/{shell}"))
-                .find(|p| Path::new(&p["SHELL=".len()..]).exists())
-                .ok_or_else(|| format!("this machine has no `{shell}` to ask ssh with"))?;
-            for name in question.names {
-                let entry = question.with.iter().find(|e| e.patterns.contains(name));
-                let options = entry.map_or(Vec::new(), |e| {
-                    vec![
-                        format!("-oHostName={}", e.to.address),
-                        format!("-oUser={}", e.to.user),
-                        format!("-oPort={}", e.to.port),
-                    ]
-                });
-                let (code, out, err) = self.run(file, name, &[&shell], &options)?;
+        for name in question.names {
+            let options = entry_of(question.with, name).map_or(Vec::new(), |e| {
+                vec![
+                    format!("-oHostName={}", e.to.address),
+                    format!("-oUser={}", e.to.user),
+                    format!("-oPort={}", e.to.port),
+                ]
+            });
+            for shell in &shells {
+                let (code, out, err) = self.run(file, name, &[shell], &options)?;
                 if code != Some(0) {
                     return Err(format!("`ssh -G {name}` fails: {err}"));
                 }
@@ -910,7 +938,7 @@ impl Ssh {
 /// one in.
 fn check_answers(entries: &[Entry], before: &[Answer], after: &[Answer]) -> Result<(), String> {
     for (b, a) in before.iter().zip(after) {
-        let Some(e) = entries.iter().find(|e| e.patterns.contains(&a.name)) else {
+        let Some(e) = entry_of(entries, &a.name) else {
             continue;
         };
         let (user, address, port) = (a.value("user"), a.value("hostname"), a.value("port"));
@@ -1511,9 +1539,9 @@ struct Prepared {
     entries: Vec<Entry>,
     left_out: Vec<LeftOut>,
     ssh: Option<Ssh>,
-    /// The names ssh is asked for, and what it says of them by the files as they were, the
+    /// What ssh is asked of the files themselves, and what it says by them as they were, the
     /// system's config included.
-    names: Vec<String>,
+    typed: Vec<String>,
     before: Vec<Answer>,
 }
 
@@ -1556,6 +1584,7 @@ fn prepare(registry: Option<(Vec<ListedHost>, NickList)>) -> Result<Prepared, St
     } else {
         registered.iter().flat_map(|e| e.patterns.clone()).collect()
     };
+    let mut typed = names.clone();
     let mut before = Vec::new();
     if let Some(ssh) = ssh.as_ref().filter(|_| !remove || plan.changes()) {
         let asked = Question {
@@ -1580,7 +1609,17 @@ fn prepare(registry: Option<(Vec<ListedHost>, NickList)>) -> Result<Prepared, St
             before = plan
                 .ask_about_files(ssh, all_of(&names, &[]))
                 .map_err(as_it_is)?;
-            plan.ask_about_files(ssh, all_of(&names, &registered))
+            let more = with_user(
+                &registered,
+                crate::fleet_wsl::user_name().as_deref(),
+                &before,
+            );
+            before.extend(
+                plan.ask_about_files(ssh, all_of(&more, &[]))
+                    .map_err(as_it_is)?,
+            );
+            typed.extend(more);
+            plan.ask_about_files(ssh, all_of(&typed, &registered))
                 .and_then(|after| check_answers(&registered, &before, &after))
                 .map_err(|e| format!("{e}\nnothing is written"))?;
         }
@@ -1596,7 +1635,7 @@ fn prepare(registry: Option<(Vec<ListedHost>, NickList)>) -> Result<Prepared, St
         entries: registered,
         left_out,
         ssh,
-        names,
+        typed,
         before,
     })
 }
@@ -1608,7 +1647,7 @@ impl Prepared {
             let Some(ssh) = &self.ssh else { return Ok(()) };
             let after = self
                 .plan
-                .ask_about_files(ssh, all_of(&self.names, &[]))
+                .ask_about_files(ssh, all_of(&self.typed, &[]))
                 .map_err(|e| format!("ssh does not take the files as written: {e}"))?;
             check_answers(&self.entries, &self.before, &after)
         };
@@ -1858,6 +1897,36 @@ mod tests {
         // what may or may not hold leaves both open
         let said = conflict("Match user x\n Port 9\nHost a\n HostName a.example\n Port 7\n");
         assert!(said.unwrap().contains("me@a.example:?"));
+    }
+
+    #[test]
+    fn the_registered_user_is_typed_only_where_it_may_say_more() {
+        let entries = [Entry {
+            host: "a".to_owned(),
+            patterns: vec!["a".to_owned(), "b".to_owned()],
+            to: Endpoint {
+                user: "ann".to_owned(),
+                address: "192.0.2.10".to_owned(),
+                port: 22,
+            },
+        }];
+        let said = |name: &str, user: &str| Answer {
+            name: name.to_owned(),
+            out: format!("user {user}\n"),
+        };
+        let answers = [
+            said("a", "ann"),
+            said("a", "ann"),
+            said("b", "me"),
+            said("b", "me"),
+        ];
+        assert_eq!(with_user(&entries, Some("ann"), &answers), ["ann@b"]);
+        assert_eq!(
+            with_user(&entries, Some("me"), &answers),
+            ["ann@a", "ann@b"]
+        );
+        assert_eq!(with_user(&entries, None, &answers), ["ann@a", "ann@b"]);
+        assert_eq!(entry_of(&entries, "ann@b").unwrap().host, "a");
     }
 
     #[test]
