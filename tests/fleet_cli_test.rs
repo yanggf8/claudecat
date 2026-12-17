@@ -18453,6 +18453,33 @@ fn inbox_status_says_why_known_unread_mail_of_another_host_is_not_delivered() {
             json!({"patrol_cursor":"history-part","deliver":true}),
             Value::Null,
         ),
+        // all of it passed, though the first sight took only the older part
+        (
+            "passed-part",
+            true,
+            json!({"patrol_cursor":"passed-part","board_read":false}),
+            json!("passed"),
+        ),
+        (
+            "passed-watched",
+            true,
+            json!({"patrol_cursor":"passed-part","deliver":true}),
+            Value::Null,
+        ),
+        // ids of the stream alone, which no poll has held against the receipt yet
+        (
+            "unconfirmed",
+            true,
+            json!({"patrol_cursor":"unconfirmed"}),
+            Value::Null,
+        ),
+        // the stream goes on, and the last poll that succeeded is long ago
+        (
+            "long-ago",
+            true,
+            json!({"patrol_cursor":"history","success":now()-3600}),
+            json!("stale"),
+        ),
         (
             "watched",
             true,
@@ -19333,6 +19360,7 @@ mine={n.lower() for n in to}
 def ours(m): return bool(names(m["body"])&(mine|{"all","*"}))
 def since(n): return sorted((m for m in load("messages.json") if m["board"]==board and m["id"]>n),key=lambda m:m["id"])
 if verb=="pending":
+ if flag("fail_pending"): sys.exit(3)
  reader=get("--reader",to[0]);receipt=load("receipts.json").get(reader,{}).get(board)
  all_=since(receipt or 0);seen=all_[-50:] if receipt is None else all_[:1000]
  print(json.dumps({"reader":reader,"to":to,"failed":[],"boards":[{"board":board,"receipt":receipt,
@@ -20534,10 +20562,83 @@ fn acceptance_31_history_beside_newer_mail_is_said_of_the_older_part_only() {
     let row = status_of(&desk.rig, &[], &envs).0.remove(0);
     assert_eq!(row["undelivered"], "history-part");
     desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
+    // with no receipt the patrol's cursor passes what it woke for, and then all of it is passed
+    stream_receipt(&desk.rig, "alpha", "work", None);
     desk.ensure();
     let lines = desk.lines("a");
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("#2 起"), "{lines:?}");
+    desk.run(&["fleet", "inbox", "watch", "--session", "alpha", "--once"]);
+    for args in [
+        &["fleet", "inbox", "status"][..],
+        &["fleet", "inbox", "doctor", "--session", "alpha"],
+    ] {
+        let out = text(&desk.run(args).stdout);
+        assert!(out.contains("有未讀但目前不會再叫"), "{out}");
+    }
+    // a one-shot that failed and ended is no watcher that will go back for it
+    stream_flag(&desk.rig, "fail_all", true);
+    let o = desk.run(&[
+        "fleet",
+        "inbox",
+        "watch",
+        "--session",
+        "alpha",
+        "--once",
+        "--deliver",
+    ]);
+    assert_ne!(code(&o), 0);
+    stream_flag(&desk.rig, "fail_all", false);
+    let doctor = desk.run(&["fleet", "inbox", "doctor", "--session", "alpha", "--json"]);
+    let doctor: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(doctor["watch"], "degraded");
+    assert_eq!(doctor["undelivered"], "passed");
+}
+
+/// #45: the stream brings ids without a look at the receipt, and the reader may have read them.
+/// Until a poll that succeeds has told, nobody says that there is unread mail.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_ids_of_the_stream_alone_are_not_said_to_be_unread() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    desk.agent("alpha", "a", "a", "claude");
+    let poll = || desk.run(&["fleet", "inbox", "watch", "--session", "alpha", "--once"]);
+    let status = |why: Value| {
+        let envs = [("CLAUDECAT_TMUX_SOCKET_NAME", desk.socket.as_str())];
+        let row = status_of(&desk.rig, &[], &envs).0.remove(0);
+        assert_eq!(row["undelivered"], why, "{row}");
+        let out = text(&desk.run(&["fleet", "inbox", "status"]).stdout);
+        assert_eq!(out.contains("有未讀"), !why.is_null(), "{out}");
+    };
+    let doctor = |why: Value| {
+        let o = desk.run(&["fleet", "inbox", "doctor", "--session", "alpha", "--json"]);
+        let d: Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(d["undelivered"], why, "{d}");
+    };
+    assert_eq!(code(&poll()), 0);
+    desk.say(1, "To: alpha\none");
+    stream_flag(&desk.rig, "fail_pending", true);
+    assert_ne!(code(&poll()), 0);
+    assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [1]);
+    status(Value::Null);
+    doctor(Value::Null);
+    // as it is stored before the poll, and while listening: no error, and the same ids
+    let path = desk.rig.path_of("data/inbox-watch-alpha.json");
+    let mut obs = stream_obs(&desk.rig, "alpha");
+    obs["error"] = Value::Null;
+    std::fs::write(&path, obs.to_string()).unwrap();
+    status(Value::Null);
+    // the poll tells
+    stream_flag(&desk.rig, "fail_pending", false);
+    assert_eq!(code(&poll()), 0);
+    status(json!("history"));
+    doctor(json!("history"));
+    // told long ago, however fresh the stream is
+    let mut obs = stream_obs(&desk.rig, "alpha");
+    obs["success"] = json!(obs["success"].as_u64().unwrap() - 7200);
+    std::fs::write(&path, obs.to_string()).unwrap();
+    status(json!("stale"));
 }
 
 /// #45: unread mail that is known and that nothing will deliver is said to be so, with the
@@ -20641,7 +20742,9 @@ fn acceptance_31_unread_mail_that_is_not_delivered_is_said_with_its_reason() {
     desk.tmux(&["copy-mode", "-t", &pane]);
     desk.say(2, "To: alpha\ntwo");
     assert!(soon(|| stream_ids(&desk.rig, "alpha", "work") == [1, 2]));
-    assert_eq!(said(), (Value::Null, Value::Null));
+    // once a poll has confirmed it
+    let coming = || said() == (Value::Null, Value::Null);
+    assert!(soon(coming), "{:?}", said());
     let pulse = shown(&["fleet", "inbox", "watch", "--session", "alpha", "--status"]);
     let pulse: Value = serde_json::from_str(&pulse).unwrap();
     assert_eq!(pulse["last"]["patrol_cursor"], "ahead", "{pulse}");

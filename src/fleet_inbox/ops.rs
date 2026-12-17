@@ -202,6 +202,10 @@ fn show_route(r: &route::Route) {
 struct Item {
     id: u64,
     created_at: Option<u64>,
+    /// Brought by the stream, which does not look at the receipt, and by no poll that succeeded
+    /// since: it may have been read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unconfirmed: bool,
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Board {
@@ -677,6 +681,7 @@ fn merge_hits(boards: &mut Vec<Board>, hits: &[WaitHit]) {
             board.pending.push(Item {
                 id: hit.id,
                 created_at: hit.created_at,
+                unconfirmed: true,
             });
         }
     }
@@ -1010,6 +1015,10 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
                     }
                 }
                 retain_incomplete(&mut boards, &working);
+                // what is left is above the receipt, or there is none to tell
+                for p in boards.iter_mut().flat_map(|b| &mut b.pending) {
+                    p.unconfirmed = false;
+                }
                 delay = interval;
                 (Some(now), Some(boards), None)
             }
@@ -1120,9 +1129,14 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
 
 /// Where the patrol's cursor stands to the unread mail known of a session: `no-ensure` (it has not
 /// run in this boot), `unseen` (it has not seen the board), `history` (its first sight took all of
-/// it for history), `history-part` (only the older part), `passed` (all dealt with, and nobody can
-/// say how), `ahead` (some is still to be woken for, and none is history) or `unknown`.
+/// it for history), `history-part` (only the older part, and some is still to be woken for),
+/// `passed` (all dealt with, and nobody can say how), `passed-part` (the same, the older part as
+/// history), `ahead` (some is still to be woken for, and none is history), `unconfirmed` (there
+/// are only ids no poll has confirmed) or `unknown`.
 fn patrol_cursor(session: &str, boards: &[Board]) -> &'static str {
+    if !confirmed(boards) {
+        return "unconfirmed";
+    }
     let kept = match crate::fleet_ensure::kept_board(session) {
         Err(_) => return "unknown",
         Ok(None) => return "no-ensure",
@@ -1130,7 +1144,7 @@ fn patrol_cursor(session: &str, boards: &[Board]) -> &'static str {
     };
     let Some((kept, oldest, newest)) = kept.and_then(|k| {
         let ids = &boards.iter().find(|b| b.board == k.board)?.pending;
-        let ids = ids.iter().map(|p| p.id);
+        let ids = ids.iter().filter(|p| !p.unconfirmed).map(|p| p.id);
         Some((k, ids.clone().min()?, ids.max()?))
     }) else {
         return "unseen";
@@ -1138,13 +1152,22 @@ fn patrol_cursor(session: &str, boards: &[Board]) -> &'static str {
     let seen = kept.first_sight.unwrap_or(0);
     if newest <= seen {
         "history"
+    } else if newest <= kept.cursor {
+        if oldest <= seen {
+            "passed-part"
+        } else {
+            "passed"
+        }
     } else if oldest <= seen {
         "history-part"
-    } else if newest <= kept.cursor {
-        "passed"
     } else {
         "ahead"
     }
+}
+/// Whether a poll that succeeded has confirmed any of the ids as unread.
+fn confirmed(boards: &[Board]) -> bool {
+    let mut ids = boards.iter().flat_map(|b| &b.pending);
+    ids.any(|p| !p.unconfirmed)
 }
 /// Why unread mail known on `board` (`None` is every board) will not be delivered: `None` where no
 /// reason was found, which promises nothing, and `unknown` where it cannot be told. (`stale`, where
@@ -1177,7 +1200,8 @@ fn undelivered(
         (_, "passed") => Some("passed"),
         (_, "no-ensure") if watched => Some("no-ensure"),
         // a delivering watcher goes back for it
-        (_, "unseen" | "history" | "history-part") if watched => None,
+        (_, "unseen" | "history" | "history-part" | "passed-part") if watched => None,
+        (_, "passed-part") => Some("passed"),
         (_, "history-part") => Some("history-part"),
         (_, "no-ensure" | "unseen" | "history") => Some("history"),
         (_, "ahead") if watched || patrolled => None,
@@ -1192,7 +1216,7 @@ fn undelivered_text(reason: &str) -> String {
         "no-target" => "目前找不到可投遞的視窗",
         "no-ensure" => "本次開機還沒執行過 fleet ensure",
         "history" => "巡檢第一次看板時會把既有訊息當成歷史，也沒有監聽以 --deliver 執行",
-        "passed" => return "有未讀但不會再叫：巡檢的游標已經越過，先前可能叫過".into(),
+        "passed" => return "有未讀但目前不會再叫：巡檢的游標已經越過，先前可能叫過".into(),
         "history-part" => {
             return "有未讀，其中較舊的不會投遞：巡檢第一次看板時把它當成歷史，也沒有監聽以 --deliver 執行".into()
         }
@@ -1536,8 +1560,7 @@ fn diagnose(
     known.retain(|b| !b.pending.is_empty());
     let reason = if d.pending_error.is_some() {
         // what was unread may have been read since
-        let some = stored.is_some_and(|bs| bs.iter().any(|b| !b.pending.is_empty()));
-        some.then_some("stale")
+        stored.is_some_and(confirmed).then_some("stale")
     } else if known.is_empty() {
         None
     } else {
@@ -1546,7 +1569,8 @@ fn diagnose(
             row,
             scope.board.as_deref(),
             has_target,
-            obs.as_ref().is_some_and(|o| o.deliver)
+            // a one-shot has ended, whatever came of it
+            obs.as_ref().is_some_and(|o| o.deliver && !o.once)
                 && matches!(d.watch.as_str(), "polling" | "degraded"),
             patrol_cursor(session, &known),
             patrolled(d.board_read.as_ref(), now, report_limit()),
@@ -1774,7 +1798,16 @@ fn watch_pulse(host: &str, session: &str) -> Option<Pulse> {
         .flatten()
         .flat_map(|b| b.pending.iter().map(move |p| (&b.board, p)))
         .min_by_key(|(_, p)| p.created_at)
-        .map(|(b, p)| (b.clone(), p.clone()));
+        .map(|(b, p)| {
+            let unconfirmed = false; // `patrol_cursor` says it of them all
+            (
+                b.clone(),
+                Item {
+                    unconfirmed,
+                    ..p.clone()
+                },
+            )
+        });
     let patrol_cursor = oldest
         .as_ref()
         .map(|_| patrol_cursor(session, boards.unwrap_or_default()).to_owned());
@@ -1904,10 +1937,17 @@ fn status(
             .filter(|p| current && !p.no_receipt && !p.truncated && p.success.is_some())
             .and_then(|p| p.unread);
         let oldest = p.and_then(|p| p.oldest.as_ref());
-        // a poll too old to count, or that failed, does not say that the mail is still unread
+        let known =
+            p.filter(|p| p.oldest.is_some() && p.patrol_cursor.as_deref() != Some("unconfirmed"));
+        // a poll too old to count, or that failed, does not say that the mail is still unread;
+        // `checked` goes on with the stream, so the poll is held to the same time by its own
         let seen_now = matches!(watch, "once" | "polling")
-            && (local || freshness == Some("recent") && sleeping == Some(false));
-        let blocked = p.filter(|p| p.oldest.is_some()).and_then(|p| {
+            && (local || freshness == Some("recent") && sleeping == Some(false))
+            && p.is_some_and(|p| {
+                p.success
+                    .is_some_and(|s| s + (p.deadline - p.checked) >= now)
+            });
+        let blocked = known.and_then(|p| {
             if !seen_now {
                 return Some("stale");
             }
@@ -2000,7 +2040,7 @@ fn status(
             println!("{}", line.replace(char::is_control, "?"));
             if let Some(reason) = blocked {
                 println!("  {}", undelivered_text(reason));
-            } else if unread.is_none() && seen_now && oldest.is_some() {
+            } else if unread.is_none() && seen_now && known.is_some() {
                 println!("  有未讀，總數不明");
             }
         }
@@ -2038,6 +2078,7 @@ mod tests {
             pending: vec![Item {
                 id,
                 created_at: None,
+                unconfirmed: false,
             }],
         };
         let mut next = vec![board("work", 2), board("new", 1)];
@@ -2101,6 +2142,7 @@ mod tests {
                 pending: vec![Item {
                     id: 1,
                     created_at: None,
+                    unconfirmed: false,
                 }],
             }]),
             ..Default::default()
