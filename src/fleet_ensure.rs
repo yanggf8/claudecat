@@ -3399,10 +3399,12 @@ fn inbox_round(env: &Env, expected: &SessionRow, receipt: u64) -> Result<(), Str
     if !listed.iter().any(|r| r.row().as_ref() == Some(expected)) {
         return Err("registration changed".into());
     }
-    crate::fleet_wake::watch_round(env, &mut state, expected, receipt)?;
+    // A round that typed nothing may have set the board's cursor: it is kept too.
+    let round = crate::fleet_wake::watch_round(env, &mut state, expected, receipt);
     state
         .save(&path)
-        .map_err(|_| "cannot persist board state".into())
+        .map_err(|_| "cannot persist board state")?;
+    round
 }
 
 fn with_environment(args: EnsureArgs, action: impl FnOnce(&Env) -> i32) -> i32 {

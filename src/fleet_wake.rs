@@ -2480,20 +2480,8 @@ pub(crate) fn watch_round(
     if reader.eq_ignore_ascii_case(ENSURE_READER) {
         return Err("reserved reader".into());
     }
-    let procs = env.procs.snapshot();
-    let target =
-        crate::fleet_inbox::route::patrol(env, row, &procs, true)?.ok_or("no delivery target")?;
-    let pid = target.pid;
-    let id = ClaudeId {
-        pid,
-        start: procs.procs.get(&pid).and_then(|p| p.start),
-    };
-    let waker = if target.program == "codex" {
-        BoardWaker::Codex
-    } else {
-        BoardWaker::Claude
-    };
-    fresh_board_target(env, row, &id, waker).map_err(|_| "target not ready")?;
+    // Before the target is looked at: a wake put off here must not leave the board to the
+    // patrol's first sight, which takes everything on it for history (#44).
     if state
         .boards
         .get(&row.session)
@@ -2510,6 +2498,20 @@ pub(crate) fn watch_round(
             },
         );
     }
+    let procs = env.procs.snapshot();
+    let target =
+        crate::fleet_inbox::route::patrol(env, row, &procs, true)?.ok_or("no delivery target")?;
+    let pid = target.pid;
+    let id = ClaudeId {
+        pid,
+        start: procs.procs.get(&pid).and_then(|p| p.start),
+    };
+    let waker = if target.program == "codex" {
+        BoardWaker::Codex
+    } else {
+        BoardWaker::Claude
+    };
+    fresh_board_target(env, row, &id, waker).map_err(|_| "target not ready")?;
     let log = Log {
         env,
         session: &row.session,

@@ -20152,11 +20152,10 @@ fn acceptance_31_a_truncated_pending_holds_the_watchers_wake_not_the_patrols() {
     }
 }
 
-/// Scenario 3: mail the watcher put off must wait for the pane. The patrol's first sight of the
-/// board takes all of it for history, and the watcher goes on from the patrol's cursor.
+/// Scenario 3 (#44): mail the watcher put off waits for the pane, also when the patrol comes
+/// first: the watcher has set the cursor, so the patrol does not take the mail for history.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "#31: a wake put off before ensure first saw the board is lost to that first sight"]
 fn acceptance_31_a_wake_put_off_survives_the_patrols_first_sight_of_the_board() {
     let desk = Desk::new();
     desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
