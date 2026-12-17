@@ -18414,6 +18414,149 @@ fn inbox_status_mixed_fleet_never_shows_zero_or_clear_for_what_is_unknown() {
     assert!(rig.ssh_calls().is_empty());
 }
 
+/// #45: what a pushed snapshot lets the fleet's status say of unread mail that nothing delivers.
+/// A build from before the field is read as before, and then nobody can say.
+#[test]
+fn inbox_status_says_why_known_unread_mail_of_another_host_is_not_delivered() {
+    let rig = list_rig();
+    exec(&rig.db, claudecat::fleet_store::CREATE_SQL);
+    mark_asleep(&rig.db, "nobody");
+    let oldest = json!(["work", {"id":7,"created_at":1797476965770_u64}]);
+    let read = |registration: &Value, failed: bool| {
+        json!({"registration":registration,"board":"work","checked":now(),"success":now(),
+            "failed":failed,"target":null})
+    };
+    for (host, wake, change, want) in [
+        ("old-build", true, json!({}), json!("unknown")),
+        ("nothing", true, json!({"oldest":null}), Value::Null),
+        (
+            "history",
+            true,
+            json!({"patrol_cursor":"history"}),
+            json!("history"),
+        ),
+        (
+            "unseen",
+            true,
+            json!({"patrol_cursor":"unseen"}),
+            json!("history"),
+        ),
+        (
+            "watched",
+            true,
+            json!({"patrol_cursor":"history","deliver":true}),
+            Value::Null,
+        ),
+        (
+            "no-ensure",
+            true,
+            json!({"patrol_cursor":"no-ensure","deliver":true}),
+            json!("no-ensure"),
+        ),
+        (
+            "passed",
+            true,
+            json!({"patrol_cursor":"passed"}),
+            json!("passed"),
+        ),
+        (
+            "patrolled",
+            true,
+            json!({"patrol_cursor":"ahead","board_read":false}),
+            Value::Null,
+        ),
+        (
+            "unread-board",
+            true,
+            json!({"patrol_cursor":"ahead","board_read":true}),
+            json!("unknown"),
+        ),
+        (
+            "nobody-reads",
+            true,
+            json!({"patrol_cursor":"ahead"}),
+            json!("unknown"),
+        ),
+        (
+            "newer-build",
+            true,
+            json!({"patrol_cursor":"else","deliver":true}),
+            json!("unknown"),
+        ),
+        (
+            "no-target",
+            true,
+            json!({"patrol_cursor":"ahead","target":null}),
+            json!("no-target"),
+        ),
+        (
+            "other-board",
+            true,
+            json!({"patrol_cursor":"unseen","board":"else"}),
+            json!("other-board"),
+        ),
+        (
+            "manual",
+            false,
+            json!({"patrol_cursor":"unseen"}),
+            json!("no-wake-on"),
+        ),
+        (
+            "failed-poll",
+            true,
+            json!({"patrol_cursor":"history","error":"pending-unavailable"}),
+            json!("unknown"),
+        ),
+    ] {
+        let wake: &[&str] = if wake {
+            &["--wake-on", "aib:work:alpha"]
+        } else {
+            &[]
+        };
+        register(&rig, host, "alpha", wake);
+        push_watch(&rig, host, "alpha", 2, 0, 0);
+        let payload = |db: &rusqlite::Connection| -> Value {
+            let text: String = db
+                .query_row(
+                    "SELECT payload FROM claudecat_fleet WHERE host=?1",
+                    [host],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        let mut snap = payload(&rig.db.conn.lock().unwrap());
+        let pulse = &mut snap["inbox"]["alpha"];
+        assert!(pulse.get("patrol_cursor").is_none(), "{pulse}");
+        pulse["oldest"] = oldest.clone();
+        for (key, value) in change.as_object().unwrap() {
+            pulse[key] = match value {
+                Value::Bool(failed) if key == "board_read" => read(&pulse["registration"], *failed),
+                other => other.clone(),
+            };
+        }
+        exec(
+            &rig.db,
+            &format!(
+                "UPDATE claudecat_fleet SET payload={} WHERE host='{host}'",
+                sql_text(&snap.to_string())
+            ),
+        );
+        let (rows, _) = status_of(&rig, &["--host", host], &[]);
+        assert_eq!(rows[0]["undelivered"], want, "{host}: {}", rows[0]);
+        if host != "failed-poll" {
+            assert_eq!(rows[0]["unread"], 2, "{host}: {}", rows[0]);
+        }
+    }
+    // a snapshot too old to count says nothing of now
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet SET updated_at='2026-01-01T00:00:00Z' WHERE host='history'",
+    );
+    let (rows, _) = status_of(&rig, &["--host", "history"], &[]);
+    assert_eq!(rows[0]["undelivered"], "unknown", "{}", rows[0]);
+}
+
 #[test]
 fn inbox_status_attributes_one_each_assignee_and_group_names() {
     let rig = list_rig();
@@ -20118,51 +20261,276 @@ fn acceptance_31_a_rebuilt_pane_is_target_changed_until_it_is_chosen_again() {
     assert_eq!((desk.lines("c").len(), desk.lines("b").len()), (1, 0));
 }
 
-/// Scenario 8: more than one `pending` page since the receipt. The ids are all there, the reply
-/// stays truncated, and the watcher holds the wake until the receipt has come near enough; the
-/// patrol's own round does not.
+/// `ids` on the board, the last of them for alpha and the others for somebody else.
+#[cfg(target_os = "linux")]
+fn last_one_is_alphas(desk: &Desk, ids: u64) {
+    let all: Vec<Value> = (1..=ids)
+        .map(|id| {
+            let to = if id == ids { "alpha" } else { "other" };
+            json!({"board":"work","id":id,"author":"boss","body":format!("To: {to}\nx"),"created_at":id})
+        })
+        .collect();
+    let path = desk.rig.path_of("fakeboard/messages.json");
+    std::fs::write(path, json!(all).to_string()).unwrap();
+}
+
+/// Scenario 8 (#45): more than one `pending` page since the receipt. The reply is truncated and
+/// the watcher still delivers: it knows the ids from its stream. `sight` is what the patrol did
+/// before: it never saw the board, saw it empty, or took the unread mail for history.
 #[cfg(target_os = "linux")]
 #[test]
-fn acceptance_31_a_truncated_pending_holds_the_watchers_wake_not_the_patrols() {
-    for by_patrol in [false, true] {
+fn acceptance_31_a_reader_far_behind_is_woken_by_the_watcher_once() {
+    for sight in ["none", "empty", "history"] {
         let desk = Desk::new();
         desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
         desk.agent("alpha", "a", "a", "claude");
-        // the cursor of ensure, at the empty board
-        desk.ensure();
-        // one message for alpha, behind a thousand of other people's
-        let all: Vec<Value> = (1..=1101_u64)
-            .map(|id| {
-                let to = if id == 1101 { "alpha" } else { "other" };
-                json!({"board":"work","id":id,"author":"boss","body":format!("To: {to}\nx"),"created_at":id})
-            })
-            .collect();
-        let path = desk.rig.path_of("fakeboard/messages.json");
-        std::fs::write(path, json!(all).to_string()).unwrap();
+        if sight == "empty" {
+            desk.ensure();
+        }
+        last_one_is_alphas(&desk, 1101);
+        if sight == "history" {
+            desk.ensure();
+        }
+        let mut err = String::new();
+        // a page of 200 a round: the mail is on the sixth
         for _ in 0..8 {
-            assert_eq!(desk.deliver("alpha").matches("deferred").count(), 0);
+            err += &desk.deliver("alpha");
         }
         let obs = stream_obs(&desk.rig, "alpha");
         assert_eq!(obs["boards"][0]["truncated"], true);
         assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [1101]);
-        assert!(desk.keys("a").is_empty());
-        if by_patrol {
-            let mut said = String::new();
-            for _ in 0..8 {
-                said += &desk.ensure();
-            }
-            assert_eq!(desk.lines("a").len(), 1, "{said}");
-            eprintln!("by the patrol: {:?}", desk.lines("a"));
+        let lines = desk.lines("a");
+        assert_eq!(lines.len(), 1, "{sight}: {err}");
+        assert!(lines[0].contains("看 work 板 #1101 起"), "{lines:?}");
+        // unread still, and truncated still: nobody is woken for it again
+        quiet_for(2);
+        for _ in 0..3 {
+            desk.deliver("alpha");
+            desk.ensure();
+        }
+        assert_eq!(desk.lines("a").len(), 1, "{sight}: {:?}", desk.lines("a"));
+    }
+}
+
+/// #45: a reader that never read the board has no receipt to go back to. The watcher starts just
+/// before the oldest unread message it knows, not at the start of the board, and wakes once.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_reader_without_a_receipt_is_woken_by_the_watcher_once() {
+    for history in [false, true] {
+        let desk = Desk::new();
+        desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+        stream_receipt(&desk.rig, "alpha", "work", None);
+        desk.agent("alpha", "a", "a", "claude");
+        last_one_is_alphas(&desk, 301);
+        if history {
+            desk.ensure();
+            assert!(desk.keys("a").is_empty(), "history to the patrol");
+        }
+        // in the first round: from the start of the board it would be the second page
+        let err = desk.deliver("alpha");
+        let obs = stream_obs(&desk.rig, "alpha");
+        assert_eq!(obs["boards"][0]["no_receipt"], true);
+        let lines = desk.lines("a");
+        assert_eq!(lines.len(), 1, "history={history}: {err}");
+        assert!(lines[0].contains("看 work 板 #301 起"), "{lines:?}");
+        // the id stays known, as nothing says it was read, and wakes nobody again
+        quiet_for(2);
+        for _ in 0..3 {
+            desk.deliver("alpha");
+            desk.ensure();
+        }
+        assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [301]);
+        assert_eq!(desk.lines("a").len(), 1, "{:?}", desk.lines("a"));
+        // a poll that fails knows of unread ids and still sends no key
+        desk.say(302, "To: alpha\nnew");
+        stream_flag(&desk.rig, "fail_all", true);
+        let before = desk.keys("a");
+        let o = desk.run(&[
+            "fleet",
+            "inbox",
+            "watch",
+            "--session",
+            "alpha",
+            "--once",
+            "--deliver",
+        ]);
+        assert_ne!(code(&o), 0);
+        assert_eq!(desk.keys("a"), before);
+        stream_flag(&desk.rig, "fail_all", false);
+        desk.deliver("alpha");
+        let lines = desk.lines("a");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("#302 起"), "{lines:?}");
+    }
+}
+
+/// #45: a wake put off with no receipt waits for the pane, and the mail that comes meanwhile does
+/// not move its start.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_wake_put_off_without_a_receipt_starts_at_the_first_message() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    stream_receipt(&desk.rig, "alpha", "work", None);
+    let pane = desk.agent("alpha", "a", "a", "claude");
+    desk.say(1, "To: alpha\none");
+    desk.ensure();
+    desk.tmux(&["copy-mode", "-t", &pane]);
+    assert!(desk.deliver("alpha").contains("target not ready"));
+    desk.say(2, "To: alpha\ntwo");
+    desk.deliver("alpha");
+    desk.ensure();
+    assert!(desk.keys("a").is_empty());
+    desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
+    for _ in 0..3 {
+        desk.deliver("alpha");
+        quiet_for(2);
+    }
+    let lines = desk.lines("a");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("看 work 板 #1 起"), "{lines:?}");
+}
+
+/// #45: where a reply is cut short, the watcher may come to know of older mail later than of newer.
+/// The patrol's first sight is then still to be put back, for the older one.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_older_mail_found_later_is_still_not_history() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    let pane = desk.agent("alpha", "a", "a", "claude");
+    last_one_is_alphas(&desk, 1101);
+    desk.ensure();
+    desk.run(&["fleet", "inbox", "watch", "--session", "alpha", "--once"]);
+    // as where 1102 comes in the second between the stream's start and the poll
+    desk.say(1102, "To: alpha\nnewer");
+    let cursor = stream_cursors(&desk.rig, "alpha").remove(0);
+    std::fs::write(&cursor, "1101\n").unwrap();
+    desk.tmux(&["copy-mode", "-t", &pane]);
+    desk.deliver("alpha");
+    assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [1102]);
+    std::fs::write(&cursor, "0\n").unwrap();
+    desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
+    for _ in 0..8 {
+        desk.deliver("alpha");
+    }
+    assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [1101, 1102]);
+    let lines = desk.lines("a");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("#1101 起"), "{lines:?}");
+}
+
+/// #45: unread mail that is known and that nothing will deliver is said to be so, with the
+/// reason, by `status` and by `doctor`; where a wake is to come, or nobody can say, that is said.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_unread_mail_that_is_not_delivered_is_said_with_its_reason() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    stream_receipt(&desk.rig, "alpha", "work", None);
+    let pane = desk.agent("alpha", "a", "a", "claude");
+    // the board is named, as it has to be where the row has no wake_on
+    let poll = || {
+        desk.run(&[
+            "fleet",
+            "inbox",
+            "watch",
+            "--session",
+            "alpha",
+            "--board",
+            "work",
+            "--once",
+        ]);
+    };
+    let said = || {
+        let doctor = desk.run(&[
+            "fleet",
+            "inbox",
+            "doctor",
+            "--session",
+            "alpha",
+            "--board",
+            "work",
+            "--json",
+        ]);
+        assert_eq!(code(&doctor), 0, "{}", text(&doctor.stderr));
+        let doctor: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+        let row = status_of(
+            &desk.rig,
+            &[],
+            &[("CLAUDECAT_TMUX_SOCKET_NAME", &desk.socket)],
+        )
+        .0
+        .remove(0);
+        (row["undelivered"].clone(), doctor["undelivered"].clone())
+    };
+    let both = |why: &str| (json!(why), json!(why));
+    let shown = |args: &[&str]| {
+        let o = desk.run(args);
+        assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+        text(&o.stdout)
+    };
+
+    poll();
+    assert_eq!(said(), (Value::Null, Value::Null), "nothing unread");
+    // nobody delivers, and the patrol is about to take it for history, or has
+    desk.say(1, "To: alpha\none");
+    poll();
+    assert_eq!(said(), both("history"));
+    desk.ensure();
+    assert_eq!(said(), both("history"));
+    let why = "有未讀但不會投遞：巡檢第一次看板時會把既有訊息當成歷史";
+    for args in [
+        &["fleet", "inbox", "status"][..],
+        &["fleet", "inbox", "doctor", "--session", "alpha"],
+    ] {
+        assert!(shown(args).contains(why), "{}", shown(args));
+    }
+    // the last poll failed: what was unread may have been read since
+    stream_flag(&desk.rig, "fail_all", true);
+    poll();
+    assert_eq!(said(), both("unknown"));
+    stream_flag(&desk.rig, "fail_all", false);
+    // a watcher that delivers is on its way, and only the pane is not ready
+    desk.tmux(&["copy-mode", "-t", &pane]);
+    let watcher = desk.watcher("alpha");
+    let watching = || {
+        let obs = stream_obs(&desk.rig, "alpha");
+        obs["deliver"] == true && obs["error"].is_null()
+    };
+    assert!(soon(watching));
+    assert_eq!(said(), (Value::Null, Value::Null));
+    assert!(
+        shown(&["fleet", "inbox", "status"]).contains("有未讀，總數不明"),
+        "the count is `?`, and yet there is unread mail"
+    );
+    // woken and still unread, as far as anybody can know without a receipt
+    desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
+    assert!(soon(|| desk.lines("a").len() == 1));
+    let passed = || said() == both("passed");
+    assert!(soon(passed), "{:?}", said());
+    drop(watcher);
+    // what the registration says, and the pane
+    for (sql, why) in [
+        ("enabled=0", "disabled"),
+        ("enabled=1,wake_on=NULL", "no-wake-on"),
+        ("wake_on='aib:work:alpha'", "passed"),
+    ] {
+        exec(
+            &desk.rig.db,
+            &format!("UPDATE claudecat_fleet_sessions_v2 SET {sql}"),
+        );
+        poll();
+        if why == "disabled" {
+            assert_eq!(said().1, why, "its watcher does not run");
         } else {
-            stream_receipt(&desk.rig, "alpha", "work", Some(101));
-            let mut err = String::new();
-            for _ in 0..8 {
-                err += &desk.deliver("alpha");
-            }
-            assert_eq!(desk.lines("a").len(), 1, "{err}");
-            eprintln!("by the watcher: {:?}", desk.lines("a"));
+            assert_eq!(said(), both(why));
         }
     }
+    desk.tmux(&["kill-session", "-t", "alpha"]);
+    poll();
+    assert_eq!(said(), both("no-target"));
 }
 
 /// Scenario 3 (#44): mail the watcher put off waits for the pane, also when the patrol comes

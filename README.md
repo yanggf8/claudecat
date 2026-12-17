@@ -260,11 +260,24 @@ claudecat fleet inbox watch --session ccgpu --status
 claudecat fleet inbox watch --session ccgpu --stop
 ```
 
-**選用自動投遞**。先用 `doctor` 確認 Linux 主機的 session 已啟用、`wake_on` 及收件名一致、目標正確，且本次開機已執行過 `fleet ensure`。在前景命令或 `--start` 加上 `--deliver` 才會直接嘗試喚醒。只通知登記板上符合 `wake_on` 的訊息。監聽先把待辦編號和時間寫入本機，才取得與巡檢相同的鎖，重查登記並共用游標、提醒間隔和輸入保護。首次沒有游標時從讀者回條開始。巡檢若已先看過這個板，並把還沒讀的訊息當成歷史，監聽會退回讀者回條重叫一次，之後不再退回。舊版巡檢第一次看板時沒有留下紀錄，那種游標維持不動。巡檢正在執行、目標忙碌或離線時留待下輪。停用時停止服務，再以不帶 `--deliver` 的命令重啟即可。這些操作不會變更登記或停用既有巡檢。
+**選用自動投遞**。先用 `doctor` 確認 Linux 主機的 session 已啟用、`wake_on` 及收件名一致、目標正確，且本次開機已執行過 `fleet ensure`。在前景命令或 `--start` 加上 `--deliver` 才會直接嘗試喚醒。只通知登記板上符合 `wake_on` 的訊息。監聽先把待辦編號和時間寫入本機，才取得與巡檢相同的鎖，重查登記並共用游標、提醒間隔和輸入保護。首次沒有游標時從讀者回條開始；沒有回條時，從已知最舊的未讀前一則開始，不會從板的開頭。巡檢若已先看過這個板，並把還沒讀的訊息當成歷史，監聽會退回同一個起點補叫。每次開機每個板最多退回一次，重開機後可能再退回一次。巡檢先前已分批叫過、但都沒人讀時，退回後各批可能再叫一次。舊版巡檢第一次看板時沒有留下紀錄，那種游標維持不動。巡檢正在執行、目標忙碌或離線時留待下輪。停用時停止服務，再以不帶 `--deliver` 的命令重啟即可。這些操作不會變更登記或停用既有巡檢。
 
-查詢不推進使用者回條。投遞會沿用巡檢專用的 `claudecat-ensure` 讀者。回條缺失、結果截斷或查詢失敗時，保留已知待辦，輪詢端不主動送鍵。已讀、一般回覆和正式接單分開判定，現有巡檢的派工逾時未回覆提醒照舊。
+查詢不推進使用者回條。投遞會沿用巡檢專用的 `claudecat-ensure` 讀者。回條缺失或結果截斷時，保留已知待辦，照樣投遞已知的未讀。落後很多時每輪往前讀 200 則，可能要幾輪才叫到。沒有回條時，同一批叫過就不再叫；重開機後仍列為未讀的可能再叫一次。查詢失敗的那輪不送鍵。已讀、一般回覆和正式接單分開判定，現有巡檢的派工逾時未回覆提醒照舊。
 
-`status` 不逐台連線。遠端資料來自新版 `fleet push`，含收件目標、輪詢結果和最近一次投遞流程讀板紀錄（`board_read`），不含板文或終端內容。輪詢失聯而有配置巡檢時顯示 `patrol-fallback`，需搭配最近成功時間確認是否已補查。舊版、資料缺失、快照過期、允許睡眠、回條缺失或結果截斷時，未讀數顯示 `?` 或 JSON `null`。待接、處理中、逾時、已升級的來源見下節。
+`status` 不逐台連線。遠端資料來自新版 `fleet push`，含收件目標、輪詢結果和最近一次投遞流程讀板紀錄（`board_read`），不含板文或終端內容。輪詢失聯而有配置巡檢時顯示 `patrol-fallback`，需搭配最近成功時間確認是否已補查。舊版、資料缺失、快照過期、允許睡眠、回條缺失或結果截斷時，未讀數顯示 `?` 或 JSON `null`。總數不明但已知有未讀時，文字輸出會在該列下方註明。待接、處理中、逾時、已升級的來源見下節。
+
+`status` 和 `doctor` 會說明已知的未讀為什麼不會投遞，JSON 欄位是 `undelivered`。`null` 是沒有已知的未讀，或沒找到不投遞的理由，不保證會投遞。
+
+| 值 | 意思 |
+|---|---|
+| `disabled` | session 已停用 |
+| `no-wake-on` | 沒有設定 `wake_on` |
+| `other-board` | 未讀在 `wake_on` 以外的板 |
+| `no-target` | 目前找不到可投遞的視窗 |
+| `no-ensure` | 有監聽要投遞，但本次開機還沒執行過 `fleet ensure` |
+| `history` | 巡檢第一次看板時把它當成歷史（或即將如此），也沒有監聽以 `--deliver` 執行 |
+| `passed` | 巡檢的游標已越過，先前可能叫過，不會再叫 |
+| `unknown` | 無法判斷，例如舊版快照、最近一次輪詢失敗或過期、沒有監聽投遞且巡檢近期沒有讀板紀錄 |
 
 **`status` 的派工欄位**。只讀，不建表、不寫入、不移動回條、不用 SSH。文字表依序為 `HOST/SESSION TARGET MODE WATCH LAST_OK UNREAD ACCEPT DOING OVERDUE ESCALATED OLDEST ERROR SLEEP SNAPSHOT STEP`，`?`（JSON `null`）是沒有資料或來源讀不到，絕不以 0 代替。
 
@@ -776,7 +789,7 @@ llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<se
 **板子訊息的叫醒（wake-on）**：列上有 `--wake-on aib:BOARD:TO` 時，ensure 每輪用 `llm4cc board read <board> --since <cursor> --reader claudecat-ensure --json` 讀那個板，把 `To:` 標頭點到這列的新訊息叫醒閒置的 claude——claudecat 自己發的通知（作者 `claudecat@…`）永遠不算。訊息內容只用在這個比對：**絕不寫進 log、狀態檔、快照、板子或 pane**，到處都只有 id。`--wake-on` 的 TO 不可有空名字（`aib:b:catgpu,`、`aib:b:,x` 會被 `set` 拒絕）。每個 read 都帶 `--reader claudecat-ensure`：ensure 自己的 receipt、沒人用它，所以無論 ensure 環境裡或 `~/.secrets` 裡的預設名是什麼，ensure 的讀取都只會把板子標成 `claudecat-ensure` 已讀，絕不會標成任何真實名字已讀（只刪環境變數的 `AIB_NAME` 不夠，llm4cc 會退回 secrets 裡的名字）。
 
 - **`To:` 標頭**（照板子自己的契約，同 `aib wait --to`）：標頭是第 1 行（以 `To:` 開頭），或是第 1 行去空白後恰為 `Re #<數字>`、第 2 行以 `To:` 開頭——沒有別的形狀（`Re #1` 後面再一行 `Re #2`、`Re #x` 都不算）。`To:` 不分大小寫，第 1 行開頭的 BOM（U+FEFF）略過，CRLF 換行照常。名字以逗號分開、去空白、空名字略過，名字之間**不分大小寫（ASCII）**比對；標頭裡有 `all` 或 `*` 是廣播，對每一列都算。
-- **游標**：ensure 狀態檔每個有 wake_on 的列記一個游標（該板已處理到的最後 id），以**列的 session 名**為鍵（同一台上唯一），所以 `sessions set` 改了列（`updated_at` 變了）游標還在，不會把 `set` 之前的訊息當歷史。第一次看到一個板先讀 `--last 1`，游標設成那則的 id（空板是 0）、log `board-cursor-set`，**歷史訊息一律不叫醒**（有開 `watch --deliver` 的 session 例外：監聽會把這個第一次的游標退回讀者回條一次，見「選用自動投遞」）。列的 wake_on 換了板，游標重來；列的 wake_on 被拿掉或列不在了，它的游標一併刪掉。沒有給這列的訊息時，游標照樣推進到這輪讀到的最大 id，什麼都不留。板子回 `truncated: true` 時（`--since` 給的是最舊的最多 200 則，更新的可能還有）游標仍推到讀到的最大 id，其餘的下一輪接著讀。
+- **游標**：ensure 狀態檔每個有 wake_on 的列記一個游標（該板已處理到的最後 id），以**列的 session 名**為鍵（同一台上唯一），所以 `sessions set` 改了列（`updated_at` 變了）游標還在，不會把 `set` 之前的訊息當歷史。第一次看到一個板先讀 `--last 1`，游標設成那則的 id（空板是 0）、log `board-cursor-set`，**歷史訊息一律不叫醒**（有開 `watch --deliver` 的 session 例外：監聽會為了還沒讀的訊息把這個第一次的游標退回一次，見「選用自動投遞」）。列的 wake_on 換了板，游標重來；列的 wake_on 被拿掉或列不在了，它的游標一併刪掉。沒有給這列的訊息時，游標照樣推進到這輪讀到的最大 id，什麼都不留。板子回 `truncated: true` 時（`--since` 給的是最舊的最多 200 則，更新的可能還有）游標仍推到讀到的最大 id，其餘的下一輪接著讀。
 - **以 claude 自己讀到的為準（receipt）**：指令裡的名字就是它啟動時 `AIB_NAME` 的全部名字（逗號分開、去空白、空名略過、順序不變），不加上 TO 裡的名字；讀者是 `AIB_NAME` 的第一個名字，照那裡的拼法，receipt 只屬於它，後面的群組名與 alias 不問。**只有 wake-on 的 TO 的每個名字（不分大小寫比對）都在這組 `AIB_NAME` 名字裡，這列才進 receipt 模式**，指令的 `--to` 列的也正是這組名字——TO 裡有不在 `AIB_NAME` 裡的名字（這隻 claude 啟動時沒有的 alias）時不進：那隻 claude 自己的另一種讀法（`aib wait --to-me`、它自己的 `aib read --to-me`）會把同一個 receipt 推過去，卻沒有顯示過給 alias 的信，訊息會被當成已讀而漏掉叫醒。所以這種列只看游標照舊叫（純文字、沒有指令），就算 receipt 已經越過這則訊息也一樣。有名字含 `[A-Za-z0-9._@-]` 以外的字、沒有讀者、或帶指令的字句超過 `NUDGE_MAX_CHARS`：這列也不進 receipt 模式，log `board-receipt-none`、只看游標。第一次看到板之後，只有這輪讀板有帶到給這列的訊息時，才用 `llm4cc board pending <board> --to <reader> --json` 問 receipt；安靜的一輪（沒有給這列的訊息）不問、log 也沒有 receipt 這一行。`pending` 不標已讀，問它不會把板標成已讀；`pending` 只取該板那個 receipt，它的訊息一律不看（落後與否用讀板判定，見下）。receipt 有回：只叫醒 id 大於 receipt、且是給這列的訊息，claude 已讀過的不再叫。沒回（null、問不到）：log 一行 `board-receipt-none`／`board-receipt-failed: <原因>`，這輪照舊只看游標叫醒，絕不因此停下叫醒。ensure 的 llm4cc 命令也不帶 ensure 自己環境的 `AIB_NAME`／`AIB_SELF`／`AIB_AUTHOR`（post 本來就帶 `--author`、pending 帶 `--to` 明確讀者）；但 read 不靠這個——它靠每個 read 都帶的 `--reader claudecat-ensure`（見上），因為光刪變數擋不住 llm4cc 退回 `~/.secrets` 的預設名。
 - **叫了但還沒讀（told）**：receipt 有回時，叫醒被確認送出後游標不越過這批，狀態另外記 `told`（叫到最高的 id、時間、提醒次數），訊息留在從游標讀得到的範圍裡。之後還沒讀的都在 `told` 以下：30 分鐘後提醒一次、最多 2 次，之後 log `board-unread:#<first>`、游標移到 `told`、不發任何通知。`told` 之上有還沒讀的：在讀到它的那一輪新叫一次，字句取最低的未讀 id——但 `told` 期間游標停在原處，主讀一輪只有游標之後最舊的 200 則，所以新訊息若在 200 則之外，要等游標往前讀到那一頁的那輪才看得到，不保證立刻。claude 讀完（receipt 追上）就清掉 `told`、游標照常推進。receipt 中途不見時，`told` 以下的算已處理，不會為同一批叫第二次。舊的狀態檔直接讀（游標是基準、沒有 `told`，歷史一律不叫醒），新狀態檔舊版也讀得（多一個 `told` 欄，舊版忽略）。
 - **落後（behind）**：`pending` 只給 receipt `r`，不看它的訊息。`r` 在游標以上或相等：不落後，也不再多打一次讀板。`r` 在游標以下：多打一頁 `board read --since r`（一樣帶 `--reader claudecat-ensure`）：裡面有一則 id 在游標以下、給這組 `AIB_NAME` 名字任一名的訊息（claudecat 自己的貼文不算，`told` 的訊息在游標以上也不算），就是未讀的歷史；這一頁滿 200 則卻還沒讀到游標的，頁面之後有什麼說不上來，也算落後。這隻 claude 不讀歷史清不乾淨，也不能被送去讀（舊交代），所以這輪只看游標照舊叫（下面固定字句的純文字那形、沒有命令），log 一行 `board-receipt-behind`，不設 `told`、不提醒。那一頁讀板失敗：log `board-receipt-failed: <原因>`，這輪只看游標。`board-unread` 放棄之後游標移到 `told`，沒讀的那批就在游標以下，於是這一列就回到這一輪的行為，直到它的 claude 自己追上為止。

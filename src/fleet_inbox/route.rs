@@ -231,6 +231,9 @@ pub(super) fn resolve(
     }
     Ok(route)
 }
+/// tmux answered and has no such session.
+pub(super) const NO_SESSION: &str = "tmux session unavailable";
+
 pub(super) fn local(row: &SessionRow, mode: Mode, apply: bool) -> Result<Route, String> {
     use crate::fleet_tmux::{run_bounded, BoundedOutcome};
     let raw = match run_bounded(
@@ -247,7 +250,8 @@ pub(super) fn local(row: &SessionRow, mode: Mode, apply: bool) -> Result<Route, 
     ) {
         BoundedOutcome::Ran(s, out) if s.success() => out,
         _ if matches!(mode, Mode::Clear) => String::new(),
-        _ => return Err("tmux session unavailable".into()),
+        BoundedOutcome::Ran(..) => return Err(NO_SESSION.into()),
+        _ => return Err("tmux gives no answer".into()),
     };
     // SAFETY: geteuid has no preconditions.
     let tree = crate::fleet_proc::ProcFs {

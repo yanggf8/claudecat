@@ -121,8 +121,7 @@ impl Action {
                         "exec \"$HOME/.cargo/bin/claudecat\" fleet inbox doctor --session {session}{flag} --json"
                     );
                     let raw = crate::fleet_ops::query(&host, &script)?;
-                    let report: Report = serde_json::from_str(&raw)
-                        .map_err(|_| "remote doctor unavailable or incompatible")?;
+                    let report = remote_report(&raw)?;
                     if report.host != host || report.session != session {
                         return Err("remote identity mismatch".into());
                     }
@@ -1045,15 +1044,13 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
         // A failed poll can retain old IDs for diagnosis, never for input.
         // The observation must be durable before touching ensure's cursor.
         if obs.deliver && obs.error.is_none() {
-            if let Some(b) = obs
-                .boards
-                .as_deref()
-                .and_then(|v| v.first())
-                .filter(|b| !b.pending.is_empty() && !b.no_receipt && !b.truncated)
-            {
+            if let Some(b) = obs.boards.as_deref().and_then(|v| v.first()) {
                 let oldest = b.pending.iter().map(|p| p.id).min();
-                if let (Some(r), Some(receipt), Some(oldest)) = (row.row(), b.receipt, oldest) {
-                    if !crate::fleet_ensure::deliver_inbox(&r, receipt, oldest) {
+                if let (Some(r), Some(oldest)) = (row.row(), oldest) {
+                    // Without a receipt nothing tells how far the reader is: just before the
+                    // oldest unread id known, never the start of the board (#45).
+                    let base = b.receipt.unwrap_or(oldest - 1);
+                    if !crate::fleet_ensure::deliver_inbox(&r, base, oldest) {
                         eprintln!("delivery deferred to a later poll or patrol");
                     }
                 }
@@ -1124,6 +1121,89 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
     }
 }
 
+/// Where the patrol's cursor stands to the unread mail known of a session: `no-ensure` (it has not
+/// run in this boot), `unseen` (it has not seen the board), `history` (its first sight took mail
+/// of it for history), `passed` (dealt with, and nobody can say how), `ahead` or `unknown`.
+fn patrol_cursor(session: &str, boards: &[Board]) -> &'static str {
+    let kept = match crate::fleet_ensure::kept_board(session) {
+        Err(_) => return "unknown",
+        Ok(None) => return "no-ensure",
+        Ok(Some(kept)) => kept,
+    };
+    let Some((kept, oldest)) = kept.and_then(|k| {
+        let b = boards.iter().find(|b| b.board == k.board)?;
+        Some((k, b.pending.iter().map(|p| p.id).min()?))
+    }) else {
+        return "unseen";
+    };
+    if kept.first_sight.is_some_and(|seen| oldest <= seen) {
+        "history"
+    } else if oldest <= kept.cursor {
+        "passed"
+    } else {
+        "ahead"
+    }
+}
+/// Why unread mail known on `board` (`None` is every board) will not be delivered: `None` where no
+/// reason was found, which promises nothing, and `unknown` where it cannot be told. `target` is
+/// `None` where that cannot be told, `watched` whether a delivering watcher runs, `patrolled`
+/// whether the patrol has read the board of late.
+fn undelivered(
+    row: &Listed,
+    board: Option<&str>,
+    target: Option<bool>,
+    watched: bool,
+    cursor: &str,
+    patrolled: bool,
+) -> Option<&'static str> {
+    if row.state != "ok" {
+        return Some("unknown");
+    }
+    if row.enabled != Some(true) {
+        return Some("disabled");
+    }
+    let Some((wake, _)) = row.wake_on.as_deref().and_then(|w| parse_wake_on(w).ok()) else {
+        return Some("no-wake-on");
+    };
+    if board.is_some_and(|b| b != wake) {
+        return Some("other-board");
+    }
+    match (target, cursor) {
+        (Some(false), _) => Some("no-target"),
+        (None, _) => Some("unknown"),
+        (_, "passed") => Some("passed"),
+        (_, "no-ensure") if watched => Some("no-ensure"),
+        // a delivering watcher goes back for it
+        (_, "unseen" | "history") if watched => None,
+        (_, "no-ensure" | "unseen" | "history") => Some("history"),
+        (_, "ahead") if watched || patrolled => None,
+        _ => Some("unknown"),
+    }
+}
+fn undelivered_text(reason: &str) -> String {
+    let why = match reason {
+        "disabled" => "session 已停用",
+        "no-wake-on" => "沒有設定 wake_on，監聽和巡檢都不會投遞",
+        "other-board" => "不是 wake_on 的板",
+        "no-target" => "目前找不到可投遞的視窗",
+        "no-ensure" => "本次開機還沒執行過 fleet ensure",
+        "history" => "巡檢第一次看板時會把既有訊息當成歷史，也沒有監聽以 --deliver 執行",
+        "passed" => return "有未讀但不會再叫：巡檢的游標已經越過，先前可能叫過".into(),
+        _ => return "有未讀，是否會投遞不明".into(),
+    };
+    format!("有未讀但不會投遞：{why}")
+}
+/// How old a report may be and still count, in seconds.
+fn report_limit() -> u64 {
+    select("SELECT value FROM claudecat_fleet_settings WHERE key='report_stale_min'")
+        .ok()
+        .and_then(|r| {
+            crate::fleet_settings::parse_report_stale_min(r.first()?[0]["value"].as_str()?)
+        })
+        .unwrap_or(crate::fleet_settings::DEFAULT_REPORT_STALE_MIN)
+        .saturating_mul(60)
+}
+
 fn mode(row: &Listed) -> &'static str {
     if row.state != "ok" {
         "invalid"
@@ -1156,6 +1236,9 @@ struct Report {
     pending_error: Option<String>,
     boards: Option<Vec<Board>>,
     stream: Option<String>,
+    /// Why unread mail that is known will not be delivered (`undelivered`).
+    #[serde(default)]
+    undelivered: Option<String>,
     findings: Vec<String>,
 }
 impl Report {
@@ -1257,10 +1340,31 @@ impl Report {
                 b.truncated
             )
         }
+        if let Some(reason) = &self.undelivered {
+            println!("{}", undelivered_text(reason))
+        }
         for f in &self.findings {
             println!("- {f}")
         }
     }
+}
+/// The report of another host's doctor. A build from before `undelivered` says nothing of
+/// delivery, which is not the same as having found no reason against it.
+fn remote_report(raw: &str) -> Result<Report, String> {
+    let bad = |_| "remote doctor unavailable or incompatible";
+    let raw: serde_json::Value = serde_json::from_str(raw).map_err(bad)?;
+    let old = raw.get("undelivered").is_none();
+    let mut report: Report = serde_json::from_value(raw).map_err(bad)?;
+    if old
+        && report
+            .boards
+            .iter()
+            .flatten()
+            .any(|b| !b.pending.is_empty())
+    {
+        report.undelivered = Some("unknown".into());
+    }
+    Ok(report)
 }
 fn diagnose(
     rows: &[Listed],
@@ -1326,7 +1430,9 @@ fn diagnose(
         _ => {}
     }
     let r = row.row().ok_or("invalid registration")?;
-    match route::local(&r, route::Mode::Inspect, false) {
+    let found = route::local(&r, route::Mode::Inspect, false);
+    let has_target = has_target(&found);
+    match found {
         Ok(route) => {
             if route.target.is_none() {
                 d.findings.push(format!(
@@ -1373,7 +1479,10 @@ fn diagnose(
             "Check fleet inbox watch --session {session} --once"
         ))
     }
-    d.watch_last_success = obs.and_then(|o| o.success).map(crate::fleet::rfc3339_utc);
+    d.watch_last_success = obs
+        .as_ref()
+        .and_then(|o| o.success)
+        .map(crate::fleet::rfc3339_utc);
     d.board_read = observed(host, session)
         .and_then(|p| p.board_read)
         .filter(|c| {
@@ -1412,8 +1521,45 @@ fn diagnose(
             d.pending_error = Some(e);
         }
     }
+    // with the ids only the watcher knows, where this reply is not the whole
+    let mut known = d.boards.clone().unwrap_or_default();
+    let stored = obs.as_ref().and_then(|o| o.boards.as_deref());
+    retain_incomplete(&mut known, stored.unwrap_or_default());
+    known.retain(|b| !b.pending.is_empty());
+    let reason = if d.pending_error.is_some() {
+        // what was unread may have been read since
+        let some = stored.is_some_and(|bs| bs.iter().any(|b| !b.pending.is_empty()));
+        some.then_some("unknown")
+    } else if known.is_empty() {
+        None
+    } else {
+        let now = crate::gate::unix_now();
+        undelivered(
+            row,
+            scope.board.as_deref(),
+            has_target,
+            obs.as_ref().is_some_and(|o| o.deliver)
+                && matches!(d.watch.as_str(), "polling" | "degraded"),
+            patrol_cursor(session, &known),
+            patrolled(d.board_read.as_ref(), now, report_limit()),
+        )
+    };
+    d.undelivered = reason.map(str::to_owned);
     d.scope = Some(scope);
     Ok(d)
+}
+
+/// Whether a session has a target for its wakes, `None` where that cannot be told.
+fn has_target(found: &Result<route::Route, String>) -> Option<bool> {
+    match found {
+        Ok(r) => Some(r.target.is_some()),
+        Err(e) => (e == route::NO_SESSION).then_some(false),
+    }
+}
+/// The patrol has read the board within `limit`. It reads it only while the session is idle, so
+/// an older read does not say that it stopped.
+fn patrolled(read: Option<&ReadHealth>, now: u64, limit: u64) -> bool {
+    read.is_some_and(|c| !c.failed && now.saturating_sub(c.checked) <= limit)
 }
 
 /// The only part of a local observation included in a fleet snapshot.
@@ -1438,6 +1584,9 @@ pub struct Pulse {
     truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stream: Option<String>,
+    /// `patrol_cursor`, where unread mail is known. Absent from builds before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    patrol_cursor: Option<String>,
 }
 impl Pulse {
     pub(crate) fn findings(&self, host: &str, session: &str, now: u64, out: &mut Findings) {
@@ -1618,6 +1767,9 @@ fn watch_pulse(host: &str, session: &str) -> Option<Pulse> {
         .flat_map(|b| b.pending.iter().map(move |p| (&b.board, p)))
         .min_by_key(|(_, p)| p.created_at)
         .map(|(b, p)| (b.clone(), p.clone()));
+    let patrol_cursor = oldest
+        .as_ref()
+        .map(|_| patrol_cursor(session, boards.unwrap_or_default()).to_owned());
     let pulse = Pulse {
         board_read: None,
         deliver: o.deliver,
@@ -1636,6 +1788,7 @@ fn watch_pulse(host: &str, session: &str) -> Option<Pulse> {
         no_receipt,
         truncated,
         stream: o.stream,
+        patrol_cursor,
     };
     pulse.valid().then_some(pulse)
 }
@@ -1663,13 +1816,7 @@ fn status(
     let mut symptoms = Findings::default();
     let rows = rows()?;
     let snapshots=select("SELECT host, updated_at, CASE WHEN json_valid(payload) THEN json_extract(payload,'$.inbox') END FROM claudecat_fleet").unwrap_or_default();
-    let limit = select("SELECT value FROM claudecat_fleet_settings WHERE key='report_stale_min'")
-        .ok()
-        .and_then(|r| {
-            crate::fleet_settings::parse_report_stale_min(r.first()?[0]["value"].as_str()?)
-        })
-        .unwrap_or(crate::fleet_settings::DEFAULT_REPORT_STALE_MIN)
-        .saturating_mul(60);
+    let limit = report_limit();
     let asleep = select("SELECT host FROM claudecat_fleet_host_meta").ok();
     let now = crate::gate::unix_now();
     let mut result = vec![];
@@ -1725,14 +1872,14 @@ fn status(
             && sleeping == Some(false)
             && matches!(watch, "once" | "polling")
             && r.enabled == Some(true);
+        let found = r
+            .row()
+            .filter(|_| local)
+            .map(|row| route::local(&row, route::Mode::Inspect, false));
         let target = if local {
-            r.row().and_then(|row| {
-                route::local(&row, route::Mode::Inspect, false)
-                    .ok()?
-                    .target
-                    .as_ref()
-                    .map(label)
-            })
+            found
+                .as_ref()
+                .and_then(|f| f.as_ref().ok()?.target.as_ref().map(label))
         } else {
             p.filter(|_| current)
                 .and_then(|p| p.target.clone())
@@ -1749,6 +1896,26 @@ fn status(
             .filter(|p| current && !p.no_receipt && !p.truncated && p.success.is_some())
             .and_then(|p| p.unread);
         let oldest = p.and_then(|p| p.oldest.as_ref());
+        // a poll too old to count, or that failed, does not say that the mail is still unread
+        let seen_now = matches!(watch, "once" | "polling")
+            && (local || freshness == Some("recent") && sleeping == Some(false));
+        let blocked = p.filter(|p| p.oldest.is_some()).and_then(|p| {
+            if !seen_now {
+                return Some("unknown");
+            }
+            undelivered(
+                r,
+                p.board.as_deref(),
+                if local {
+                    found.as_ref().and_then(has_target)
+                } else {
+                    Some(target.is_some())
+                },
+                p.deliver && watch == "polling",
+                p.patrol_cursor.as_deref().unwrap_or("unknown"),
+                patrolled(read, now, limit),
+            )
+        });
         let last = p
             .and_then(|p| p.success)
             .max(read.and_then(|c| c.success))
@@ -1823,10 +1990,15 @@ fn status(
                 freshness.unwrap_or("?")
             );
             println!("{}", line.replace(char::is_control, "?"));
+            if let Some(reason) = blocked {
+                println!("  {}", undelivered_text(reason));
+            } else if unread.is_none() && seen_now && oldest.is_some() {
+                println!("  有未讀，總數不明");
+            }
         }
         result.push(serde_json::json!({
             "host":r.host,"session":r.session,"squad":r.squad,"target":target,"mode":mode(r),
-            "watch":watch,"delivery":delivery,"board_read":read,"last_success":last,"error":error,"unread":unread,"oldest":oldest,
+            "watch":watch,"delivery":delivery,"board_read":read,"last_success":last,"error":error,"unread":unread,"oldest":oldest,"undelivered":blocked,
             "board":p.and_then(|p|p.board.as_ref()),"no_receipt":p.filter(|p|p.checked>0).map(|p|p.no_receipt),"truncated":p.filter(|p|p.checked>0).map(|p|p.truncated),"stream":p.and_then(|p|p.stream.as_ref()),
             "awaiting_acceptance":w.awaiting,"in_progress":w.in_progress,"overdue":w.overdue,"escalated":w.escalated,
             "dispatch":w.dispatch,"dispatches":w.dispatches,"oldest_waiting":w.oldest_waiting,"step":step,
@@ -1908,6 +2080,34 @@ mod tests {
                 br#"{"reader":"alpha","to":["alpha"],"boards":[],"failed":[{"error":"PRIVATE"}]}"#
             )
             .is_err());
+    }
+
+    #[test]
+    fn an_older_doctor_does_not_say_whether_unread_mail_is_delivered() {
+        let mut d = Report {
+            boards: Some(vec![Board {
+                receipt: Some(0),
+                board: "work".into(),
+                no_receipt: false,
+                truncated: false,
+                pending: vec![Item {
+                    id: 1,
+                    created_at: None,
+                }],
+            }]),
+            ..Default::default()
+        };
+        let read = |d: &Report, old: bool| {
+            let mut v = serde_json::to_value(d).unwrap();
+            if old {
+                v.as_object_mut().unwrap().remove("undelivered");
+            }
+            remote_report(&v.to_string()).unwrap().undelivered
+        };
+        assert_eq!(read(&d, false), None, "it looked and found no reason");
+        assert_eq!(read(&d, true).as_deref(), Some("unknown"));
+        d.boards = Some(vec![]);
+        assert_eq!(read(&d, true), None, "nothing unread");
     }
 
     #[test]

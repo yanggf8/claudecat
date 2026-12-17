@@ -3355,9 +3355,9 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
 
 /// A watch tick may only run a board round. It must never run session
 /// creation, recovery, key rotation or boot actions as a side effect.
-pub(crate) fn deliver_inbox(row: &SessionRow, receipt: u64, oldest: u64) -> bool {
+pub(crate) fn deliver_inbox(row: &SessionRow, base: u64, oldest: u64) -> bool {
     with_environment(EnsureArgs::default(), |env| {
-        match inbox_round(env, row, receipt, oldest) {
+        match inbox_round(env, row, base, oldest) {
             Ok(()) => 0,
             Err(why) => {
                 eprintln!("fleet inbox watch: {why}");
@@ -3367,7 +3367,7 @@ pub(crate) fn deliver_inbox(row: &SessionRow, receipt: u64, oldest: u64) -> bool
     }) == 0
 }
 
-fn inbox_round(env: &Env, expected: &SessionRow, receipt: u64, oldest: u64) -> Result<(), String> {
+fn inbox_round(env: &Env, expected: &SessionRow, base: u64, oldest: u64) -> Result<(), String> {
     if env.os != "linux"
         || env.self_host.as_ref() != Some(&expected.host)
         || !expected.enabled
@@ -3400,11 +3400,70 @@ fn inbox_round(env: &Env, expected: &SessionRow, receipt: u64, oldest: u64) -> R
         return Err("registration changed".into());
     }
     // A round that typed nothing may have set the board's cursor: it is kept too.
-    let round = crate::fleet_wake::watch_round(env, &mut state, expected, receipt, oldest);
+    let round = crate::fleet_wake::watch_round(env, &mut state, expected, base, oldest);
     state
         .save(&path)
         .map_err(|_| "cannot persist board state")?;
     round
+}
+
+/// The paths of the live machine, or of the tests' seams.
+fn live_paths(home: &str, uid: u32, seams: &Seams, booted: bool) -> Result<Paths, String> {
+    let mut paths = Paths {
+        runtime_base: seams
+            .runtime_root
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/run/user")),
+        uid,
+        wsl_boot: None,
+        runtime_dir: std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute()),
+        data_dir: crate::data_dir::data_dir(),
+        state_dir: state_dir(home),
+        claude_json: PathBuf::from(home).join(".claude.json"),
+        claude_sessions: claude_sessions_dir(
+            home,
+            std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+        ),
+    };
+    // One lock for wake-timer, SSH patrol and the interactive shell, even
+    // when their XDG_RUNTIME_DIR values differ. Do not export a fake XDG.
+    if !booted
+        && seams.runtime_root.is_none()
+        && cfg!(target_os = "linux")
+        && crate::fleet_wsl::is_wsl_this_machine()
+        && fs::read_to_string("/proc/sys/kernel/osrelease")
+            .is_ok_and(|s| s.to_ascii_lowercase().contains("microsoft"))
+    {
+        let Some(boot) = crate::fleet_wsl::distro_boot() else {
+            return Err("cannot identify this WSL boot".into());
+        };
+        paths.use_wsl_runtime("/dev/shm".into(), boot);
+    }
+    Ok(paths)
+}
+
+/// What this boot's state file keeps of the board of `session`, read only and without the lock:
+/// `Err` where that cannot be told, `Ok(None)` where `fleet ensure` has not run in this boot, and
+/// within it `None` where it has not seen a board for the session yet.
+pub(crate) fn kept_board(
+    session: &str,
+) -> Result<Option<Option<crate::fleet_wake::BoardState>>, String> {
+    let home = crate::fleet_cmd::home()?;
+    let seams = seams(&|k| std::env::var(k).ok(), &EnsureArgs::default())?;
+    let booted = SystemdHost::new("systemctl".into(), PathBuf::from("/run")).present();
+    // SAFETY: `geteuid` has no preconditions.
+    let paths = live_paths(&home, unsafe { libc::geteuid() }, &seams, booted)?;
+    // not XDG_RUNTIME_DIR, which an ssh command may lack: ensure runs with no other than this
+    let (boot, _) = paths
+        .identity(&paths.expected_runtime())
+        .map_err(|_| "unknown boot")?;
+    if !paths.state().exists() {
+        return Ok(None);
+    }
+    let mut state = StateFile::read(&paths.state()).ok_or("unreadable ensure state")?;
+    Ok((state.boot == boot).then(|| state.boards.remove(session)))
 }
 
 fn with_environment(args: EnsureArgs, action: impl FnOnce(&Env) -> i32) -> i32 {
@@ -3445,38 +3504,10 @@ fn with_environment(args: EnsureArgs, action: impl FnOnce(&Env) -> i32) -> i32 {
     let systemd = SystemdHost::new("systemctl".into(), PathBuf::from("/run"));
     let booted = systemd.present();
     let scope = scope_runner(booted, PathBuf::from("systemd-run"));
-    let mut paths = Paths {
-        runtime_base: seams
-            .runtime_root
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("/run/user")),
-        uid,
-        wsl_boot: None,
-        runtime_dir: std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|dir| dir.is_absolute()),
-        data_dir: crate::data_dir::data_dir(),
-        state_dir: state_dir(&home),
-        claude_json: PathBuf::from(&home).join(".claude.json"),
-        claude_sessions: claude_sessions_dir(
-            &home,
-            std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
-        ),
+    let paths = match live_paths(&home, uid, &seams, booted) {
+        Ok(paths) => paths,
+        Err(e) => return fail(format!("fleet ensure: {e}")),
     };
-    // One lock for wake-timer, SSH patrol and the interactive shell, even
-    // when their XDG_RUNTIME_DIR values differ. Do not export a fake XDG.
-    if !booted
-        && seams.runtime_root.is_none()
-        && cfg!(target_os = "linux")
-        && crate::fleet_wsl::is_wsl_this_machine()
-        && fs::read_to_string("/proc/sys/kernel/osrelease")
-            .is_ok_and(|s| s.to_ascii_lowercase().contains("microsoft"))
-    {
-        let Some(boot) = crate::fleet_wsl::distro_boot() else {
-            return fail("fleet ensure: cannot identify this WSL boot".into());
-        };
-        paths.use_wsl_runtime("/dev/shm".into(), boot);
-    }
     let store = || -> Result<Store<UreqHttp>, String> {
         Ok(Store {
             config: resolve_config(&|k| std::env::var(k).ok())?,
