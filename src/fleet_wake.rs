@@ -429,12 +429,11 @@ pub struct BoardState {
     /// file from before this has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_at: Option<u64>,
-    /// The cursor is the first sight's own, the newest message then, and no wake has been
-    /// typed since. A delivering watcher, which knows the reader's receipt,
-    /// puts such a cursor back to it once: unread mail is no history (#44). A file from before
-    /// this has none, and its cursor stands.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub first_sight: bool,
+    /// Where the patrol's first sight put the cursor, until a delivering watcher has come by.
+    /// It, and not the patrol, knows what of that history the reader has not read (#44). A file
+    /// from before this has none, and its cursor stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_sight: Option<u64>,
 }
 
 impl WakeState {
@@ -2473,12 +2472,15 @@ fn save_outcome(env: &Env, state: &StateFile, log: &Log) {
 
 /// Called under the regular ensure lock, after pending IDs are durable.
 /// Use the same receipt, deduplication, draft checks and guarded submission
-/// as patrol. An existing cursor is never rewound by a watcher restart.
+/// as patrol. A cursor goes back once at most, and only for unread mail (`oldest` is the lowest
+/// such id) that the patrol's first sight of the board took for history: a watcher restart
+/// never rewinds it.
 pub(crate) fn watch_round(
     env: &Env,
     state: &mut StateFile,
     row: &SessionRow,
     receipt: u64,
+    oldest: u64,
 ) -> Result<(), String> {
     let (board, to) = parse_wake_on(row.wake_on.as_deref().ok_or("missing wake_on")?)?;
     let (reader, _) =
@@ -2488,12 +2490,17 @@ pub(crate) fn watch_round(
     }
     // Before the target is looked at: a wake put off here must not leave the board to the
     // patrol's first sight, which takes everything on it for history (#44). Where that first
-    // sight came before (it held the lock, or the mail was there already), its cursor goes back
-    // to the receipt, once.
+    // sight came before (it held the lock, or the mail was there already) and took unread mail
+    // with it, the board is read from the receipt again, as a new batch: a nudge made or told
+    // meanwhile starts past that mail.
     match state.boards.get_mut(&row.session) {
         Some(b) if b.board == board => {
-            if std::mem::take(&mut b.first_sight) {
+            // a nudge whose keys went may still be in the box: it comes to its end first
+            let typed = b.pending.as_ref().is_some_and(|p| p.tries > 0);
+            if !typed && b.first_sight.take().is_some_and(|seen| oldest <= seen) {
                 b.cursor = b.cursor.min(receipt);
+                b.pending = None;
+                b.told = None;
             }
         }
         _ => {
@@ -2505,7 +2512,7 @@ pub(crate) fn watch_round(
                     pending: None,
                     told: None,
                     notify_at: None,
-                    first_sight: false,
+                    first_sight: None,
                 },
             );
         }
@@ -2661,7 +2668,7 @@ fn board_round(
                 pending: None,
                 told: None,
                 notify_at: None,
-                first_sight: true,
+                first_sight: Some(highest.unwrap_or(0)),
             },
         );
         log.line(None, BOARD_CURSOR_SET);
@@ -2982,12 +2989,6 @@ fn board_round(
             }
         }
     };
-    // keys went: from here the cursor is this wake's own, no longer the first sight's
-    if keys_went {
-        if let Some(b) = state.boards.get_mut(session) {
-            b.first_sight = false;
-        }
-    }
     // where a confirmed (or, for a codex, a typed-but-unanswered) batch leaves the cursor
     // and `told`: judged by a receipt it sets `told` and the cursor stays, so the messages
     // stay readable until they are read (a reminder of the same unread messages counts

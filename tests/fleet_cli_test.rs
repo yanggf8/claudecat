@@ -20259,6 +20259,53 @@ fn acceptance_31_a_wake_put_off_twice_still_starts_at_the_first_message() {
     assert!(lines[0].contains("看 work 板 #1 起"), "{lines:?}");
 }
 
+/// #44, the patrol woke for later mail: that nudge starts past the first message, which the
+/// watcher still wakes for, once, and not again after its restart.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_wake_for_later_mail_does_not_hide_the_first_message() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    desk.agent("alpha", "a", "a", "claude");
+    desk.say(1, "To: alpha\none");
+    desk.ensure();
+    desk.say(2, "To: alpha\ntwo");
+    desk.ensure();
+    quiet_for(2);
+    let lines = desk.lines("a");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("看 work 板 #2 起"), "{lines:?}");
+    for _ in 0..3 {
+        desk.deliver("alpha");
+        quiet_for(2);
+        desk.ensure();
+    }
+    let lines = desk.lines("a");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[1].contains("看 work 板 #1 起"), "{lines:?}");
+}
+
+/// #44 with no history unread: mail the patrol has woken for is not woken for again when a
+/// watcher comes.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_watcher_that_comes_later_does_not_repeat_the_patrols_wake() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    desk.agent("alpha", "a", "a", "claude");
+    desk.say(1, "To: other\none");
+    desk.ensure();
+    desk.say(2, "To: alpha\ntwo");
+    desk.ensure();
+    quiet_for(2);
+    assert_eq!(desk.lines("a").len(), 1);
+    for _ in 0..3 {
+        desk.deliver("alpha");
+        quiet_for(2);
+    }
+    assert_eq!(desk.lines("a").len(), 1, "{:?}", desk.lines("a"));
+}
+
 /// The same without the patrol in between: the watcher alone keeps the wake.
 #[cfg(target_os = "linux")]
 #[test]

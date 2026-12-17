@@ -1051,8 +1051,9 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
                 .and_then(|v| v.first())
                 .filter(|b| !b.pending.is_empty() && !b.no_receipt && !b.truncated)
             {
-                if let (Some(r), Some(receipt)) = (row.row(), b.receipt) {
-                    if !crate::fleet_ensure::deliver_inbox(&r, receipt) {
+                let oldest = b.pending.iter().map(|p| p.id).min();
+                if let (Some(r), Some(receipt), Some(oldest)) = (row.row(), b.receipt, oldest) {
+                    if !crate::fleet_ensure::deliver_inbox(&r, receipt, oldest) {
                         eprintln!("delivery deferred to a later poll or patrol");
                     }
                 }
