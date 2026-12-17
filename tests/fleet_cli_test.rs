@@ -21092,6 +21092,11 @@ fn ssh_config_refuses_a_match_exec_that_may_lead_a_host_of_ours_elsewhere() {
         ("Match exec \"true\"\n  Compression yes\n  ProxyCommand nc %h %p\n", 3),
         ("Match user x exec \"true\"\n  User bob\n", 2),
         ("Match originalhost BOX* !exec=true\n  HostName x\n", 2),
+        // neither holds together with the other until our HostName is there
+        (
+            "Match originalhost BoxA host 192.0.2.10 exec \"true\"\n  Port 2222\n",
+            2,
+        ),
         // even where it says what the registry does
         ("Match exec \"true\" host BoxA\n  Port 2222\n", 2),
         ("Host BoxA\n  HostName 192.0.2.10\n  User ann\n  Port 2222\nMatch exec \"true\"\n  Port 1\n", 6),
@@ -21343,15 +21348,10 @@ fn ssh_config_expands_a_variable_in_an_include_and_refuses_one_that_is_not_set()
     assert!(said.contains("NO_SUCH_VARIABLE_43"), "{said}");
 }
 
-/// ssh takes `~` from the passwd entry, so here the entry itself is this test's: a small library
-/// loaded into claudecat and ssh answers `getpwuid` with the rig's home. Nothing of the files is
-/// rewritten, ssh is run with no `-F`, and the `~/.ssh` of whoever runs the tests is not read.
-/// Linux only: the ssh of a Mac loads no library it is told to.
+/// A library in `dir` that, loaded into a program, makes `$HOME` the home of the passwd entry.
 #[cfg(target_os = "linux")]
-#[test]
-fn ssh_config_is_loaded_by_the_real_ssh_from_the_home_of_the_passwd_entry() {
-    let lib = tempfile::tempdir().unwrap();
-    let (source, so) = (lib.path().join("pw.c"), lib.path().join("pw.so"));
+fn passwd_home_is_home(dir: &std::path::Path) -> std::path::PathBuf {
+    let (source, so) = (dir.join("pw.c"), dir.join("pw.so"));
     std::fs::write(
         &source,
         "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <pwd.h>\n#include <stdlib.h>\n\
@@ -21371,6 +21371,18 @@ fn ssh_config_is_loaded_by_the_real_ssh_from_the_home_of_the_passwd_entry() {
         .output()
         .expect("cc, which rustc links with");
     assert!(built.status.success(), "{}", text(&built.stderr));
+    so
+}
+
+/// ssh takes `~` from the passwd entry, so here the entry itself is this test's: a small library
+/// loaded into claudecat and ssh answers `getpwuid` with the rig's home. Nothing of the files is
+/// rewritten, ssh is run with no `-F`, and the `~/.ssh` of whoever runs the tests is not read.
+/// Linux only: the ssh of a Mac loads no library it is told to.
+#[cfg(target_os = "linux")]
+#[test]
+fn ssh_config_is_loaded_by_the_real_ssh_from_the_home_of_the_passwd_entry() {
+    let lib = tempfile::tempdir().unwrap();
+    let so = passwd_home_is_home(lib.path());
 
     let apply = |rig: &SshConfigRig| {
         claudecat_command(rig.home.path())
@@ -21613,5 +21625,81 @@ fn ssh_config_leaves_no_name_out_for_any_other_failure_of_ssh() {
         assert_eq!(o.status.code(), Some(1), "{fails}: {}", text(&o.stdout));
         assert!(said.contains("紅機"), "{said}");
         assert!(!rig.dir().exists(), "{said}");
+    }
+}
+
+/// `fleet ssh config` with the system-wide config of ssh under the test's control, and the files
+/// in `~/.ssh` the very ones ssh reads. The `ssh` on the PATH is a stand-in: run without `-F`, it
+/// has the real one read `~/.ssh/config` and then `$HOME/system`, as ssh reads the system's
+/// after the user's (`$HOME/system-after` once our file stands in `~/.ssh`, when there is one).
+/// The real `/etc/ssh` is not read: ssh leaves it out when it is given `-F`.
+#[cfg(target_os = "linux")]
+fn run_with_system_config(rig: &SshConfigRig, system: &str, after: &str, args: &[&str]) -> Output {
+    let home = rig.home.path();
+    let so = passwd_home_is_home(home);
+    std::fs::write(home.join("system"), system).unwrap();
+    std::fs::write(home.join("system-after"), after).unwrap();
+    let bin = home.join("system-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_program(
+        &bin.join("ssh"),
+        &format!(
+            "#!/bin/sh\nfor a; do [ \"$a\" = -F ] && exec {ssh} \"$@\"; done\n\
+             system=$HOME/system; [ -e \"$HOME/.ssh/claudecat.conf\" ] && system=$HOME/system-after\n\
+             {{ cat \"$HOME/.ssh/config\" 2>/dev/null; printf '\\nMatch all\\n'; cat \"$system\"; }} > \"$HOME/both\"\n\
+             exec {ssh} -F \"$HOME/both\" \"$@\"\n",
+            ssh = real_ssh()
+        ),
+    );
+    claudecat_command(home)
+        .args(["fleet", "ssh", "config"])
+        .args(args)
+        .env("CLAUDECAT_FLEET_URL", &rig.db.stub.url)
+        .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+        .env("CLAUDECAT_DATA_DIR", home.join("data"))
+        .env("HOME", home)
+        .env("LD_PRELOAD", &so)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ssh_config_keeps_a_proxy_the_system_config_gives() {
+    for proxy in ["ProxyJump bastion", "ProxyCommand nc %h %p"] {
+        let key = proxy.split(' ').next().unwrap().to_lowercase();
+        for system in [
+            // lost once our HostName is an address
+            format!("Match host boxb.*\n  {proxy}\n"),
+            format!("Match exec \"true\" host boxb.*\n  {proxy}\n"),
+            // brought in by it
+            format!("Match originalhost BoxA host 192.0.2.10\n  {proxy}\n"),
+        ] {
+            let rig = ssh_config_rig();
+            for args in [&[][..], &["--apply"][..]] {
+                let o = run_with_system_config(&rig, &system, &system, args);
+                let said = text(&o.stderr);
+                assert_eq!(o.status.code(), Some(1), "{system}: {}", text(&o.stdout));
+                assert!(said.contains(&key), "{system}: {said}");
+                assert!(!rig.dir().exists(), "{system}: {said}");
+            }
+        }
+        // one for every host stays, and is no reason to refuse, on the next run either
+        let rig = ssh_config_rig();
+        let system = format!("Host *\n  {proxy}\n");
+        for _ in 0..2 {
+            let o = run_with_system_config(&rig, &system, &system, &["--apply"]);
+            assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        }
+
+        // what only the files themselves show: the old ones come back
+        let rig = ssh_config_rig().with_config(b"Host mine\n", 0o600);
+        let o = run_with_system_config(&rig, &system, "", &["--apply"]);
+        let said = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+        assert!(said.contains(&key), "{said}");
+        assert_eq!(std::fs::read(rig.config()).unwrap(), b"Host mine\n");
+        assert_eq!(rig.files().len(), 1);
     }
 }

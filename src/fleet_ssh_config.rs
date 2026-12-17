@@ -547,6 +547,8 @@ struct Given {
 struct Own<'a> {
     name: &'a str,
     to: &'a Endpoint,
+    /// Read as ssh will once ours comes first: the `HostName` is the registered address.
+    installed: bool,
     /// Where the first entry that names `name` itself stands.
     entry: Option<String>,
     /// The first of [`LEADS`] in a block that may hold if a command says so, and where.
@@ -557,10 +559,11 @@ struct Own<'a> {
 }
 
 impl<'a> Own<'a> {
-    fn of(lines: &[Line], name: &'a str, to: &'a Endpoint) -> Own<'a> {
+    fn of(lines: &[Line], name: &'a str, to: &'a Endpoint, installed: bool) -> Own<'a> {
         let mut own = Own {
             name,
             to,
+            installed,
             entry: None,
             exec: None,
             given: LEADS.map(|key| (key, (Vec::new(), false))).into(),
@@ -691,10 +694,12 @@ impl<'a> Own<'a> {
     fn listed_host(&self, which: &str, list: &str) -> Holds {
         let (given, settled) = &self.given["hostname"];
         let mut may_be: Vec<String> = Vec::new();
-        if which == "host" {
+        if which == "host" && self.installed {
+            may_be.push(self.to.address.clone());
+        } else if which == "host" {
             may_be.extend(given.iter().map(|g| self.host_name(&g.value)));
         }
-        if which != "host" || !settled {
+        if which != "host" || !(self.installed || *settled) {
             may_be.push(self.name.to_owned());
         }
         let list = list.to_ascii_lowercase();
@@ -722,14 +727,17 @@ impl<'a> Own<'a> {
         }
     }
 
+    /// Why it cannot be told where `name` goes, when a command has a say in it.
+    fn exec_conflict(&self) -> Option<String> {
+        let (at, key) = self.exec.as_ref()?;
+        Some(format!(
+            "{at} sets `{key}` where a `Match exec` holds, and whether it does for {} cannot be told, as its command is never run",
+            self.name
+        ))
+    }
+
     /// Why ours would cover an entry that goes elsewhere, when it would.
     fn conflict(&self, local_user: Option<&str>) -> Option<String> {
-        if let Some((at, key)) = &self.exec {
-            return Some(format!(
-                "{at} sets `{key}` where a `Match exec` holds, and whether it does for {} cannot be told, as its command is never run",
-                self.name
-            ));
-        }
         // an entry for the name itself has to go to the registered place, whole
         if let Some(at) = &self.entry {
             let part = |key: &str, default: Option<String>| {
@@ -779,7 +787,12 @@ fn check_own_entries(own: &OwnConfig, entries: &[Entry]) -> Result<(), String> {
     let conflicts: Vec<String> = entries
         .iter()
         .flat_map(|e| e.patterns.iter().map(move |name| (name, &e.to)))
-        .filter_map(|(name, to)| Own::of(&own.lines, name, to).conflict(local_user.as_deref()))
+        .filter_map(|(name, to)| {
+            let now = Own::of(&own.lines, name, to, false);
+            now.exec_conflict()
+                .or_else(|| Own::of(&own.lines, name, to, true).exec_conflict())
+                .or_else(|| now.conflict(local_user.as_deref()))
+        })
         .collect();
     if conflicts.is_empty() {
         return Ok(());
@@ -811,6 +824,17 @@ impl Answer {
     }
 }
 
+/// What to ask ssh.
+#[derive(Clone, Copy)]
+struct Question<'a> {
+    names: &'a [String],
+    /// A `Match exec` may be in what it reads.
+    has_exec: bool,
+    /// The hosts whose registered values are given on the command line, where they come before
+    /// any config: what ours will do to it, wherever it is.
+    with: &'a [Entry],
+}
+
 impl Ssh {
     fn find() -> Option<Ssh> {
         let path = std::env::var_os("PATH");
@@ -818,12 +842,13 @@ impl Ssh {
     }
 
     /// `ssh -G <name>` with the config at `file`, or with its own when `None`: its exit code and
-    /// the two outputs. `env` sets more of the environment.
+    /// the two outputs. `env` sets more of the environment, `options` are ssh's.
     fn run(
         &self,
         file: Option<&Path>,
         name: &str,
         env: &[&str],
+        options: &[String],
     ) -> Result<(Option<i32>, String, String), String> {
         let (program, path) = (
             self.0.to_string_lossy(),
@@ -833,6 +858,7 @@ impl Ssh {
         if let Some(path) = &path {
             args.extend(["-F", path]);
         }
+        args.extend(options.iter().map(String::as_str));
         args.extend(["--", name]);
         crate::fleet_tmux::run_bounded_with_stderr("/usr/bin/env", &args, Duration::from_secs(10))
             .map(|(status, out, err, _)| (status.code(), out, what_ssh_said(&err)))
@@ -843,13 +869,8 @@ impl Ssh {
     ///
     /// ssh runs the command of a `Match exec` by `$SHELL -c`. It is given a `SHELL` that runs
     /// nothing: `false`, so that no such block holds, and then `true`, so that each does.
-    fn ask(
-        &self,
-        file: Option<&Path>,
-        names: &[String],
-        has_exec: bool,
-    ) -> Result<Vec<Answer>, String> {
-        let shells: &[&str] = if has_exec {
+    fn ask(&self, file: Option<&Path>, question: Question) -> Result<Vec<Answer>, String> {
+        let shells: &[&str] = if question.has_exec {
             &["false", "true"]
         } else {
             &["false"]
@@ -861,8 +882,16 @@ impl Ssh {
                 .map(|dir| format!("SHELL={dir}/{shell}"))
                 .find(|p| Path::new(&p["SHELL=".len()..]).exists())
                 .ok_or_else(|| format!("this machine has no `{shell}` to ask ssh with"))?;
-            for name in names {
-                let (code, out, err) = self.run(file, name, &[&shell])?;
+            for name in question.names {
+                let entry = question.with.iter().find(|e| e.patterns.contains(name));
+                let options = entry.map_or(Vec::new(), |e| {
+                    vec![
+                        format!("-oHostName={}", e.to.address),
+                        format!("-oUser={}", e.to.user),
+                        format!("-oPort={}", e.to.port),
+                    ]
+                });
+                let (code, out, err) = self.run(file, name, &[&shell], &options)?;
                 if code != Some(0) {
                     return Err(format!("`ssh -G {name}` fails: {err}"));
                 }
@@ -901,7 +930,7 @@ fn check_answers(entries: &[Entry], before: &[Answer], after: &[Answer]) -> Resu
         for key in ["proxyjump", "proxycommand"] {
             if a.value(key) != b.value(key) {
                 return Err(format!(
-                    "with the result `ssh {}` has the {key} {}, and without it {}: a Match in the config goes by the address",
+                    "with the result `ssh {}` has the {key} {}, and without it {}: a Match in the config, the user's or the system's, goes by the address",
                     a.name,
                     printable(a.value(key)),
                     printable(b.value(key))
@@ -943,7 +972,7 @@ const REFUSED_NAME: &str = "hostname contains invalid characters";
 /// refusal takes a name out, and only while ssh takes the host's address; any other failure is
 /// one of the whole run.
 fn leave_out_refused(ssh: &Ssh, entries: &mut [Entry]) -> Result<Vec<LeftOut>, String> {
-    let ask = |name: &str| ssh.run(Some(Path::new("/dev/null")), name, &[]);
+    let ask = |name: &str| ssh.run(Some(Path::new("/dev/null")), name, &[], &[]);
     let failed = |name: &str, err: &str| Err(format!("`ssh -G {name}` fails: {err}"));
     let mut left_out = Vec::new();
     for e in entries {
@@ -1317,7 +1346,7 @@ impl Plan {
         ssh: &Ssh,
         config: &[u8],
         generated: &[u8],
-        (names, has_exec): (&[String], bool),
+        question: Question,
     ) -> Result<Vec<Answer>, String> {
         let scratch = Scratch::new()?;
         let (file, ours) = (scratch.0.join("config"), scratch.0.join(GENERATED));
@@ -1327,25 +1356,21 @@ impl Plan {
                 write_new(&file, &copied, FILE_MODE)
             })
             .map_err(|e| format!("{}: {e}", scratch.0.display()))?;
-        ssh.ask(Some(&file), names, has_exec)
+        ssh.ask(Some(&file), question)
     }
 
     /// Ask ssh about the files as they now are: as it is run by anyone, when they are the ones
     /// it reads.
-    fn ask_about_files(
-        &self,
-        ssh: &Ssh,
-        (names, has_exec): (&[String], bool),
-    ) -> Result<Vec<Answer>, String> {
+    fn ask_about_files(&self, ssh: &Ssh, question: Question) -> Result<Vec<Answer>, String> {
         if self.not_read_by_ssh().is_none() {
-            return ssh.ask(None, names, has_exec);
+            return ssh.ask(None, question);
         }
         let bytes = |path: &Path| Ok::<_, String>(read_current(path)?.held.unwrap_or_default().0);
         self.ask_about_copy(
             ssh,
             &bytes(&self.config.path)?,
             &bytes(&self.generated.path)?,
-            (names, has_exec),
+            question,
         )
     }
 
@@ -1486,13 +1511,24 @@ struct Prepared {
     entries: Vec<Entry>,
     left_out: Vec<LeftOut>,
     ssh: Option<Ssh>,
-    /// The names ssh is asked for, and what it says of them without ours.
+    /// The names ssh is asked for, and what it says of them by the files as they were, the
+    /// system's config included.
     names: Vec<String>,
     before: Vec<Answer>,
 }
 
 /// An address of nobody's (RFC 5737), to see that ssh takes a config at all.
 const NOBODY: &str = "192.0.2.1";
+
+/// The question for the files ssh reads itself. The system's config is not looked into, so there
+/// may always be a `Match exec`.
+fn all_of<'a>(names: &'a [String], with: &'a [Entry]) -> Question<'a> {
+    Question {
+        names,
+        has_exec: true,
+        with,
+    }
+}
 
 /// Everything that is to hold before a write, for what the registry says, or for taking ours away
 /// when `None`.
@@ -1522,22 +1558,36 @@ fn prepare(registry: Option<(Vec<ListedHost>, NickList)>) -> Result<Prepared, St
     };
     let mut before = Vec::new();
     if let Some(ssh) = ssh.as_ref().filter(|_| !remove || plan.changes()) {
-        let asked = (names.as_slice(), own.has_exec());
+        let asked = Question {
+            names: &names,
+            has_exec: own.has_exec(),
+            with: &[],
+        };
         let bytes = |held: &Option<(Vec<u8>, u32)>| held.clone().unwrap_or_default().0;
+        let mut without_ours = Vec::new();
         if !remove {
             let without: Vec<u8> = lines(&bytes(&plan.config.now.held))
                 .filter(|l| !includes_ours(l, &dir))
                 .flatten()
                 .copied()
                 .collect();
-            before = plan
+            let as_it_is = |e| format!("ssh does not take the config as it is: {e}");
+            without_ours = plan
                 .ask_about_copy(ssh, &without, b"", asked)
-                .map_err(|e| format!("ssh does not take the config as it is: {e}"))?;
+                .map_err(as_it_is)?;
+            // a copy leaves out the system's config, so the files themselves are asked as well,
+            // and what ours will do to them is told before they are there
+            before = plan
+                .ask_about_files(ssh, all_of(&names, &[]))
+                .map_err(as_it_is)?;
+            plan.ask_about_files(ssh, all_of(&names, &registered))
+                .and_then(|after| check_answers(&registered, &before, &after))
+                .map_err(|e| format!("{e}\nnothing is written"))?;
         }
         let (config, generated) = (bytes(&plan.config.then), bytes(&plan.generated.then));
         plan.ask_about_copy(ssh, &config, &generated, asked)
             .map_err(|e| format!("ssh does not take the result: {e}"))
-            .and_then(|after| check_answers(&registered, &before, &after))
+            .and_then(|after| check_answers(&registered, &without_ours, &after))
             .map_err(|e| format!("{e}\nnothing is written"))?;
     }
     Ok(Prepared {
@@ -1558,7 +1608,7 @@ impl Prepared {
             let Some(ssh) = &self.ssh else { return Ok(()) };
             let after = self
                 .plan
-                .ask_about_files(ssh, (&self.names, self.own.has_exec()))
+                .ask_about_files(ssh, all_of(&self.names, &[]))
                 .map_err(|e| format!("ssh does not take the files as written: {e}"))?;
             check_answers(&self.entries, &self.before, &after)
         };
@@ -1792,7 +1842,7 @@ mod tests {
             let mut own = OwnConfig::default();
             let path = dir.join("config");
             let lines = own.file(text.as_bytes().to_vec(), path, dir, 0).unwrap();
-            Own::of(&lines, "a", &to).conflict(Some("me"))
+            Own::of(&lines, "a", &to, false).conflict(Some("me"))
         };
         assert_eq!(conflict(""), None);
         assert_eq!(conflict("Match all\n Port 9\n"), None);

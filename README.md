@@ -307,7 +307,7 @@ claudecat fleet ssh config --remove --apply   # 移除
   - 登記表讀不到或是空的，登記值或小名含空白或 SSH 設定語法。
   - 名稱是 `localhost`、別的 IP 位址，或本機自己的主機名卻登記給別台，或兩台主機用到同一個名稱（不分大小寫）。
   - `config` 或它 `Include` 的檔案裡，比 `Host *` 窄的 `Host` 或 `Match` 會把這些名稱帶到別處（`HostName`、`User`、`Port`、`ProxyJump`、`ProxyCommand`）。`Host *` 視為預設值，登記的設定優先。可能套用到這些名稱的 `Match exec` 區塊只要設了其中任一項就拒絕，因為命令不會執行，無從判斷。
-  - 套用後某個名稱的 `ProxyJump` 或 `ProxyCommand` 會跟原本不同，或既有的 `Include` 會讀到備份檔。
+  - 套用後某個名稱的 `ProxyJump` 或 `ProxyCommand` 會跟原本不同（含系統的 `/etc/ssh` 設定），或既有的 `Include` 會讀到備份檔。
   - 要寫入的目錄可由他人寫入，或檔案在寫入前被改過。
 - 不改金鑰、`known_hosts` 或主機指紋驗證。可加 `--json`。
 - `tools --check-ssh` 新增 `off-path`，代表在常見安裝路徑找到可執行檔，但非互動 SSH 找不到該命令。它與 `missing` 都會回非零。快照路徑來自上次回報。
