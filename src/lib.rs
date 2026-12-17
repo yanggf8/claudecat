@@ -12,6 +12,7 @@ mod fleet_dispatch;
 pub mod fleet_ensure;
 pub mod fleet_history;
 pub mod fleet_host_meta;
+mod fleet_ilogpipe;
 pub mod fleet_inbox;
 pub mod fleet_keys;
 mod fleet_lease;
@@ -38,6 +39,7 @@ pub mod gate_stats;
 pub mod host;
 #[cfg(target_os = "macos")]
 pub mod host_macos;
+mod ilogpipe;
 pub mod memory_eval;
 
 /// The commit this binary was built from, as build.rs read it: 40 hex, then `-dirty` when what it

@@ -463,6 +463,7 @@ impl Rollout {
             }
         }
         let mut reports = Vec::new();
+        let mut findings = crate::fleet_ilogpipe::Findings::default();
         let mut failed = false;
         for row in rows {
             let deploy = || -> Result<String, String> {
@@ -488,6 +489,9 @@ impl Rollout {
                 Ok("verified".into())
             };
             let result = deploy();
+            if self.apply {
+                findings.rollout(&row.host, result.as_ref().err().map(String::as_str));
+            }
             failed |= result.is_err();
             let status = result.unwrap_or_else(|e| format!("failed: {e}"));
             if !self.json {
@@ -496,6 +500,9 @@ impl Rollout {
             reports.push(json!({"host":row.host,"method":method,"sha":sha,"status":status}));
         }
         drop(scratch);
+        if self.apply {
+            findings.automatic("rollout");
+        }
         if self.json {
             println!("{}", json!(reports));
         }

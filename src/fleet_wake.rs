@@ -2441,6 +2441,60 @@ fn save_outcome(env: &Env, state: &StateFile, log: &Log) {
     }
 }
 
+/// Called under the regular ensure lock, after pending IDs are durable.
+/// Use the same receipt, deduplication, draft checks and guarded submission
+/// as patrol. An existing cursor is never rewound by a watcher restart.
+pub(crate) fn watch_round(
+    env: &Env,
+    state: &mut StateFile,
+    row: &SessionRow,
+    receipt: u64,
+) -> Result<(), String> {
+    let (board, to) = parse_wake_on(row.wake_on.as_deref().ok_or("missing wake_on")?)?;
+    let (reader, _) =
+        board_receipt_names(row, &to, &env.home).ok_or("wake_on aliases incomplete")?;
+    if reader.eq_ignore_ascii_case(ENSURE_READER) {
+        return Err("reserved reader".into());
+    }
+    let procs = env.procs.snapshot();
+    let target =
+        crate::fleet_inbox::route::patrol(env, row, &procs, true)?.ok_or("no delivery target")?;
+    let pid = target.pid;
+    let id = ClaudeId {
+        pid,
+        start: procs.procs.get(&pid).and_then(|p| p.start),
+    };
+    let waker = if target.program == "codex" {
+        BoardWaker::Codex
+    } else {
+        BoardWaker::Claude
+    };
+    fresh_board_target(env, row, &id, waker).map_err(|_| "target not ready")?;
+    if state
+        .boards
+        .get(&row.session)
+        .is_none_or(|b| b.board != board)
+    {
+        state.boards.insert(
+            row.session.clone(),
+            BoardState {
+                board,
+                cursor: receipt,
+                pending: None,
+                told: None,
+                notify_at: None,
+            },
+        );
+    }
+    let log = Log {
+        env,
+        session: &row.session,
+        health: &target.program,
+    };
+    board_round(env, state, row, &id, &log, waker);
+    Ok(())
+}
+
 /// One round of the row's board wake (`wake_on`), for a claude that is idle with no live
 /// episode or dialog. The board is read from the cursor kept in the state file (by the row's
 /// session, so that a `set` does not lose it) — the first sight of a board sets the cursor to
@@ -2532,7 +2586,15 @@ fn board_round(
         Some(b) if !first_sight => Some(b.cursor),
         _ => None,
     };
-    let messages = match env.board.read(&board, since) {
+    let result = env.board.read(&board, since);
+    crate::fleet_inbox::board_check(
+        &env.paths.data_dir,
+        row,
+        &board,
+        env.clock.now(),
+        result.is_err(),
+    );
+    let messages = match result {
         Ok(messages) => messages,
         Err(why) => {
             // the source's health mirrors the read (a failed query is never

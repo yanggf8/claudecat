@@ -56,6 +56,12 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
 
+      - name: Test triage offline
+        run: |
+          cargo test --locked --manifest-path scripts/ci-triage/Cargo.toml
+          cargo build --locked --manifest-path scripts/ci-triage/Cargo.toml
+          python3 scripts/ci-triage/check.py scripts/ci-triage/target/debug/ci-triage
+
       # Each gate records its own exit code and log, then the next gate runs
       # anyway: a red fmt must not hide whether clippy and the tests pass, and
       # the triage step below needs every red gate's log, not just the first.
@@ -77,18 +83,9 @@ jobs:
           cargo test --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/ci-tests.log"
           echo "tests_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
 
-      # A red gate is judged, not just reported (2026-12-13, the pattern from
-      # ccr-config's tests.yml): the failed gates' logs go through ilogpipe
-      # (m4m from yanggf8/ccr-config, cloned above with CCR_CONFIG_TOKEN).
-      # RETRYABLE reruns the failed gates once; ATTENTION/BLOCK -- and a judge
-      # that cannot answer -- post to the aib board and keep the job red
-      # (fail closed, like the judge's own contract). A green run never
-      # builds the judge: the gates passing is ground truth and needs no
-      # verdict. Without the secrets this step records the skip and keeps
-      # the red exit code, so the wiring can never silently turn red into
-      # green (fork PRs have no secrets). The judged logs are fmt/clippy/
-      # test output only -- never pipe secrets into ilogpipe: it posts to a
-      # free-tier endpoint that may log prompts.
+      # Build the judge only on failure. Raw logs stay on the runner.
+      # The standalone driver accepts only enumerated verdicts and sends
+      # gate names, numeric exits and counts of fixed error categories.
       - name: Triage a red gate with ilogpipe
         if: always()
         env:
@@ -96,12 +93,11 @@ jobs:
           AI_BOARD_KEY: ${{ secrets.AI_BOARD_KEY }}
           CCR_CONFIG_TOKEN: ${{ secrets.CCR_CONFIG_TOKEN }}
         run: |
-          combined=0
-          failed=""
-          if [ "${format_exit:-0}" != "0" ]; then combined=1; failed="$failed $RUNNER_TEMP/ci-format.log"; fi
-          if [ "${clippy_exit:-0}" != "0" ]; then combined=1; failed="$failed $RUNNER_TEMP/ci-clippy.log"; fi
-          if [ "${tests_exit:-0}" != "0" ]; then combined=1; failed="$failed $RUNNER_TEMP/ci-tests.log"; fi
-          if [ "$combined" -eq 0 ]; then
+          if [ -z "${format_exit:-}" ] || [ -z "${clippy_exit:-}" ] || [ -z "${tests_exit:-}" ]; then
+            echo "missing gate result, no retry" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if [ "$format_exit" = 0 ] && [ "$clippy_exit" = 0 ] && [ "$tests_exit" = 0 ]; then
             echo "all gates green; ilogpipe not run (a verdict cannot redden a green run)" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -118,7 +114,7 @@ jobs:
           ln -sf "$RUNNER_TEMP/ccr-config/target/debug/m4m" "$RUNNER_TEMP/ilogpipe"
           export M4M_TABLE="$RUNNER_TEMP/ccr-config/m4m.toml"
           post_aib() {
-            # $1 = first body line, $2 = verdict JSON line (may be empty)
+            # Only static status and the validated verdict may reach the board.
             if [ -z "${AI_BOARD_KEY:-}" ]; then
               echo "aib post skipped: AI_BOARD_KEY secret not set" >> "$GITHUB_STEP_SUMMARY"
               return 0
@@ -128,25 +124,29 @@ jobs:
             ln -sf "$RUNNER_TEMP/ccr-config/target/release/cc_claude" "$RUNNER_TEMP/llm4cc"
             {
               echo "To: all"
-              echo "ilogpipe CI triage (claudecat/${{ matrix.os }}, ${GITHUB_REF_NAME:-push} ${GITHUB_SHA:-}): $1"
-              echo "$2"
+              echo "ilogpipe CI triage (claudecat/${{ matrix.os }}, ${GITHUB_SHA:-}): $1"
+              echo "verdict=${verdict:-unavailable}"
               echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             } > "$RUNNER_TEMP/aib-body.txt"
             "$RUNNER_TEMP/llm4cc" board post claude-code --file "$RUNNER_TEMP/aib-body.txt" \
               --author "ilogpipe-ci" >> "$GITHUB_STEP_SUMMARY" 2>&1 || \
               echo "aib post failed (non-fatal)" >> "$GITHUB_STEP_SUMMARY"
           }
-          cat $failed > "$RUNNER_TEMP/ci-failed.log"
-          set +e
-          out=$("$RUNNER_TEMP/ilogpipe" --json < "$RUNNER_TEMP/ci-failed.log")
-          judge_rc=$?
-          if [ "$judge_rc" -ne 0 ]; then
-            echo "### ilogpipe could not judge (exit $judge_rc); gates red" >> "$GITHUB_STEP_SUMMARY"
-            post_aib "judge unavailable, gate red" ""
+          unset CCR_CONFIG_TOKEN
+          verdict=""
+          if ! verdict=$(cargo run --quiet --locked --manifest-path scripts/ci-triage/Cargo.toml); then
+            verdict=""
+            echo "### ilogpipe unavailable, gates red" >> "$GITHUB_STEP_SUMMARY"
+            post_aib "judge unavailable, gate red"
             exit 1
           fi
-          verdict=$(printf '%s' "$out" | sed -n 's/.*"verdict":"\([^"]*\)".*/\1/p')
-          { echo "### ilogpipe verdict: $verdict"; echo '```json'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          unset OPENROUTER_API_KEY
+          case "$verdict" in
+            OK|ATTENTION|BLOCK|RETRYABLE) ;;
+            *) exit 1 ;;
+          esac
+          echo "### ilogpipe verdict: $verdict" >> "$GITHUB_STEP_SUMMARY"
+          set +e
           case "$verdict" in
             RETRYABLE)
               retry_failed=0
@@ -157,15 +157,15 @@ jobs:
                 [ "${PIPESTATUS[0]}" -eq 0 ] || retry_failed=1
               fi
               if [ "$retry_failed" -eq 0 ]; then
-                post_aib "gate recovered on retry" "$out"
+                post_aib "gate recovered on retry"
                 exit 0
               fi
-              post_aib "gate still red after retry" "$out"
+              post_aib "gate still red after retry"
               exit 1
               ;;
             *)
               # ATTENTION, BLOCK, OK-disagrees, or unparseable: fail closed.
-              post_aib "gate red, verdict=$verdict" "$out"
+              post_aib "gate red"
               exit 1
               ;;
           esac

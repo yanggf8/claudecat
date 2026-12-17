@@ -2429,7 +2429,12 @@ fn launch_violations(path: &str, source: &str) -> Vec<String> {
                 bad("points CORT_BIN at the bare name \"cort\", back at the PATH");
             }
         }
-        if !token.string && token.text == "env_clear" {
+        // Only the external judge starts with an empty environment. It gets
+        // an allowlist so board and fleet credentials cannot leak into it.
+        if !token.string
+            && token.text == "env_clear"
+            && (path, name) != ("src/ilogpipe.rs", "command")
+        {
             bad("clears the environment, the push setting with it");
         }
         // the one reader of the path: an expected line of `gate install`, no launch
@@ -17188,4 +17193,112 @@ fn inbox_fleet_observations_require_a_recent_matching_snapshot_and_no_sleep_mark
         }
     }
     assert!(!rig.ssh.join("calls").exists());
+}
+
+#[test]
+fn inbox_service_management_is_scoped_and_manual_sessions_cannot_deliver() {
+    let rig = PatrolRig::new();
+    let (rc, _, err) = set_in(&rig.db, &this_host(), "alpha", &[]);
+    assert_eq!(rc, 0, "{err}");
+    for prog in ["systemd-run", "systemctl"] {
+        write_program(
+            &rig.path_of(&format!("bin/{prog}")),
+            r#"#!/bin/sh
+echo "$*" >> "$HOME/units"
+[ "$2" != "is-active" ] || echo inactive
+exit 0
+"#,
+        );
+    }
+    let run = |args: &[&str]| {
+        rig.command(
+            &rig.db.stub.url,
+            &["fleet", "inbox", "watch", "--session", "alpha"],
+        )
+        .args(args)
+        .output()
+        .unwrap()
+    };
+    assert_ne!(code(&run(&["--start", "--deliver"])), 0);
+    assert_ne!(code(&run(&["--stop", "--start"])), 0);
+    assert!(!rig.path_of("units").exists());
+    let started = run(&["--start", "--board", "work", "--interval", "15"]);
+    assert_eq!(code(&started), 0, "{}", text(&started.stderr));
+    let service = run(&["--status"]);
+    assert_eq!(code(&service), 0);
+    let state: Value = serde_json::from_slice(&service.stdout).unwrap();
+    assert_eq!(state["running"], false);
+    assert_eq!(state["service"], "inactive");
+    assert_eq!(code(&run(&["--stop"])), 0);
+    let calls = std::fs::read_to_string(rig.path_of("units")).unwrap();
+    assert_eq!(calls.lines().count(), 3);
+    let unit = state["unit"].as_str().unwrap();
+    assert!(calls.lines().all(|line| line.contains(unit)));
+    assert!(calls.contains(
+        "fleet inbox watch --session alpha --interval 15 --max-backoff 600 --board work"
+    ));
+    assert!(!calls.contains("--deliver"));
+    std::fs::create_dir_all(rig.path_of("data")).unwrap();
+    let _guard = claudecat::fleet_ensure::take_lock(&rig.path_of("data/inbox-watch-alpha.lock"))
+        .unwrap()
+        .unwrap();
+    assert_ne!(code(&run(&["--once"])), 0);
+    assert_ne!(code(&run(&["--start"])), 0);
+    let active: Value = serde_json::from_slice(&run(&["--status"]).stdout).unwrap();
+    assert_eq!(active["running"], true);
+}
+
+#[test]
+fn inbox_ilogpipe_is_explicit_sanitized_and_advisory() {
+    let rig = PatrolRig::new();
+    assert_eq!(
+        set_in(
+            &rig.db,
+            &this_host(),
+            "alpha",
+            &["--group", "project", "--wake-on", "aib:work:alpha"]
+        )
+        .0,
+        0
+    );
+    write_program(&rig.path_of("bin/tmux"), "#!/bin/sh\nexit 1\n");
+    write_program(
+        &rig.path_of("bin/llm4cc"),
+        "#!/bin/sh\necho 'permission denied PRIVATE' >&2\nexit 3\n",
+    );
+    write_program(
+        &rig.path_of("bin/ilogpipe"),
+        r#"#!/bin/sh
+[ "$1" = --json ] || exit 3
+cat > "$HOME/judged"
+echo '{"reason":"PRIVATE","verdict": "ATTENTION"}'
+[ ! -e "$HOME/fail" ]
+"#,
+    );
+    let run = |explain| {
+        let mut args = vec!["fleet", "inbox", "doctor", "--session", "alpha", "--json"];
+        if explain {
+            args.push("--explain");
+        }
+        let out = rig
+            .command(&rig.db.stub.url, &args)
+            .env("AIB_NAME", "unrelated")
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["session"], "alpha");
+        assert!(!text(&out.stderr).contains("PRIVATE"));
+        text(&out.stderr).contains("ilogpipe advisory ATTENTION")
+    };
+    assert!(!run(false));
+    assert!(!rig.path_of("judged").exists());
+    assert!(run(true));
+    let summary = std::fs::read_to_string(rig.path_of("judged")).unwrap();
+    assert_eq!(
+        summary,
+        "fleet NoTarget count=1\nfleet MissingAlias count=1\nfleet PermissionDenied count=1\n"
+    );
+    std::fs::write(rig.path_of("fail"), "").unwrap();
+    assert!(!run(true));
 }

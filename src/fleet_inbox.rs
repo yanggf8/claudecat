@@ -8,8 +8,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 mod ops;
-pub(crate) use ops::snapshot;
 pub use ops::Pulse;
+pub(crate) use ops::{board_check, snapshot};
 pub(crate) mod route;
 
 #[derive(clap::Args)]

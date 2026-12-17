@@ -1,4 +1,5 @@
 use super::{names, route, safe_name, Llm4cc, LLM4CC};
+use crate::fleet_ilogpipe::{Fault, Findings};
 use crate::{
     data_dir, fleet_cmd as cmd,
     fleet_sessions::{exported_aib_name, parse_wake_on, Listed},
@@ -18,6 +19,9 @@ pub(super) enum Action {
         board: Option<String>,
         #[arg(long)]
         json: bool,
+        /// Request one ilogpipe advisory on stderr using anomaly counts only
+        #[arg(long)]
+        explain: bool,
     },
     /// Preview or bind a local delivery pane without changing autostart
     Target {
@@ -32,19 +36,8 @@ pub(super) enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Foreground read-only polling. Ctrl-C stops it. Delivery stays with ensure
-    Watch {
-        #[arg(long)]
-        session: String,
-        #[arg(long)]
-        board: Option<String>,
-        #[arg(long)]
-        once: bool,
-        #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u64).range(5..=3600))]
-        interval: u64,
-        #[arg(long,default_value_t=600,value_parser=clap::value_parser!(u64).range(5..=86400))]
-        max_backoff: u64,
-    },
+    /// Poll pending in the foreground or manage a user service. Default is read-only
+    Watch(Watch),
     /// Fleet inventory and known inbox observations, without SSH
     Status {
         #[arg(long)]
@@ -53,6 +46,9 @@ pub(super) enum Action {
         squad: Option<String>,
         #[arg(long)]
         json: bool,
+        /// Request one ilogpipe advisory on stderr using anomaly counts only
+        #[arg(long)]
+        explain: bool,
     },
 }
 
@@ -99,6 +95,7 @@ impl Action {
                 session,
                 board,
                 json,
+                explain,
             } => {
                 let host = cmd::host_arg(&host)?;
                 if !safe_name(&session) || board.as_deref().is_some_and(|b| !safe_name(b)) {
@@ -122,6 +119,9 @@ impl Action {
                     }
                     report
                 };
+                if explain {
+                    report.advisory().explain();
+                }
                 if json {
                     return output(&report);
                 }
@@ -157,18 +157,18 @@ impl Action {
                 show_route(&r);
                 Ok(())
             }
-            Self::Watch {
-                session,
-                board,
-                once,
-                interval,
-                max_backoff,
-            } => watch(&me, &session, board, once, interval, max_backoff),
-            Self::Status { host, squad, json } => status(
+            Self::Watch(args) => args.run(&me),
+            Self::Status {
+                host,
+                squad,
+                json,
+                explain,
+            } => status(
                 &me,
                 host.as_deref().map(cmd::host_arg).transpose()?,
                 squad,
                 json,
+                explain,
             ),
         }
     }
@@ -197,6 +197,8 @@ struct Item {
 }
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct Board {
+    #[serde(default)]
+    receipt: Option<u64>,
     board: String,
     no_receipt: bool,
     truncated: bool,
@@ -204,6 +206,8 @@ struct Board {
 }
 #[derive(Deserialize)]
 struct Reply {
+    #[serde(default)]
+    failed: Vec<serde::de::IgnoredAny>,
     reader: String,
     to: Vec<String>,
     boards: Vec<Board>,
@@ -275,6 +279,9 @@ impl Scope {
     }
     fn decode(&self, bytes: &[u8]) -> Result<Vec<Board>, String> {
         let reply: Reply = serde_json::from_slice(bytes).map_err(|_| "unsupported-pending")?;
+        if !reply.failed.is_empty() {
+            return Err("pending-unavailable".into());
+        }
         if reply.reader != self.reader
             || self.to != reply.to
             || reply.boards.is_empty()
@@ -291,6 +298,15 @@ impl Scope {
             {
                 return Err("board-mismatch".into());
             }
+            if b.receipt.is_none() {
+                b.no_receipt = true
+            }
+            if b.pending
+                .iter()
+                .any(|p| p.id == 0 || b.receipt.is_some_and(|r| p.id <= r))
+            {
+                return Err("unsupported-pending".into());
+            }
             b.pending.sort_by_key(|p| p.id);
             b.pending.dedup_by_key(|p| p.id);
         }
@@ -299,6 +315,8 @@ impl Scope {
 }
 #[derive(Serialize, Deserialize)]
 struct Observation {
+    #[serde(default)]
+    deliver: bool,
     registration: String,
     target: Option<String>,
     scope: Scope,
@@ -313,7 +331,7 @@ fn cache(session: &str) -> PathBuf {
     data_dir::data_dir().join(format!("inbox-watch-{session}.json"))
 }
 fn cached(scope: &Scope) -> Option<Observation> {
-    let obs: Observation = serde_json::from_slice(&fs::read(cache(&scope.session)).ok()?).ok()?;
+    let obs: Observation = read_file(&cache(&scope.session))?;
     (obs.scope == *scope).then_some(obs)
 }
 fn health(obs: Option<&Observation>, now: u64) -> &'static str {
@@ -337,26 +355,180 @@ fn state(checked: u64, deadline: u64, once: bool, error: bool, now: u64) -> &'st
     }
 }
 // A partial reply is never evidence that the unseen tail was read.
-fn retain_incomplete(boards: &mut [Board], prior: &[Board]) {
+fn retain_incomplete(boards: &mut Vec<Board>, prior: &[Board]) {
+    for old in prior {
+        if !boards.iter().any(|b| b.board == old.board) {
+            let mut missing = old.clone();
+            missing.truncated = true;
+            boards.push(missing);
+        }
+    }
     for b in boards.iter_mut().filter(|b| b.no_receipt || b.truncated) {
         if let Some(old) = prior.iter().find(|old| old.board == b.board) {
-            b.pending.extend(old.pending.iter().cloned());
+            b.pending.extend(
+                old.pending
+                    .iter()
+                    .filter(|p| b.receipt.is_none_or(|r| p.id > r))
+                    .cloned(),
+            );
             b.pending.sort_by_key(|p| p.id);
             b.pending.dedup_by_key(|p| p.id);
         }
     }
 }
-fn watch(
-    host: &str,
-    session: &str,
+#[derive(clap::Args)]
+pub(super) struct Watch {
+    #[arg(long)]
+    session: String,
+    #[arg(long)]
     board: Option<String>,
+    /// Poll once, save metadata and print JSON
+    #[arg(long, group = "operation")]
     once: bool,
+    /// Start a transient systemd user service until stopped or logged out
+    #[arg(long, group = "operation")]
+    start: bool,
+    /// Stop the managed user service, leaving patrol and its cursor alone
+    #[arg(long,group="operation",conflicts_with_all=["deliver","board"])]
+    stop: bool,
+    /// Show the managed user service state and local watcher lock
+    #[arg(long,group="operation",conflicts_with_all=["deliver","board"])]
+    status: bool,
+    /// Allow guarded board wakes only for the registered wake_on on Linux
+    #[arg(long)]
+    deliver: bool,
+    #[arg(long,default_value_t=60,value_parser=clap::value_parser!(u64).range(5..=3600))]
     interval: u64,
+    #[arg(long,default_value_t=600,value_parser=clap::value_parser!(u64).range(5..=86400))]
     max_backoff: u64,
-) -> Result<(), String> {
-    if !safe_name(session) {
-        return Err("invalid session".into());
+}
+impl Watch {
+    fn unit(&self) -> String {
+        use std::fmt::Write;
+        let mut name = String::from("claudecat-inbox-");
+        for b in self.session.bytes() {
+            write!(name, "{b:02x}").unwrap()
+        }
+        format!("{name}.service")
     }
+    fn check(&self, row: &Listed) -> Result<Scope, String> {
+        if row.enabled != Some(true) {
+            return Err("session disabled".into());
+        }
+        let scope = Scope::new(row, self.board.clone())?;
+        if self.deliver {
+            if !cfg!(target_os = "linux") {
+                return Err("--deliver requires Linux".into());
+            }
+            let (board, to) =
+                parse_wake_on(row.wake_on.as_deref().ok_or("--deliver requires wake_on")?)?;
+            let names = exported_aib_name(&row.row().ok_or("invalid registration")?, &cmd::home()?)
+                .ok_or("unknown launch aliases")?;
+            if scope
+                .reader
+                .eq_ignore_ascii_case(crate::fleet_wake::ENSURE_READER)
+                || to.split(',').any(|a| {
+                    !names
+                        .split(',')
+                        .any(|name| a.eq_ignore_ascii_case(name.trim()))
+                })
+            {
+                return Err(
+                    "delivery requires the registered reader and all wake_on names in AIB_NAME"
+                        .into(),
+                );
+            }
+            if scope.board.as_ref() != Some(&board) {
+                return Err("--board must match wake_on for delivery".into());
+            }
+        }
+        Ok(scope)
+    }
+    fn service(&self, host: &str) -> Result<(), String> {
+        let unit = self.unit();
+        let lock = cache(&self.session).with_extension("lock");
+        let busy = match crate::fleet_ensure::take_lock_that_is(&lock) {
+            Ok(guard) => guard.is_none(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.to_string()),
+        };
+        if self.status {
+            let service = std::process::Command::new("systemctl")
+                .args(["--user", "is-active", &unit])
+                .output()
+                .ok()
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| {
+                    matches!(
+                        s.as_str(),
+                        "active" | "inactive" | "failed" | "activating" | "deactivating"
+                    )
+                })
+                .unwrap_or_else(|| "unknown".into());
+            return output(
+                &serde_json::json!({"unit":unit,"running":busy,"service":service,"last":observed(host,&self.session)}),
+            );
+        }
+        let mut command = if self.stop {
+            let mut c = std::process::Command::new("systemctl");
+            c.args(["--user", "stop", &unit]);
+            c
+        } else {
+            if busy {
+                return Err("watch already running for session".into());
+            }
+            self.check(lookup(&rows()?, host, &self.session)?)?;
+            let mut c = std::process::Command::new("systemd-run");
+            c.args([
+                "--user",
+                "--collect",
+                "--service-type=exec",
+                "--property=Restart=on-failure",
+                "--property=RestartSec=30s",
+                "--unit",
+                &unit,
+            ])
+            .arg(std::env::current_exe().map_err(|e| e.to_string())?)
+            .args([
+                "fleet",
+                "inbox",
+                "watch",
+                "--session",
+                &self.session,
+                "--interval",
+                &self.interval.to_string(),
+                "--max-backoff",
+                &self.max_backoff.to_string(),
+            ]);
+            if let Some(b) = &self.board {
+                c.args(["--board", b]);
+            }
+            if self.deliver {
+                c.arg("--deliver");
+            }
+            c
+        };
+        if command.status().is_ok_and(|s| s.success()) {
+            Ok(())
+        } else {
+            Err("systemd user service unavailable or command failed. Use foreground watch and existing patrol without systemd".into())
+        }
+    }
+    fn run(self, host: &str) -> Result<(), String> {
+        if !safe_name(&self.session) {
+            return Err("invalid session".into());
+        }
+        if self.start || self.stop || self.status {
+            return self.service(host);
+        }
+        watch(host, &self)
+    }
+}
+
+fn watch(host: &str, args: &Watch) -> Result<(), String> {
+    let session = args.session.as_str();
+    let (once, interval, max_backoff) = (args.once, args.interval, args.max_backoff);
     let path = cache(session);
     fs::create_dir_all(data_dir::data_dir()).map_err(|e| e.to_string())?;
     let _lock = crate::fleet_ensure::take_lock(&path.with_extension("lock"))
@@ -375,10 +547,7 @@ fn watch(
             Err(e) => return Err(e),
         };
         let row = lookup(&rows, host, session)?;
-        if row.enabled != Some(true) {
-            return Err("session disabled".into());
-        }
-        let scope = Scope::new(row, board.clone())?;
+        let scope = args.check(row)?;
         let prior = cached(&scope).filter(|o| row.updated_at.as_ref() == Some(&o.registration));
         let result = scope.pending();
         let now = crate::gate::unix_now();
@@ -404,6 +573,7 @@ fn watch(
             }
         };
         let obs = Observation {
+            deliver: args.deliver,
             registration: row.updated_at.clone().ok_or("unknown registration")?,
             target: row.row().and_then(|r| {
                 route::local(&r, route::Mode::Inspect, false)
@@ -425,6 +595,22 @@ fn watch(
             &serde_json::to_string(&obs).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
+        // A failed poll can retain old IDs for diagnosis, never for input.
+        // The observation must be durable before touching ensure's cursor.
+        if obs.deliver && obs.error.is_none() {
+            if let Some(b) = obs
+                .boards
+                .as_deref()
+                .and_then(|v| v.first())
+                .filter(|b| !b.pending.is_empty() && !b.no_receipt && !b.truncated)
+            {
+                if let (Some(r), Some(receipt)) = (row.row(), b.receipt) {
+                    if !crate::fleet_ensure::deliver_inbox(&r, receipt) {
+                        eprintln!("delivery deferred to a later poll or patrol");
+                    }
+                }
+            }
+        }
         if once {
             output(&obs)?;
             return obs.error.map_or(Ok(()), Err);
@@ -464,11 +650,55 @@ struct Report {
     watch: String,
     last_success: Option<String>,
     watch_last_success: Option<String>,
+    board_read: Option<ReadHealth>,
     pending_error: Option<String>,
     boards: Option<Vec<Board>>,
     findings: Vec<String>,
 }
 impl Report {
+    fn advisory(&self) -> Findings {
+        let mut symptoms = Findings::default();
+        let mut add = |fault| symptoms.add(&self.host, &self.session, fault);
+        match self.mode.as_str() {
+            "disabled" => return symptoms,
+            "invalid" => add(Fault::InvalidRegistration),
+            "unconfigured" => add(Fault::Unconfigured),
+            _ => match &self.route {
+                Some(r) if r.reason == "ambiguous" => add(Fault::AmbiguousPane),
+                Some(r) if r.target.is_some() => {}
+                _ => add(Fault::NoTarget),
+            },
+        }
+        if !self.missing_aliases.is_empty() {
+            add(Fault::MissingAlias)
+        }
+        if self.watch == "lost" {
+            add(Fault::WatchLost)
+        }
+        if self.watch == "degraded" {
+            add(Fault::WatchDegraded)
+        }
+        if let Some(e) = self.pending_error.as_deref() {
+            add(if e == "permission-denied" {
+                Fault::PermissionDenied
+            } else {
+                Fault::BoardReadFailed
+            });
+        }
+        if self.board_read.as_ref().is_some_and(|c| c.failed) {
+            add(Fault::BoardReadFailed)
+        }
+        for b in self.boards.iter().flatten() {
+            if b.no_receipt {
+                add(Fault::NoReceipt)
+            }
+            if b.truncated {
+                add(Fault::Truncated)
+            }
+        }
+        symptoms
+    }
+
     fn show(&self) {
         let val = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
         println!(
@@ -483,6 +713,14 @@ impl Report {
             val(&self.watch_last_success),
             val(&self.last_success)
         );
+        if let Some(c) = &self.board_read {
+            println!(
+                "board_read={} last_ok={} failed={}",
+                c.board,
+                c.success.map_or("?".into(), crate::fleet::rfc3339_utc),
+                c.failed
+            );
+        }
         if let Some(r) = &self.route {
             println!("delivery={}", r.reason);
             show_route(r)
@@ -629,7 +867,18 @@ fn diagnose(
         ))
     }
     d.watch_last_success = obs.and_then(|o| o.success).map(crate::fleet::rfc3339_utc);
-    d.last_success.clone_from(&d.watch_last_success);
+    d.board_read = observed(host, session)
+        .and_then(|p| p.board_read)
+        .filter(|c| {
+            Some(&c.registration) == row.updated_at.as_ref()
+                && scope.board.as_ref().is_none_or(|b| b == &c.board)
+        });
+    d.last_success = d.watch_last_success.clone().max(
+        d.board_read
+            .as_ref()
+            .and_then(|c| c.success)
+            .map(crate::fleet::rfc3339_utc),
+    );
     match scope.pending() {
         Ok(boards) => {
             for b in &boards {
@@ -662,9 +911,13 @@ fn diagnose(
 
 /// The only part of a local observation included in a fleet snapshot.
 /// Exclude addresses, process paths, tmux window titles and message bodies.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Pulse {
-    registration: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    board_read: Option<ReadHealth>,
+    #[serde(default)]
+    deliver: bool,
+    pub(crate) registration: String,
     board: Option<String>,
     checked: u64,
     deadline: u64,
@@ -678,17 +931,52 @@ pub struct Pulse {
     truncated: bool,
 }
 impl Pulse {
+    pub(crate) fn findings(&self, host: &str, session: &str, now: u64, out: &mut Findings) {
+        if !self.valid() {
+            return;
+        }
+        let mut add = |fault| out.add(host, session, fault);
+        if self.checked != 0 {
+            match state(
+                self.checked,
+                self.deadline,
+                self.once,
+                self.error.is_some(),
+                now,
+            ) {
+                "lost" => add(Fault::WatchLost),
+                "degraded" => add(Fault::WatchDegraded),
+                "stale" => return,
+                _ => {}
+            }
+            if self.error.as_deref() == Some("permission-denied") {
+                add(Fault::PermissionDenied)
+            }
+            if self.no_receipt {
+                add(Fault::NoReceipt)
+            }
+            if self.truncated {
+                add(Fault::Truncated)
+            }
+            if self.deliver && self.target.is_none() {
+                add(Fault::NoTarget)
+            }
+        }
+        if self.board_read.as_ref().is_some_and(|c| c.failed) {
+            add(Fault::BoardReadFailed)
+        }
+    }
+
     fn valid(&self) -> bool {
         crate::fleet_view::parse_rfc3339_utc(&self.registration).is_some()
             && self.board.as_deref().is_none_or(safe_name)
             && self.oldest.as_ref().is_none_or(|(b, _)| safe_name(b))
-            && self.target.as_deref().is_none_or(|t| {
-                t.split_once('/').is_some_and(|(pane, p)| {
-                    matches!(p, "claude" | "codex")
-                        && pane
-                            .strip_prefix('%')
-                            .is_some_and(|n| n.parse::<u32>().is_ok())
-                })
+            && self.target.as_deref().is_none_or(valid_target)
+            && self.board_read.as_ref().is_none_or(|c| {
+                c.registration == self.registration
+                    && safe_name(&c.board)
+                    && c.target.as_deref().is_none_or(valid_target)
+                    && c.success.is_none_or(|s| s <= c.checked)
             })
             && self.error.as_deref().is_none_or(|e| {
                 matches!(
@@ -705,21 +993,103 @@ impl Pulse {
             && self.deadline - self.checked <= 172860
     }
 }
-fn observed(host: &str, session: &str) -> Option<Pulse> {
+/// Only metadata from a board read, independent of the foreground poller.
+/// Never use an ensure cursor as a user receipt or unread count.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ReadHealth {
+    registration: String,
+    board: String,
+    checked: u64,
+    success: Option<u64>,
+    failed: bool,
+    target: Option<String>,
+}
+
+pub(super) fn read_file<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    if !safe_name(session) {
-        return None;
-    }
     let f = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(cache(session))
+        .open(path)
         .ok()?;
     if !f.metadata().ok()?.is_file() {
         return None;
     }
-    let o: Observation = serde_json::from_reader(f.take(1024 * 1024)).ok()?;
+    serde_json::from_reader(f.take(4 * 1024 * 1024)).ok()
+}
+
+pub(crate) fn board_check(
+    dir: &std::path::Path,
+    row: &crate::fleet_sessions::SessionRow,
+    board: &str,
+    now: u64,
+    failed: bool,
+) {
+    if !safe_name(&row.session) || !safe_name(board) {
+        return;
+    }
+    let file = dir.join(format!("inbox-check-{}.json", row.session));
+    let success = if failed {
+        read_file::<ReadHealth>(&file)
+            .filter(|v| v.registration == row.updated_at && v.board == board)
+            .and_then(|v| v.success)
+    } else {
+        Some(now)
+    };
+    let check = ReadHealth {
+        board: board.into(),
+        registration: row.updated_at.clone(),
+        checked: now,
+        success,
+        failed,
+        target: route::bound_label(dir, row),
+    };
+    if let Ok(text) = serde_json::to_string(&check) {
+        let _ = data_dir::write_atomic(&file, &text);
+    }
+}
+
+fn observed(host: &str, session: &str) -> Option<Pulse> {
+    if !safe_name(session) {
+        return None;
+    }
+    let mut watch = watch_pulse(host, session);
+    let path = data_dir::data_dir().join(format!("inbox-check-{session}.json"));
+    if let Some(c) = read_file::<ReadHealth>(&path) {
+        if watch
+            .as_ref()
+            .is_some_and(|w| w.registration != c.registration && w.checked > c.checked)
+        {
+            return watch;
+        }
+        if watch
+            .as_ref()
+            .is_none_or(|w| w.registration != c.registration)
+        {
+            watch = Some(Pulse {
+                registration: c.registration.clone(),
+                board: Some(c.board.clone()),
+                ..Pulse::default()
+            });
+        }
+        if let Some(w) = watch.as_mut() {
+            w.board_read = Some(c)
+        }
+    }
+    watch.filter(Pulse::valid)
+}
+fn valid_target(t: &str) -> bool {
+    t.split_once('/').is_some_and(|(pane, p)| {
+        matches!(p, "claude" | "codex")
+            && pane
+                .strip_prefix('%')
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+    })
+}
+
+fn watch_pulse(host: &str, session: &str) -> Option<Pulse> {
+    let o: Observation = read_file(&cache(session))?;
     if o.scope.host != host || o.scope.session != session {
         return None;
     }
@@ -733,6 +1103,8 @@ fn observed(host: &str, session: &str) -> Option<Pulse> {
         .min_by_key(|(_, p)| p.created_at)
         .map(|(b, p)| (b.clone(), p.clone()));
     let pulse = Pulse {
+        board_read: None,
+        deliver: o.deliver,
         registration: o.registration,
         board: o.scope.board,
         checked: o.checked,
@@ -764,7 +1136,14 @@ pub(crate) fn snapshot(
 fn label(t: &route::Target) -> String {
     format!("{}/{}", t.pane, t.program)
 }
-fn status(me: &str, host: Option<String>, squad: Option<String>, json: bool) -> Result<(), String> {
+fn status(
+    me: &str,
+    host: Option<String>,
+    squad: Option<String>,
+    json: bool,
+    explain: bool,
+) -> Result<(), String> {
+    let mut symptoms = Findings::default();
     let rows = rows()?;
     let snapshots=select("SELECT host, updated_at, CASE WHEN json_valid(payload) THEN json_extract(payload,'$.inbox') END FROM claudecat_fleet").unwrap_or_default();
     let limit = select("SELECT value FROM claudecat_fleet_settings WHERE key='report_stale_min'")
@@ -809,7 +1188,15 @@ fn status(me: &str, host: Option<String>, squad: Option<String>, json: bool) -> 
         }
         .filter(|p| p.valid() && Some(&p.registration) == r.updated_at.as_ref());
         let p = obs.as_ref();
-        let watch = p.map_or("unknown", |v| {
+        if explain && r.enabled == Some(true) && sleeping == Some(false) {
+            if freshness == Some("stale") {
+                symptoms.add(&r.host, &r.session, Fault::StaleSnapshot);
+            } else if let Some(v) = p {
+                v.findings(&r.host, &r.session, now, &mut symptoms);
+            }
+        }
+        let read = p.and_then(|v| v.board_read.as_ref());
+        let watch = p.filter(|v| v.checked > 0).map_or("unknown", |v| {
             state(v.checked, v.deadline, v.once, v.error.is_some(), now)
         });
         let current = freshness == Some("recent")
@@ -825,14 +1212,33 @@ fn status(me: &str, host: Option<String>, squad: Option<String>, json: bool) -> 
                     .map(label)
             })
         } else {
-            p.filter(|_| current).and_then(|p| p.target.clone())
+            p.filter(|_| current)
+                .and_then(|p| p.target.clone())
+                .or_else(|| {
+                    read.filter(|c| {
+                        freshness == Some("recent")
+                            && sleeping == Some(false)
+                            && now.saturating_sub(c.checked) <= limit
+                    })
+                    .and_then(|c| c.target.clone())
+                })
         };
         let unread = p
             .filter(|p| current && !p.no_receipt && !p.truncated && p.success.is_some())
             .and_then(|p| p.unread);
         let oldest = p.and_then(|p| p.oldest.as_ref());
-        let last = p.and_then(|p| p.success).map(crate::fleet::rfc3339_utc);
-        let error = p.and_then(|p| p.error.as_deref());
+        let last = p
+            .and_then(|p| p.success)
+            .max(read.and_then(|c| c.success))
+            .map(crate::fleet::rfc3339_utc);
+        let error = p
+            .and_then(|p| p.error.as_deref())
+            .or_else(|| read.filter(|c| c.failed).map(|_| "board-read-failed"));
+        let delivery = match watch {
+            "polling" if p.is_some_and(|v| v.deliver) => "watch+ensure",
+            "degraded" | "lost" if mode(r) == "ensure" => "patrol-fallback",
+            _ => mode(r),
+        };
         if !json {
             let first = oldest.map_or("?".into(), |(b, msg)| {
                 format!(
@@ -847,7 +1253,7 @@ fn status(me: &str, host: Option<String>, squad: Option<String>, json: bool) -> 
                 r.host,
                 r.session,
                 target.as_deref().unwrap_or("?"),
-                mode(r),
+                delivery,
                 last.as_deref().unwrap_or("?"),
                 unread.map_or("?".into(), |n| n.to_string()),
                 error.unwrap_or("-"),
@@ -857,11 +1263,14 @@ fn status(me: &str, host: Option<String>, squad: Option<String>, json: bool) -> 
         }
         result.push(serde_json::json!({
             "host":r.host,"session":r.session,"squad":r.squad,"target":target,"mode":mode(r),
-            "watch":watch,"last_success":last,"error":error,"unread":unread,"oldest":oldest,
-            "board":p.and_then(|p|p.board.as_ref()),"no_receipt":p.map(|p|p.no_receipt),"truncated":p.map(|p|p.truncated),
+            "watch":watch,"delivery":delivery,"board_read":read,"last_success":last,"error":error,"unread":unread,"oldest":oldest,
+            "board":p.and_then(|p|p.board.as_ref()),"no_receipt":p.filter(|p|p.checked>0).map(|p|p.no_receipt),"truncated":p.filter(|p|p.checked>0).map(|p|p.truncated),
             "awaiting_acceptance":null,"in_progress":null,"overdue":null,"escalated":null,
             "snapshot":freshness,"sleep_expected":sleeping
         }));
+    }
+    if explain {
+        symptoms.explain();
     }
     if json {
         output(&result)?
@@ -877,6 +1286,7 @@ mod tests {
     #[test]
     fn incomplete_pages_keep_unseen_ids_and_do_not_cross_boards() {
         let board = |board: &str, id| Board {
+            receipt: None,
             board: board.into(),
             no_receipt: false,
             truncated: true,
@@ -885,7 +1295,7 @@ mod tests {
                 created_at: None,
             }],
         };
-        let mut next = [board("work", 2), board("new", 1)];
+        let mut next = vec![board("work", 2), board("new", 1)];
         let prior = [board("work", 1), board("new", 1), board("elsewhere", 7)];
         retain_incomplete(&mut next, &prior);
         retain_incomplete(&mut next, &prior);
@@ -894,11 +1304,52 @@ mod tests {
             [1, 2]
         );
         assert_eq!(next[1].pending.len(), 1);
+        assert!(next[2].truncated);
+        assert_eq!(next[2].pending[0].id, 7);
+    }
+
+    #[test]
+    fn inbox_restart_merges_large_pages_by_board_and_never_infers_a_receipt() {
+        let scope = Scope {
+            session: "alpha".into(),
+            host: "gpu".into(),
+            to: vec!["alpha".into()],
+            reader: "alpha".into(),
+            board: None,
+        };
+        let reply = |boards: serde_json::Value| {
+            serde_json::to_vec(
+                &serde_json::json!({"reader":"alpha","to":["alpha"],"boards":boards}),
+            )
+            .unwrap()
+        };
+        let pending: Vec<_> = (1..=425)
+            .map(|id| serde_json::json!({"id":id,"body":"PRIVATE"}))
+            .collect();
+        let all=scope.decode(&reply(serde_json::json!([{"board":"work","receipt":0,"no_receipt":false,"truncated":false,"pending":pending}]))).unwrap();
+        let checkpoint = serde_json::to_string(&all).unwrap();
+        assert!(!checkpoint.contains("PRIVATE"));
+        let prior: Vec<Board> = serde_json::from_str(&checkpoint).unwrap();
+        let mut next=scope.decode(&reply(serde_json::json!([
+            {"board":"work","receipt":200,"no_receipt":false,"truncated":true,"pending":[{"id":201},{"id":426}]},
+            {"board":"added","no_receipt":false,"truncated":false,"pending":[{"id":201}]}
+        ]))).unwrap();
+        retain_incomplete(&mut next, &prior);
+        assert_eq!(next[0].pending.len(), 226);
+        assert_eq!(next[0].pending[0].id, 201);
+        assert!(next[1].no_receipt);
+        assert_eq!(next[1].pending.len(), 1);
+        assert!(scope
+            .decode(
+                br#"{"reader":"alpha","to":["alpha"],"boards":[],"failed":[{"error":"PRIVATE"}]}"#
+            )
+            .is_err());
     }
 
     #[test]
     fn stale_and_absent_observers_are_distinct() {
         let mut o = Observation {
+            deliver: false,
             registration: "".into(),
             target: None,
             scope: Scope {

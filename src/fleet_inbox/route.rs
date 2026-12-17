@@ -103,6 +103,16 @@ pub(crate) fn path(dir: &Path, session: &str) -> PathBuf {
     dir.join(format!("inbox-target-{session}.json"))
 }
 
+pub(super) fn bound_label(dir: &Path, row: &SessionRow) -> Option<String> {
+    let b: Binding = super::ops::read_file(&path(dir, &row.session))?;
+    let t = b.target;
+    (t.host == row.host
+        && t.session == row.session
+        && matches!(t.program.as_str(), "codex" | "claude")
+        && t.pane.strip_prefix('%')?.parse::<u32>().is_ok())
+    .then(|| format!("{}/{}", t.pane, t.program))
+}
+
 fn choose(candidates: Vec<Target>, project: &Path, binding: Option<&Binding>) -> Route {
     let mut result = Route {
         candidates,

@@ -3350,6 +3350,62 @@ pub fn test_socket() -> Vec<String> {
 }
 
 pub fn ensure_cmd(args: EnsureArgs) -> i32 {
+    with_environment(args, run)
+}
+
+/// A watch tick may only run a board round. It must never run session
+/// creation, recovery, key rotation or boot actions as a side effect.
+pub(crate) fn deliver_inbox(row: &SessionRow, receipt: u64) -> bool {
+    with_environment(EnsureArgs::default(), |env| {
+        match inbox_round(env, row, receipt) {
+            Ok(()) => 0,
+            Err(why) => {
+                eprintln!("fleet inbox watch: {why}");
+                1
+            }
+        }
+    }) == 0
+}
+
+fn inbox_round(env: &Env, expected: &SessionRow, receipt: u64) -> Result<(), String> {
+    if env.os != "linux"
+        || env.self_host.as_ref() != Some(&expected.host)
+        || !expected.enabled
+        || expected.wake_on.is_none()
+    {
+        return Err("delivery requires an enabled local Linux wake_on registration".into());
+    }
+    prepare_runtime(&env.paths, true)?;
+    let runtime = env
+        .paths
+        .runtime_dir
+        .as_ref()
+        .ok_or("runtime unavailable")?;
+    // Never initialize a second runtime or overwrite unreadable state.
+    let _lock = take_lock_that_is(&runtime.join("claudecat").join(LOCK_FILE))
+        .map_err(|_| "run fleet ensure first")?
+        .ok_or("patrol in progress")?;
+    let (boot, _) = env.paths.identity(runtime).map_err(|_| "unknown boot")?;
+    let path = env.paths.state();
+    let mut state = StateFile::read(&path)
+        .filter(|s| s.boot == boot)
+        .ok_or("no ensure state for this boot")?;
+    let cells = (env.rows)()
+        .map_err(|_| "registration unavailable")?
+        .into_iter()
+        .map(Value::Array)
+        .collect::<Vec<_>>();
+    let listed = read_cells(&cells, env.allow, &env.home, env.self_host.as_deref());
+    if !listed.iter().any(|r| r.row().as_ref() == Some(expected)) {
+        return Err("registration changed".into());
+    }
+    crate::fleet_wake::watch_round(env, &mut state, expected, receipt)?;
+    state
+        .save(&path)
+        .map_err(|_| "cannot persist board state".into())
+}
+
+fn with_environment(args: EnsureArgs, action: impl FnOnce(&Env) -> i32) -> i32 {
     let fail = |line: String| {
         eprintln!("{line}");
         1
@@ -3492,7 +3548,7 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
         // read once per ensure run, not per row
         supervisor: crate::fleet_afk::read_at(clock.now()),
     };
-    run(&env)
+    action(&env)
 }
 
 /// `fleet sessions restart <host> <session>`: an ordinary ensure run on this machine that
@@ -4399,6 +4455,7 @@ mod tests {
 
     #[derive(Default)]
     struct Opts {
+        inbox_tick: Option<(SessionRow, u64)>,
         boot: bool,
         dry_run: bool,
         include_disabled: bool,
@@ -4858,6 +4915,12 @@ mod tests {
                 },
                 supervisor: self.supervisor.borrow().clone(),
             };
+            if let Some((row, receipt)) = &o.inbox_tick {
+                return match inbox_round(&env, row, *receipt) {
+                    Ok(()) => (0, vec![]),
+                    Err(e) => (1, vec![e]),
+                };
+            }
             // a crash is a panic where the keys go, caught as a crash leaves nothing to clean up
             let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&env))) {
                 Ok(code) => code,
@@ -10502,6 +10565,77 @@ mod tests {
         c.push(json!({"type": "null"}));
         c.push(text(wake_on));
         c
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inbox_watch_and_patrol_share_the_lock_cursor_and_receipt_without_other_ensure_actions() {
+        let h = H::new();
+        let dir = format!("{}/bsr", h.home());
+        fs::create_dir_all(&dir).unwrap();
+        let id = codex_on_board(&h);
+        h.w.enter_works_on_screen.set(true);
+        let pane = h.w.panes.borrow()[0].clone();
+        h.w.inbox.replace(Some(format!(
+            "4242|10|bsr|{}|{}|{}|{}|0|codex|{dir}|work",
+            pane.session_id, pane.window_id, id, pane.pane_pid
+        )));
+        let row = || board_cells("bsr", "aib:claude-code:bsr");
+        let expected = read_cells(
+            &[Value::Array(row())],
+            &Allow::default(),
+            &h.home(),
+            Some("me"),
+        )[0]
+        .row()
+        .unwrap();
+        let tick = Opts {
+            inbox_tick: Some((expected, 100)),
+            ..Default::default()
+        };
+        // The watcher cannot create sessions or a second ensure state.
+        assert_eq!(h.run(&tick).0, 1);
+        wake_run(&h, wake_cells("bsr", None, None));
+        let lock = take_lock(&h.runtime().join("claudecat").join(LOCK_FILE))
+            .unwrap()
+            .unwrap();
+        assert_eq!(h.run(&tick).1, ["patrol in progress"]);
+        drop(lock);
+        h.push(vec![wake_cells("bsr", None, None)]);
+        assert_eq!(h.run(&tick).1, ["registration changed"]);
+        h.w.working.set(true);
+        h.w.codex_working_left.set(1000);
+        h.push(vec![row()]);
+        assert_eq!(h.run(&tick).1, ["target not ready"]);
+        assert!(h.w.sent().is_empty());
+        h.w.working.set(false);
+        h.w.codex_working_left.set(0);
+        let unread = || {
+            board_reply(&h, vec![board_msg(101, "boss", "bsr")]);
+            board_receipt(&h, Ok(Some(100)));
+        };
+        unread();
+        h.push(vec![row()]);
+        let outcome = h.run(&tick);
+        assert_eq!(outcome.0, 0, "{outcome:?}");
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(h.pushes.get(), 0);
+        assert!(h.keyed.borrow().is_empty());
+        assert_eq!(board_state(&h).unwrap().told.unwrap().highest, 101);
+        unread();
+        wake_run(&h, row());
+        unread();
+        h.push(vec![row()]);
+        assert_eq!(h.run(&tick).0, 0);
+        assert_eq!(h.w.sent().len(), 1);
+        assert!(h.posts.borrow().is_empty());
+        let check: Value = serde_json::from_slice(
+            &fs::read(h.tmp.path().join("data/inbox-check-bsr.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(check["target"], format!("{id}/codex"));
+        assert_eq!(check["failed"], false);
+        assert!(!check.to_string().contains("boss"));
     }
 
     #[cfg(target_os = "linux")]

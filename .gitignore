@@ -64,3 +64,4 @@ pnpm-lock.yaml
 # Rust
 /target
 # Cargo.lock kept for binary reproducibility
+/scripts/ci-triage/target/

@@ -233,7 +233,7 @@ claudecat fleet inbox target --session ccgpu --pane %6
 
 在目標 Linux 主機先預覽，確認主機、session、視窗、程式與工作目錄後，才在 `target --session ccgpu --pane %6` 後加 `--apply`。範例的 `%6` 要換成該機當下的 pane ID。設定僅存本機，不改 Claude 自啟視窗，也不會開啟 `wake_on`。用 `fleet inbox target --session ccgpu --clear --apply` 解除綁定。自動選擇只接受與登記目錄相同的唯一候選，首次巡檢會記住身分。重建 pane、重啟程式或切換專案後若出現 `target-changed`，請重新預覽與指定。巡檢仍會避開使用中的 session、草稿和對話框。
 
-#### 唯讀輪詢與艦隊總覽
+#### 收板輪詢與艦隊總覽
 
 ```sh
 claudecat fleet inbox watch --session ccgpu --board claude-code --once
@@ -242,9 +242,36 @@ claudecat fleet inbox status --host .
 claudecat fleet inbox status --squad bsr --json
 ```
 
-`watch` 在前景執行，用 Ctrl-C 停止，重跑即可恢復，無需 systemd。同一機器每個 session 只允許一個輪詢程序。預設查 `wake_on` 的板，若未設定則查所有板。每輪用 `llm4cc board pending` 補查並在本機記錄 ID 和時間，不移動已讀回條，不輸入終端、不發文。斷線後退避重試，已截斷的結果保留先前看過的待讀編號。尚無跨頁監聽游標、派工接單或逾時升級。通知仍依靠原有的 `fleet ensure` 巡檢，單獨開啟輪詢不會喚醒模型。
+預設只觀察。前景執行用 Ctrl-C 停止，重跑即可恢復。Linux 和 macOS 都能查收，不需要 systemd。同一台每個 session 只允許一個程序。每輪用 `llm4cc board pending` 補查，預設查 `wake_on` 的板，若未設定則查所有板。輪詢間隔以秒計，失敗時加倍至退避上限，成功後恢復原間隔。
 
-`status` 不連線到其他主機。遠端摘要來自新版 `fleet push` 的既有快照，包含最近輪詢的收件目標、時間、未讀數和最舊訊息編號，不含板文或終端內容。舊版、缺少資料、快照過期、允許睡眠、回條缺失或結果截斷時，未讀數顯示 `?` 或 JSON `null`。已讀不代表接單。
+Linux 有 systemd 使用者管理員時，可改成背景執行。下面三條依序示範啟動、查狀態、停止。背景服務以使用者管理員的環境執行，程序失敗自動重試，停止後保留待辦。服務只維持到使用者管理員停止，重開機後要重新啟動。沒有 systemd 時可使用前景模式，原有巡檢照常進行。
+
+```sh
+claudecat fleet inbox watch --session ccgpu --board claude-code --start
+claudecat fleet inbox watch --session ccgpu --status
+claudecat fleet inbox watch --session ccgpu --stop
+```
+
+**選用自動投遞**。先用 `doctor` 確認 Linux 主機的 session 已啟用、`wake_on` 及收件名一致、目標正確，且本次開機已執行過 `fleet ensure`。在前景命令或 `--start` 加上 `--deliver` 才會直接嘗試喚醒。只通知登記板上符合 `wake_on` 的訊息。監聽先把待辦編號和時間寫入本機，才取得與巡檢相同的鎖，重查登記並共用游標、提醒間隔和輸入保護。首次沒有游標時從讀者回條開始。巡檢正在執行、目標忙碌或離線時留待下輪。停用時停止服務，再以不帶 `--deliver` 的命令重啟即可。這些操作不會變更登記或停用既有巡檢。
+
+查詢不推進使用者回條。投遞會沿用巡檢專用的 `claudecat-ensure` 讀者。回條缺失、結果截斷或查詢失敗時，保留已知待辦，輪詢端不主動送鍵。仍受 `pending` 每板查詢上限限制，未接上無回條的串流游標。已讀、一般回覆和正式接單分開判定，現有巡檢的派工逾時未回覆提醒照舊。
+
+`status` 不逐台連線。遠端資料來自新版 `fleet push`，含收件目標、輪詢結果和最近一次投遞流程讀板紀錄（`board_read`），不含板文或終端內容。輪詢失聯而有配置巡檢時顯示 `patrol-fallback`，需搭配最近成功時間確認是否已補查。舊版、資料缺失、快照過期、允許睡眠、回條缺失或結果截斷時，未讀數顯示 `?` 或 JSON `null`。正式待接、處理中、逾時及已升級數量在看板提供可驗證接單資料前維持未知。
+
+#### 用 ilogpipe 判讀異常
+
+先確認執行環境的 PATH 找得到 `ilogpipe`，且已設定判讀服務所需的憑證。服務端可能記錄輸入。手動查詢只在加上 `--explain` 且偵測到異常時才會呼叫服務，不寫去重紀錄。
+
+```sh
+claudecat fleet inbox doctor --session ccgpu --explain
+claudecat fleet inbox status --json --explain
+```
+
+巡檢與實際部署預設不呼叫服務。在執行巡檢或 `fleet rollout --apply` 的程序環境設定 `CLAUDECAT_ILOGPIPE=1` 即可啟用，移除或改成 `0` 即停用。每輪合併判讀一次。巡檢和部署各自在本機資料目錄的 `ilogpipe-*.json` 記錄主機與 session 的雜湊、故障類別及到期時間。連續出現的同一故障一小時內略過，判讀失敗則等五分鐘。故障類別改變（例如 SSH 連續三輪不通），或上一輪已消失又再發，下一輪即可判讀。分批部署只更新本批主機的紀錄。
+
+判讀器只收到固定的異常種類和數量，不含主機名、路徑、板文或終端內容。輸入上限 8 KiB，輸出上限 64 KiB，最多等十秒。建議只寫入 stderr，保留原始 JSON 和退出碼。判讀器缺失、逾時或回覆無效時，仍可看原診斷。建議不會觸發重啟、部署、發板、送鍵或更新回條。
+
+CI 的判讀獨立執行。只有檢查失敗才會將失敗項目、退出碼和錯誤統計交給判讀器，每份日誌最多統計前 8 MiB。只有 `RETRYABLE` 會讓失敗項目各重跑一次，重跑全部通過才轉綠。CI 摘要和看板通知不轉貼模型原文。
 
 #### 連線與歷史
 

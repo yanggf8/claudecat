@@ -2666,7 +2666,35 @@ pub fn cmd_run() -> i32 {
         SLEEP_POST_BUDGET,
         sleep_post_outer_timeout(SLEEP_POST_BUDGET),
     );
+    let mut findings = crate::fleet_ilogpipe::Findings::default();
+    if std::env::var("CLAUDECAT_ILOGPIPE").as_deref() == Ok("1") {
+        findings.patrol(&result.hosts);
+        let limit = crate::fleet_cmd::report_stale_limit_secs();
+        for snap in &snapshots {
+            if !result
+                .hosts
+                .iter()
+                .any(|r| r.host == snap.host && r.result == OK)
+                || !crate::fleet_view::parse_rfc3339_utc(&snap.updated_at)
+                    .is_some_and(|t| now.abs_diff(t) <= limit)
+            {
+                continue;
+            }
+            for (session, pulse) in &snap.snapshot.inbox {
+                if dispatch_rows.iter().any(|r| {
+                    r.host == snap.host
+                        && r.session == *session
+                        && r.enabled == Some(true)
+                        && r.updated_at.as_ref() == Some(&pulse.registration)
+                }) {
+                    pulse.findings(&snap.host, session, now, &mut findings);
+                }
+            }
+        }
+    }
     crate::fleet_dispatch::patrol(dispatch_rows, board);
+    // Last, after all operational decisions, writes and notifications.
+    findings.automatic("patrol");
     code
 }
 
