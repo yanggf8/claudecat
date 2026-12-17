@@ -12,6 +12,9 @@ use std::{
     process::Stdio,
     time::{Duration, Instant},
 };
+use work::Work;
+
+mod work;
 
 #[derive(clap::Subcommand)]
 pub(super) enum Action {
@@ -227,7 +230,8 @@ struct Scope {
     board: Option<String>,
 }
 impl Scope {
-    fn new(row: &Listed, board: Option<String>) -> Result<Self, String> {
+    /// The reader and every name a row receives under: `names` with its exported `AIB_NAME`.
+    fn addresses(row: &Listed) -> Result<(String, Vec<String>), String> {
         let r = row.row().ok_or("invalid session registration")?;
         let mut to = names(row)?;
         let mut exported = vec![];
@@ -237,6 +241,11 @@ impl Scope {
         )?;
         let reader = exported.first().ok_or("empty reader")?.clone();
         super::merge(&mut to, &exported.join(","))?;
+        Ok((reader, to))
+    }
+    fn new(row: &Listed, board: Option<String>) -> Result<Self, String> {
+        let r = row.row().ok_or("invalid session registration")?;
+        let (reader, to) = Self::addresses(row)?;
         let board = board.or_else(|| {
             r.wake_on
                 .as_deref()
@@ -254,7 +263,7 @@ impl Scope {
             board,
         })
     }
-    fn llm(&self) -> Result<Llm4cc, String> {
+    fn llm() -> Result<Llm4cc, String> {
         let home = PathBuf::from(cmd::home()?);
         Ok(Llm4cc {
             program: std::env::var_os("CLAUDECAT_LLM4CC")
@@ -265,7 +274,7 @@ impl Scope {
         })
     }
     fn pending(&self) -> Result<Vec<Board>, String> {
-        let llm = self.llm()?;
+        let llm = Self::llm()?;
         let mut query = llm.command(&[
             "board",
             "pending",
@@ -341,7 +350,7 @@ impl Scope {
             every.to_string(),
             "--json".into(),
         ];
-        let Ok(llm) = self.llm() else {
+        let Ok(llm) = Self::llm() else {
             return WaitOutcome::Unavailable;
         };
         let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -1663,14 +1672,19 @@ fn status(
     let asleep = select("SELECT host FROM claudecat_fleet_host_meta").ok();
     let now = crate::gate::unix_now();
     let mut result = vec![];
+    let shown: Vec<&Listed> = rows
+        .iter()
+        .filter(|r| {
+            host.as_ref().is_none_or(|h| h == &r.host) && (squad.is_none() || r.squad == squad)
+        })
+        .collect();
+    let work = Work::read(&rows, &shown, now, limit);
     if !json {
         println!(
-            "HOST/SESSION  TARGET  MODE  WATCH  LAST_OK  UNREAD  OLDEST  ERROR  SLEEP  SNAPSHOT"
+            "HOST/SESSION  TARGET  MODE  WATCH  LAST_OK  UNREAD  ACCEPT  DOING  OVERDUE  ESCALATED  OLDEST  ERROR  SLEEP  SNAPSHOT  STEP"
         )
     }
-    for r in rows.iter().filter(|r| {
-        host.as_ref().is_none_or(|h| h == &r.host) && (squad.is_none() || r.squad == squad)
-    }) {
+    for r in shown {
         let snap = snapshots.iter().find(|s| s[0]["value"] == r.host);
         let freshness = snap
             .and_then(|s| crate::fleet_view::parse_rfc3339_utc(s[1]["value"].as_str()?))
@@ -1746,7 +1760,43 @@ fn status(
             "degraded" | "lost" if mode(r) == "ensure" => "patrol-fallback",
             _ => mode(r),
         };
+        let w = work.of(r);
+        let remote = !local;
+        let fresh_success = p
+            .and_then(|p| p.success)
+            .max(read.and_then(|c| c.success))
+            .is_some_and(|s| now.saturating_sub(s) <= limit);
+        let step = if r.enabled == Some(false) {
+            "disabled"
+        } else if sleeping == Some(true) {
+            "asleep"
+        } else if remote && freshness.is_none() {
+            "no-snapshot"
+        } else if remote && freshness == Some("stale") {
+            "stale-snapshot"
+        } else if error.is_some() {
+            "read-failed"
+        } else if w.escalated.is_some_and(|n| n > 0) {
+            "escalated"
+        } else if w.overdue.is_some_and(|n| n > 0) {
+            "overdue"
+        } else if w.awaiting.is_some_and(|n| n > 0) {
+            "awaiting"
+        } else if w.in_progress.is_some_and(|n| n > 0) {
+            "in-progress"
+        } else if unread.is_some_and(|n| n > 0) {
+            "unread"
+        } else if p.is_some_and(|p| p.checked > 0 && p.no_receipt) {
+            "no-receipt"
+        } else if !fresh_success {
+            "not-watching"
+        } else if [unread, w.awaiting, w.in_progress, w.overdue, w.escalated].contains(&None) {
+            "unknown"
+        } else {
+            "clear"
+        };
         if !json {
+            let count = |n: Option<usize>| n.map_or("?".into(), |n| n.to_string());
             let first = oldest.map_or("?".into(), |(b, msg)| {
                 format!(
                     "{b}#{}@{}",
@@ -1755,34 +1805,41 @@ fn status(
                         .map_or("?".into(), |ms| crate::fleet::rfc3339_utc(ms / 1000))
                 )
             });
-            println!(
-                "{}/{}  {}  {}  {watch}  {}  {}  {first}  {}  {}  {}",
+            let line = format!(
+                "{}/{}  {}  {}  {watch}  {}  {}  {}  {}  {}  {}  {first}  {}  {}  {}  {step}",
                 r.host,
                 r.session,
                 target.as_deref().unwrap_or("?"),
                 delivery,
                 last.as_deref().unwrap_or("?"),
-                unread.map_or("?".into(), |n| n.to_string()),
+                count(unread),
+                count(w.awaiting),
+                count(w.in_progress),
+                count(w.overdue),
+                count(w.escalated),
                 error.unwrap_or("-"),
                 sleeping.map_or("?".into(), |v| v.to_string()),
                 freshness.unwrap_or("?")
             );
+            println!("{}", line.replace(char::is_control, "?"));
         }
         result.push(serde_json::json!({
             "host":r.host,"session":r.session,"squad":r.squad,"target":target,"mode":mode(r),
             "watch":watch,"delivery":delivery,"board_read":read,"last_success":last,"error":error,"unread":unread,"oldest":oldest,
             "board":p.and_then(|p|p.board.as_ref()),"no_receipt":p.filter(|p|p.checked>0).map(|p|p.no_receipt),"truncated":p.filter(|p|p.checked>0).map(|p|p.truncated),"stream":p.and_then(|p|p.stream.as_ref()),
-            "awaiting_acceptance":null,"in_progress":null,"overdue":null,"escalated":null,
+            "awaiting_acceptance":w.awaiting,"in_progress":w.in_progress,"overdue":w.overdue,"escalated":w.escalated,
+            "dispatch":w.dispatch,"dispatches":w.dispatches,"oldest_waiting":w.oldest_waiting,"step":step,
             "snapshot":freshness,"sleep_expected":sleeping
         }));
     }
     if explain {
         symptoms.explain();
     }
+    work.explain();
     if json {
         output(&result)?
     } else {
-        println!("? unknown. Acceptance, progress, timeout and escalation unknown.")
+        println!("? unknown (no data or a source that cannot be read), never zero.")
     }
     Ok(())
 }

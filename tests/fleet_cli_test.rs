@@ -18196,3 +18196,840 @@ fn rollout_resources_reads_snapshots_without_ssh_deploy_or_ddl() {
         }
     }
 }
+
+// ---- fleet inbox status: marked dispatches, overdue, escalated, step (#35) ----
+
+const WATCH_DDL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_dispatch_watch(board TEXT PRIMARY KEY, state TEXT NOT NULL)";
+const ESC_DDL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_dispatch_escalations(board TEXT, id TEXT, host TEXT, session TEXT, squad TEXT, \"to\" TEXT, sender TEXT, posted INTEGER, escalated_at INTEGER, status TEXT, closed_at INTEGER)";
+
+/// An `llm4cc` that logs its argv and answers with `$HOME/reply`, exit `$HOME/exit`.
+const LIST_FAKE: &str = r#"#!/bin/sh
+echo "$*" >> "$HOME/calls"
+[ "$1 $2 $3 $4" = "board dispatch list --all-boards" ] || exit 17
+[ -e "$HOME/hang" ] && exec sleep 60
+cat "$HOME/reply"
+exit "$(cat "$HOME/exit" 2>/dev/null || echo 0)"
+"#;
+
+fn list_rig() -> PatrolRig {
+    let rig = PatrolRig::new();
+    write_program(&rig.path_of("bin/llm4cc"), LIST_FAKE);
+    write_program(&rig.path_of("bin/tmux"), "#!/bin/sh\nexit 1\n");
+    reply(&rig, vec![]);
+    rig
+}
+
+fn reply(rig: &PatrolRig, dispatches: Vec<Value>) {
+    std::fs::write(
+        rig.path_of("reply"),
+        json!({"to":[],"reader":null,"truncated":false,"dispatches":dispatches}).to_string(),
+    )
+    .unwrap();
+}
+
+/// A marked item as `llm4cc` lists it; every private text field is filled.
+fn marked(id: u64, to: &[&str], each: Option<&str>, state: &str, assignee: Option<&str>) -> Value {
+    json!({"board":"work","id":id,"for":each,"mode":if each.is_some(){"each"}else{"one"},
+        "to":to,"state":state,"author":"PRIVATE","title":"PRIVATE","created_at":1,"read":true,
+        "no_receipt":false,"marked_by":"PRIVATE","marked_at":now()*1000,"assignee":assignee,
+        "verified":false,"accepted_at":assignee.map(|_| now()*1000),"done_at":null,
+        "evidence":"PRIVATE","cancelled_by":null,"cancelled_at":null,"updated_at":0})
+}
+
+fn old_mark(mut item: Value, secs: u64) -> Value {
+    item["marked_at"] = json!((now() - secs) * 1000);
+    item
+}
+
+fn register(rig: &PatrolRig, host: &str, session: &str, extra: &[&str]) {
+    let (rc, _, err) = set_in(&rig.db, host, session, extra);
+    assert_eq!(rc, 0, "{err}");
+}
+
+fn status_of(rig: &PatrolRig, extra: &[&str], envs: &[(&str, &str)]) -> (Vec<Value>, String) {
+    let mut args = vec!["fleet", "inbox", "status", "--json"];
+    args.extend_from_slice(extra);
+    let mut c = rig.command(&rig.db.stub.url, &args);
+    c.env_remove("AIB_NAME")
+        .env_remove("CLAUDECAT_DISPATCH_TIMEOUT_SECS");
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    let o = c.output().unwrap();
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let all = text(&o.stdout) + &text(&o.stderr);
+    assert!(!all.contains("PRIVATE"), "{all}");
+    assert!(!all.contains("TOPSECRET"), "{all}");
+    (serde_json::from_slice(&o.stdout).unwrap(), text(&o.stderr))
+}
+
+fn row_of<'a>(rows: &'a [Value], host: &str, session: &str) -> &'a Value {
+    rows.iter()
+        .find(|r| r["host"] == host && r["session"] == session)
+        .unwrap_or_else(|| panic!("no {host}/{session} in {rows:?}"))
+}
+
+fn counts(r: &Value) -> (Value, Value, Value) {
+    (
+        r["awaiting_acceptance"].clone(),
+        r["in_progress"].clone(),
+        r["overdue"].clone(),
+    )
+}
+
+/// A pushed snapshot of `host` with the watch of `session`: `unread` pending, last success `ago`.
+fn push_watch(rig: &PatrolRig, host: &str, session: &str, unread: u64, age: u64, ago: u64) {
+    let at = now();
+    let registration: String = rig
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT updated_at FROM claudecat_fleet_sessions_v2 WHERE host=?1 AND session=?2",
+            [host, session],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut snap = pushed_snapshot(at, host, age, vec![], vec![]);
+    snap.inbox.insert(
+        session.into(),
+        serde_json::from_value(json!({
+            "registration":registration,"board":"work","checked":at,"success":at-ago,
+            "deadline":at+180,"once":false,"target":"%7/codex","unread":unread,
+            "truncated":false,"no_receipt":false
+        }))
+        .unwrap(),
+    );
+    push_snapshot(&rig.db, &snap);
+}
+
+#[test]
+fn inbox_status_mixed_fleet_never_shows_zero_or_clear_for_what_is_unknown() {
+    let rig = list_rig();
+    exec(&rig.db, claudecat::fleet_store::CREATE_SQL);
+    exec(&rig.db, WATCH_DDL);
+    exec(&rig.db, ESC_DDL);
+    mark_asleep(&rig.db, "sleeping");
+    for host in ["current", "old", "stale", "sleeping", "off", "quiet"] {
+        let mut extra = vec!["--squad", "bsr", "--wake-on", "aib:work:alpha"];
+        if host == "off" {
+            extra.push("--disable");
+        }
+        register(&rig, host, "alpha", &extra);
+    }
+    exec(
+        &rig.db,
+        &format!(
+            "INSERT INTO claudecat_fleet_dispatch_escalations (board,id,escalated_at) VALUES ('work','',{})",
+            now()
+        ),
+    );
+    for (host, age, ago) in [
+        ("current", 0, 0),
+        ("stale", 86400, 0),
+        ("sleeping", 0, 0),
+        ("off", 0, 0),
+        ("quiet", 0, 86400),
+    ] {
+        push_watch(&rig, host, "alpha", 0, age, ago);
+    }
+    push_snapshot(&rig.db, &pushed_snapshot(now(), "old", 0, vec![], vec![]));
+    let (rows, err) = status_of(&rig, &[], &[]);
+    assert_eq!(rows.len(), 6);
+    assert_eq!(err, "");
+    let step = |h: &str| row_of(&rows, h, "alpha")["step"].clone();
+    assert_eq!(step("current"), "clear", "{rows:?}");
+    assert_eq!(step("old"), "not-watching");
+    assert_eq!(step("stale"), "stale-snapshot");
+    assert_eq!(step("sleeping"), "asleep");
+    assert_eq!(step("off"), "disabled");
+    assert_eq!(step("quiet"), "not-watching");
+    for host in ["old", "stale", "sleeping", "off"] {
+        assert!(row_of(&rows, host, "alpha")["unread"].is_null(), "{host}");
+    }
+    let c = row_of(&rows, "current", "alpha");
+    assert_eq!(c["dispatch"], "ok");
+    assert_eq!(c["dispatches"], json!([]));
+    assert_eq!(c["escalated"], 0);
+    assert!(c["oldest_waiting"].is_null());
+
+    // Work is never hidden by a delivery problem.
+    reply(&rig, vec![marked(1, &["alpha"], None, "open", None)]);
+    let (rows, _) = status_of(&rig, &[], &[]);
+    for host in ["current", "old", "stale", "sleeping", "off", "quiet"] {
+        let r = row_of(&rows, host, "alpha");
+        assert_eq!(counts(r), (json!(1), json!(0), json!(0)), "{r}");
+    }
+    assert_eq!(row_of(&rows, "current", "alpha")["step"], "awaiting");
+    assert_eq!(row_of(&rows, "off", "alpha")["step"], "disabled");
+    let w = &row_of(&rows, "current", "alpha")["oldest_waiting"];
+    assert_eq!(
+        (w["board"].as_str(), w["id"].as_u64()),
+        (Some("work"), Some(1))
+    );
+    assert!(w["since"].as_u64().unwrap() > 1_000_000_000_000);
+    let keys: Vec<_> = row_of(&rows, "current", "alpha")["dispatches"][0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "accepted_at",
+            "assignee",
+            "board",
+            "escalated",
+            "for",
+            "id",
+            "marked_at",
+            "overdue",
+            "state"
+        ]
+    );
+
+    let (rows, _) = status_of(&rig, &["--host", "off"], &[]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(status_of(&rig, &["--squad", "other"], &[]).0.len(), 0);
+    assert_eq!(status_of(&rig, &["--squad", "bsr"], &[]).0.len(), 6);
+
+    let o = rig
+        .command(&rig.db.stub.url, &["fleet", "inbox", "status"])
+        .env_remove("AIB_NAME")
+        .output()
+        .unwrap();
+    let out = text(&o.stdout);
+    assert!(
+        squeeze(out.lines().next().unwrap()).starts_with(
+            "HOST/SESSION TARGET MODE WATCH LAST_OK UNREAD ACCEPT DOING OVERDUE ESCALATED OLDEST ERROR SLEEP SNAPSHOT STEP"
+        ),
+        "{out}"
+    );
+    let line = squeeze(out.lines().find(|l| l.starts_with("current/")).unwrap());
+    assert!(line.ends_with("awaiting"), "{line}");
+    assert!(out.lines().last().unwrap().starts_with("? "), "{out}");
+    assert!(!out.contains("PRIVATE"));
+    assert!(rig.ssh_calls().is_empty());
+}
+
+#[test]
+fn inbox_status_attributes_one_each_assignee_and_group_names() {
+    let rig = list_rig();
+    register(&rig, "h1", "alpha", &["--group", "team"]);
+    register(
+        &rig,
+        "h2",
+        "beta",
+        &["--group", "team", "--aib-alias", "Bee"],
+    );
+    let both = |items: Vec<Value>| {
+        reply(&rig, items);
+        let (rows, _) = status_of(&rig, &[], &[]);
+        let a = counts(row_of(&rows, "h1", "alpha"));
+        let b = counts(row_of(&rows, "h2", "beta"));
+        ((a.0, a.1), (b.0, b.1))
+    };
+    let n = |x: u64, y: u64| (json!(x), json!(y));
+    assert_eq!(
+        both(vec![marked(1, &["TEAM"], None, "open", None)]),
+        (n(1, 0), n(1, 0))
+    );
+    // open to two sessions by name, then taken by one
+    assert_eq!(
+        both(vec![marked(1, &["alpha", "beta"], None, "open", None)]),
+        (n(1, 0), n(1, 0))
+    );
+    assert_eq!(
+        both(vec![marked(
+            1,
+            &["alpha", "beta"],
+            None,
+            "accepted",
+            Some("beta")
+        )]),
+        (n(0, 0), n(0, 1))
+    );
+    assert_eq!(
+        both(vec![marked(1, &["team"], None, "accepted", Some("bee"))]),
+        (n(0, 0), n(0, 1))
+    );
+    // nobody registered has the assignee: it stays with the addressees
+    assert_eq!(
+        both(vec![marked(
+            1,
+            &["team"],
+            None,
+            "accepted",
+            Some("stranger")
+        )]),
+        (n(0, 1), n(0, 1))
+    );
+    // ... but a registered row outside the filter takes it away from them
+    reply(
+        &rig,
+        vec![marked(1, &["team"], None, "accepted", Some("bee"))],
+    );
+    let (rows, _) = status_of(&rig, &["--host", "h1"], &[]);
+    assert_eq!(rows[0]["in_progress"], 0);
+    assert_eq!(
+        both(vec![
+            marked(
+                2,
+                &["alpha", "beta"],
+                Some("alpha"),
+                "accepted",
+                Some("alpha")
+            ),
+            marked(2, &["alpha", "beta"], Some("beta"), "open", None),
+            marked(3, &["alpha"], None, "done", Some("alpha")),
+            marked(4, &["alpha"], None, "cancelled", None),
+            // whole names only
+            marked(5, &["alph", "alpha2"], None, "open", None),
+        ]),
+        (n(0, 1), n(1, 0))
+    );
+}
+
+#[test]
+fn inbox_status_asks_once_in_chunks_of_32_names_and_dedupes() {
+    let rig = list_rig();
+    for i in 0..40 {
+        register(&rig, "h", &format!("s{i:02}"), &[]);
+    }
+    reply(&rig, vec![marked(1, &["s39"], None, "open", None)]);
+    let (rows, _) = status_of(&rig, &[], &[]);
+    assert_eq!(row_of(&rows, "h", "s39")["awaiting_acceptance"], 1);
+    assert_eq!(row_of(&rows, "h", "s00")["awaiting_acceptance"], 0);
+    let calls = std::fs::read_to_string(rig.path_of("calls")).unwrap();
+    let sizes: Vec<_> = calls
+        .lines()
+        .map(|l| l.split(' ').nth(5).unwrap().split(',').count())
+        .collect();
+    assert_eq!(sizes, [32, 8], "{calls}");
+    assert!(calls
+        .lines()
+        .all(|l| l.ends_with(" --json") && !l.contains("--all ")));
+
+    // one failed chunk fails every row
+    write_program(
+        &rig.path_of("bin/llm4cc"),
+        "#!/bin/sh\ncase \"$6\" in *s39*) exit 3;; esac\ncat \"$HOME/reply\"\n",
+    );
+    let (rows, _) = status_of(&rig, &[], &[]);
+    assert!(rows
+        .iter()
+        .all(|r| r["dispatch"] == "unavailable" && r["awaiting_acceptance"].is_null()));
+}
+
+#[test]
+fn inbox_status_shows_unknown_and_never_zero_when_the_dispatch_list_fails() {
+    let rig = list_rig();
+    register(&rig, "h", "alpha", &[]);
+    let check = |want: &str, envs: &[(&str, &str)]| {
+        let (rows, err) = status_of(&rig, &[], envs);
+        let r = &rows[0];
+        assert_eq!(r["dispatch"], want, "{r} {err}");
+        assert_eq!(counts(r), (Value::Null, Value::Null, Value::Null), "{r}");
+        assert!(
+            r["dispatches"].is_null() && r["oldest_waiting"].is_null(),
+            "{r}"
+        );
+        assert_ne!(r["step"], "clear");
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(err.contains(want), "{err}");
+    };
+    for (exit, want) in [
+        ("4", "unsupported"),
+        ("2", "unsupported"),
+        ("3", "unavailable"),
+    ] {
+        std::fs::write(rig.path_of("exit"), exit).unwrap();
+        check(want, &[]);
+    }
+    std::fs::remove_file(rig.path_of("exit")).unwrap();
+    std::fs::write(rig.path_of("reply"), "PRIVATE not json").unwrap();
+    check("unavailable", &[]);
+    std::fs::write(
+        rig.path_of("reply"),
+        json!({"truncated":true,"dispatches":[]}).to_string(),
+    )
+    .unwrap();
+    check("truncated", &[]);
+    reply(&rig, vec![marked(1, &["alpha"], None, "someday", None)]);
+    check("unavailable", &[]);
+    reply(
+        &rig,
+        vec![marked(1, &["alpha"], None, "accepted", Some("a\u{1b}[2J"))],
+    );
+    check("unavailable", &[]);
+    // whatever name the board takes must not blind the whole fleet
+    for name in ["-agent", "all"] {
+        reply(
+            &rig,
+            vec![marked(1, &["alpha"], None, "accepted", Some(name))],
+        );
+        let (rows, _) = status_of(&rig, &[], &[]);
+        assert_eq!(rows[0]["in_progress"], 1, "{name} {rows:?}");
+    }
+    std::fs::write(rig.path_of("hang"), "").unwrap();
+    let started = std::time::Instant::now();
+    check(
+        "unavailable",
+        &[("CLAUDECAT_DISPATCH_LIST_TIMEOUT_MS", "500")],
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}
+
+#[test]
+fn inbox_status_a_row_with_unresolved_names_does_not_break_the_others() {
+    let rig = list_rig();
+    register(&rig, "h", "alpha", &[]);
+    register(&rig, "h", "beta", &[]);
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_sessions_v2 SET env='{\"AIB_NAME\":\"bad name\"}' WHERE session='beta'",
+    );
+    reply(
+        &rig,
+        vec![marked(1, &["alpha", "beta"], None, "open", None)],
+    );
+    let (rows, _) = status_of(&rig, &[], &[]);
+    assert_eq!(row_of(&rows, "h", "alpha")["awaiting_acceptance"], 1);
+    let b = row_of(&rows, "h", "beta");
+    assert_eq!(counts(b), (Value::Null, Value::Null, Value::Null), "{b}");
+}
+
+fn watch_state(rig: &PatrolRig, jobs: Value) {
+    exec(&rig.db, WATCH_DDL);
+    exec(
+        &rig.db,
+        &format!(
+            "INSERT OR REPLACE INTO claudecat_fleet_dispatch_watch VALUES ('work',{})",
+            sql_text(&json!({"cursor":5,"jobs":jobs}).to_string())
+        ),
+    );
+}
+
+fn job(id: u64, host: &str, session: &str, posted: u64) -> Value {
+    json!({"id":id,"squad":"bsr","host":host,"session":session,"to":session,"sender":"boss","posted":posted})
+}
+
+#[test]
+fn inbox_status_overdue_counts_marks_and_text_jobs_and_the_mark_wins() {
+    let rig = list_rig();
+    exec(&rig.db, claudecat::fleet_store::CREATE_SQL);
+    push_snapshot(&rig.db, &pushed_snapshot(now(), "h", 0, vec![], vec![]));
+    register(&rig, "h", "alpha", &[]);
+    let overdue = |envs: &[(&str, &str)]| {
+        let (rows, err) = status_of(&rig, &[], envs);
+        (rows[0]["overdue"].clone(), rows[0]["step"].clone(), err)
+    };
+    // no watch table: unknown
+    assert!(overdue(&[]).0.is_null());
+    watch_state(&rig, json!([job(7, "h", "alpha", 100)]));
+    reply(
+        &rig,
+        vec![old_mark(marked(1, &["alpha"], None, "open", None), 2000)],
+    );
+    let (n, step, _) = overdue(&[]);
+    assert_eq!((n, step), (json!(2), json!("overdue")));
+    // not yet past a longer timeout
+    assert_eq!(overdue(&[("CLAUDECAT_DISPATCH_TIMEOUT_SECS", "4000")]).0, 1);
+    // a job under the timeout does not count
+    watch_state(&rig, json!([job(7, "h", "alpha", now())]));
+    assert_eq!(overdue(&[]).0, 1);
+    // the mark wins over the job of the same message: open and past due once, accepted none,
+    // done none
+    watch_state(&rig, json!([job(1, "h", "alpha", 100)]));
+    assert_eq!(overdue(&[]).0, 1);
+    reply(
+        &rig,
+        vec![old_mark(
+            marked(1, &["alpha"], None, "accepted", Some("alpha")),
+            2000,
+        )],
+    );
+    assert_eq!(overdue(&[]).0, 0);
+    reply(
+        &rig,
+        vec![marked(1, &["alpha"], None, "done", Some("alpha"))],
+    );
+    assert_eq!(overdue(&[]).0, 0);
+    assert!(std::fs::read_to_string(rig.path_of("calls"))
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .contains(" --all "));
+    let (n, _, err) = overdue(&[("CLAUDECAT_DISPATCH_TIMEOUT_SECS", "soon")]);
+    assert!(n.is_null());
+    assert!(
+        err.contains("invalid CLAUDECAT_DISPATCH_TIMEOUT_SECS"),
+        "{err}"
+    );
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_dispatch_watch SET state='nonsense'",
+    );
+    assert!(overdue(&[]).0.is_null());
+}
+
+fn escalation(rig: &PatrolRig, id: u64, host: &str, session: &str) {
+    exec(
+        &rig.db,
+        &format!(
+            "INSERT INTO claudecat_fleet_dispatch_escalations VALUES ('work','{id}',{},{},'bsr','{session}','boss',1,2,'sent',NULL)",
+            sql_text(host),
+            sql_text(session)
+        ),
+    );
+}
+
+fn covered(rig: &PatrolRig, board: &str, at: u64) {
+    exec(
+        &rig.db,
+        &format!(
+            "DELETE FROM claudecat_fleet_dispatch_escalations WHERE board='{board}' AND id='';
+             INSERT INTO claudecat_fleet_dispatch_escalations (board,id,escalated_at) VALUES ('{board}','',{at})"
+        ),
+    );
+}
+
+#[test]
+fn inbox_status_escalated_needs_the_table_and_a_fresh_record_of_every_board() {
+    let rig = list_rig();
+    exec(&rig.db, claudecat::fleet_store::CREATE_SQL);
+    push_snapshot(&rig.db, &pushed_snapshot(now(), "h", 0, vec![], vec![]));
+    register(
+        &rig,
+        "h",
+        "alpha",
+        &["--squad", "bsr", "--wake-on", "aib:work:alpha"],
+    );
+    register(
+        &rig,
+        "i",
+        "beta",
+        &["--squad", "bsr", "--wake-on", "aib:other:beta"],
+    );
+    register(&rig, "h", "solo", &[]);
+    exec(&rig.db, WATCH_DDL);
+    let escalated = || {
+        let (rows, _) = status_of(&rig, &[], &[]);
+        let r = row_of(&rows, "h", "alpha");
+        assert!(row_of(&rows, "h", "solo")["escalated"].is_null());
+        (r["escalated"].clone(), r["step"].clone())
+    };
+    assert!(escalated().0.is_null(), "no table");
+    exec(&rig.db, ESC_DDL);
+    assert!(escalated().0.is_null(), "no coverage");
+    covered(&rig, "work", now());
+    assert!(
+        escalated().0.is_null(),
+        "one board of the squad is not covered"
+    );
+    covered(&rig, "other", now() - 86400);
+    assert!(escalated().0.is_null(), "stale coverage");
+    covered(&rig, "other", now());
+    assert_eq!(escalated().0, 0);
+    assert!(!std::fs::read_to_string(rig.path_of("calls"))
+        .unwrap()
+        .contains(" --all "));
+    escalation(&rig, 3, "h", "alpha");
+    escalation(&rig, 4, "h", "alpha");
+    escalation(&rig, 5, "h", "alpha");
+    escalation(&rig, 6, "h", "alpha");
+    escalation(&rig, 7, "i", "beta");
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_dispatch_escalations SET closed_at=3 WHERE id='6'",
+    );
+    reply(
+        &rig,
+        vec![
+            old_mark(marked(3, &["alpha"], None, "open", None), 9000),
+            marked(4, &["alpha"], None, "accepted", Some("alpha")),
+            marked(5, &["alpha"], None, "done", Some("alpha")),
+        ],
+    );
+    let (rows, _) = status_of(&rig, &[], &[]);
+    let r = row_of(&rows, "h", "alpha");
+    assert_eq!(
+        (r["escalated"].clone(), r["step"].clone()),
+        (json!(1), json!("escalated")),
+        "{r}"
+    );
+    let open = r["dispatches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == 3)
+        .unwrap();
+    assert_eq!(
+        (&open["escalated"], &open["overdue"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(
+        r["dispatches"].as_array().unwrap().len(),
+        2,
+        "done is never shown"
+    );
+    assert!(std::fs::read_to_string(rig.path_of("calls"))
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .contains(" --all "));
+    // with records to tell apart and no dispatch list, the number is unknown
+    std::fs::write(rig.path_of("exit"), "3").unwrap();
+    assert!(escalated().0.is_null());
+    std::fs::remove_file(rig.path_of("exit")).unwrap();
+
+    // status only ever reads
+    rig.db.ran.lock().unwrap().clear();
+    status_of(&rig, &[], &[]);
+    let ran = rig.db.ran.lock().unwrap();
+    assert!(!ran.is_empty());
+    assert!(ran.iter().all(|s| s.starts_with("SELECT ")), "{ran:?}");
+}
+
+/// A patrol rig with an overdue text dispatch to `alpha` waiting in the watch table.
+fn overdue_patrol(db: Sqlited) -> (PatrolRig, String) {
+    let rig = PatrolRig::on_store(claudecat::fleet_patrol::CREATE_PATROL_SQL, db);
+    let me = this_host();
+    rig.host(&me, "u@me");
+    rig.host("gpu", "u@gpu");
+    rig.host("nuc", "u@nuc");
+    assert_eq!(code(&rig.assign(".", "gpu")), 0);
+    register(
+        &rig,
+        "nuc",
+        "leader",
+        &["--squad", "bsr", "--flagship", "--wake-on", "aib:work:NUC"],
+    );
+    register(&rig, &me, "alpha", &["--squad", "bsr", "--disable"]);
+    watch_state(&rig, json!([job(3, &me, "alpha", 100)]));
+    std::fs::write(
+        rig.path_of("replies"),
+        json!({"board":"work","messages":[],"truncated":false}).to_string(),
+    )
+    .unwrap();
+    write_program(
+        &rig.path_of("bin/llm4cc"),
+        r#"#!/bin/sh
+case "$2" in
+read) cat "$HOME/replies";;
+pending) echo '{"boards":[{"board":"work","receipt":99}]}';;
+post) echo "$*" >> "$HOME/posts"; [ ! -e "$HOME/post-fails" ];;
+*) exit 4;;
+esac
+"#,
+    );
+    (rig, me)
+}
+
+fn patrol_once(rig: &PatrolRig) -> String {
+    let o = rig
+        .command(&rig.db.stub.url, &["fleet", "patrol"])
+        .env("CLAUDECAT_LLM4CC", rig.path_of("bin/llm4cc"))
+        .env("CLAUDECAT_DISPATCH_TIMEOUT_SECS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(code(&o), 0, "{} {}", text(&o.stdout), text(&o.stderr));
+    text(&o.stderr)
+}
+
+type Record = (String, String, String, i64, Option<i64>);
+fn records(rig: &PatrolRig) -> Vec<Record> {
+    let db = rig.db.conn.lock().unwrap();
+    let mut s = db
+        .prepare("SELECT id, session, status, escalated_at, closed_at FROM claudecat_fleet_dispatch_escalations WHERE id<>''")
+        .unwrap();
+    let rows = s
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+#[test]
+fn inbox_dispatch_patrol_records_an_escalation_and_a_later_reply_closes_it() {
+    let (rig, _) = overdue_patrol(sqlited());
+    patrol_once(&rig);
+    let r = records(&rig);
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(
+        (r[0].0.as_str(), r[0].1.as_str(), r[0].2.as_str()),
+        ("3", "alpha", "sent")
+    );
+    assert!(r[0].4.is_none());
+    let ddl: String = rig
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE name='claudecat_fleet_dispatch_escalations'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    for word in ["PRIMARY", "UNIQUE", "NOT NULL", "CHECK"] {
+        assert!(!ddl.to_uppercase().contains(word), "{ddl}");
+    }
+    let covered = |rig: &PatrolRig| -> (i64, i64) {
+        rig.db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*), max(escalated_at) FROM claudecat_fleet_dispatch_escalations WHERE board='work' AND id=''",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(covered(&rig).0, 1);
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_dispatch_escalations SET escalated_at=1 WHERE id=''",
+    );
+    // a reply of another session closes nothing; the addressee's does
+    let say = |rig: &PatrolRig, id: u64, author: &str, body: &str| {
+        std::fs::write(
+            rig.path_of("replies"),
+            json!({"board":"work","messages":[{"id":id,"author":author,"body":body,"created_at":1000}],"truncated":false}).to_string(),
+        )
+        .unwrap();
+        patrol_once(rig);
+    };
+    say(&rig, 6, "stranger", "Re #3\nok");
+    assert!(records(&rig)[0].4.is_none());
+    assert_eq!(covered(&rig).0, 1, "one coverage row, updated");
+    assert!(covered(&rig).1 > 1);
+    say(&rig, 7, "alpha", "Re #3\nok");
+    assert!(records(&rig)[0].4.is_some());
+    assert_eq!(
+        std::fs::read_to_string(rig.path_of("posts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn inbox_dispatch_patrol_leaves_unconfirmed_when_the_post_fails_and_the_sender_may_cancel() {
+    let (rig, _) = overdue_patrol(sqlited());
+    std::fs::write(rig.path_of("post-fails"), "").unwrap();
+    let err = patrol_once(&rig);
+    assert!(err.contains("dispatch notice unconfirmed work #3"), "{err}");
+    assert_eq!(records(&rig)[0].2, "unconfirmed");
+    std::fs::write(
+        rig.path_of("replies"),
+        json!({"board":"work","messages":[{"id":8,"author":"boss","body":"Re #3\n取消","created_at":1000}],"truncated":false}).to_string(),
+    )
+    .unwrap();
+    patrol_once(&rig);
+    assert!(records(&rig)[0].4.is_some());
+}
+
+#[test]
+fn inbox_dispatch_patrol_posts_once_even_when_the_escalation_table_refuses_everything() {
+    let (rig, _) = overdue_patrol(faulty(|_, sql| {
+        sql.contains("claudecat_fleet_dispatch_escalations")
+            .then(|| "no such table".to_owned())
+    }));
+    let err = patrol_once(&rig);
+    patrol_once(&rig);
+    assert!(!err.contains("dispatch check"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(rig.path_of("posts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn inbox_status_step_takes_the_first_word_that_applies() {
+    let rig = list_rig();
+    exec(&rig.db, claudecat::fleet_store::CREATE_SQL);
+    exec(&rig.db, WATCH_DDL);
+    exec(&rig.db, ESC_DDL);
+    let hosts = ["busy", "gone", "failed", "unread", "fresh", "plain"];
+    for host in hosts {
+        register(&rig, host, "alpha", &["--aib-alias", &format!("at-{host}")]);
+    }
+    push_watch(&rig, "busy", "alpha", 2, 0, 0);
+    push_watch(&rig, "unread", "alpha", 2, 0, 0);
+    push_watch(&rig, "plain", "alpha", 0, 0, 0);
+    for (host, key, value) in [
+        ("failed", "error", json!("pending-unavailable")),
+        ("fresh", "no_receipt", json!(true)),
+    ] {
+        push_watch(&rig, host, "alpha", 0, 0, 0);
+        exec(
+            &rig.db,
+            &format!(
+                "UPDATE claudecat_fleet SET payload=json_set(payload,'$.inbox.alpha.{key}',json({})) WHERE host='{host}'",
+                sql_text(&value.to_string())
+            ),
+        );
+    }
+    mark_asleep(&rig.db, "nobody");
+    reply(
+        &rig,
+        vec![marked(1, &["at-busy"], None, "accepted", Some("at-busy"))],
+    );
+    let (rows, _) = status_of(&rig, &[], &[]);
+    let step = |h: &str| row_of(&rows, h, "alpha")["step"].clone();
+    assert_eq!(step("busy"), "in-progress", "{rows:?}");
+    assert_eq!(step("gone"), "no-snapshot");
+    assert_eq!(step("failed"), "read-failed");
+    assert_eq!(step("unread"), "unread");
+    assert_eq!(step("fresh"), "no-receipt");
+    // no squad: nobody can be escalated to, so it is never clear
+    assert_eq!(step("plain"), "unknown");
+}
+
+#[test]
+fn inbox_dispatch_patrol_that_loses_the_swap_neither_posts_nor_records() {
+    let updates = std::sync::atomic::AtomicUsize::new(0);
+    let (rig, _) = overdue_patrol(faulty(move |db, sql| {
+        // the first update stores the page; before the second, the one that takes the job,
+        // another patrol has moved the row on
+        if sql.starts_with("UPDATE claudecat_fleet_dispatch_watch")
+            && updates.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+        {
+            db.execute(
+                "UPDATE claudecat_fleet_dispatch_watch SET state='{\"cursor\":6,\"jobs\":[]}'",
+                [],
+            )
+            .unwrap();
+        }
+        None
+    }));
+    patrol_once(&rig);
+    assert!(!rig.path_of("posts").exists());
+    assert!(records(&rig).is_empty());
+}
+
+#[test]
+fn inbox_status_text_never_carries_control_characters_to_the_terminal() {
+    let rig = list_rig();
+    register(&rig, "h", "alpha", &[]);
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_sessions_v2 SET session='al' || char(27) || '[2J'",
+    );
+    let o = rig.run(&["fleet", "inbox", "status"]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    let out = text(&o.stdout) + &text(&o.stderr);
+    assert!(out.contains("al?[2J"), "{out:?}");
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+}

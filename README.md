@@ -264,7 +264,15 @@ claudecat fleet inbox watch --session ccgpu --stop
 
 查詢不推進使用者回條。投遞會沿用巡檢專用的 `claudecat-ensure` 讀者。回條缺失、結果截斷或查詢失敗時，保留已知待辦，輪詢端不主動送鍵。已讀、一般回覆和正式接單分開判定，現有巡檢的派工逾時未回覆提醒照舊。
 
-`status` 不逐台連線。遠端資料來自新版 `fleet push`，含收件目標、輪詢結果和最近一次投遞流程讀板紀錄（`board_read`），不含板文或終端內容。輪詢失聯而有配置巡檢時顯示 `patrol-fallback`，需搭配最近成功時間確認是否已補查。舊版、資料缺失、快照過期、允許睡眠、回條缺失或結果截斷時，未讀數顯示 `?` 或 JSON `null`。正式待接、處理中、逾時及已升級數量在看板提供可驗證接單資料前維持未知。
+`status` 不逐台連線。遠端資料來自新版 `fleet push`，含收件目標、輪詢結果和最近一次投遞流程讀板紀錄（`board_read`），不含板文或終端內容。輪詢失聯而有配置巡檢時顯示 `patrol-fallback`，需搭配最近成功時間確認是否已補查。舊版、資料缺失、快照過期、允許睡眠、回條缺失或結果截斷時，未讀數顯示 `?` 或 JSON `null`。待接、處理中、逾時、已升級的來源見下節。
+
+**`status` 的派工欄位**。只讀，不建表、不寫入、不移動回條、不用 SSH。文字表依序為 `HOST/SESSION TARGET MODE WATCH LAST_OK UNREAD ACCEPT DOING OVERDUE ESCALATED OLDEST ERROR SLEEP SNAPSHOT STEP`，`?`（JSON `null`）是沒有資料或來源讀不到，絕不以 0 代替。
+
+- **待接／處理中**（`awaiting_acceptance`、`in_progress`）：`llm4cc board dispatch list --all-boards --to …` 裡明確標記的派工，每次最多 32 個收件名，全部共用 20 秒期限。收件名與 `inbox` 查收用的相同，不分大小寫、整名比對。`one` 未接時算給每個被點名的 session，接單後算給接單人；接單人不在任何登記列時仍留在收件人名下。`each` 按各自名字計算。`done`、`cancelled` 不顯示。
+- **`dispatch`**：`ok`，`unsupported`（llm4cc 或看板 Worker 太舊），`unavailable`（連線、逾時、回覆無法解讀，或該列收件名解析不出），`truncated`。非 `ok` 時相關數字為 `null`，原因印在 stderr 一行。`dispatches` 只含板、編號、`for`、狀態、接單人、時間與 `overdue`／`escalated`，不含標題、作者、證據或內文。`oldest_waiting` 是最早的未接派工（`since` 為 epoch 毫秒）。
+- **逾時**（`overdue`）：未接的標記派工超過 `CLAUDECAT_DISPATCH_TIMEOUT_SECS`（預設 1800），加上巡檢仍在追蹤、超時的文字派工。同一板同一訊息有標記時以標記為準。已接單沒有期限。環境值無效、派工清單或追蹤表讀不到時為 `null`。
+- **已升級**（`escalated`）：巡檢升級時寫入新表 `claudecat_fleet_dispatch_escalations`（無任何 constraint，只由巡檢建立和寫入），之後收件人回覆或原派工者取消即結案。只算未結案且沒人接單、完成或取消的紀錄。沒有小隊、表讀不到，或小隊監看的任一板在 `report_stale_min` 內沒有新版巡檢完成檢查的紀錄時為 `null`。寫表失敗不影響通知。結案沒寫進去時仍會列為已升級，收件人再回覆一次即可。
+- **`step`**：依序取第一個符合的 `disabled`、`asleep`、`no-snapshot`、`stale-snapshot`（後兩者限遠端列）、`read-failed`、`escalated`、`overdue`、`awaiting`、`in-progress`、`unread`、`no-receipt`、`not-watching`（限期內沒有成功的監聽或讀板）、`unknown`（任一數字未知）、`clear`。只有所有數字都是已知的 0 才是 `clear`。停用、睡眠或快照過期的列仍保留看板上查得到的派工數字。
 
 #### 用 ilogpipe 判讀異常
 

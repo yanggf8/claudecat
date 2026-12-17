@@ -23,6 +23,127 @@ const WATCH: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_dispatch_watch(
 const DELIVERY: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_dispatch_delivery(
     board TEXT, id TEXT, host TEXT, session TEXT, status TEXT,
     PRIMARY KEY(board,id,host,session))";
+/// What the patrol escalated, for `fleet inbox status`. A row with id '' per board holds, in
+/// `escalated_at`, when a patrol that keeps this record last completed its check of that board.
+const ESCALATIONS: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_dispatch_escalations(
+    board TEXT, id TEXT, host TEXT, session TEXT, squad TEXT, \"to\" TEXT, sender TEXT,
+    posted INTEGER, escalated_at INTEGER, status TEXT, closed_at INTEGER)";
+
+/// Seconds after which a text or marked dispatch nobody took is overdue.
+pub(crate) fn timeout() -> Result<u64, &'static str> {
+    match std::env::var("CLAUDECAT_DISPATCH_TIMEOUT_SECS") {
+        Ok(s) => s
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or("invalid CLAUDECAT_DISPATCH_TIMEOUT_SECS"),
+        Err(_) => Ok(1800),
+    }
+}
+
+/// A text dispatch the patrol of `board` is still waiting on.
+pub(crate) struct TextJob {
+    pub board: String,
+    pub id: u64,
+    pub host: String,
+    pub session: String,
+    pub posted: u64,
+}
+/// The jobs of one stored watch state, `None` for a state that does not parse.
+pub(crate) fn text_jobs(board: &str, state: &str) -> Option<Vec<TextJob>> {
+    let watch: Watch = serde_json::from_str(state).ok()?;
+    Some(
+        watch
+            .jobs
+            .into_iter()
+            .map(|j| TextJob {
+                board: board.into(),
+                id: j.id,
+                host: j.host,
+                session: j.session,
+                posted: j.posted,
+            })
+            .collect(),
+    )
+}
+
+/// The compare-and-swap that takes `job` out of the watch row, and the record of it, which is
+/// written only where that swap took effect and no patrol has written it yet.
+fn escalate(board: &str, old: &str, next: &str, job: &Job, now: u64) -> Vec<Value> {
+    let id = job.id.to_string();
+    vec![
+        stmt(
+            "UPDATE claudecat_fleet_dispatch_watch SET state=? WHERE board=? AND state=?",
+            &[next, board, old],
+        ),
+        stmt(
+            "INSERT INTO claudecat_fleet_dispatch_escalations
+             (board,id,host,session,squad,\"to\",sender,posted,escalated_at,status)
+             SELECT ?,?,?,?,?,?,?,?,?,'unconfirmed'
+             WHERE EXISTS (SELECT 1 FROM claudecat_fleet_dispatch_watch WHERE board=? AND state=?)
+             AND NOT EXISTS (SELECT 1 FROM claudecat_fleet_dispatch_escalations
+                             WHERE board=? AND id=? AND host=? AND session=?)",
+            &[
+                board,
+                &id,
+                &job.host,
+                &job.session,
+                &job.squad,
+                &job.to,
+                &job.sender,
+                &job.posted.to_string(),
+                &now.to_string(),
+                board,
+                next,
+                board,
+                &id,
+                &job.host,
+                &job.session,
+            ],
+        ),
+    ]
+}
+/// The escalated jobs of `board` that no reply has closed; none where they cannot be read.
+fn unclosed<H: Http>(store: &Store<'_, H>, board: &str) -> Vec<Job> {
+    let Ok(res) = store.pipeline(vec![stmt(
+        "SELECT id, host, session, \"to\", sender FROM claudecat_fleet_dispatch_escalations
+         WHERE board=? AND closed_at IS NULL AND id<>''",
+        &[board],
+    )]) else {
+        return vec![];
+    };
+    rows_of(&res[0])
+        .iter()
+        .filter_map(|r| {
+            let text = |i| cell(r, i).text().map(String::from);
+            Some(Job {
+                id: text(0)?.parse().ok()?,
+                host: text(1)?,
+                session: text(2)?,
+                to: text(3)?,
+                sender: text(4)?,
+                squad: String::new(),
+                posted: 0,
+            })
+        })
+        .collect()
+}
+/// That a check of `board` was completed at `now`. Best effort.
+fn covered<H: Http>(store: &Store<'_, H>, board: &str, now: u64) {
+    let now = now.to_string();
+    let _ = store.pipeline(vec![
+        stmt(
+            "UPDATE claudecat_fleet_dispatch_escalations SET escalated_at=? WHERE board=? AND id=''",
+            &[&now, board],
+        ),
+        stmt(
+            "INSERT INTO claudecat_fleet_dispatch_escalations (board,id,escalated_at)
+             SELECT ?,'',? WHERE NOT EXISTS
+             (SELECT 1 FROM claudecat_fleet_dispatch_escalations WHERE board=? AND id='')",
+            &[board, &now, board],
+        ),
+    ]);
+}
 
 fn stmt(sql: &str, args: &[&str]) -> Value {
     json!({"type":"execute","stmt":{"sql":sql,"args":args.iter().map(|a|text_arg(a)).collect::<Vec<_>>()}})
@@ -67,6 +188,11 @@ struct Watch {
     /// Said once the cursor past their message is stored, by the patrol that stored it.
     #[serde(skip)]
     notes: Vec<String>,
+    /// Escalated jobs still waiting for a reply, and those this page's replies resolved.
+    #[serde(skip)]
+    escalated: Vec<Job>,
+    #[serde(skip)]
+    closed: Vec<Job>,
 }
 #[derive(Serialize, Deserialize)]
 struct Job {
@@ -166,6 +292,17 @@ fn answered(j: &Job, author: &str, rows: &[Listed], board: &str) -> bool {
         .is_some_and(|r| r.host == j.host && r.session == j.session)
         && candidates.next().is_none()
 }
+/// Whether the reply `line` of `author` to the message of `j` ends the wait for it: an answer of
+/// the addressee, or a cancel by the sender.
+fn resolves(j: &Job, author: &str, line: &str, rows: &[Listed], board: &str) -> bool {
+    let cancel = ["[cancel]", "[取消]", "取消", "撤回", "cancel"]
+        .iter()
+        .any(|p| {
+            line.get(..p.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(p))
+        });
+    answered(j, author, rows, board) || (cancel && author.eq_ignore_ascii_case(&j.sender))
+}
 impl Watch {
     fn observe(&mut self, m: Message, rows: &[Listed], board: &str, squads: &BTreeSet<&str>) {
         if m.id <= self.cursor {
@@ -178,17 +315,13 @@ impl Watch {
         let (parent, line) = headers(&m.body);
         if let Some(id) = parent {
             if !line.is_empty() {
-                let cancel = ["[cancel]", "[取消]", "取消", "撤回", "cancel"]
-                    .iter()
-                    .any(|p| {
-                        line.get(..p.len())
-                            .is_some_and(|s| s.eq_ignore_ascii_case(p))
-                    });
-                self.jobs.retain(|j| {
-                    j.id != id
-                        || !(answered(j, &m.author, rows, board)
-                            || (cancel && m.author.eq_ignore_ascii_case(&j.sender)))
-                });
+                self.jobs
+                    .retain(|j| j.id != id || !resolves(j, &m.author, line, rows, board));
+                let (closed, open) = std::mem::take(&mut self.escalated)
+                    .into_iter()
+                    .partition(|j| j.id == id && resolves(j, &m.author, line, rows, board));
+                self.escalated = open;
+                self.closed.extend::<Vec<_>>(closed);
             }
         } else if explicit(&m.body) {
             let mut said = BTreeSet::new();
@@ -320,6 +453,9 @@ fn check<H: Http>(
         return Err("wrong board".into());
     }
     page.messages.sort_by_key(|m| m.id);
+    // Nothing about the record of escalations may stop or repeat a notice: its errors are dropped.
+    let _ = store.pipeline(vec![execute(ESCALATIONS)]);
+    state.escalated = unclosed(store, board);
     let squads = rows
         .iter()
         .filter(|r| wake(r).is_some_and(|(b, _)| b == board))
@@ -331,6 +467,14 @@ fn check<H: Http>(
         } else {
             state.observe(m, rows, board, &squads)
         }
+    }
+    let now = crate::gate::unix_now().to_string();
+    for j in &state.closed {
+        let _ = store.pipeline(vec![stmt(
+            "UPDATE claudecat_fleet_dispatch_escalations SET closed_at=?
+             WHERE board=? AND id=? AND host=? AND session=? AND closed_at IS NULL",
+            &[&now, board, &j.id.to_string(), &j.host, &j.session],
+        )]);
     }
     let Some(mut version) = save(store, board, old.as_deref(), &state)? else {
         return Ok(());
@@ -385,9 +529,14 @@ fn check<H: Http>(
             break;
         }
         let job = state.jobs.remove(i);
-        let Some(next) = save(store, board, Some(&version), &state)? else {
+        let next = serde_json::to_string(&state).map_err(|_| "bad state")?;
+        let mut results = store
+            .pipeline_results(escalate(board, &version, &next, &job, now))?
+            .into_iter();
+        let swapped = results.next().ok_or("missing result")??;
+        if affected_rows(&swapped)? != 1 {
             return Ok(());
-        };
+        }
         version = next;
         let body = format!(
             "派工逾時未回覆 {board} #{} 收件名={} session={} delivery={status} receipt={receipt}",
@@ -400,7 +549,17 @@ fn check<H: Http>(
                 "fleet patrol: dispatch notice unconfirmed {board} #{} to {to}",
                 job.id
             );
+        } else {
+            let _ = store.pipeline(vec![stmt(
+                "UPDATE claudecat_fleet_dispatch_escalations SET status='sent'
+                 WHERE board=? AND id=? AND host=? AND session=?",
+                &[board, &job.id.to_string(), &job.host, &job.session],
+            )]);
         }
+    }
+    // Every job was looked at: the check of this board is complete.
+    if i >= state.jobs.len() {
+        covered(store, board, now);
     }
     Ok(())
 }
@@ -415,15 +574,12 @@ pub fn patrol(rows: Vec<Listed>, aib: Llm4cc) {
     if boards.is_empty() {
         return;
     }
-    let timeout = match std::env::var("CLAUDECAT_DISPATCH_TIMEOUT_SECS") {
-        Ok(s) => match s.parse::<u64>() {
-            Ok(n) if n > 0 => n,
-            _ => {
-                eprintln!("fleet patrol: invalid CLAUDECAT_DISPATCH_TIMEOUT_SECS");
-                return;
-            }
-        },
-        Err(_) => 1800,
+    let timeout = match timeout() {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("fleet patrol: {e}");
+            return;
+        }
     };
     let deadline = Instant::now() + WORK;
     let result = crate::fleet_cmd::run_phase("dispatch", BUDGET, BUDGET, move || {
@@ -442,5 +598,101 @@ pub fn patrol(rows: Vec<Listed>, aib: Llm4cc) {
     });
     if !matches!(result, Ok(true)) {
         eprintln!("fleet patrol: dispatch check incomplete")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    /// One statement, again while the other connection holds the file: SQLite answers BUSY at
+    /// once, without `busy_timeout`, to a statement that read before it wanted to write. Turso
+    /// runs the writes of two machines one after the other.
+    fn run(db: &Connection, q: &Value) -> usize {
+        let sql = q["stmt"]["sql"].as_str().unwrap();
+        let args: Vec<&str> = q["stmt"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["value"].as_str().unwrap())
+            .collect();
+        loop {
+            match db.execute(sql, rusqlite::params_from_iter(&args)) {
+                Ok(n) => return n,
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                    std::thread::yield_now()
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+    fn open(path: &std::path::Path) -> Connection {
+        let db = Connection::open(path).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        db
+    }
+    fn job() -> Job {
+        Job {
+            id: 3,
+            squad: "bsr".into(),
+            host: "h".into(),
+            session: "alpha".into(),
+            to: "alpha".into(),
+            sender: "boss".into(),
+            posted: 1,
+        }
+    }
+    fn count(db: &Connection) -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM claudecat_fleet_dispatch_escalations",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+    fn database(path: &std::path::Path) -> Connection {
+        let db = open(path);
+        db.execute_batch(&format!("{WATCH};{ESCALATIONS};"))
+            .unwrap();
+        db.execute(
+            "INSERT INTO claudecat_fleet_dispatch_watch VALUES('work','old')",
+            [],
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn two_patrols_at_once_escalate_once_and_record_once() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..50 {
+            let path = dir.path().join(format!("{round}.db"));
+            let db = database(&path);
+            let barrier = std::sync::Barrier::new(2);
+            let winners: usize = std::thread::scope(|s| {
+                let patrol = || {
+                    let db = open(&path);
+                    let q = escalate("work", "old", "new", &job(), 9);
+                    barrier.wait();
+                    let swapped = run(&db, &q[0]);
+                    run(&db, &q[1]);
+                    swapped
+                };
+                let (a, b) = (s.spawn(patrol), s.spawn(patrol));
+                a.join().unwrap() + b.join().unwrap()
+            });
+            assert_eq!((winners, count(&db)), (1, 1));
+        }
+    }
+
+    #[test]
+    fn a_lost_swap_leaves_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(&dir.path().join("lost.db"));
+        for q in escalate("work", "stale", "new", &job(), 9) {
+            assert_eq!(run(&db, &q), 0);
+        }
+        assert_eq!(count(&db), 0);
     }
 }

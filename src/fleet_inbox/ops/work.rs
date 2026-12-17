@@ -1,0 +1,423 @@
+//! What `status` knows about the work of each row: the marked dispatches `llm4cc` lists, the text
+//! dispatches the patrol is waiting on and those it escalated. It only reads. A number whose
+//! source cannot be read is `None`, never 0, and no message text is read into anything.
+use super::{select, Scope};
+use crate::fleet_dispatch::{text_jobs, timeout, TextJob};
+use crate::fleet_sessions::{is_aib_name, parse_wake_on, Listed};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+
+/// Names per `dispatch list` call.
+const CHUNK: usize = 32;
+/// Bound of all the `dispatch list` calls of one `status`.
+const DEADLINE: Duration = Duration::from_secs(20);
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum State {
+    Open,
+    Accepted,
+    Done,
+    Cancelled,
+}
+#[derive(Deserialize)]
+struct Item {
+    board: String,
+    id: u64,
+    #[serde(rename = "for")]
+    each: Option<String>,
+    to: Vec<String>,
+    state: State,
+    assignee: Option<String>,
+    marked_at: u64,
+    accepted_at: Option<u64>,
+}
+#[derive(Deserialize)]
+struct Reply {
+    truncated: bool,
+    dispatches: Vec<Item>,
+}
+
+fn has(names: &[String], name: &str) -> bool {
+    names.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+impl Item {
+    /// Whether the row of `mine` was asked, or took it: a mark of its own on that message.
+    fn concerns(&self, mine: &[String]) -> bool {
+        match &self.each {
+            Some(name) => has(mine, name),
+            None => {
+                self.to.iter().any(|n| has(mine, n))
+                    || self.assignee.as_ref().is_some_and(|a| has(mine, a))
+            }
+        }
+    }
+    /// Whether the item counts for the row of `mine`. A taken `one` is the assignee's, but stays
+    /// with its addressees where no row at all (`everyone`) has the assignee's name.
+    fn belongs(&self, mine: &[String], everyone: &[String]) -> bool {
+        match (&self.each, &self.assignee) {
+            (None, Some(a)) if self.state != State::Open && has(everyone, a) => has(mine, a),
+            (None, _) => self.to.iter().any(|n| has(mine, n)),
+            (Some(name), _) => has(mine, name),
+        }
+    }
+}
+
+/// `llm4cc board dispatch list` over `names`; `Err` is the word of `dispatch` for why not.
+fn list(names: &[String], all: bool) -> Result<Vec<Item>, &'static str> {
+    let llm = Scope::llm().map_err(|_| "unavailable")?;
+    let limit = std::env::var("CLAUDECAT_DISPATCH_LIST_TIMEOUT_MS")
+        .ok()
+        .filter(|_| std::env::var("CLAUDECAT_TEST_SEAMS").as_deref() == Ok("1"))
+        .and_then(|v| v.parse().ok())
+        .map_or(DEADLINE, Duration::from_millis);
+    let deadline = Instant::now() + limit;
+    let mut items = BTreeMap::new();
+    for chunk in names.chunks(CHUNK) {
+        let to = chunk.join(",");
+        let mut args = vec!["board", "dispatch", "list", "--all-boards", "--to", &to];
+        if all {
+            args.push("--all");
+        }
+        args.push("--json");
+        let mut query = llm.command(&args);
+        query
+            .env_remove("CLAUDECAT_FLEET_TOKEN")
+            .stdout(Stdio::piped());
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("unavailable");
+        }
+        let bytes = match crate::fleet_wake::run_with_timeout(query, left) {
+            Ok((Some(0), bytes)) => bytes,
+            // 4: the board's Worker is too old; 2: an llm4cc without the command
+            Ok((Some(2 | 4), _)) => return Err("unsupported"),
+            _ => return Err("unavailable"),
+        };
+        let reply: Reply = serde_json::from_slice(&bytes).map_err(|_| "unavailable")?;
+        if reply.truncated {
+            return Err("truncated");
+        }
+        for item in reply.dispatches {
+            // names reach the output, so they are held to what the board takes as a name
+            if [
+                Some(&item.board),
+                item.each.as_ref(),
+                item.assignee.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|n| !is_aib_name(n))
+            {
+                return Err("unavailable");
+            }
+            items.insert((item.board.clone(), item.id, item.each.clone()), item);
+        }
+    }
+    Ok(items.into_values().collect())
+}
+
+/// An escalation no reply has closed.
+struct Record {
+    board: String,
+    id: u64,
+    host: String,
+    session: String,
+}
+struct Escalations {
+    unclosed: Vec<Record>,
+    /// When a patrol last completed its check of each board.
+    covered: BTreeMap<String, u64>,
+}
+impl Escalations {
+    fn read() -> Option<Self> {
+        let rows = select("SELECT board, id, host, session, escalated_at FROM claudecat_fleet_dispatch_escalations WHERE closed_at IS NULL").ok()?;
+        let mut found = Self {
+            unclosed: vec![],
+            covered: BTreeMap::new(),
+        };
+        for r in rows {
+            let text = |i: usize| r[i]["value"].as_str().map(String::from);
+            let (board, id) = (text(0)?, text(1)?);
+            if id.is_empty() {
+                let at: u64 = text(4)?.parse().ok()?;
+                let latest = found.covered.entry(board).or_default();
+                *latest = at.max(*latest);
+            } else {
+                found.unclosed.push(Record {
+                    board,
+                    id: id.parse().ok()?,
+                    host: text(2)?,
+                    session: text(3)?,
+                });
+            }
+        }
+        Some(found)
+    }
+    fn of<'a>(&'a self, row: &'a Listed) -> impl Iterator<Item = &'a Record> {
+        self.unclosed
+            .iter()
+            .filter(|e| e.host == row.host && e.session == row.session)
+    }
+}
+fn jobs() -> Option<Vec<TextJob>> {
+    let rows = select("SELECT board, state FROM claudecat_fleet_dispatch_watch").ok()?;
+    let mut all = vec![];
+    for r in rows {
+        all.extend(text_jobs(r[0]["value"].as_str()?, r[1]["value"].as_str()?)?);
+    }
+    Some(all)
+}
+
+#[derive(Serialize)]
+pub(super) struct Listing {
+    board: String,
+    id: u64,
+    #[serde(rename = "for")]
+    each: Option<String>,
+    state: State,
+    assignee: Option<String>,
+    marked_at: u64,
+    accepted_at: Option<u64>,
+    overdue: Option<bool>,
+    escalated: Option<bool>,
+}
+#[derive(Serialize)]
+pub(super) struct Waiting {
+    board: String,
+    id: u64,
+    since: u64,
+}
+pub(super) struct Counts {
+    pub dispatch: &'static str,
+    pub dispatches: Option<Vec<Listing>>,
+    pub oldest_waiting: Option<Waiting>,
+    pub awaiting: Option<usize>,
+    pub in_progress: Option<usize>,
+    pub overdue: Option<usize>,
+    pub escalated: Option<usize>,
+}
+
+/// Everything read once for all the rows shown.
+pub(super) struct Work<'a> {
+    rows: &'a [Listed],
+    names: BTreeMap<(&'a str, &'a str), Vec<String>>,
+    everyone: Vec<String>,
+    items: Result<Vec<Item>, &'static str>,
+    jobs: Option<Vec<TextJob>>,
+    escalations: Option<Escalations>,
+    timeout: Result<u64, &'static str>,
+    now: u64,
+    stale: u64,
+}
+impl<'a> Work<'a> {
+    /// `stale` is the fleet's `report_stale_min` in seconds.
+    pub fn read(rows: &'a [Listed], shown: &[&'a Listed], now: u64, stale: u64) -> Self {
+        let mut names = BTreeMap::new();
+        let mut everyone = vec![];
+        for r in rows {
+            let key = (r.host.as_str(), r.session.as_str());
+            match Scope::addresses(r) {
+                Ok((_, to)) => {
+                    everyone.extend(to.iter().cloned());
+                    names.insert(key, to);
+                }
+                Err(_) => everyone.extend(super::names(r).unwrap_or(vec![r.session.clone()])),
+            }
+        }
+        let timeout = timeout();
+        let jobs = jobs();
+        let escalations = Escalations::read();
+        let mut seen = BTreeSet::new();
+        let asked: Vec<String> = shown
+            .iter()
+            .filter_map(|r| names.get(&(r.host.as_str(), r.session.as_str())))
+            .flatten()
+            .filter(|n| seen.insert(n.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        // Closed marks matter only where something could still be counted against them.
+        let all = shown.iter().any(|r| {
+            escalations
+                .as_ref()
+                .is_some_and(|e| e.of(r).next().is_some())
+                || timeout.is_ok_and(|t| {
+                    jobs.iter().flatten().any(|j| {
+                        j.host == r.host
+                            && j.session == r.session
+                            && now.saturating_sub(j.posted) >= t
+                    })
+                })
+        });
+        Self {
+            rows,
+            names,
+            everyone,
+            items: list(&asked, all),
+            jobs,
+            escalations,
+            timeout,
+            now,
+            stale,
+        }
+    }
+
+    /// Why a number of every row is unknown, one line each on stderr.
+    pub fn explain(&self) {
+        if let Err(e) = self.items {
+            let why = match e {
+                "unsupported" => "llm4cc or the board's Worker is too old",
+                "truncated" => "the list did not fit one reply",
+                _ => "llm4cc could not list them",
+            };
+            eprintln!("fleet inbox status: dispatch list {e}: {why}");
+        }
+        if let Err(e) = self.timeout {
+            eprintln!("fleet inbox status: {e}, overdue unknown");
+        }
+    }
+
+    pub fn of(&self, row: &Listed) -> Counts {
+        let mine = self.names.get(&(row.host.as_str(), row.session.as_str()));
+        let (dispatch, marks) = match (&self.items, mine) {
+            (Ok(items), Some(mine)) => ("ok", Some((items, mine))),
+            (Ok(_), None) => ("unavailable", None),
+            (Err(e), _) => (*e, None),
+        };
+        let past = |since_ms: u64| {
+            self.timeout
+                .ok()
+                .map(|t| (self.now * 1000).saturating_sub(since_ms) >= t.saturating_mul(1000))
+        };
+        let escalated = self.escalated(row, marks);
+        let listed: Option<Vec<&Item>> = marks.map(|(items, mine)| {
+            items
+                .iter()
+                .filter(|i| matches!(i.state, State::Open | State::Accepted))
+                .filter(|i| i.belongs(mine, &self.everyone))
+                .collect()
+        });
+        let count = |state| {
+            listed
+                .as_ref()
+                .map(|l| l.iter().filter(|i| i.state == state).count())
+        };
+        let overdue = (|| {
+            let (items, mine) = marks?;
+            let timeout = self.timeout.ok()?;
+            let marked = listed
+                .as_ref()?
+                .iter()
+                .filter(|i| i.state == State::Open && past(i.marked_at) == Some(true))
+                .count();
+            // a mark of this row's on the same message, in any state, replaces the job
+            let texts = self
+                .jobs
+                .as_ref()?
+                .iter()
+                .filter(|j| j.host == row.host && j.session == row.session)
+                .filter(|j| self.now.saturating_sub(j.posted) >= timeout)
+                .filter(|j| {
+                    !items
+                        .iter()
+                        .any(|i| i.board == j.board && i.id == j.id && i.concerns(mine))
+                })
+                .map(|j| (&j.board, j.id))
+                .collect::<BTreeSet<_>>()
+                .len();
+            Some(marked + texts)
+        })();
+        let oldest_waiting = listed.as_ref().and_then(|l| {
+            l.iter()
+                .filter(|i| i.state == State::Open)
+                .min_by_key(|i| (i.marked_at, i.id))
+                .map(|i| Waiting {
+                    board: i.board.clone(),
+                    id: i.id,
+                    since: i.marked_at,
+                })
+        });
+        let dispatches = listed.as_ref().map(|l| {
+            l.iter()
+                .map(|i| {
+                    let recorded = self
+                        .escalations
+                        .as_ref()
+                        .map(|e| e.of(row).any(|r| r.board == i.board && r.id == i.id));
+                    Listing {
+                        board: i.board.clone(),
+                        id: i.id,
+                        each: i.each.clone(),
+                        state: i.state,
+                        assignee: i.assignee.clone(),
+                        marked_at: i.marked_at,
+                        accepted_at: i.accepted_at,
+                        overdue: if i.state == State::Open {
+                            past(i.marked_at)
+                        } else {
+                            Some(false)
+                        },
+                        escalated: match recorded {
+                            Some(true) => Some(i.state == State::Open),
+                            Some(false) => escalated.map(|_| false),
+                            None => None,
+                        },
+                    }
+                })
+                .collect()
+        });
+        Counts {
+            dispatch,
+            awaiting: count(State::Open),
+            in_progress: count(State::Accepted),
+            dispatches,
+            oldest_waiting,
+            overdue,
+            escalated,
+        }
+    }
+
+    /// The unclosed escalations of the row nobody has taken up since, known only where a patrol
+    /// that records them has lately checked every board its squad watches.
+    fn escalated(&self, row: &Listed, marks: Option<(&Vec<Item>, &Vec<String>)>) -> Option<usize> {
+        let squad = row.squad.as_ref()?;
+        let found = self.escalations.as_ref()?;
+        let boards: BTreeSet<String> = self
+            .rows
+            .iter()
+            .filter(|r| r.squad.as_ref() == Some(squad))
+            .filter_map(|r| Some(parse_wake_on(r.wake_on.as_deref()?).ok()?.0))
+            .collect();
+        let fresh = |b: &String| {
+            found
+                .covered
+                .get(b)
+                .is_some_and(|&at| at <= self.now + 60 && self.now.saturating_sub(at) <= self.stale)
+        };
+        if boards.is_empty() || !boards.iter().all(fresh) {
+            return None;
+        }
+        let records: Vec<&Record> = found.of(row).collect();
+        if records.is_empty() {
+            return Some(0);
+        }
+        let (items, mine) = marks?;
+        Some(
+            records
+                .iter()
+                .filter(|r| {
+                    !items.iter().any(|i| {
+                        i.board == r.board
+                            && i.id == r.id
+                            && i.state != State::Open
+                            && i.concerns(mine)
+                    })
+                })
+                .count(),
+        )
+    }
+}
