@@ -8,6 +8,8 @@ import textwrap
 driver = Path(sys.argv[1]).resolve(strict=True)
 workflow = Path(".github/workflows/ci.yml").read_text()
 step = workflow.split("- name: Triage a red gate with ilogpipe", 1)[1]
+# GitHub decides this one, so only the source can be checked here.
+assert "if: ${{ !cancelled() }}\n" in step.split("        run: |", 1)[0]
 script = textwrap.dedent(step.split("        run: |", 1)[1].split("\n      - ", 1)[0])
 script = script.replace("${{ matrix.os }}", "offline")
 

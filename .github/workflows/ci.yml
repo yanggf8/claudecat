@@ -86,8 +86,10 @@ jobs:
       # Build the judge only on failure. Raw logs stay on the runner.
       # The standalone driver accepts only enumerated verdicts and sends
       # gate names, numeric exits and counts of fixed error categories.
+      # Not `always()`: a run cancelled by a newer push kills the gate it is in
+      # with a nonzero exit, which would be judged and posted as a red one.
       - name: Triage a red gate with ilogpipe
-        if: always()
+        if: ${{ !cancelled() }}
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           AI_BOARD_KEY: ${{ secrets.AI_BOARD_KEY }}
