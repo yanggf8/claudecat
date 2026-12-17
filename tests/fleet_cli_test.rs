@@ -20225,9 +20225,13 @@ fn acceptance_31_a_wake_put_off_by_a_running_patrol_is_not_history_to_it() {
     drop(lock);
     let o = desk.run(&["fleet", "ensure"]);
     assert_eq!(code(&o), 0, "{} {}", text(&o.stdout), text(&o.stderr));
-    quiet_for(2);
-    desk.ensure();
-    assert_eq!(desk.lines("alpha").len(), 1, "{}", text(&o.stdout));
+    assert!(desk.keys("alpha").is_empty(), "history to the patrol");
+    for _ in 0..3 {
+        desk.deliver("alpha");
+        quiet_for(2);
+        desk.ensure();
+    }
+    assert_eq!(desk.lines("alpha").len(), 1, "unread to the watcher, once");
     assert!(desk.keys("beta").is_empty(), "no watcher: history");
 }
 

@@ -429,6 +429,12 @@ pub struct BoardState {
     /// file from before this has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_at: Option<u64>,
+    /// The cursor is the first sight's own, the newest message then, and no message for the
+    /// row has been dealt with since. A delivering watcher, which knows the reader's receipt,
+    /// puts such a cursor back to it once: unread mail is no history (#44). A file from before
+    /// this has none, and its cursor stands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub first_sight: bool,
 }
 
 impl WakeState {
@@ -2481,22 +2487,28 @@ pub(crate) fn watch_round(
         return Err("reserved reader".into());
     }
     // Before the target is looked at: a wake put off here must not leave the board to the
-    // patrol's first sight, which takes everything on it for history (#44).
-    if state
-        .boards
-        .get(&row.session)
-        .is_none_or(|b| b.board != board)
-    {
-        state.boards.insert(
-            row.session.clone(),
-            BoardState {
-                board,
-                cursor: receipt,
-                pending: None,
-                told: None,
-                notify_at: None,
-            },
-        );
+    // patrol's first sight, which takes everything on it for history (#44). Where that first
+    // sight came before (it held the lock, or the mail was there already), its cursor goes back
+    // to the receipt, once.
+    match state.boards.get_mut(&row.session) {
+        Some(b) if b.board == board => {
+            if std::mem::take(&mut b.first_sight) {
+                b.cursor = b.cursor.min(receipt);
+            }
+        }
+        _ => {
+            state.boards.insert(
+                row.session.clone(),
+                BoardState {
+                    board,
+                    cursor: receipt,
+                    pending: None,
+                    told: None,
+                    notify_at: None,
+                    first_sight: false,
+                },
+            );
+        }
     }
     let procs = env.procs.snapshot();
     let target =
@@ -2524,7 +2536,8 @@ pub(crate) fn watch_round(
 /// One round of the row's board wake (`wake_on`), for a claude that is idle with no live
 /// episode or dialog. The board is read from the cursor kept in the state file (by the row's
 /// session, so that a `set` does not lose it) — the first sight of a board sets the cursor to
-/// its newest message and wakes nothing, for history is never woken for — and the messages for
+/// its newest message and wakes nothing, for history is never woken for (a delivering watcher
+/// puts that first cursor back to the reader's receipt, `watch_round`) — and the messages for
 /// the row (`is_for_row`) are woken as one batch, through `submit_nudge` with their own nudge.
 /// The nudge text is fixed for a batch: it is made of the board, the batch's first id, the
 /// row's `to` and, where the batch is judged by a receipt, that receipt with its reader
@@ -2606,26 +2619,8 @@ fn board_round(
     };
     let session = row.session.as_str();
     // the cursor of this board; another board (the row's `wake_on` was changed) starts afresh
-    let first = |state: &StateFile| state.boards.get(session).is_none_or(|b| b.board != board);
-    if first(state) {
-        // mail a watcher saw and could not deliver is not history (#44)
-        if let Some(receipt) =
-            crate::fleet_inbox::put_off(&env.paths.data_dir, row, &board, env.clock.now())
-        {
-            state.boards.insert(
-                session.to_owned(),
-                BoardState {
-                    board: board.to_owned(),
-                    cursor: receipt,
-                    pending: None,
-                    told: None,
-                    notify_at: None,
-                },
-            );
-        }
-    }
     let kept = state.boards.get(session).cloned();
-    let first_sight = first(state);
+    let first_sight = kept.as_ref().is_none_or(|b| b.board != board);
     let since = match &kept {
         Some(b) if !first_sight => Some(b.cursor),
         _ => None,
@@ -2666,6 +2661,7 @@ fn board_round(
                 pending: None,
                 told: None,
                 notify_at: None,
+                first_sight: true,
             },
         );
         log.line(None, BOARD_CURSOR_SET);
@@ -2698,6 +2694,10 @@ fn board_round(
     if addressed.is_empty() {
         set(state, past, None, None);
         return None;
+    }
+    // from the first message for the row on, the cursor is this wake's own
+    if let Some(b) = state.boards.get_mut(session) {
+        b.first_sight = false;
     }
     // the messages this read brought for the row mirror into the squad's
     // coordinator items (source ok, one received item each; a repeat round

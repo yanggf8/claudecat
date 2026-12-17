@@ -10274,6 +10274,7 @@ mod tests {
                 pending: None,
                 told: None,
                 notify_at: None,
+                first_sight: true,
             })
         );
         assert_eq!(wake_actions(&h), ["board-cursor-set"]);
@@ -10302,6 +10303,7 @@ mod tests {
                 pending: None,
                 told: None,
                 notify_at: None,
+                first_sight: false,
             })
         );
     }
@@ -11532,6 +11534,7 @@ mod tests {
                 }),
                 told: None,
                 notify_at: None,
+                first_sight: false,
             })),
             "the try was saved before the first key"
         );
@@ -12160,6 +12163,7 @@ mod tests {
                     reminders: 1,
                 }),
                 notify_at: None,
+                first_sight: false,
             },
         );
         let json = serde_json::to_string(&state).unwrap();
@@ -12846,6 +12850,7 @@ mod tests {
                 }),
                 told: None,
                 notify_at: None,
+                first_sight: false,
             },
         );
         let back: StateFile =
