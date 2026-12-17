@@ -9080,42 +9080,43 @@ fn boot_ensure_starts_the_server_through_systemd_run_and_closes_the_temporary_se
     // the server (kept by a session of its own for now), then the row's session: each in a scope
     let home = rig.home.path().to_string_lossy().into_owned();
     let shown = dir.to_string_lossy().into_owned();
-    assert_eq!(
-        rig.scoped_runs(),
-        vec![
-            [
-                "--user",
-                "--scope",
-                "tmux",
-                "-L",
-                rig.socket.as_str(),
-                "new-session",
-                "-d",
-                "-s",
-                "claudecat-boot",
-                "-c",
-                home.as_str()
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-            [
-                "--user",
-                "--scope",
-                "tmux",
-                "-L",
-                rig.socket.as_str(),
-                "new-session",
-                "-d",
-                "-s",
-                "bsr",
-                "-c",
-                shown.as_str()
-            ]
-            .map(str::to_owned)
-            .to_vec(),
-        ],
-        "{said:?}"
-    );
+    let mut expected = vec![
+        [
+            "--user",
+            "--scope",
+            "tmux",
+            "-L",
+            rig.socket.as_str(),
+            "new-session",
+            "-d",
+            "-s",
+            "claudecat-boot",
+            "-c",
+            home.as_str(),
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        [
+            "--user",
+            "--scope",
+            "tmux",
+            "-L",
+            rig.socket.as_str(),
+            "new-session",
+            "-d",
+            "-s",
+            "bsr",
+            "-c",
+            shown.as_str(),
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+    ];
+    // a host without systemd (a WSL distro that does not boot it) starts tmux directly
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        expected.clear();
+    }
+    assert_eq!(rig.scoped_runs(), expected, "{said:?}");
     // the temporary session is closed, the boot is done, and claude is up in the row's session
     assert!(
         !rig.has_session("claudecat-boot") && rig.has_session("bsr"),
@@ -9398,6 +9399,12 @@ fn a_socket_by_any_other_name_is_refused_and_the_seams_say_so() {
 #[cfg(target_os = "linux")]
 #[test]
 fn seams_are_ignored_without_their_gate() {
+    // Without systemd the binary does not use XDG_RUNTIME_DIR: on WSL it takes the machine's own
+    // runtime directory and ensure lock, which no test may touch.
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        eprintln!("SKIP: systemd is not booted on this machine");
+        return;
+    }
     let Some(tmux) = real_tmux() else {
         eprintln!("SKIP: tmux is not installed");
         return;
