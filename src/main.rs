@@ -878,12 +878,24 @@ fn main() {
                     squad,
                     flagship,
                 }),
-                Some(SessionsAction::Rm { host, session }) => {
-                    claudecat::fleet_cmd::sessions_rm(&host, &session)
-                }
-                Some(SessionsAction::Restart { host, session }) => {
-                    claudecat::fleet_cmd::sessions_restart(&host, &session)
-                }
+                Some(SessionsAction::Rm {
+                    host: target,
+                    session,
+                }) => claudecat::fleet_cmd::sessions_rm(
+                    host.as_deref(),
+                    squad_filter.as_deref(),
+                    &target,
+                    &session,
+                ),
+                Some(SessionsAction::Restart {
+                    host: target,
+                    session,
+                }) => claudecat::fleet_cmd::sessions_restart(
+                    host.as_deref(),
+                    squad_filter.as_deref(),
+                    &target,
+                    &session,
+                ),
             },
             Some(FleetAction::Ensure {
                 boot,

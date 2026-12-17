@@ -1826,10 +1826,39 @@ fn flagship_taken(what: &str, squad: &str, host: &str, session: &str) -> String 
     )
 }
 
+/// The `--host` and `--squad` of the listing, given before `rm` or `restart`: each only narrows
+/// the listing, so each is refused before anything is read, sent or typed — the refusal `set`
+/// makes (`sessions_set`), said for the subcommand it was given to.
+fn refuse_session_filters(
+    sub: &str,
+    filter: Option<&str>,
+    squad_filter: Option<&str>,
+) -> Option<i32> {
+    if filter.is_some() {
+        return Some(fail(&format!(
+            "fleet sessions {sub}: --host only narrows the list; it cannot be given with `{sub}` (the host is `{sub}`'s first argument)"
+        )));
+    }
+    if squad_filter.is_some() {
+        return Some(fail(&format!(
+            "fleet sessions {sub}: --squad only narrows the list; it cannot be given with `{sub}` (a squad is put on the row with `set`)"
+        )));
+    }
+    None
+}
+
 /// Delete one desired session. That stops future automatic starts only: a tmux session that is
 /// running now keeps running. The key is taken as given, so a row that breaks a rule can go.
-pub fn sessions_rm(host: &str, session: &str) -> i32 {
+pub fn sessions_rm(
+    filter: Option<&str>,
+    squad_filter: Option<&str>,
+    host: &str,
+    session: &str,
+) -> i32 {
     let what = "sessions rm";
+    if let Some(code) = refuse_session_filters("rm", filter, squad_filter) {
+        return code;
+    }
     let host = match check_key("SESSION", session).and_then(|()| host_arg(host)) {
         Ok(h) => h,
         Err(e) => return fail(&format!("fleet {what}: {e}")),
@@ -1851,8 +1880,16 @@ pub fn sessions_rm(host: &str, session: &str) -> i32 {
 /// or name). This machine only — `.` or this machine's own name; another host is refused
 /// here, naming the machine to run it on. A busy claude or one with a dialog waiting is
 /// refused under the ensure lock, with nothing typed (`fleet_ensure::restart_before_ensure`).
-pub fn sessions_restart(host: &str, session: &str) -> i32 {
+pub fn sessions_restart(
+    filter: Option<&str>,
+    squad_filter: Option<&str>,
+    host: &str,
+    session: &str,
+) -> i32 {
     let what = "sessions restart";
+    if let Some(code) = refuse_session_filters("restart", filter, squad_filter) {
+        return code;
+    }
     let host = match check_key("SESSION", session).and_then(|()| host_arg(host)) {
         Ok(h) => h,
         Err(e) => return fail(&format!("fleet {what}: {e}")),

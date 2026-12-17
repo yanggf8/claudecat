@@ -13318,6 +13318,88 @@ fn flagship_without_squad_and_a_squad_that_breaks_the_name_rule_are_argument_err
     );
 }
 
+/// Each filter of the listing (`--host`, `--squad`) placed before `rm`: refused, as `set`
+/// refuses them, leaving the row there and sending nothing.
+#[test]
+fn the_listing_filters_before_rm_are_refused_and_the_row_stays() {
+    let db = sqlited();
+    let (code, _, err) = set_in(&db, "nuc", "bsrnuc", &["--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    // the row's own squad and its own host are refused too: no filter narrows which row
+    // `rm` takes, not even one the row is in
+    for (flag, value) in [
+        ("--squad", "saleslead"),
+        ("--squad", "bsr"),
+        ("--host", "gpu"),
+        ("--host", "nuc"),
+    ] {
+        let seen = db.stub.requests.lock().unwrap().len();
+        let o = run(
+            &db.stub,
+            &["fleet", "sessions", flag, value, "rm", "nuc", "bsrnuc"],
+        );
+        let err = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{flag} {value}: {err}");
+        assert!(
+            err.trim().starts_with("fleet sessions rm: ")
+                && err.contains(&format!("{flag} only narrows the list")),
+            "{flag} {value}: {err}"
+        );
+        assert!(o.stdout.is_empty(), "{flag} {value}: {}", text(&o.stdout));
+        assert_eq!(
+            db.stub.requests.lock().unwrap().len(),
+            seen,
+            "{flag} {value}: nothing was sent"
+        );
+        assert_eq!(
+            squads_listed(&db, &[]),
+            vec![("nuc".into(), "bsrnuc".into(), json!("bsr"), json!(false))],
+            "{flag} {value}: the row is still there"
+        );
+    }
+    // without a filter the row still goes
+    let o = run(&db.stub, &["fleet", "sessions", "rm", "nuc", "bsrnuc"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert_eq!(
+        text(&o.stdout).trim(),
+        "removed: nuc bsrnuc (no future automatic start; a running session is not stopped)"
+    );
+    assert!(squads_listed(&db, &[]).is_empty());
+}
+
+/// The same filters placed before `restart`: refused the same way. The host is not this
+/// machine (never `.`), so even a run that got past the refusal could never type into a real
+/// tmux of this one.
+#[test]
+fn the_listing_filters_before_restart_are_refused_and_nothing_is_sent() {
+    let db = sqlited();
+    for (flag, value) in [
+        ("--squad", "saleslead"),
+        ("--squad", "bsr"),
+        ("--host", "gpu"),
+        ("--host", "nuc"),
+    ] {
+        let seen = db.stub.requests.lock().unwrap().len();
+        let o = run(
+            &db.stub,
+            &["fleet", "sessions", flag, value, "restart", "nuc", "bsrnuc"],
+        );
+        let err = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{flag} {value}: {err}");
+        assert!(
+            err.trim().starts_with("fleet sessions restart: ")
+                && err.contains(&format!("{flag} only narrows the list")),
+            "{flag} {value}: {err}"
+        );
+        assert!(o.stdout.is_empty(), "{flag} {value}: {}", text(&o.stdout));
+        assert_eq!(
+            db.stub.requests.lock().unwrap().len(),
+            seen,
+            "{flag} {value}: nothing was sent"
+        );
+    }
+}
+
 #[test]
 fn a_squad_has_one_flagship_and_set_names_the_one_it_has() {
     let db = sqlited();
