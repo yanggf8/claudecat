@@ -550,6 +550,128 @@ fn command_estimate(command: &str, cfg: &Config) -> Estimate {
     estimate
 }
 
+/// Whether a word carries a command or process substitution: what could take any time before the
+/// Gradle run, wherever the shell runs it. The markers survive `lex`'s quoting (only the quote
+/// characters themselves are dropped), so the words are enough here; the one text `lex` drops --
+/// a heredoc body -- is refused outright in `gradle_starts_at_once`.
+fn substitution(word: &str) -> bool {
+    word.contains("$(") || word.contains('`') || word.contains("<(") || word.contains(">(")
+}
+
+/// Whether a word names `gradle` or a `gradlew*` script: `(gradle`, `./gradlew`, `gradlew.sh` and
+/// the script `cd app && ./gradlew test` do, `gradle.log` does not.
+fn names_gradle(word: &str) -> bool {
+    word.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        .any(|name| name == "gradle" || name.starts_with("gradlew"))
+}
+
+/// Whether the command a segment runs is known only to the shell: a variable or a glob in the
+/// place of its name, also behind a keyword or an opening parenthesis (`do $g test`, `./gradl*`).
+/// Elsewhere in the segment they are only arguments, as in `echo $?`.
+fn unknown_command(words: &[String]) -> bool {
+    let mut words = words;
+    while let Some((first, rest)) = words.split_first() {
+        let keyword = matches!(
+            first.as_str(),
+            "do" | "then" | "else" | "elif" | "if" | "while" | "until" | "time" | "!" | "{" | "("
+        );
+        if !keyword {
+            break;
+        }
+        words = rest;
+    }
+    words.get(command_index(words)).is_some_and(|command| {
+        command.contains(['$', '*', '?']) || (command.contains('[') && !command.starts_with('['))
+    })
+}
+
+/// Commands that take no time to speak of, so the Gradle run after them starts with the command
+/// the hook allowed. Anything else -- `sleep`, `git pull`, `source` -- may hold it up.
+const INSTANT_COMMANDS: [&str; 13] = [
+    "cd", "pushd", "popd", "export", "unset", "set", "umask", "ulimit", "true", ":", "echo",
+    "printf", "pwd",
+];
+
+/// Whether a segment cannot put off what follows it: empty, only assignments and redirections, or
+/// an instant command. `command_index` looks through the wrappers, so `timeout 600 …` reaches its
+/// command at once (a timeout caps, it does not wait); anything unrecognised is not instant.
+fn instant_segment(words: &[String]) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    let mut i = 0;
+    while i < words.len() {
+        if assignment(&words[i]) {
+            i += 1;
+        } else if let Some(n) = redirection(&words[i]) {
+            i += n;
+        } else {
+            break;
+        }
+    }
+    i >= words.len()
+        || words
+            .get(command_index(words))
+            .is_some_and(|c| INSTANT_COMMANDS.contains(&basename(c)))
+}
+
+/// Whether the command text shows its one Gradle run starting the moment the hook allows the whole
+/// command: what `reserved` needs, beside the start-up grace and the client JVMs, before it
+/// releases a Gradle-only admission early. The row's `ts` is stamped when the whole command is
+/// allowed, so with no client JVM in sight "finished" and "not started yet" look the same; a run
+/// reached only after a sleep, a pull, a second Gradle run or a substitution is held for the whole
+/// warm-up window, as a cargo row is. What follows the Gradle segment does not matter. When
+/// unsure, false.
+fn gradle_starts_at_once(command: &str) -> bool {
+    // A heredoc's body is dropped by `lex`, so a substitution (or a second Gradle run) inside one
+    // is invisible to the checks below: any `<<` in the text is held.
+    if command.contains("<<") {
+        return false;
+    }
+    // The shell deletes a backslash-newline, `lex` keeps the newline: joined first, or it would
+    // split a `$(` in two.
+    let Some(tokens) = lex(&command.replace("\\\n", "")) else {
+        return false;
+    };
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut segment: Vec<String> = Vec::new();
+    for token in tokens.iter().chain(std::iter::once(&ShellToken::Separator)) {
+        match token {
+            ShellToken::Word(word) => segment.push(word.clone()),
+            ShellToken::Separator => segments.push(std::mem::take(&mut segment)),
+        }
+    }
+    let mut gradle = None;
+    for (i, segment) in segments.iter().enumerate() {
+        if segment_toolchain(segment) == Some(Toolchain::Gradle) {
+            if gradle.is_some() {
+                return false; // a second Gradle run can still be ahead
+            }
+            gradle = Some(i);
+        }
+    }
+    let Some(gradle) = gradle else {
+        return false;
+    };
+    // A later run `segment_toolchain` does not see: behind a keyword, a parenthesis or `bash -c`,
+    // or under a name only the shell knows. A script of another name that runs Gradle is not seen.
+    if segments[gradle + 1..]
+        .iter()
+        .any(|segment| unknown_command(segment) || segment.iter().any(|word| names_gradle(word)))
+    {
+        return false;
+    }
+    // Every segment before the Gradle one is instant, and no word up to and including it carries
+    // a substitution; the words after it are that run's own tail.
+    segments[..gradle]
+        .iter()
+        .all(|segment| instant_segment(segment))
+        && segments[..=gradle]
+            .iter()
+            .flatten()
+            .all(|word| !substitution(word))
+}
+
 /// Estimate of an argv (a `gate run` command or a holder's), looking through `sh -c "..."`.
 fn argv_estimate(argv: &[String], cfg: &Config) -> Estimate {
     let mut estimate = Estimate::default();
@@ -1355,6 +1477,7 @@ fn reserved(s: &Snapshot, cfg: &Config, now: u64) -> Reservation {
     let finished = |a: &Admission| {
         s.gradle_clients == Some(0)
             && a.toolchains == [Toolchain::Gradle]
+            && a.starts_at_once
             && now.saturating_sub(a.ts) >= cfg.gradle_client_grace_secs
     };
     for admission in &s.admissions {
@@ -1379,6 +1502,10 @@ fn one() -> u64 {
 
 fn is_one(n: &u64) -> bool {
     *n == 1
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// A denial of `gate check` or `gate run` goes into the deny log like a hook's, so that the log
@@ -1406,6 +1533,12 @@ struct Admission {
     /// fork, and it is written only when it differs, so such rows stay in the old shape.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     gradle_forks: u64,
+    /// Whether the command text shows the row's single Gradle run starting the moment the hook
+    /// allowed the whole command (see `gradle_starts_at_once`): only such a row may be released
+    /// early on the start-up grace and the client JVMs alone. A row without the field (written
+    /// before it existed) reads false, so it is held: the safe direction.
+    #[serde(default, skip_serializing_if = "is_false")]
+    starts_at_once: bool,
 }
 
 impl Admission {
@@ -1424,9 +1557,12 @@ const ADMISSION_LOCK_BUDGET: Duration = Duration::from_millis(50);
 const ADMISSION_CLOCK_SLACK_SECS: u64 = 5;
 
 /// How long a Gradle-only admission is held whatever the processes say: the time `./gradlew` takes
-/// to start its client JVM. Past it, an admission with no Gradle client left has finished, and its
-/// memory is MemAvailable's again -- holding it to the end of the warm-up window refused the next
-/// build for up to a minute after a short one.
+/// to start its client JVM. Past it, an admission whose command shows its Gradle run starting with
+/// the whole command (`starts_at_once`) and with no Gradle client left has finished, and its memory
+/// is MemAvailable's again -- holding it to the end of the warm-up window refused the next build
+/// for up to a minute after a short one. A row that cannot show it (one written by an older build,
+/// or a command like `sleep 30 && ./gradlew test`) is held for the whole warm-up window, as a cargo
+/// row is: with no client in sight, "finished" and "not started yet" look the same.
 const GRADLE_CLIENT_GRACE_SECS: u64 = 10;
 
 /// Admissions younger than the warm-up window; unparsable lines are skipped.
@@ -2921,6 +3057,7 @@ pub fn hook() -> i32 {
                 session: session.clone(),
                 toolchains: wanted.toolchains.clone(),
                 gradle_forks: wanted.gradle_forks,
+                starts_at_once: gradle_starts_at_once(&command),
             },
             unix_now(),
             cfg.reserve_warmup_secs,
@@ -3737,6 +3874,7 @@ mod estimate_tests {
             session: session.map(str::to_owned),
             toolchains: toolchains.to_vec(),
             gradle_forks,
+            starts_at_once: false,
         }
     }
 
@@ -3886,10 +4024,56 @@ mod estimate_tests {
     }
 
     #[test]
+    fn gradle_runs_start_at_once_only_when_the_text_shows_it() {
+        let at_once = gradle_starts_at_once;
+        // The single Gradle run starts the moment the hook allows the whole command...
+        for command in [
+            "./gradlew test",
+            "cd app && ./gradlew test 2>&1 | tail -40",
+            "JAVA_HOME=/x ./gradlew build",
+            "timeout 600 ./gradlew test",
+            "export A=b; ./gradlew check",
+            "./gradlew test | tee gradle.log",
+            "./gradlew test; [ -f build.log ] && cat build.log",
+            "./gradlew test > build.log 2>&1; echo \"exit $?\"",
+            "./gradlew test \\\n  --info",
+        ] {
+            assert!(at_once(command), "{command}");
+        }
+        // ...and anything that may reach its Gradle run later -- or leave it unclear -- is held.
+        for command in [
+            "sleep 30 && ./gradlew test",
+            "git pull && ./gradlew test",
+            "./gradlew build && ./gradlew test",
+            "cd $(sleep 30; pwd) && ./gradlew test",
+            "cd `pwd` && ./gradlew test",
+            "for i in 1 2; do ./gradlew test; sleep 30; done",
+            "source x.sh && ./gradlew test",
+            "./gradlew build; for m in a b; do ./gradlew $m:test; done",
+            "./gradlew build && (gradle test)",
+            "./gradlew build && ./gradlew.sh test",
+            "./gradlew build && ./gradl* test",
+            "./gradlew build && ./[g]radlew test",
+            "g=./gradlew; ./gradlew build; sleep 30; \"$g\" test",
+            "./gradlew build; for m in a b; do $g $m:test; done",
+            "cd $(sleep 30) && ./gradlew test",
+            "cd $\\\n(sleep 30) && ./gradlew test",
+            "./gradlew build && bash -c 'cd app && ./gradlew test'",
+            "./gradlew test \"unterminated",
+            "cargo test",
+        ] {
+            assert!(!at_once(command), "{command}");
+        }
+    }
+
+    #[test]
     fn a_gradle_admission_is_released_once_no_gradle_client_is_left() {
         let cfg = config(16, 32_000);
         let mut snap = snapshot();
-        snap.admissions = vec![row(None, &[GRADLE], 2)];
+        // A row whose command shows its Gradle run starting with the whole command.
+        let mut admitted = row(None, &[GRADLE], 2);
+        admitted.starts_at_once = true;
+        snap.admissions = vec![admitted];
         let held = BTreeMap::from([(GRADLE, 2 * 3072)]);
         // Processes not read: held for the whole window, as before.
         assert_eq!(reserved(&snap, &cfg, 1030).memory, held);
@@ -3904,6 +4088,13 @@ mod estimate_tests {
         let after = reserved(&snap, &cfg, 1010);
         assert_eq!(after.memory, BTreeMap::new());
         assert_eq!((after.load, after.warming), (0.0, 0));
+        // The same listing and age, but the row cannot show its Gradle run starting with the
+        // command (an older build's, or `sleep 30 && ./gradlew test`): held for the whole
+        // warm-up window, since with no client in sight "finished" and "not started yet" look
+        // the same.
+        snap.admissions = vec![row(None, &[GRADLE], 2)];
+        assert_eq!(reserved(&snap, &cfg, 1030).memory, held);
+        assert_eq!(reserved(&snap, &cfg, 1030).warming, 1);
         // A row naming another toolchain too is not judged by Gradle clients alone.
         snap.admissions = vec![row(None, &[Toolchain::Cargo, GRADLE], 1)];
         assert_eq!(
@@ -4098,6 +4289,28 @@ mod estimate_tests {
         // The field scales Gradle only.
         let table = BTreeMap::from([(GRADLE, 2 * 3072), (CARGO, 1536)]);
         assert_eq!(reserved_rows(&[row(None, &[CARGO, GRADLE], 2)]), table);
+    }
+
+    #[test]
+    fn starts_at_once_is_written_only_when_true() {
+        // A row from before the field existed reads as held: the safe direction.
+        let old: Admission =
+            serde_json::from_str(r#"{"ts":1000,"session":null,"toolchains":["gradle"]}"#).unwrap();
+        assert!(!old.starts_at_once);
+        // False is not written, so such rows keep the old shape.
+        assert!(!serde_json::to_string(&row(None, &[GRADLE], 1))
+            .unwrap()
+            .contains("starts_at_once"));
+        // True round-trips.
+        let mut flagged = row(None, &[GRADLE], 1);
+        flagged.starts_at_once = true;
+        let text = serde_json::to_string(&flagged).unwrap();
+        assert!(text.contains(r#""starts_at_once":true"#), "{text}");
+        assert!(
+            serde_json::from_str::<Admission>(&text)
+                .unwrap()
+                .starts_at_once
+        );
     }
 
     #[test]

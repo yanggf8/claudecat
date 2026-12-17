@@ -91,9 +91,13 @@ agent 把重工跑得不擾民。
 - **預留（暖機窗內）**：剛起動（預設 60 秒，`CLAUDECAT_RESERVE_WARMUP_SECS`）的工作還沒把資源用出來，gate 先替它預留估計值；
   暖機後的實際用量已在 `load_1m` 與 `MemAvailable` 裡，不再重複預留。誰在預留：`gate run` 的持有者（登記在 gate 目錄的
   `run-<pid>-<隨機>.lock`，數量不設上限；換版前起動、還沒結束的舊 `slot-N`／`other-N`／`compiler-*.lock` 也算）加 hook 的放行紀錄。
-  - 提早放行：只含 Gradle 的 hook 放行紀錄，過了起動寬限（預設 10 秒，`CLAUDECAT_GRADLE_CLIENT_GRACE_SECS`）後，
+  - 提早放行：只含 Gradle 的 hook 放行紀錄，還要指令文字看得出它唯一的 Gradle run 在整串指令獲准時就立刻開跑（前面各段
+    只是指定值／重導向，或 `cd`、`export`、`echo`、`pwd` 這類即時指令；任何命令／程序替換 `$(`、反引號、`<(`、`>(`，
+    或 heredoc、lex 解析失敗，一律算可能拖延），過了起動寬限（預設 10 秒，`CLAUDECAT_GRADLE_CLIENT_GRACE_SECS`）後，
     若本 uid 已看不到 Gradle 用戶端 JVM（`GradleWrapperMain`／`GradleMain`，跟指令同生同死；daemon 與 worker 不算），
-    就視為跑完、不再預留。短的 Gradle 指令不會再把下一支擋滿整個暖機窗。
+    就視為跑完、不再預留。看不出來的（`sleep 30 && ./gradlew test`、`./gradlew build && ./gradlew test`，或舊版寫的列）
+    比照 cargo 按整個暖機窗預留：時間戳是整串指令獲准時蓋的，「沒有用戶端」也可能是「還沒輪到 Gradle」（#36）。
+    短的 Gradle 指令不會再把下一支擋滿整個暖機窗。
   - 記憶體：gradle 3072 MB、cargo 1536 MB、`other` 1024 MB（`CLAUDECAT_RESERVE_GRADLE_MB`、`CLAUDECAT_RESERVE_CARGO_MB`、
     `CLAUDECAT_RESERVE_OTHER_MB`）；`MemAvailable` 扣掉預留後不夠新指令的估計值就拒絕（`reserved`）。Gradle **測試**
     （gradle／gradlew 帶 `test` 或 `*:test` 任務；`-x test` 這類選項值不算）的 Gradle 預留是「fork 數 × 3072 MB」：fork 數取
@@ -105,7 +109,7 @@ agent 把重工跑得不擾民。
     （`CLAUDECAT_RESERVE_CARGO_LOAD`、`CLAUDECAT_RESERVE_GRADLE_LOAD`；預設值暫定，等 `gate usage` 的量測校正）。
     在窗內線性遞減：經過 t 秒時計入「估計值 × (1 − t／窗長)」，大致跟上 `load_1m` 反映實際負載的速度，窗尾不重複計、
     窗後不漏計，幾秒的短指令也不會把預留卡滿 60 秒。
-- **hook 放行紀錄**：`gate hook` 放行的建置／測試指令是由 Claude 直接執行，不會登記持有者，所以 hook 在放行時會在 gate 目錄的 `admitted.jsonl` 追加一行 `{ts, session, toolchains}`，Gradle 測試多於 1 fork 時另帶 `gradle_forks`（不含指令文字；舊版寫的列沒有這欄，算 1 fork），在同一個暖機視窗內與持有者一樣按 toolchain 計入預留（`reserved=` 與 `status` 都會顯示），讓同一輪同時發出的 `cargo test` 與 `./gradlew test` 不會都通過、也讓直接執行的 Gradle 暖機期可見。超過暖機視窗的列忽略並在下次寫入時清除，最多保留 64 列。檢查與寫入由 `admission.lock` 序列化（等候上限約 50 ms）；鎖逾時或任何 I/O 錯誤時**不記錄放行紀錄，但判斷照常**：hook 用鎖外的快照（連同其中讀到的持有者與放行紀錄）決定放行或拒絕，資源不夠一樣擋，不是一律放行（見下面「共用臨界區」）。被拒絕的指令、`gate check`、`gate run`（已登記持有者）都不寫入。同一個 session 對同一 toolchain 的新紀錄會取代舊紀錄（循序執行的指令不會累積預留；不同 session、不同 toolchain 各自保留）；時間戳在未來的列與同列重複的 toolchain 一律忽略或只算一次。取捨：hook 放行後實際沒執行的指令，其預留會留到暖機視窗結束。
+- **hook 放行紀錄**：`gate hook` 放行的建置／測試指令是由 Claude 直接執行，不會登記持有者，所以 hook 在放行時會在 gate 目錄的 `admitted.jsonl` 追加一行 `{ts, session, toolchains}`，Gradle 測試多於 1 fork 時另帶 `gradle_forks`，指令文字看得出唯一的 Gradle run 立刻開跑時另帶 `starts_at_once`（兩欄同樣不寫即預設：fork 算 1、`starts_at_once` 算 false；舊版寫的列沒有這些欄，照預設讀；不含指令文字），在同一個暖機視窗內與持有者一樣按 toolchain 計入預留（`reserved=` 與 `status` 都會顯示），讓同一輪同時發出的 `cargo test` 與 `./gradlew test` 不會都通過、也讓直接執行的 Gradle 暖機期可見。超過暖機視窗的列忽略並在下次寫入時清除，最多保留 64 列。檢查與寫入由 `admission.lock` 序列化（等候上限約 50 ms）；鎖逾時或任何 I/O 錯誤時**不記錄放行紀錄，但判斷照常**：hook 用鎖外的快照（連同其中讀到的持有者與放行紀錄）決定放行或拒絕，資源不夠一樣擋，不是一律放行（見下面「共用臨界區」）。被拒絕的指令、`gate check`、`gate run`（已登記持有者）都不寫入。同一個 session 對同一 toolchain 的新紀錄會取代舊紀錄（循序執行的指令不會累積預留；不同 session、不同 toolchain 各自保留）；時間戳在未來的列與同列重複的 toolchain 一律忽略或只算一次。取捨：hook 放行後實際沒執行的指令，其預留會留到暖機視窗結束。
 - **共用臨界區**：hook 與 `gate run` 的「檢查→登記」都在 `admission.lock` 內完成：鎖內重新列舉持有者與放行紀錄、判斷、登記
   （hook 寫一行 `admitted.jsonl`；`gate run` 把登記檔換成正式名稱），所以同一輪同時發出的兩個 cargo 不會都看到「還有餘裕」。
   hook 等鎖至多 50 ms，等不到或拿鎖時出錯，就用鎖外的快照判斷、不記錄；`gate run` 等至多 2 秒，逾時（或拿鎖時出錯）印一行警告後**不經判斷**直接執行，

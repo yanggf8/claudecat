@@ -1690,7 +1690,8 @@ fn hook_admission_reserves_memory_until_warmup_passes() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["toolchains"], serde_json::json!(["gradle"]));
     assert!(rows[0]["session"].is_null());
-    assert_eq!(rows[0].as_object().unwrap().len(), 3, "no command text");
+    // ts, session, toolchains, starts_at_once: no command text.
+    assert_eq!(rows[0].as_object().unwrap().len(), 4, "no command text");
     let line = deny_line(&hook_command(&f, "cargo test", f.temp.path()));
     assert!(line.starts_with("gate denied (reserved) "), "{line}");
     assert!(line.contains("reserved=gradle:3072MB "), "{line}");
@@ -2111,8 +2112,8 @@ fn gradle_test_admission_reserves_one_estimate_per_fork() {
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0]["toolchains"], serde_json::json!(["gradle"]));
     assert_eq!(rows[0]["gradle_forks"], 2);
-    // Still no command text: only the fork count was added.
-    assert_eq!(rows[0].as_object().unwrap().len(), 4, "{rows:?}");
+    // Still no command text: only the fork count and `starts_at_once` were added.
+    assert_eq!(rows[0].as_object().unwrap().len(), 5, "{rows:?}");
     assert!(reserved_status(&f).contains("reserved=gradle:6144MB"));
     // 7000MB available leave 856MB after the 6144MB: below cargo's 1536MB.
     f.meminfo(7000 * 1024, 0);
@@ -2164,7 +2165,7 @@ fn gradle_test_forks_default_to_the_machine() {
     fs::remove_file(admissions_path(&f)).unwrap();
     assert_eq!(code(&hook_command(&f, "./gradlew build", f.temp.path())), 0);
     let rows = admission_rows(&f);
-    assert_eq!(rows[0].as_object().unwrap().len(), 3, "{rows:?}");
+    assert_eq!(rows[0].as_object().unwrap().len(), 4, "{rows:?}");
     assert!(reserved_status(&f).contains("reserved=gradle:3072MB"));
 
     // 2 CPUs, or 6 GB of memory: one fork.
@@ -2180,7 +2181,7 @@ fn gradle_test_forks_default_to_the_machine() {
     let g = Fixture::new("0.5", 0);
     assert_eq!(code(&hook_command(&g, "./gradlew test", g.temp.path())), 0);
     let rows = admission_rows(&g);
-    assert_eq!(rows[0].as_object().unwrap().len(), 3, "{rows:?}");
+    assert_eq!(rows[0].as_object().unwrap().len(), 4, "{rows:?}");
     assert!(reserved_status(&g).contains("reserved=gradle:3072MB"));
 }
 
@@ -2200,6 +2201,72 @@ fn admission_rows_from_before_forks_reserve_one_estimate() {
     let line = deny_line(&hook_command(&f, "cargo test", f.temp.path()));
     assert!(line.starts_with("gate denied (reserved) "), "{line}");
     assert!(line.contains("reserved=gradle:3072MB "), "{line}");
+}
+
+/// A hook run with the start-up grace at one second, so the test need not wait the default ten.
+fn grace_hook(f: &Fixture, command: &str) -> Output {
+    let payload = serde_json::json!({"cwd": f.temp.path(), "tool_input": {"command": command}});
+    let mut child = f
+        .cmd(&["gate", "hook"])
+        .env("CLAUDECAT_GRADLE_CLIENT_GRACE_SECS", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("hook");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    child.wait_with_output().expect("hook output")
+}
+
+/// `gate status` under the same one-second grace.
+fn grace_status(f: &Fixture) -> String {
+    let mut cmd = f.cmd(&["status"]);
+    cmd.env("CLAUDECAT_GRADLE_CLIENT_GRACE_SECS", "1");
+    String::from_utf8(cmd.output().expect("status").stdout).unwrap()
+}
+
+/// A `sleep 30 && ./gradlew test` admission is stamped when the whole command is allowed, but its
+/// Gradle run has not started when the grace passes and no client JVM exists: "no client" may mean
+/// "not yet", so the row keeps reserving and a second heavy build is not admitted alongside it
+/// (#36). The plain `./gradlew test` still releases on the process listing alone.
+#[test]
+fn a_gradle_run_that_may_not_have_started_keeps_its_admission_past_the_grace() {
+    // One live process that is no Gradle client: the listing says "none left", not "not read".
+    let f = Fixture::new("0.5", 0);
+    f.process(1, "sh", &["sh"], 0);
+    // 4000MB available: gradle's 3072MB leaves 928MB, below cargo's 1536MB.
+    assert_eq!(code(&grace_hook(&f, "sleep 30 && ./gradlew test")), 0);
+    let rows = admission_rows(&f);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].get("starts_at_once").is_none(), "{rows:?}");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // Past the 1s grace with no client anywhere, the reservation is still held.
+    assert!(grace_status(&f).contains("reserved=gradle:3072MB"));
+    let line = deny_line(&grace_hook(&f, "cargo test"));
+    assert!(line.starts_with("gate denied (reserved) "), "{line}");
+    assert!(line.contains("reserved=gradle:3072MB "), "{line}");
+
+    // The plain command's only Gradle run starts at once: past the grace it is released, and the
+    // next build is admitted.
+    let g = Fixture::new("0.5", 0);
+    g.process(1, "sh", &["sh"], 0);
+    assert_eq!(code(&grace_hook(&g, "./gradlew test")), 0);
+    let rows = admission_rows(&g);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0]["starts_at_once"],
+        serde_json::json!(true),
+        "{rows:?}"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let status = grace_status(&g);
+    assert!(status.contains("reserved=none"), "{status}");
+    assert_eq!(code(&grace_hook(&g, "cargo test")), 0);
 }
 
 /// Hold a registration the way `gate run` writes it: `run-<pid>-<16 hex digits>.lock`, locked,
