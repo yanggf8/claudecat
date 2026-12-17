@@ -990,13 +990,21 @@ fn check_ssh_dir(ssh_dir: &Path, make: bool) -> Result<bool, String> {
             "{shown} is not this user's: nothing is written; give it back to this user, {BY_HAND}"
         ));
     }
+    check_others_cannot_write(ssh_dir, &meta)?;
+    Ok(true)
+}
+
+/// A directory that others could write is refused: they could put a file of theirs in the place
+/// of the one written there.
+pub(crate) fn check_others_cannot_write(dir: &Path, meta: &fs::Metadata) -> Result<(), String> {
+    let shown = dir.display();
     if meta.mode() & 0o022 != 0 {
         return Err(format!(
             "others could write {shown} (mode {:04o}): nothing is written; `chmod go-w {shown}`",
             meta.mode() & 0o7777
         ));
     }
-    Ok(true)
+    Ok(())
 }
 
 /// A public key file: opened only when its name ends in `.pub`, never through a link, and

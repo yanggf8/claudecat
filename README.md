@@ -292,6 +292,24 @@ CI 的判讀獨立執行。只有檢查失敗才會將失敗項目、退出碼�
 #### 連線與歷史
 
 - `ssh status` 用登錄的主機和埠實際登入，連線失敗回非零。未能檢查的狀態顯示 `unknown`。它分別列出監聽、WSL SSH 守護程序、通知單元檔案、兩種未解除告警。通知單元缺席不影響 SSH 連通判定，`patrol check` 才檢查能否擔任巡檢機。
+- `ssh status` 另外顯示執行指令的這台機器 SSH 設定是否與登記表一致（`ssh_config`：`ok`、`missing`、`differs`，`ssh config` 會拒絕時是 `conflict`，登記表讀不到是 `unknown`）。不一致時附上要執行的指令（JSON 欄位 `ssh_config_fix`），`conflict` 和 `unknown` 附原因（`ssh_config_reason`）。結束碼不受影響。
+- `ssh config` 從 `fleet hosts` 和 `fleet nick` 產生本機的 SSH 設定，讓直接打的 `ssh`、`scp`、`rsync` 和走 SSH 的 git 也用登記的位址、使用者和埠。主機名、小寫主機名、小名和位址都可以用，命令列指定的使用者或 `-p` 仍然優先。埠跟著位址走，所以用其他使用者登入同一位址（`ssh 別人@位址`）也會走登記的埠。中文等非 ASCII 小名在 Mac 等機器上可能被 ssh 拒絕（會略過並在 stderr 註明），英數小名則都能用。
+
+```sh
+claudecat fleet ssh config                    # 預覽差異，不寫入
+claudecat fleet ssh config --apply            # 寫入，登記表變更後重跑即更新
+claudecat fleet ssh config --remove --apply   # 移除
+```
+
+- `~/.ssh/claudecat.conf` 整檔由 claudecat 管理，請勿手改。`~/.ssh/config` 只在最前面加一行 `Include ~/.ssh/claudecat.conf`，其餘位元組和權限不變。設定檔是符號連結時改寫連結目標。修改既有的 `config` 前，會先備份成 `~/.ssh/.claudecat-backup-config-<時間戳>` 並印出路徑。`--remove` 只拿掉這一行和有 claudecat 標頭的檔案；檔案不是 claudecat 寫的就兩者都不動。
+- 寫入前用 `ssh -G` 驗證一份副本，寫入後再驗證實際檔案，失敗就還原。沒有安裝 ssh 時會註明並略過驗證。`Match exec` 的命令一律不執行。
+- 以下情況拒絕執行，不寫入並回非零：
+  - 登記表讀不到或是空的，登記值或小名含空白或 SSH 設定語法。
+  - 名稱是 `localhost`、別的 IP 位址，或本機自己的主機名卻登記給別台，或兩台主機用到同一個名稱（不分大小寫）。
+  - `config` 或它 `Include` 的檔案裡，比 `Host *` 窄的 `Host` 或 `Match` 會把這些名稱帶到別處（`HostName`、`User`、`Port`、`ProxyJump`、`ProxyCommand`）。`Host *` 視為預設值，登記的設定優先。
+  - 套用後某個名稱的 `ProxyJump` 或 `ProxyCommand` 會跟原本不同，或既有的 `Include` 會讀到備份檔。
+  - 要寫入的目錄可由他人寫入，或檔案在寫入前被改過。
+- 不改金鑰、`known_hosts` 或主機指紋驗證。可加 `--json`。
 - `tools --check-ssh` 新增 `off-path`，代表在常見安裝路徑找到可執行檔，但非互動 SSH 找不到該命令。它與 `missing` 都會回非零。快照路徑來自上次回報。
 - `wake-timer history` 預設查本機，可用 `--json`。每輪結束在該機資料目錄的 `wake-history.json` 保留最近 256 筆。每次讀 1 到 100 筆，最新在前。遠端查詢需要 SSH 及支援此指令的版本。每筆有 UTC 起訖、Windows 上次喚醒、寫入結果、ensure 階段結果與當時 SSH 監聽。手動與排程執行都會留下紀錄，安裝前的資料不回填。恢復只表示兩次觀測之間由停聽轉為監聽，無法推斷誰啟動了服務。
 

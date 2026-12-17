@@ -25,6 +25,7 @@ mod fleet_resources;
 pub mod fleet_return;
 pub mod fleet_sessions;
 pub mod fleet_settings;
+mod fleet_ssh_config;
 mod fleet_ssh_health;
 pub mod fleet_store;
 pub mod fleet_tmux;

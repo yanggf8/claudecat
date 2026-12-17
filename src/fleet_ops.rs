@@ -86,11 +86,28 @@ pub enum Ssh {
         #[arg(long)]
         json: bool,
     },
+    /// Make this machine's SSH client config from fleet hosts and fleet nick (a preview without --apply)
+    Config {
+        /// Write ~/.ssh/claudecat.conf and the Include line in ~/.ssh/config
+        #[arg(long)]
+        apply: bool,
+        /// Take both away again instead
+        #[arg(long)]
+        remove: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 impl Ssh {
     pub fn run(self) -> i32 {
-        let Self::Status { host, json } = self;
-        finish(ssh_status(&host, json))
+        finish(match self {
+            Self::Status { host, json } => ssh_status(&host, json),
+            Self::Config {
+                apply,
+                remove,
+                json,
+            } => crate::fleet_ssh_config::run(apply, remove, json),
+        })
     }
 }
 fn ssh_status(host: &str, as_json: bool) -> Result<(), String> {
@@ -143,13 +160,22 @@ exit 0"#
         Err(_) => "unknown",
     };
     let (local, remote) = (alert("listen"), alert("patrol"));
+    // of the machine this runs on, whichever host was probed; it never changes the exit code
+    let (config, reason) = crate::fleet_ssh_config::state();
+    // a conflict is for a person to settle first
+    let fix = (!matches!(config, "ok" | "conflict")).then_some(crate::fleet_ssh_config::FIX);
     if as_json {
         println!(
             "{}",
-            json!({"host":host,"port":port,"connected":connected,"listener":listener,"guard":guard,"notify_unit":unit,"listener_alert":local,"patrol_alert":remote,"error":result.as_ref().err()})
+            json!({"host":host,"port":port,"connected":connected,"listener":listener,"guard":guard,"notify_unit":unit,"listener_alert":local,"patrol_alert":remote,"ssh_config":config,"ssh_config_fix":fix,"ssh_config_reason":reason,"error":result.as_ref().err()})
         );
     } else {
         println!("{host}:{port} connected={connected} listener={listener} guard={guard} notify_unit={unit} listener_alert={local} patrol_alert={remote}");
+        println!(
+            "this machine: ssh_config={config}{}{}",
+            fix.map_or(String::new(), |f| format!(", run `{f}`")),
+            reason.map_or(String::new(), |r| format!(": {}", r.replace('\n', "; ")))
+        );
     }
     result?;
     if !connected || listener == "stopped" {

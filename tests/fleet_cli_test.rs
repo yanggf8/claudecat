@@ -20320,3 +20320,1223 @@ fn acceptance_31_a_wake_put_off_by_the_watcher_alone_comes_later() {
     desk.deliver("alpha");
     assert_eq!(desk.lines("a").len(), 1);
 }
+
+// ---- `fleet ssh config` (#43) ------------------------------------------------------
+
+const SSH_INCLUDE: &str = "Include ~/.ssh/claudecat.conf\n";
+
+/// A registry of two hosts (one on a port of its own, one with a nickname ssh must match byte by
+/// byte) and a home with no `~/.ssh`.
+struct SshConfigRig {
+    home: tempfile::TempDir,
+    db: Sqlited,
+}
+
+fn ssh_config_rig() -> SshConfigRig {
+    let rig = SshConfigRig {
+        home: tempfile::tempdir().unwrap(),
+        db: sqlited(),
+    };
+    put_ssh_host(&rig.db, "BoxA", "ann@192.0.2.10:2222");
+    put_ssh_host(&rig.db, "boxb.local", "ben@192.0.2.11");
+    put_nick(&rig.db, "BoxA", "紅機");
+    put_nick(&rig.db, "boxb.local", "bee");
+    rig
+}
+
+fn put_nick(db: &Sqlited, host: &str, nick: &str) {
+    exec(db, claudecat::fleet_nicks::CREATE_NICKS_SQL);
+    exec(
+        db,
+        &format!(
+            "INSERT OR REPLACE INTO claudecat_fleet_nicks VALUES ({}, {}, '2026-01-01T00:00:00Z')",
+            sql_text(host),
+            sql_text(nick)
+        ),
+    );
+}
+
+/// Whether the ssh of this machine takes a host name that is not ASCII: some refuse it on the
+/// command line (the one of a Mac does), and then no config can make it work.
+fn ssh_takes_other_scripts() -> bool {
+    Command::new("ssh")
+        .args(["-G", "-F", "/dev/null", "--", "紅機"])
+        .output()
+        .expect("these tests need the real ssh: install the OpenSSH client")
+        .status
+        .success()
+}
+
+/// Every name that is to lead to `BoxA` on this machine.
+fn names_of_box_a() -> Vec<&'static str> {
+    let mut names = vec!["BoxA", "boxa", "192.0.2.10"];
+    if ssh_takes_other_scripts() {
+        names.push("紅機");
+    }
+    names
+}
+
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+impl SshConfigRig {
+    fn dir(&self) -> std::path::PathBuf {
+        self.home.path().join(".ssh")
+    }
+
+    fn config(&self) -> std::path::PathBuf {
+        self.dir().join("config")
+    }
+
+    fn generated(&self) -> std::path::PathBuf {
+        self.dir().join("claudecat.conf")
+    }
+
+    /// `~/.ssh` with `config` holding `bytes`, with mode `mode`.
+    fn with_config(self, bytes: &[u8], mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        self.make_dir();
+        std::fs::write(self.config(), bytes).unwrap();
+        std::fs::set_permissions(self.config(), std::fs::Permissions::from_mode(mode)).unwrap();
+        self
+    }
+
+    fn make_dir(&self) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(self.dir()).unwrap();
+        std::fs::set_permissions(self.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn run(&self, more: &[&str]) -> Output {
+        let args = [&["fleet", "ssh", "config"], more].concat();
+        run_home(self.home.path(), &self.db.stub, &args)
+    }
+
+    fn ok(&self, more: &[&str]) -> String {
+        let o = self.run(more);
+        assert_eq!(o.status.code(), Some(0), "{more:?}: {}", text(&o.stderr));
+        text(&o.stdout)
+    }
+
+    /// The run refuses, whether or not it is told to write, and leaves `~/.ssh` as it was.
+    /// Returns what it said.
+    fn refused(&self) -> String {
+        let before = self.files();
+        let mut said = String::new();
+        for more in [&[][..], &["--apply"][..]] {
+            let o = self.run(more);
+            said = text(&o.stderr);
+            assert_eq!(o.status.code(), Some(1), "{}{said}", text(&o.stdout));
+            assert!(o.stdout.is_empty(), "{}", text(&o.stdout));
+            assert_eq!(self.files(), before, "{said}");
+        }
+        said
+    }
+
+    /// Every file of `~/.ssh`: name, inode, mode and bytes, so a rewrite with the same bytes shows.
+    fn files(&self) -> Vec<(String, u64, u32, Vec<u8>)> {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(entries) = std::fs::read_dir(self.dir()) else {
+            return Vec::new();
+        };
+        let mut files: Vec<_> = entries
+            .map(|e| {
+                let path = e.unwrap().path();
+                let meta = std::fs::metadata(&path).unwrap();
+                (
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    meta.ino(),
+                    meta.mode(),
+                    std::fs::read(&path).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn backups(&self) -> Vec<Vec<u8>> {
+        self.files()
+            .into_iter()
+            .filter(|(name, ..)| name.starts_with(".claudecat-backup-config-"))
+            .map(|(.., bytes)| bytes)
+            .collect()
+    }
+
+    /// What the real `ssh -G -F <config>` makes of `args`: `user@hostname:port`, and the rest.
+    ///
+    /// ssh takes `~` from the passwd entry, never from `$HOME`, so the config as written would
+    /// include the file of whoever runs the tests. ssh is given a copy in which the one path of
+    /// our Include line is this home's, spelled out; every other byte is the written config's.
+    fn ssh_g(&self, args: &[&str]) -> (String, String) {
+        let written = std::fs::read(self.config()).unwrap();
+        let written = String::from_utf8_lossy(&written).into_owned();
+        assert_eq!(written.matches(SSH_INCLUDE).count(), 1, "{written}");
+        let copy = self.home.path().join("config-for-ssh");
+        let spelled = format!("Include {}\n", self.generated().display());
+        std::fs::write(&copy, written.replace(SSH_INCLUDE, &spelled)).unwrap();
+        let o = Command::new("ssh")
+            .args(["-G", "-F"])
+            .arg(&copy)
+            .args(args)
+            .output()
+            .expect("these tests need the real ssh: install the OpenSSH client");
+        let out = text(&o.stdout);
+        assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
+        let value = |key: &str| {
+            out.lines()
+                .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
+                .unwrap_or_else(|| panic!("no {key} in {out}"))
+                .to_owned()
+        };
+        (
+            format!("{}@{}:{}", value("user"), value("hostname"), value("port")),
+            out,
+        )
+    }
+
+    fn goes_to_the_registry(&self) {
+        for name in names_of_box_a() {
+            assert_eq!(self.ssh_g(&[name]).0, "ann@192.0.2.10:2222", "{name}");
+        }
+        for name in ["boxb.local", "bee", "192.0.2.11"] {
+            assert_eq!(self.ssh_g(&[name]).0, "ben@192.0.2.11:22", "{name}");
+        }
+    }
+}
+
+#[test]
+fn ssh_config_previews_both_files_and_writes_nothing_without_apply() {
+    let rig = ssh_config_rig();
+    let out = rig.ok(&[]);
+    assert!(out.contains(".ssh/claudecat.conf: create"), "{out}");
+    let names = if ssh_takes_other_scripts() {
+        "+Host BoxA boxa 紅機 192.0.2.10"
+    } else {
+        "+Host BoxA boxa 192.0.2.10"
+    };
+    assert!(out.contains(names), "{out}");
+    assert!(out.contains("+    Port 2222"), "{out}");
+    assert!(out.contains(".ssh/config: create"), "{out}");
+    assert!(out.contains("+Include ~/.ssh/claudecat.conf"), "{out}");
+    assert!(out.contains("--apply"), "{out}");
+    assert!(!rig.dir().exists());
+
+    // with a config of one's own, only our line of it is shown
+    let rig = ssh_config_rig().with_config(b"Host mine\n  User me\n", 0o600);
+    let before = rig.files();
+    let out = rig.ok(&[]);
+    assert!(out.contains(".ssh/config: update"), "{out}");
+    assert!(!out.contains("mine"), "{out}");
+    assert_eq!(rig.files(), before);
+}
+
+#[test]
+fn ssh_config_makes_every_name_of_a_host_resolve_to_the_registered_address() {
+    let rig = ssh_config_rig();
+    rig.ok(&["--apply"]);
+    rig.goes_to_the_registry();
+    // `user@address`, the way agents type it, gets the port too
+    assert_eq!(rig.ssh_g(&["ann@192.0.2.10"]).0, "ann@192.0.2.10:2222");
+    // so does another user of that address: the port is the machine's, whoever logs in
+    assert_eq!(rig.ssh_g(&["bob@192.0.2.10"]).0, "bob@192.0.2.10:2222");
+    // the command line wins, and a host of nobody's is left alone
+    assert_eq!(rig.ssh_g(&["-p", "99", "BoxA"]).0, "ann@192.0.2.10:99");
+    assert_eq!(rig.ssh_g(&["zed@BoxA"]).0, "zed@192.0.2.10:2222");
+    assert_eq!(rig.ssh_g(&["u@192.0.2.99"]).0, "u@192.0.2.99:22");
+    assert_eq!(
+        std::fs::read_to_string(rig.config()).unwrap(),
+        SSH_INCLUDE,
+        "a new config holds our line alone"
+    );
+    let generated = std::fs::read_to_string(rig.generated()).unwrap();
+    assert!(generated.starts_with("# Written by `claudecat fleet ssh config`"));
+    assert!(rig.backups().is_empty(), "there was nothing to back up");
+}
+
+/// ssh refuses a config others can write, so the modes are set, never left to the umask.
+#[test]
+fn ssh_config_sets_its_modes_whatever_the_umask() {
+    use std::os::unix::process::CommandExt;
+    for umask in [0o002, 0o000, 0o077] {
+        let apply = |rig: &SshConfigRig| {
+            let mut cmd = claudecat_command(rig.home.path());
+            cmd.args(["fleet", "ssh", "config", "--apply"])
+                .env("CLAUDECAT_FLEET_URL", &rig.db.stub.url)
+                .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+                .env("HOME", rig.home.path());
+            // SAFETY: `umask` is async-signal-safe and cannot fail; it acts on the child only.
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::umask(umask);
+                    Ok(())
+                });
+            }
+            let o = cmd.output().unwrap();
+            assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        };
+        let rig = ssh_config_rig();
+        apply(&rig);
+        assert_eq!(mode_of(&rig.dir()), 0o700, "umask {umask:03o}");
+        assert_eq!(mode_of(&rig.config()), 0o600, "umask {umask:03o}");
+        assert_eq!(mode_of(&rig.generated()), 0o600, "umask {umask:03o}");
+
+        let rig = ssh_config_rig().with_config(b"Host mine\n", 0o644);
+        apply(&rig);
+        assert_eq!(mode_of(&rig.config()), 0o644, "umask {umask:03o}");
+        for (name, _, mode, _) in rig.files() {
+            if name != "config" {
+                assert_eq!(mode & 0o7777, 0o600, "{name}, umask {umask:03o}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ssh_config_keeps_every_byte_and_the_mode_of_an_existing_config() {
+    // CRLF, a byte that is not UTF-8, options above any Host, and no newline at the end
+    let old = b"# mine \xff\r\nCompression yes\r\n\r\nHost *\n\tUser other\n\tPort 99\n  IdentityFile ~/k".to_vec();
+    let rig = ssh_config_rig().with_config(&old, 0o644);
+    let out = rig.ok(&["--apply"]);
+    let now = std::fs::read(rig.config()).unwrap();
+    assert_eq!(now, [SSH_INCLUDE.as_bytes(), &old].concat());
+    assert_eq!(mode_of(&rig.config()), 0o644);
+    assert_eq!(rig.backups(), std::slice::from_ref(&old));
+    let backup = out
+        .lines()
+        .find_map(|l| l.strip_prefix("backup: "))
+        .expect("the backup's path is told");
+    assert_eq!(std::fs::read(backup).unwrap(), old);
+    // ours come before `Host *`, and what stood above any Host still holds for every host
+    rig.goes_to_the_registry();
+    assert!(rig.ssh_g(&["BoxA"]).1.contains("compression yes"));
+    let (elsewhere, all) = rig.ssh_g(&["192.0.2.99"]);
+    assert_eq!(elsewhere, "other@192.0.2.99:99");
+    assert!(all.contains("compression yes"), "{all}");
+
+    // again: nothing written, no second line, no second backup
+    let before = rig.files();
+    let out = rig.ok(&["--apply"]);
+    assert!(out.contains(".ssh/config: unchanged"), "{out}");
+    assert!(out.contains(".ssh/claudecat.conf: unchanged"), "{out}");
+    assert_eq!(rig.files(), before);
+}
+
+#[test]
+fn ssh_config_takes_an_include_that_is_there_and_moves_one_a_host_block_hides() {
+    for first in [
+        SSH_INCLUDE.to_owned(),
+        format!("# top\n\n{SSH_INCLUDE}"),
+        "include claudecat.conf\n".to_owned(),
+    ] {
+        let old = format!("{first}Host mine\n  User me\n");
+        let rig = ssh_config_rig().with_config(old.as_bytes(), 0o600);
+        rig.ok(&["--apply"]);
+        assert_eq!(std::fs::read_to_string(rig.config()).unwrap(), old);
+        assert!(rig.backups().is_empty());
+    }
+    let old = format!("Host mine\n  User me\n{SSH_INCLUDE}Host more\n");
+    let rig = ssh_config_rig().with_config(old.as_bytes(), 0o600);
+    rig.ok(&["--apply"]);
+    assert_eq!(
+        std::fs::read_to_string(rig.config()).unwrap(),
+        format!("{SSH_INCLUDE}Host mine\n  User me\nHost more\n")
+    );
+    assert_eq!(rig.backups(), [old.into_bytes()]);
+    rig.goes_to_the_registry();
+}
+
+#[test]
+fn ssh_config_writes_the_target_of_a_symlinked_config_and_keeps_the_link() {
+    let rig = ssh_config_rig();
+    rig.make_dir();
+    let target = rig.home.path().join("dotfiles-ssh");
+    std::fs::write(&target, "Host mine\n").unwrap();
+    std::os::unix::fs::symlink("../dotfiles-ssh", rig.config()).unwrap();
+    rig.ok(&["--apply"]);
+    assert_eq!(
+        std::fs::read_link(rig.config()).unwrap(),
+        std::path::Path::new("../dotfiles-ssh")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        format!("{SSH_INCLUDE}Host mine\n")
+    );
+    assert_eq!(rig.backups(), [b"Host mine\n".to_vec()]);
+    rig.goes_to_the_registry();
+
+    // a link to nothing is refused, not replaced
+    let rig = ssh_config_rig();
+    rig.make_dir();
+    std::os::unix::fs::symlink("nowhere", rig.config()).unwrap();
+    let o = rig.run(&["--apply"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("symlink"), "{}", text(&o.stderr));
+    assert!(!rig.generated().exists());
+}
+
+#[test]
+fn ssh_config_follows_the_registry_when_it_changes() {
+    let rig = ssh_config_rig();
+    rig.ok(&["--apply"]);
+    let config = std::fs::read(rig.config()).unwrap();
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_hosts SET ssh='ann@192.0.2.10:2200' WHERE host='BoxA'",
+    );
+    let out = rig.ok(&[]);
+    assert!(out.contains("-    Port 2222\n"), "{out}");
+    assert!(out.contains("+    Port 2200\n"), "{out}");
+    assert_eq!(rig.ssh_g(&["boxa"]).0, "ann@192.0.2.10:2222");
+    rig.ok(&["--apply"]);
+    assert_eq!(rig.ssh_g(&["boxa"]).0, "ann@192.0.2.10:2200");
+    assert_eq!(std::fs::read(rig.config()).unwrap(), config);
+    assert!(rig.backups().is_empty(), "the config itself did not change");
+}
+
+#[test]
+fn ssh_config_remove_takes_out_our_line_and_file_and_needs_no_registry() {
+    let old = b"Host mine\r\n  User me";
+    let rig = ssh_config_rig().with_config(old, 0o640);
+    rig.ok(&["--apply"]);
+    let before = rig.files();
+    let down = stub(vec![], 500);
+    let remove = |more: &[&str]| {
+        let args = [&["fleet", "ssh", "config", "--remove"], more].concat();
+        let o = run_home(rig.home.path(), &down, &args);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        text(&o.stdout)
+    };
+    let out = remove(&[]);
+    assert!(out.contains(".ssh/claudecat.conf: delete"), "{out}");
+    assert!(out.contains("-Include ~/.ssh/claudecat.conf"), "{out}");
+    assert_eq!(rig.files(), before);
+    remove(&["--apply"]);
+    assert_eq!(std::fs::read(rig.config()).unwrap(), old);
+    assert_eq!(mode_of(&rig.config()), 0o640);
+    assert!(!rig.generated().exists());
+    let before = rig.files();
+    let out = remove(&["--apply"]);
+    assert!(out.contains(".ssh/config: unchanged"), "{out}");
+    assert_eq!(rig.files(), before);
+    assert!(down.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn ssh_config_refuses_a_registry_it_cannot_read_or_that_is_empty() {
+    let rig = ssh_config_rig().with_config(b"Host mine\n", 0o600);
+    rig.ok(&["--apply"]);
+    let before = rig.files();
+    // a server that fails, one that answers without the table, and a table with no host in it
+    let empty = sqlited();
+    exec(&empty, claudecat::fleet_sessions::CREATE_HOSTS_SQL);
+    for broken in [&stub(vec![], 500), &stub(vec![], 200), &empty.stub] {
+        for more in [&[][..], &["--apply"][..]] {
+            let args = [&["fleet", "ssh", "config"], more].concat();
+            let o = run_home(rig.home.path(), broken, &args);
+            assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+            assert!(!o.stderr.is_empty());
+            assert_eq!(rig.files(), before);
+        }
+    }
+}
+
+#[test]
+fn ssh_config_refuses_registered_values_that_are_ssh_config_syntax() {
+    for (host, ssh) in [
+        ("BoxC", "u@192.0.2.12\nProxyCommand x"),
+        ("BoxC", "u@192.0.2.12 x"),
+        ("BoxC", "u@*"),
+        ("BoxC", "-oProxyCommand=x@192.0.2.12"),
+        ("Box*", "u@192.0.2.12"),
+        ("Box?", "u@192.0.2.12"),
+        ("!BoxC", "u@192.0.2.12"),
+        ("-BoxC", "u@192.0.2.12"),
+        ("Box,C", "u@192.0.2.12"),
+        ("Box\nC", "u@192.0.2.12"),
+    ] {
+        let rig = ssh_config_rig().with_config(b"Host mine\n", 0o600);
+        put_ssh_host(&rig.db, host, ssh);
+        rig.refused();
+    }
+    for nick in [
+        "a b", "a\nb", "a\tb", "a*", "a?", "!a", "a,b", "#a", "a%h", "-a", "\"a\"", "'a'", "a\\b",
+        "a=b", "a@b", "$a", "a/b",
+    ] {
+        let rig = ssh_config_rig().with_config(b"Host mine\n", 0o600);
+        put_nick(&rig.db, "BoxA", nick);
+        let said = rig.refused();
+        assert!(said.contains("BoxA"), "{nick:?}: {said}");
+    }
+}
+
+#[test]
+fn ssh_config_refuses_a_name_two_hosts_claim() {
+    for (host, ssh, nick) in [
+        ("BoxC", "u@192.0.2.12", "boxa"), // a nickname that is another's host name
+        ("BoxC", "u@192.0.2.12", "紅機"), // the same nickname twice
+        ("boxa", "u@192.0.2.12", "cee"),  // host names that differ by case only
+        ("BoxC", "u@192.0.2.10:2200", "cee"), // one address, two ports
+    ] {
+        let rig = ssh_config_rig();
+        put_ssh_host(&rig.db, host, ssh);
+        put_nick(&rig.db, host, nick);
+        let said = rig.refused();
+        assert!(said.contains("BoxA") && said.contains(host), "{said}");
+        assert!(!rig.dir().exists());
+    }
+}
+
+#[test]
+fn ssh_config_refuses_to_cover_an_entry_of_the_users_own_that_goes_elsewhere() {
+    for own in [
+        "Host BoxA\n  HostName 192.0.2.10\n  User ann\n", // port 22
+        "Host other boxa\n  HostName 192.0.2.10\n  User bob\n  Port 2222\n",
+        "Host 192.0.2.10\n  User ann\n",
+        "Host=\"boxa\"\n  HostName 192.0.2.77\n  User ann\n  Port 2222\n",
+        "Match originalhost BoxA\n  HostName 192.0.2.10\n  User ann\n",
+        // whether the Match holds cannot be told, so neither can the port
+        "Match exec true\n  Port 2222\nHost BoxA\n  HostName 192.0.2.10\n  User ann\n",
+    ] {
+        let rig = ssh_config_rig().with_config(own.as_bytes(), 0o600);
+        let said = rig.refused();
+        assert!(said.contains(".ssh/config:"), "{own}: {said}");
+        assert!(said.contains("ann@192.0.2.10:2222"), "{own}: {said}");
+    }
+    // in a file the config includes
+    let rig = ssh_config_rig().with_config(b"Include conf.d/*\n", 0o600);
+    std::fs::create_dir(rig.dir().join("conf.d")).unwrap();
+    std::fs::create_dir(rig.dir().join("conf.d/old")).unwrap();
+    let part = rig.dir().join("conf.d/work");
+    std::fs::write(&part, "Host bee\n  HostName 192.0.2.99\n").unwrap();
+    for more in [&[][..], &["--apply"][..]] {
+        let o = rig.run(more);
+        assert_eq!(o.status.code(), Some(1));
+        let said = text(&o.stderr);
+        assert!(said.contains("conf.d/work:1"), "{said}");
+        assert!(!rig.generated().exists());
+    }
+}
+
+#[test]
+fn ssh_config_goes_on_beside_an_entry_that_goes_to_the_same_place() {
+    for own in [
+        "Host BoxA boxa\n  HostName 192.0.2.10\n  User ann\n  Port 2222\n  ServerAliveInterval 7\n",
+        // what the entry leaves open comes from a later block
+        "Host BoxA\n  HostName=192.0.2.10\n  ServerAliveInterval 7\nHost *\n  User ann\n  Port 2222\n",
+        // `Host *` is a default, which ours goes before; a narrower pattern may add what is not ours
+        "Port 3\nHost Box*\n  ServerAliveInterval 7\nHost *\n  User other\n  HostName x\n",
+        // of the values ssh finds, only the first counts
+        "Host BoxA\n  HostName 192.0.2.10\n  User ann\n  Port 2222\n  ServerAliveInterval 7\nHost Box*\n  Port 1\n",
+        "Host Box*\n  Port 2222\n  ServerAliveInterval 7\n  ProxyJump none\n",
+        // a proxy for every host is a default, and stays one
+        "Host *\n  ServerAliveInterval 7\n  ProxyJump bastion.example.org\n",
+    ] {
+        let rig = ssh_config_rig().with_config(own.as_bytes(), 0o600);
+        rig.ok(&["--apply"]);
+        let (to, all) = rig.ssh_g(&["BoxA"]);
+        assert_eq!(to, "ann@192.0.2.10:2222");
+        assert!(all.contains("serveraliveinterval 7"), "{all}");
+    }
+    // a wildcard that takes in our own file too: what we wrote is no entry of the user's, so a
+    // changed registry is followed, not refused
+    let rig = ssh_config_rig();
+    let all = format!("Include {}/*.conf\n", rig.dir().display());
+    let rig = rig.with_config(all.as_bytes(), 0o600);
+    rig.ok(&["--apply"]);
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_hosts SET ssh='ann@192.0.2.10:2200' WHERE host='BoxA'",
+    );
+    rig.ok(&["--apply"]);
+}
+
+#[test]
+fn ssh_config_leaves_a_claudecat_conf_it_did_not_write() {
+    // an empty one has no mark of ours either
+    for foreign in ["Host mine\n", ""] {
+        let rig = ssh_config_rig().with_config(b"", 0o600);
+        std::fs::write(rig.generated(), foreign).unwrap();
+        let said = rig.refused();
+        assert!(said.contains("claudecat.conf"), "{said}");
+    }
+}
+
+#[test]
+fn ssh_config_json_tells_the_files_the_diff_and_the_backup() {
+    let rig = ssh_config_rig().with_config(b"Host mine\n", 0o600);
+    let json = |more: &[&str]| -> Value { serde_json::from_str(&rig.ok(more)).unwrap() };
+    let v = json(&["--json"]);
+    assert_eq!(v["applied"], false);
+    assert_eq!(v["changed"], true);
+    assert_eq!(v["backup"], Value::Null);
+    assert_eq!(v["files"][0]["action"], "create");
+    assert_eq!(v["files"][1]["action"], "update");
+    assert_eq!(
+        v["files"][1]["diff"],
+        json!(["+Include ~/.ssh/claudecat.conf"])
+    );
+    let v = json(&["--json", "--apply"]);
+    assert_eq!(v["applied"], true);
+    let backup = v["backup"].as_str().unwrap();
+    assert_eq!(std::fs::read(backup).unwrap(), b"Host mine\n");
+    let v = json(&["--json", "--apply"]);
+    assert_eq!(v["changed"], false);
+    assert_eq!(v["applied"], false);
+    assert_eq!(v["files"][0]["action"], "unchanged");
+}
+
+#[test]
+fn ssh_status_tells_whether_this_machines_ssh_config_matches_the_registry() {
+    let rig = ssh_config_rig();
+    let fake = rig.home.path().join("ssh");
+    write_program(&fake, "#!/bin/sh\necho connected\necho listening\n");
+    let status = |json: bool| {
+        let mut cmd = claudecat_command(rig.home.path());
+        cmd.args(["fleet", "ssh", "status", "--host", "BoxA"])
+            .env("CLAUDECAT_FLEET_URL", &rig.db.stub.url)
+            .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+            .env("CLAUDECAT_TEST_SEAMS", "1")
+            .env("CLAUDECAT_SSH_PROGRAM", &fake)
+            .env("HOME", rig.home.path());
+        if json {
+            cmd.arg("--json");
+        }
+        let o = cmd.output().unwrap();
+        // whatever the config is, the exit code is the connection's
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        text(&o.stdout)
+    };
+    let fix = "claudecat fleet ssh config --apply";
+    let check = |state: &str| {
+        let v: Value = serde_json::from_str(&status(true)).unwrap();
+        assert_eq!(v["ssh_config"], state);
+        let expected = if state == "ok" {
+            Value::Null
+        } else {
+            json!(fix)
+        };
+        assert_eq!(v["ssh_config_fix"], expected);
+        assert_eq!(v["connected"], true);
+        assert_eq!(v["port"], 2222);
+        let out = status(false);
+        assert!(
+            out.starts_with("BoxA:2222 connected=true listener=listening "),
+            "{out}"
+        );
+        assert!(out.contains(&format!("ssh_config={state}")), "{out}");
+        assert_eq!(out.contains(fix), state != "ok", "{out}");
+    };
+    check("missing");
+    rig.ok(&["--apply"]);
+    check("ok");
+    // where `fleet ssh config` would refuse, it is not the command to run: the reason is told
+    let own = format!("{SSH_INCLUDE}Host BoxA\n  Port 7\n");
+    std::fs::write(rig.config(), own).unwrap();
+    let v: Value = serde_json::from_str(&status(true)).unwrap();
+    assert_eq!(v["ssh_config"], "conflict");
+    assert_eq!(v["ssh_config_fix"], Value::Null);
+    let reason = v["ssh_config_reason"].as_str().unwrap();
+    assert!(reason.contains(".ssh/config:2"), "{reason}");
+    let out = status(false);
+    assert!(out.contains("ssh_config=conflict"), "{out}");
+    assert!(out.contains(".ssh/config:2"), "{out}");
+    std::fs::write(rig.config(), SSH_INCLUDE).unwrap();
+    check("ok");
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_hosts SET ssh='ben@192.0.2.11:2200' WHERE host='boxb.local'",
+    );
+    check("differs");
+    rig.ok(&["--apply"]);
+    check("ok");
+    let hidden = format!("Host mine\n{SSH_INCLUDE}");
+    std::fs::write(rig.config(), hidden).unwrap();
+    check("differs");
+    std::fs::write(rig.config(), "Host mine\n").unwrap();
+    check("missing");
+}
+
+#[test]
+fn ssh_config_remove_takes_only_the_line_and_the_file_that_are_ours() {
+    // the user's own ways to write it, and files without our mark
+    let own = "Include claudecat.conf # reserved for later\ninclude ~/.ssh/claudecat.conf\n";
+    for (config, generated) in [(own.to_owned(), ""), (own.to_owned(), "Host mine\n")] {
+        let rig = ssh_config_rig().with_config(config.as_bytes(), 0o600);
+        std::fs::write(rig.generated(), generated).unwrap();
+        let before = rig.files();
+        rig.ok(&["--remove", "--apply"]);
+        assert_eq!(rig.files(), before);
+    }
+    // a line like ours that includes a file that is not ours is the user's as well
+    let rig = ssh_config_rig().with_config(SSH_INCLUDE.as_bytes(), 0o600);
+    std::fs::write(rig.generated(), "Host mine\n").unwrap();
+    let before = rig.files();
+    let out = rig.ok(&["--remove", "--apply"]);
+    assert!(out.contains("claudecat.conf: kept"), "{out}");
+    assert_eq!(rig.files(), before);
+}
+
+#[test]
+fn ssh_config_backup_is_not_taken_in_by_an_include_of_the_users_own() {
+    let rig = ssh_config_rig();
+    let dir = rig.dir().display().to_string();
+    let own = format!("Include {dir}/config.*\nInclude {dir}/config*.*\n");
+    let rig = rig.with_config(own.as_bytes(), 0o600);
+    rig.ok(&["--apply"]);
+    // a backup read as a config would include itself until ssh gives up
+    rig.goes_to_the_registry();
+    assert_eq!(rig.ssh_g(&["u@192.0.2.99"]).0, "u@192.0.2.99:22");
+    assert_eq!(rig.backups(), [own.into_bytes()]);
+}
+
+#[test]
+fn ssh_config_refuses_a_result_the_real_ssh_does_not_take() {
+    let rig = ssh_config_rig().with_config(b"NoSuchOption yes\n", 0o600);
+    let said = rig.refused();
+    assert!(said.to_lowercase().contains("nosuchoption"), "{said}");
+}
+
+/// The path of the real ssh, for a fake one on the PATH to hand over to.
+fn real_ssh() -> String {
+    let o = Command::new("sh")
+        .args(["-c", "command -v ssh"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "these tests need the real ssh: install the OpenSSH client"
+    );
+    text(&o.stdout).trim().to_owned()
+}
+
+impl SshConfigRig {
+    /// `--apply` with `script` as the only `ssh` on the PATH, or none at all.
+    fn apply_with_ssh(&self, script: Option<&str>) -> Output {
+        self.config_with_ssh(script, &["--apply"])
+    }
+
+    fn config_with_ssh(&self, script: Option<&str>, args: &[&str]) -> Output {
+        let bin = self.home.path().join("ssh-bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // a Mac tells its own name by this program alone
+        for dir in ["/bin", "/usr/bin"] {
+            let hostname = std::path::Path::new(dir).join("hostname");
+            if hostname.exists() && !bin.join("hostname").exists() {
+                std::os::unix::fs::symlink(hostname, bin.join("hostname")).unwrap();
+            }
+        }
+        if let Some(script) = script {
+            write_program(&bin.join("ssh"), script);
+        }
+        claudecat_command(self.home.path())
+            .args(["fleet", "ssh", "config"])
+            .args(args)
+            .env("CLAUDECAT_FLEET_URL", &self.db.stub.url)
+            .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+            .env("CLAUDECAT_DATA_DIR", self.home.path().join("data"))
+            .env("HOME", self.home.path())
+            .env("PATH", &bin)
+            .output()
+            .unwrap()
+    }
+}
+
+#[test]
+fn ssh_config_puts_the_old_files_back_when_ssh_fails_on_the_written_ones() {
+    // well until our file stands in ~/.ssh, then broken
+    let script = format!(
+        "#!/bin/sh\nif [ -e \"$HOME/.ssh/claudecat.conf\" ]; then echo 'no good' >&2; exit 255; fi\nexec {} \"$@\"\n",
+        real_ssh()
+    );
+    let rig = ssh_config_rig();
+    let o = rig.apply_with_ssh(Some(&script));
+    let said = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    assert!(said.contains("no good"), "{said}");
+    assert!(!rig.dir().exists(), "the directory it made is gone too");
+
+    let rig = ssh_config_rig().with_config(b"Host mine\n", 0o644);
+    let o = rig.apply_with_ssh(Some(&script));
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    let files = rig.files();
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(files[0].3, b"Host mine\n");
+    assert_eq!(mode_of(&rig.config()), 0o644);
+}
+
+#[test]
+fn ssh_config_goes_on_without_ssh_and_says_so() {
+    let rig = ssh_config_rig();
+    let o = rig.apply_with_ssh(None);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    assert!(out.contains("ssh is not installed"), "{out}");
+    rig.goes_to_the_registry();
+}
+
+#[test]
+fn ssh_config_never_runs_a_match_exec() {
+    let rig = ssh_config_rig();
+    let ran = rig.home.path().join("ran");
+    let own = format!(
+        "Match exec \"touch {}\"\n  Compression yes\n",
+        ran.display()
+    );
+    let rig = rig.with_config(own.as_bytes(), 0o600);
+    rig.ok(&[]);
+    rig.ok(&["--apply"]);
+    assert!(!ran.exists());
+}
+
+#[test]
+fn ssh_config_refuses_when_an_included_file_changes_before_the_write() {
+    for (file, add) in [
+        ("conf.d/work", "Host BoxA\\n  Port 7\\n"),
+        ("config", "Host BoxA\\n  Port 7\\n"),
+        ("conf.d/new", "Host BoxA\\n  Port 7\\n"),
+    ] {
+        let rig = ssh_config_rig();
+        let own = format!("Include {}/conf.d/*\n", rig.dir().display());
+        let rig = rig.with_config(own.as_bytes(), 0o600);
+        std::fs::create_dir(rig.dir().join("conf.d")).unwrap();
+        std::fs::write(rig.dir().join("conf.d/work"), "Host mine\n").unwrap();
+        rig.ok(&["--apply"]);
+        let generated = std::fs::read(rig.generated()).unwrap();
+        // only claudecat.conf is to change; the edit comes after the entries were looked at
+        // (a run with `/dev/null` for its config asks about a name, before that)
+        exec(
+            &rig.db,
+            "UPDATE claudecat_fleet_hosts SET ssh='ann@192.0.2.10:2200' WHERE host='BoxA'",
+        );
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in */dev/null*) ;; *) [ -e \"$HOME/edited\" ] || {{ printf '{add}' >> \"$HOME/.ssh/{file}\"; : > \"$HOME/edited\"; }};; esac\nexec {} \"$@\"\n",
+            real_ssh()
+        );
+        let o = rig.apply_with_ssh(Some(&script));
+        let said = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{file}: {}", text(&o.stdout));
+        assert!(said.contains("changed in the meantime"), "{said}");
+        assert_eq!(std::fs::read(rig.generated()).unwrap(), generated);
+        let edited = std::fs::read_to_string(rig.dir().join(file)).unwrap();
+        assert!(edited.ends_with("Port 7\n"), "{edited}");
+    }
+}
+
+#[test]
+fn ssh_config_refuses_names_that_are_localhost_or_the_ip_address_of_another() {
+    for nick in [
+        "localhost",
+        "LocalHost",
+        "a.localhost",
+        "127.0.0.1",
+        "192.0.2.99",
+        "127.1",
+        "2130706433",
+        "0x7f.1",
+    ] {
+        let rig = ssh_config_rig();
+        put_nick(&rig.db, "BoxA", nick);
+        let said = rig.refused();
+        assert!(said.contains(nick) && said.contains("BoxA"), "{said}");
+    }
+    for (host, ssh) in [
+        ("localhost", "u@192.0.2.12"),
+        ("192.0.2.99", "u@192.0.2.12"),
+        ("BoxC", "u@localhost:2200"),
+        ("BoxC", "u@127.0.0.1:2200"),
+    ] {
+        let rig = ssh_config_rig();
+        put_ssh_host(&rig.db, host, ssh);
+        let said = rig.refused();
+        assert!(said.contains(host), "{said}");
+    }
+    // a host that goes by its own address is fine
+    let rig = ssh_config_rig();
+    put_ssh_host(&rig.db, "192.0.2.12", "u@192.0.2.12:2200");
+    rig.ok(&["--apply"]);
+    assert_eq!(rig.ssh_g(&["192.0.2.12"]).0, "u@192.0.2.12:2200");
+}
+
+#[test]
+fn ssh_config_refuses_to_cover_a_narrower_pattern_that_goes_elsewhere() {
+    for (own, line) in [
+        ("Host Box*\n  Port 1\n", 2),
+        ("Host Box*\n  User bob\n", 2),
+        ("Host Box*\n  HostName bastion.example.org\n", 2),
+        (
+            "Host Box*\n  Compression yes\n  ProxyJump bastion.example.org\n",
+            3,
+        ),
+        ("Host 192.0.2.*\n  ProxyCommand nc %h %p\n", 2),
+        ("Host * !mine\n  Port 1\n", 2),
+        // a proxy on an entry that is right in all else
+        (
+            "Host BoxA\n  HostName 192.0.2.10\n  User ann\n  Port 2222\n  ProxyJump bastion\n",
+            5,
+        ),
+        (
+            "Host BoxA\n  HostName 192.0.2.10\n  User ann\n  Port 2222\n  ProxyCommand nc %h %p\n",
+            5,
+        ),
+    ] {
+        let rig = ssh_config_rig().with_config(own.as_bytes(), 0o600);
+        let said = rig.refused();
+        assert!(
+            said.contains(&format!(".ssh/config:{line}")),
+            "{own}: {said}"
+        );
+    }
+}
+
+#[test]
+fn ssh_config_refuses_to_cover_a_match_whatever_the_order_of_its_criteria() {
+    for own in [
+        "Match localuser alice originalhost BoxA\n  HostName private.example.org\n",
+        "Match originalhost BoxA localuser alice\n  Port 1\n",
+        "Match exec \"true\" host Box*\n  User bob\n",
+        "Match user=x originalhost=mine,boxa\n  ProxyJump bastion\n",
+        "Match !originalhost mine localuser alice\n  Port 1\n",
+        "Match final host 192.0.2.10\n  ProxyCommand nc %h %p\n",
+    ] {
+        let rig = ssh_config_rig().with_config(own.as_bytes(), 0o600);
+        let said = rig.refused();
+        assert!(said.contains(".ssh/config:2"), "{own}: {said}");
+    }
+    for own in [
+        // the same as registered, not of our names, or not of these directives
+        "Match localuser alice originalhost BoxA\n  Port 2222\n",
+        "Match localuser alice originalhost mine\n  Port 1\n",
+        "Match localuser alice originalhost BoxA\n  Compression yes\n",
+        "Match localuser alice\n  Port 1\n",
+    ] {
+        let rig = ssh_config_rig().with_config(own.as_bytes(), 0o600);
+        rig.ok(&["--apply"]);
+        rig.goes_to_the_registry();
+    }
+}
+
+#[test]
+fn ssh_config_refuses_a_directory_others_can_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let chmod = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    for mode in [0o770, 0o702] {
+        let rig = ssh_config_rig().with_config(b"Host mine\n", 0o600);
+        chmod(&rig.dir(), mode);
+        let said = rig.refused();
+        assert!(
+            said.contains("chmod go-w") && said.contains(".ssh"),
+            "{said}"
+        );
+
+        // where a linked config really is
+        let rig = ssh_config_rig();
+        rig.make_dir();
+        let shared = rig.home.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::write(shared.join("config"), "Host mine\n").unwrap();
+        std::os::unix::fs::symlink(shared.join("config"), rig.config()).unwrap();
+        chmod(&shared, mode);
+        let said = rig.refused();
+        assert!(
+            said.contains("chmod go-w") && said.contains("shared"),
+            "{said}"
+        );
+        // sticky: nobody else can put a file in the place of ours
+        chmod(&shared, mode | 0o1000);
+        rig.ok(&["--apply"]);
+    }
+}
+
+#[test]
+fn ssh_config_expands_a_variable_in_an_include_and_refuses_one_that_is_not_set() {
+    for own in ["Include ${HOME}/other\n", "Include ${HOME}/%%/../oth*\n"] {
+        let rig = ssh_config_rig().with_config(own.as_bytes(), 0o600);
+        std::fs::create_dir(rig.home.path().join("%")).unwrap();
+        std::fs::write(rig.home.path().join("other"), "Host mine\n").unwrap();
+        rig.ok(&[]);
+        std::fs::write(rig.home.path().join("other"), "Host BoxA\n  Port 1\n").unwrap();
+        let said = rig.refused();
+        assert!(said.contains("other:1"), "{said}");
+    }
+    let rig = ssh_config_rig().with_config(b"Include ${NO_SUCH_VARIABLE_43}/x\n", 0o600);
+    let said = rig.refused();
+    assert!(said.contains("NO_SUCH_VARIABLE_43"), "{said}");
+}
+
+/// ssh takes `~` from the passwd entry, so here the entry itself is this test's: a small library
+/// loaded into claudecat and ssh answers `getpwuid` with the rig's home. Nothing of the files is
+/// rewritten, ssh is run with no `-F`, and the `~/.ssh` of whoever runs the tests is not read.
+/// Linux only: the ssh of a Mac loads no library it is told to.
+#[cfg(target_os = "linux")]
+#[test]
+fn ssh_config_is_loaded_by_the_real_ssh_from_the_home_of_the_passwd_entry() {
+    let lib = tempfile::tempdir().unwrap();
+    let (source, so) = (lib.path().join("pw.c"), lib.path().join("pw.so"));
+    std::fs::write(
+        &source,
+        "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <pwd.h>\n#include <stdlib.h>\n\
+         struct passwd *getpwuid(uid_t uid) {\n\
+           struct passwd *(*real)(uid_t) = dlsym(RTLD_NEXT, \"getpwuid\");\n\
+           struct passwd *pw = real(uid);\n\
+           if (pw) pw->pw_dir = getenv(\"HOME\");\n\
+           return pw;\n\
+         }\n",
+    )
+    .unwrap();
+    let built = Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&so)
+        .arg(&source)
+        .arg("-ldl")
+        .output()
+        .expect("cc, which rustc links with");
+    assert!(built.status.success(), "{}", text(&built.stderr));
+
+    let apply = |rig: &SshConfigRig| {
+        claudecat_command(rig.home.path())
+            .args(["fleet", "ssh", "config", "--apply"])
+            .env("CLAUDECAT_FLEET_URL", &rig.db.stub.url)
+            .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+            .env("HOME", rig.home.path())
+            .env("LD_PRELOAD", &so)
+            .output()
+            .unwrap()
+    };
+    let ssh = |rig: &SshConfigRig, name: &str| {
+        let o = Command::new("ssh")
+            .args(["-G", name])
+            .env("HOME", rig.home.path())
+            .env("LD_PRELOAD", &so)
+            .output()
+            .expect("these tests need the real ssh: install the OpenSSH client");
+        assert!(o.status.success(), "{}", text(&o.stderr));
+        text(&o.stdout)
+    };
+    let rig = ssh_config_rig().with_config(b"Host *\n  Port 99\n", 0o600);
+    let o = apply(&rig);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    assert!(!text(&o.stdout).contains("note:"), "{}", text(&o.stdout));
+    for name in names_of_box_a() {
+        let out = ssh(&rig, name);
+        assert!(out.contains("hostname 192.0.2.10\n"), "{name}: {out}");
+        assert!(out.contains("user ann\n"), "{name}: {out}");
+        assert!(out.contains("port 2222\n"), "{name}: {out}");
+    }
+    // and it was our file that said so
+    std::fs::remove_file(rig.generated()).unwrap();
+    assert!(ssh(&rig, "BoxA").contains("port 99\n"));
+
+    // what only the real files show: ssh takes no config that others can write (for the group
+    // alone Debian's lets it pass, where the group is the user's own)
+    let rig = ssh_config_rig().with_config(b"Host mine\n", 0o666);
+    let before = rig.files();
+    let o = apply(&rig);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    let said = text(&o.stderr);
+    assert!(said.contains("Bad owner or permissions"), "{said}");
+    let bytes = |files: Vec<(String, u64, u32, Vec<u8>)>| -> Vec<_> {
+        files.into_iter().map(|(n, _, m, b)| (n, m, b)).collect()
+    };
+    assert_eq!(bytes(rig.files()), bytes(before));
+}
+
+#[test]
+fn ssh_config_leaves_out_a_name_this_machines_ssh_refuses() {
+    let refuses = format!(
+        "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in *紅機*) echo 'hostname contains invalid characters' >&2; exit 255;; esac\nexec {} \"$@\"\n",
+        real_ssh()
+    );
+    let rig = ssh_config_rig();
+    let o = rig.apply_with_ssh(Some(&refuses));
+    let said = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(0), "{said}");
+    let told: Vec<&str> = said.lines().filter(|l| l.contains("紅機")).collect();
+    assert_eq!(told.len(), 1, "{said}");
+    assert!(
+        told[0].contains("BoxA") && told[0].contains("invalid characters"),
+        "{said}"
+    );
+    let generated = std::fs::read_to_string(rig.generated()).unwrap();
+    assert!(
+        generated.contains("\nHost BoxA boxa 192.0.2.10\n"),
+        "{generated}"
+    );
+    assert!(!generated.contains("紅機"), "{generated}");
+    for name in ["BoxA", "boxa", "192.0.2.10"] {
+        assert_eq!(rig.ssh_g(&[name]).0, "ann@192.0.2.10:2222", "{name}");
+    }
+
+    // the same rule everywhere: nothing to change, and `ok` to `fleet ssh status`
+    let bin = rig.home.path().join("ssh-bin");
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let fake = rig.home.path().join("ssh");
+    write_program(&fake, "#!/bin/sh\necho connected\necho listening\n");
+    let json = |args: &[&str]| -> Value {
+        let o = claudecat_command(rig.home.path())
+            .args(["fleet", "ssh"])
+            .args(args)
+            .env("CLAUDECAT_FLEET_URL", &rig.db.stub.url)
+            .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+            .env("CLAUDECAT_DATA_DIR", rig.home.path().join("data"))
+            .env("CLAUDECAT_TEST_SEAMS", "1")
+            .env("CLAUDECAT_SSH_PROGRAM", &fake)
+            .env("HOME", rig.home.path())
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    let v = json(&["config", "--json"]);
+    assert_eq!(v["changed"], false);
+    assert_eq!(v["left_out"][0]["host"], "BoxA");
+    assert_eq!(v["left_out"][0]["name"], "紅機");
+    let reason = v["left_out"][0]["reason"].as_str().unwrap();
+    assert!(reason.contains("invalid characters"), "{reason}");
+    let v = json(&["status", "--host", "BoxA", "--json"]);
+    assert_eq!(v["ssh_config"], "ok");
+
+    // an ssh that takes nothing at all is no reason to leave a name out: the check refuses
+    let rig = ssh_config_rig();
+    let o = rig.apply_with_ssh(Some("#!/bin/sh\necho broken >&2\nexit 255\n"));
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    assert!(text(&o.stderr).contains("broken"), "{}", text(&o.stderr));
+    assert!(!rig.dir().exists());
+}
+
+#[test]
+fn ssh_config_refuses_a_proxy_that_our_host_name_would_bring_in() {
+    // neither criterion pair holds before: `BoxA` has no HostName yet
+    for proxy in [
+        "ProxyCommand nc bastion.example.org 22",
+        "ProxyJump bastion",
+    ] {
+        let own = format!("Match originalhost BoxA host 192.0.2.10\n  {proxy}\n");
+        let rig = ssh_config_rig().with_config(own.as_bytes(), 0o600);
+        let said = rig.refused();
+        assert!(said.contains("BoxA") && said.contains("proxy"), "{said}");
+    }
+}
+
+#[test]
+fn ssh_config_rollback_leaves_a_file_saved_since_and_keeps_the_backup() {
+    let script = format!(
+        "#!/bin/sh\nif [ -e \"$HOME/.ssh/claudecat.conf\" ]; then echo 'Host theirs' > \"$HOME/.ssh/config\"; exit 255; fi\nexec {} \"$@\"\n",
+        real_ssh()
+    );
+    let rig = ssh_config_rig().with_config(b"Host mine\n", 0o600);
+    let o = rig.apply_with_ssh(Some(&script));
+    let said = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    assert_eq!(std::fs::read(rig.config()).unwrap(), b"Host theirs\n");
+    assert_eq!(rig.backups(), [b"Host mine\n".to_vec()]);
+    assert!(said.contains(".claudecat-backup-config-"), "{said}");
+}
+
+#[test]
+fn ssh_config_remove_puts_the_files_back_when_ssh_does_not_take_the_result() {
+    let rig = ssh_config_rig().with_config(b"Host mine\n", 0o600);
+    rig.ok(&["--apply"]);
+    let before: Vec<_> = rig.files().into_iter().map(|f| (f.0, f.2, f.3)).collect();
+    let script = format!(
+        "#!/bin/sh\n[ -e \"$HOME/.ssh/claudecat.conf\" ] || {{ echo 'no good' >&2; exit 255; }}\nexec {} \"$@\"\n",
+        real_ssh()
+    );
+    let o = rig.config_with_ssh(Some(&script), &["--remove", "--apply"]);
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    assert!(text(&o.stderr).contains("no good"), "{}", text(&o.stderr));
+    let after: Vec<_> = rig.files().into_iter().map(|f| (f.0, f.2, f.3)).collect();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn ssh_config_refuses_where_an_include_would_read_the_backup() {
+    let rig = ssh_config_rig();
+    let hidden = format!("Include {}/.claudecat-*\n", rig.dir().display());
+    let rig = rig.with_config(hidden.as_bytes(), 0o600);
+    let refused = |rig: &SshConfigRig, args: &[&str]| {
+        let before = rig.files();
+        let o = rig.run(args);
+        let said = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+        assert!(said.contains("backup"), "{said}");
+        assert_eq!(rig.files(), before);
+    };
+    refused(&rig, &["--apply"]);
+
+    // added once ours was installed
+    let rig = ssh_config_rig();
+    rig.ok(&["--apply"]);
+    let hidden = format!(
+        "{SSH_INCLUDE}Include {}/.claudecat-*\n",
+        rig.dir().display()
+    );
+    std::fs::write(rig.config(), hidden).unwrap();
+    refused(&rig, &["--remove", "--apply"]);
+}
+
+#[test]
+fn ssh_config_refuses_a_name_of_this_machine_registered_to_another() {
+    let me = this_host();
+    let short = me.split('.').next().unwrap();
+    for name in [me.as_str(), short] {
+        let rig = ssh_config_rig();
+        put_ssh_host(&rig.db, "BoxC", &format!("u@{name}:2200"));
+        let said = rig.refused();
+        assert!(said.contains(name) && said.contains("BoxC"), "{said}");
+    }
+    if short.chars().count() <= claudecat::fleet_nicks::NICK_MAX_CHARS {
+        let rig = ssh_config_rig();
+        put_nick(&rig.db, "BoxA", &short.to_lowercase());
+        let said = rig.refused();
+        assert!(said.contains("BoxA"), "{said}");
+    }
+    // the machine's own row is no other host's
+    let rig = ssh_config_rig();
+    put_ssh_host(&rig.db, &me, "u@192.0.2.12:2200");
+    rig.ok(&["--apply"]);
+    assert_eq!(rig.ssh_g(&[&me]).0, "u@192.0.2.12:2200");
+}
+
+#[test]
+fn ssh_config_takes_an_ssh_that_cannot_be_asked_for_a_failure() {
+    // it answers until our files are there
+    let script = format!(
+        "#!/bin/sh\n[ -e \"$HOME/.ssh/claudecat.conf\" ] && exit 127\nexec {} \"$@\"\n",
+        real_ssh()
+    );
+    let rig = ssh_config_rig().with_config(b"Host mine\n", 0o600);
+    let o = rig.apply_with_ssh(Some(&script));
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    assert_eq!(std::fs::read(rig.config()).unwrap(), b"Host mine\n");
+    assert_eq!(rig.files().len(), 1);
+    // it is there and exits as `env` does for no program: not "ssh is not installed"
+    let o = rig.apply_with_ssh(Some("#!/bin/sh\nexit 127\n"));
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stdout));
+    assert_eq!(rig.files().len(), 1);
+}
+
+#[test]
+fn ssh_config_leaves_no_name_out_for_any_other_failure_of_ssh() {
+    for fails in [
+        "echo 'out of memory' >&2; exit 255",
+        "echo 'hostname contains invalid characters' >&2; exit 1",
+        "kill -9 $$",
+    ] {
+        let script = format!(
+            "#!/bin/sh\nfor last; do :; done\n[ \"$last\" = 紅機 ] && [ ! -e \"$HOME/failed\" ] && {{ : > \"$HOME/failed\"; {fails}; }}\nexec {} \"$@\"\n",
+            real_ssh()
+        );
+        let rig = ssh_config_rig();
+        let o = rig.apply_with_ssh(Some(&script));
+        let said = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{fails}: {}", text(&o.stdout));
+        assert!(said.contains("紅機"), "{said}");
+        assert!(!rig.dir().exists(), "{said}");
+    }
+}
