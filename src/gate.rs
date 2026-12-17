@@ -1220,7 +1220,15 @@ fn reserve_cargo_load(cpus: Option<usize>) -> f64 {
     positive_f64("CLAUDECAT_RESERVE_CARGO_LOAD", default)
 }
 
-fn proc_root() -> PathBuf {
+pub(crate) fn rollout_memory_limits() -> (u64, u64, f64) {
+    (
+        positive_u64("CLAUDECAT_MIN_AVAILABLE_MB", DEFAULT_AVAILABLE_MB),
+        positive_u64("CLAUDECAT_RESERVE_CARGO_MB", DEFAULT_RESERVE_CARGO_MB),
+        positive_f64("CLAUDECAT_MAX_MEM_PRESSURE", DEFAULT_MEM_PRESSURE),
+    )
+}
+
+pub(crate) fn proc_root() -> PathBuf {
     env::var_os("CLAUDECAT_PROC_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/proc"))
@@ -1229,7 +1237,7 @@ fn proc_root() -> PathBuf {
 fn config() -> io::Result<Config> {
     let proc_root = proc_root();
     let reserve_gradle_mb = positive_u64("CLAUDECAT_RESERVE_GRADLE_MB", DEFAULT_RESERVE_GRADLE_MB);
-    let reserve_cargo_mb = positive_u64("CLAUDECAT_RESERVE_CARGO_MB", DEFAULT_RESERVE_CARGO_MB);
+    let (min_available_mb, reserve_cargo_mb, max_mem_pressure) = rollout_memory_limits();
     let limits = limits(&proc_root);
     let gate_dir = gate_dir()?;
     let reserve_cargo_load = reserve_cargo_load(limits.cpus);
@@ -1237,8 +1245,8 @@ fn config() -> io::Result<Config> {
         proc_root,
         gate_dir,
         max_load: limits.max_load,
-        max_mem_pressure: positive_f64("CLAUDECAT_MAX_MEM_PRESSURE", DEFAULT_MEM_PRESSURE),
-        min_available_mb: positive_u64("CLAUDECAT_MIN_AVAILABLE_MB", DEFAULT_AVAILABLE_MB),
+        max_mem_pressure,
+        min_available_mb,
         limits,
         reserve_gradle_mb,
         reserve_cargo_mb,

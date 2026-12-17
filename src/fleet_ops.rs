@@ -317,6 +317,9 @@ pub struct Rollout {
     /// Full commit of origin/main. Required to install.
     #[arg(long, required_if_eq("apply", "true"))]
     sha: Option<String>,
+    /// Show memory and paging from fleet snapshots (preview only, no SSH)
+    #[arg(long, conflicts_with = "apply")]
+    resources: bool,
     /// Execute the plan
     #[arg(long)]
     apply: bool,
@@ -413,17 +416,21 @@ impl Rollout {
             return Err("expected full commit SHA".into());
         }
         let me = cmd::host_arg(".")?;
-        let rows = if let Some(h) = &self.host {
-            vec![address(&cmd::host_arg(h)?)?]
-        } else {
-            cmd::with_store("rollout", |s| s.list_hosts())?
-                .into_iter()
-                .map(|r| {
-                    r.row()
-                        .ok_or_else(|| format!("invalid inventory entry {}", r.host))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        let target = self.host.as_deref().map(cmd::host_arg).transpose()?;
+        let rows = cmd::with_store("rollout", |s| {
+            if self.resources {
+                s.list_hosts_read_only()
+            } else {
+                s.list_hosts()
+            }
+        })?
+        .into_iter()
+        .filter(|r| target.as_ref().is_none_or(|h| *h == r.host))
+        .map(|r| {
+            r.row()
+                .ok_or_else(|| format!("invalid inventory entry {}", r.host))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
         if rows.is_empty() {
             return Err("empty inventory".into());
         }
@@ -462,6 +469,12 @@ impl Rollout {
                 digest = file_digest(p).map_err(|e| e.to_string())?;
             }
         }
+        let resources = self.resources.then(|| {
+            crate::fleet_resources::reports().unwrap_or_else(|_| {
+                eprintln!("rollout: resource snapshots unavailable");
+                Default::default()
+            })
+        });
         let mut reports = Vec::new();
         let mut findings = crate::fleet_ilogpipe::Findings::default();
         let mut failed = false;
@@ -497,7 +510,16 @@ impl Rollout {
             if !self.json {
                 println!("{} {method} {sha} {status}", row.host);
             }
-            reports.push(json!({"host":row.host,"method":method,"sha":sha,"status":status}));
+            let mut report = json!({"host":row.host,"method":method,"sha":sha,"status":status});
+            if let Some(all) = &resources {
+                let missing = crate::fleet_resources::Report::unknown();
+                let resource = all.get(&row.host).unwrap_or(&missing);
+                if !self.json {
+                    println!("  {}", resource.text());
+                }
+                report["resources"] = json!(resource);
+            }
+            reports.push(report);
         }
         drop(scratch);
         if self.apply {

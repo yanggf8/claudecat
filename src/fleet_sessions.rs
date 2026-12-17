@@ -1167,6 +1167,10 @@ impl<H: Http> Store<'_, H> {
     /// cannot be used is `invalid` with the reason, and none is dropped.
     pub fn list_hosts(&self) -> Result<Vec<ListedHost>, String> {
         self.hosts_ready()?;
+        self.list_hosts_read_only()
+    }
+
+    pub(crate) fn list_hosts_read_only(&self) -> Result<Vec<ListedHost>, String> {
         let results = self.pipeline(vec![execute(SELECT_HOSTS_SQL)])?;
         Ok(rows_of(&results[0]).iter().map(read_host_row).collect())
     }

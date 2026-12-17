@@ -806,7 +806,8 @@ fn collect_inner(
         }
         None => "unknown".into(),
     };
-    let status = crate::gate::status_value().map_err(|e| e.to_string());
+    let sample = crate::fleet_resources::Sample::start();
+    let mut status = crate::gate::status_value().map_err(|e| e.to_string());
     // On macOS the pane list is read however many claudes were found, and whether what is
     // needed to say `no` was read whole goes in the snapshot (`panes_told`): there it is
     // what says `no`. On Linux tmux is asked only where a claude was found, and with none
@@ -834,6 +835,9 @@ fn collect_inner(
     } else {
         crate::fleet_tools::collect_tools_within(budget.allow(crate::fleet_tools::TOTAL_BUDGET))
     };
+    if let Ok(st) = &mut status {
+        crate::fleet_resources::attach(st, sample, budget.allow(Duration::from_secs(1)));
+    }
     Ok(FleetSnapshot {
         inbox: crate::fleet_inbox::snapshot(&host, desired_sessions.as_deref().unwrap_or_default()),
         panes_told,

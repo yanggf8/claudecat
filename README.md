@@ -286,11 +286,21 @@ CI 的判讀獨立執行。只有檢查失敗才會將失敗項目、退出碼�
 ```sh
 sha=$(git rev-parse origin/main)
 claudecat fleet rollout --all --json
+claudecat fleet rollout --all --resources
+claudecat fleet rollout --host i51149R3050 --resources --json
 claudecat fleet rollout --host i5940R3070 --sha "$sha" --apply
 claudecat fleet rollout --all --sha "$sha" --apply
 ```
 
-預覽只讀目標清單，不連各機。安裝要求本機乾淨且 HEAD、origin/main 和指定 SHA 相同。每台依序檢查主機名、`~/a/claudecat` 的 main 和乾淨狀態，只做 fast-forward。用 gate 編譯 release，核對暫存程式的版本後原子替換 `~/.cargo/bin/claudecat`，執行 `fleet push` 並讀回完整 SHA。已同版會略過編譯。個別失敗會繼續處理其他主機，最後回非零。編譯失敗時 checkout 可能已前進，原執行檔仍在。安裝後回報失敗不會回滾，修正後可重跑。
+一般預覽只列目標，不連各機。`--resources` 會再讀取艦隊快照，可搭配 `--json`，不能和 `--apply` 一起用。它不透過 SSH 取樣，也不會自動切換部署方式。欄位顯示快照的年齡、當時可用記憶體、扣除預留後的餘裕、記憶體壓力（PSI some avg10）、swap 已用量與總量，以及取樣期間的平均換入和換出速率。
+
+新版 Linux 主機在 `fleet push` 收集其他資料時，每隔 250 毫秒讀一次 `/proc/vmstat`，共三次。以 `pswpin`、`pswpout` 的差值、主機頁面大小和實際經過時間計算 KiB/s，取樣最多等一秒。舊版快照、macOS 未提供的欄位、計數器回退或逾時的速率會顯示 `?`，JSON 對應 `null`。超過 `report_stale_min` 的快照只顯示年齡和過期提示。
+
+- `native-candidate` 表示取樣當時可考慮本機編譯。即使 swap 已滿，只要記憶體和餘裕達到該機門檻、PSI 未超標且沒有連續換頁，仍保留這個選項。
+- `wait-or-check-compatible-binary` 會附上原因，例如兩段取樣都發生換頁、PSI 過高、可用記憶體不足，或餘裕不足以預留一次 Cargo 編譯。可等候再查，或評估平台相容的預編譯檔。
+- `unknown` 表示資料不足以判斷。可先在目標機執行 `claudecat fleet push` 再查。預覽不保證此刻能編譯，實際安裝仍由 gate 依當下資源判定。
+
+安裝要求本機乾淨且 HEAD、origin/main 和指定 SHA 相同。每台依序檢查主機名、`~/a/claudecat` 的 main 和乾淨狀態，只做 fast-forward。用 gate 編譯 release，核對暫存程式的版本後原子替換 `~/.cargo/bin/claudecat`，執行 `fleet push` 並讀回完整 SHA。已同版會略過編譯。個別失敗會繼續處理其他主機，最後回非零。編譯失敗時 checkout 可能已前進，原執行檔仍在。安裝後回報失敗不會回滾，修正後可重跑。
 
 - 目標機連不上 GitHub 時加 `--bundle`，傳送本機 main 的 Git bundle。
 - 目標機記憶體不足時，單機可加 `--binary /absolute/path/to/claudecat`。只指定自己信任、平台相容的產物。仍需同步 checkout，傳輸後會比對 SHA256，再執行版本檢查。兩個選項互斥。

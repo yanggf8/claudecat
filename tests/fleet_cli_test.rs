@@ -1506,6 +1506,7 @@ fn a_push_under_a_fixture_proc_root_tells_no_tools() {
         "MemAvailable: 4096000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
     )
     .unwrap();
+    std::fs::write(proc_dir.join("vmstat"), "pswpin 1200\npswpout 3\n").unwrap();
     let home = tempfile::tempdir().unwrap();
     let o = claudecat_command(home.path())
         .args(["fleet", "push"])
@@ -1523,6 +1524,13 @@ fn a_push_under_a_fixture_proc_root_tells_no_tools() {
     let upsert = &reqs[0].1["requests"][1]["stmt"];
     let payload: Value =
         serde_json::from_str(upsert["args"][2]["value"].as_str().unwrap()).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let meta = &payload["status"]["rollout"];
+        assert_eq!(meta["swap_total_mb"], 0);
+        assert_eq!(meta["paging"]["swap_in_kib_s"], 0.0);
+        assert_eq!(meta["paging"]["sustained"], false);
+    }
     assert!(payload.get("tools").is_none(), "{payload}");
 }
 
@@ -17301,4 +17309,91 @@ echo '{"reason":"PRIVATE","verdict": "ATTENTION"}'
     );
     std::fs::write(rig.path_of("fail"), "").unwrap();
     assert!(!run(true));
+}
+
+#[test]
+fn rollout_resources_reads_snapshots_without_ssh_deploy_or_ddl() {
+    let rig = PatrolRig::new();
+    let sha = "a".repeat(40);
+    for h in ["fresh", "old", "stale", "missing"] {
+        rig.host(h, &format!("u@{h}"));
+        if h == "missing" {
+            continue;
+        }
+        let mut snap = pushed_snapshot(
+            now(),
+            h,
+            if h == "stale" { 86400 } else { 2 },
+            vec![],
+            vec![],
+        );
+        if h != "old" {
+            let status = snap.status.as_mut().unwrap();
+            status["swap_used_mb"] = json!(8191);
+            status["rollout"] = json!({"min_mb":1536,"cargo_mb":1536,"psi_limit":10.0,"swap_total_mb":8192,
+                "paging":{"sample_ms":502,"swap_in_kib_s":0.0,"swap_out_kib_s":0.0,"sustained":false}});
+        }
+        push_snapshot(&rig.db, &snap);
+    }
+    rig.db.stub.requests.lock().unwrap().clear();
+    let out = rig.run(&[
+        "fleet",
+        "rollout",
+        "--all",
+        "--sha",
+        &sha,
+        "--resources",
+        "--json",
+    ]);
+    assert_eq!(code(&out), 0, "{out:?}");
+    let v: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v.len(), 4);
+    for row in v {
+        assert_eq!(row["status"], "preview");
+        assert_eq!(row["method"], "native");
+        let r = &row["resources"];
+        if row["host"] == "fresh" {
+            assert_eq!(r["advice"], "native-candidate");
+            assert_eq!(r["mem_headroom_mb"], 9000);
+            assert_eq!(r["paging"]["sample_ms"], 502);
+        } else {
+            assert_eq!(r["advice"], "unknown");
+            assert!(r["paging"].is_null());
+            if row["host"] == "stale" {
+                assert_eq!(r["reasons"], json!(["stale"]));
+            }
+        }
+    }
+    let out = rig.run(&[
+        "fleet",
+        "rollout",
+        "--host",
+        "fresh",
+        "--sha",
+        &sha,
+        "--resources",
+    ]);
+    assert_eq!(code(&out), 0, "{out:?}");
+    assert!(text(&out.stdout).contains("swap=8191/8192MiB"));
+    assert!(!text(&out.stdout).contains("stale"));
+    assert_ne!(
+        code(&rig.run(&[
+            "fleet",
+            "rollout",
+            "--all",
+            "--sha",
+            &sha,
+            "--resources",
+            "--apply"
+        ])),
+        0
+    );
+    assert!(rig.ssh_calls().is_empty());
+    for (_, body) in rig.db.stub.requests.lock().unwrap().iter() {
+        for req in body["requests"].as_array().unwrap() {
+            if let Some(sql) = req["stmt"]["sql"].as_str() {
+                assert!(sql.starts_with("SELECT "), "{sql}");
+            }
+        }
+    }
 }
