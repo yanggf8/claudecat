@@ -20235,6 +20235,30 @@ fn acceptance_31_a_wake_put_off_by_a_running_patrol_is_not_history_to_it() {
     assert!(desk.keys("beta").is_empty(), "no watcher: history");
 }
 
+/// #44, a patrol later: more mail comes and the patrol reads it, but the pane is not ready and
+/// nothing is typed. The first message is still no history when the watcher comes.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_wake_put_off_twice_still_starts_at_the_first_message() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    let pane = desk.agent("alpha", "a", "a", "claude");
+    desk.say(1, "To: alpha\none");
+    desk.ensure();
+    desk.tmux(&["copy-mode", "-t", &pane]);
+    desk.say(2, "To: alpha\ntwo");
+    desk.ensure();
+    assert!(desk.keys("a").is_empty());
+    desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
+    for _ in 0..2 {
+        desk.deliver("alpha");
+        quiet_for(2);
+    }
+    let lines = desk.lines("a");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("看 work 板 #1 起"), "{lines:?}");
+}
+
 /// The same without the patrol in between: the watcher alone keeps the wake.
 #[cfg(target_os = "linux")]
 #[test]

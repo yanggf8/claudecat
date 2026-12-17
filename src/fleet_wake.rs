@@ -429,8 +429,8 @@ pub struct BoardState {
     /// file from before this has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify_at: Option<u64>,
-    /// The cursor is the first sight's own, the newest message then, and no message for the
-    /// row has been dealt with since. A delivering watcher, which knows the reader's receipt,
+    /// The cursor is the first sight's own, the newest message then, and no wake has been
+    /// typed since. A delivering watcher, which knows the reader's receipt,
     /// puts such a cursor back to it once: unread mail is no history (#44). A file from before
     /// this has none, and its cursor stands.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2695,10 +2695,6 @@ fn board_round(
         set(state, past, None, None);
         return None;
     }
-    // from the first message for the row on, the cursor is this wake's own
-    if let Some(b) = state.boards.get_mut(session) {
-        b.first_sight = false;
-    }
     // the messages this read brought for the row mirror into the squad's
     // coordinator items (source ok, one received item each; a repeat round
     // re-mirrors the same ids and the items' natural key keeps one row per
@@ -2986,6 +2982,12 @@ fn board_round(
             }
         }
     };
+    // keys went: from here the cursor is this wake's own, no longer the first sight's
+    if keys_went {
+        if let Some(b) = state.boards.get_mut(session) {
+            b.first_sight = false;
+        }
+    }
     // where a confirmed (or, for a codex, a typed-but-unanswered) batch leaves the cursor
     // and `told`: judged by a receipt it sets `told` and the cursor stays, so the messages
     // stay readable until they are read (a reminder of the same unread messages counts

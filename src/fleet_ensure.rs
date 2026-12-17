@@ -10303,7 +10303,7 @@ mod tests {
                 pending: None,
                 told: None,
                 notify_at: None,
-                first_sight: false,
+                first_sight: true,
             })
         );
     }
