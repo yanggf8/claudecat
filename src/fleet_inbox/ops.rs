@@ -534,7 +534,11 @@ fn retain_incomplete(boards: &mut [Board], prior: &[Board]) {
                 old.pending
                     .iter()
                     .filter(|p| b.receipt.is_none_or(|r| p.id > r))
-                    .cloned(),
+                    .map(|p| Item {
+                        // this reply has told the receipt, or that there is none
+                        unconfirmed: false,
+                        ..p.clone()
+                    }),
             );
             b.pending.sort_by_key(|p| p.id);
             b.pending.dedup_by_key(|p| p.id);
@@ -1015,10 +1019,6 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
                     }
                 }
                 retain_incomplete(&mut boards, &working);
-                // what is left is above the receipt, or there is none to tell
-                for p in boards.iter_mut().flat_map(|b| &mut b.pending) {
-                    p.unconfirmed = false;
-                }
                 delay = interval;
                 (Some(now), Some(boards), None)
             }
@@ -2114,7 +2114,9 @@ mod tests {
         let all=scope.decode(&reply(serde_json::json!([{"board":"work","receipt":0,"no_receipt":false,"truncated":false,"pending":pending}]))).unwrap();
         let checkpoint = serde_json::to_string(&all).unwrap();
         assert!(!checkpoint.contains("PRIVATE"));
-        let prior: Vec<Board> = serde_json::from_str(&checkpoint).unwrap();
+        let mut prior: Vec<Board> = serde_json::from_str(&checkpoint).unwrap();
+        // the last one the stream alone has told of
+        prior[0].pending[424].unconfirmed = true;
         let mut next=scope.decode(&reply(serde_json::json!([
             {"board":"work","receipt":200,"no_receipt":false,"truncated":true,"pending":[{"id":201},{"id":426}]},
             {"board":"added","no_receipt":false,"truncated":false,"pending":[{"id":201}]}
@@ -2122,6 +2124,8 @@ mod tests {
         retain_incomplete(&mut next, &prior);
         assert_eq!(next[0].pending.len(), 226);
         assert_eq!(next[0].pending[0].id, 201);
+        // above the receipt of a poll that succeeded, for doctor as for the watcher
+        assert!(next[0].pending.iter().all(|p| !p.unconfirmed));
         assert!(next[1].no_receipt);
         assert_eq!(next[1].pending.len(), 1);
         assert!(scope
