@@ -20798,7 +20798,7 @@ fn ssh_config_refuses_to_cover_an_entry_of_the_users_own_that_goes_elsewhere() {
         "Host=\"boxa\"\n  HostName 192.0.2.77\n  User ann\n  Port 2222\n",
         "Match originalhost BoxA\n  HostName 192.0.2.10\n  User ann\n",
         // whether the Match holds cannot be told, so neither can the port
-        "Match exec true\n  Port 2222\nHost BoxA\n  HostName 192.0.2.10\n  User ann\n",
+        "Match user x\n  Port 2222\nHost BoxA\n  HostName 192.0.2.10\n  User ann\n",
     ] {
         let rig = ssh_config_rig().with_config(own.as_bytes(), 0o600);
         let said = rig.refused();
@@ -20977,6 +20977,12 @@ fn ssh_config_remove_takes_only_the_line_and_the_file_that_are_ours() {
     let out = rig.ok(&["--remove", "--apply"]);
     assert!(out.contains("claudecat.conf: kept"), "{out}");
     assert_eq!(rig.files(), before);
+    // and so is one that includes nothing yet: no file of ours says that we wrote it
+    let rig = ssh_config_rig().with_config(SSH_INCLUDE.as_bytes(), 0o600);
+    let before = rig.files();
+    let out = rig.ok(&["--remove", "--apply"]);
+    assert!(out.contains("note: the Include line is kept"), "{out}");
+    assert_eq!(rig.files(), before);
 }
 
 #[test]
@@ -21075,6 +21081,75 @@ fn ssh_config_goes_on_without_ssh_and_says_so() {
     let out = text(&o.stdout);
     assert!(out.contains("ssh is not installed"), "{out}");
     rig.goes_to_the_registry();
+}
+
+/// The command may go by the destination (`%h`), which ours changes, and it is never run: what it
+/// would say of a host of ours cannot be told.
+#[test]
+fn ssh_config_refuses_a_match_exec_that_may_lead_a_host_of_ours_elsewhere() {
+    for (block, line) in [
+        ("Match exec \"grep -Fqx '%h' list\"\n  ProxyJump bastion\n", 2),
+        ("Match exec \"true\"\n  Compression yes\n  ProxyCommand nc %h %p\n", 3),
+        ("Match user x exec \"true\"\n  User bob\n", 2),
+        ("Match originalhost BOX* !exec=true\n  HostName x\n", 2),
+        // even where it says what the registry does
+        ("Match exec \"true\" host BoxA\n  Port 2222\n", 2),
+        ("Host BoxA\n  HostName 192.0.2.10\n  User ann\n  Port 2222\nMatch exec \"true\"\n  Port 1\n", 6),
+    ] {
+        let rig = ssh_config_rig().with_config(block.as_bytes(), 0o600);
+        let said = rig.refused();
+        assert!(
+            said.contains(&format!(".ssh/config:{line}")) && said.contains("exec"),
+            "{block}: {said}"
+        );
+    }
+    // a host that is not of ours, or no such directive
+    for block in [
+        "Match originalhost mine exec \"true\"\n  ProxyJump bastion\n",
+        "Match exec \"true\" host *,!box*,!bee,!192.0.2.*,!紅機\n  Port 1\n",
+        "Match exec \"true\"\n  Compression yes\nHost mine\n  Port 1\n",
+    ] {
+        let rig = ssh_config_rig().with_config(block.as_bytes(), 0o600);
+        rig.ok(&["--apply"]);
+        rig.goes_to_the_registry();
+    }
+}
+
+/// `Match` goes by the host without regard to case and `Host` does not: what the real ssh says of
+/// `BoxA` is what decides here, and the block is refused exactly where it holds.
+#[test]
+fn ssh_config_compares_names_with_the_case_rules_of_ssh() {
+    for (block, holds) in [
+        ("Match originalhost BOXA", true),
+        ("Match host BOXA", true),
+        ("Match originalhost BOXA*", true),
+        ("Match host boxa*,!BOXB", true),
+        ("Match originalhost BOXA*,!bOXA", false),
+        ("Match host BOXA*,!bOXA", false),
+        ("Match originalhost BOXA* !originalhost bOXA", false),
+        ("Host BOXA", false),
+        ("Host BOXA*", false),
+        ("Host BoxA* !BOXA", true),
+    ] {
+        let own = format!("{block}\n  Port 7\n");
+        let rig = ssh_config_rig().with_config(own.as_bytes(), 0o600);
+        let o = Command::new("ssh")
+            .args(["-G", "-F"])
+            .arg(rig.config())
+            .arg("BoxA")
+            .output()
+            .expect("these tests need the real ssh: install the OpenSSH client");
+        let out = text(&o.stdout);
+        assert!(o.status.success(), "{block}: {}", text(&o.stderr));
+        assert_eq!(out.contains("port 7\n"), holds, "{block}: {out}");
+        if holds {
+            let said = rig.refused();
+            assert!(said.contains(".ssh/config:"), "{block}: {said}");
+        } else {
+            rig.ok(&["--apply"]);
+            rig.goes_to_the_registry();
+        }
+    }
 }
 
 #[test]

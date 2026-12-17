@@ -301,12 +301,12 @@ claudecat fleet ssh config --apply            # 寫入，登記表變更後重�
 claudecat fleet ssh config --remove --apply   # 移除
 ```
 
-- `~/.ssh/claudecat.conf` 整檔由 claudecat 管理，請勿手改。`~/.ssh/config` 只在最前面加一行 `Include ~/.ssh/claudecat.conf`，其餘位元組和權限不變。設定檔是符號連結時改寫連結目標。修改既有的 `config` 前，會先備份成 `~/.ssh/.claudecat-backup-config-<時間戳>` 並印出路徑。`--remove` 只拿掉這一行和有 claudecat 標頭的檔案；檔案不是 claudecat 寫的就兩者都不動。
+- `~/.ssh/claudecat.conf` 整檔由 claudecat 管理，請勿手改。`~/.ssh/config` 只在最前面加一行 `Include ~/.ssh/claudecat.conf`，其餘位元組和權限不變。設定檔是符號連結時改寫連結目標。修改既有的 `config` 前，會先備份成 `~/.ssh/.claudecat-backup-config-<時間戳>` 並印出路徑。`--remove` 只拿掉這一行和有 claudecat 標頭的檔案；檔案不在或不是 claudecat 寫的，就兩者都不動並註明。
 - 寫入前用 `ssh -G` 驗證一份副本，寫入後再驗證實際檔案，失敗就還原。沒有安裝 ssh 時會註明並略過驗證。`Match exec` 的命令一律不執行。
 - 以下情況拒絕執行，不寫入並回非零：
   - 登記表讀不到或是空的，登記值或小名含空白或 SSH 設定語法。
   - 名稱是 `localhost`、別的 IP 位址，或本機自己的主機名卻登記給別台，或兩台主機用到同一個名稱（不分大小寫）。
-  - `config` 或它 `Include` 的檔案裡，比 `Host *` 窄的 `Host` 或 `Match` 會把這些名稱帶到別處（`HostName`、`User`、`Port`、`ProxyJump`、`ProxyCommand`）。`Host *` 視為預設值，登記的設定優先。
+  - `config` 或它 `Include` 的檔案裡，比 `Host *` 窄的 `Host` 或 `Match` 會把這些名稱帶到別處（`HostName`、`User`、`Port`、`ProxyJump`、`ProxyCommand`）。`Host *` 視為預設值，登記的設定優先。可能套用到這些名稱的 `Match exec` 區塊只要設了其中任一項就拒絕，因為命令不會執行，無從判斷。
   - 套用後某個名稱的 `ProxyJump` 或 `ProxyCommand` 會跟原本不同，或既有的 `Include` 會讀到備份檔。
   - 要寫入的目錄可由他人寫入，或檔案在寫入前被改過。
 - 不改金鑰、`known_hosts` 或主機指紋驗證。可加 `--json`。

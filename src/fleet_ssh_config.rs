@@ -532,6 +532,8 @@ struct Block {
     /// It is for some hosts only. `Host *`, and what stands above any `Host`, are the user's
     /// defaults, which ours go before.
     narrow: bool,
+    /// A command says whether it holds.
+    exec: bool,
 }
 
 /// One value ssh may come to take for a directive.
@@ -547,6 +549,8 @@ struct Own<'a> {
     to: &'a Endpoint,
     /// Where the first entry that names `name` itself stands.
     entry: Option<String>,
+    /// The first of [`LEADS`] in a block that may hold if a command says so, and where.
+    exec: Option<(String, String)>,
     /// By directive, the values that may count: those of blocks that may hold, up to the first
     /// that surely does, and whether there was one.
     given: BTreeMap<&'a str, (Vec<Given>, bool)>,
@@ -558,6 +562,7 @@ impl<'a> Own<'a> {
             name,
             to,
             entry: None,
+            exec: None,
             given: LEADS.map(|key| (key, (Vec::new(), false))).into(),
         };
         own.read(
@@ -565,6 +570,7 @@ impl<'a> Own<'a> {
             Block {
                 holds: Holds::Yes,
                 narrow: false,
+                exec: false,
             },
         );
         own
@@ -579,16 +585,18 @@ impl<'a> Own<'a> {
                     block = Block {
                         holds: outer.holds.min(listed(names, self.name)),
                         narrow: outer.narrow || line.args.iter().any(|p| p != "*"),
+                        exec: outer.exec,
                     };
                     if line.args.iter().any(|p| p == self.name) {
                         self.named(line, block);
                     }
                 }
                 "match" => {
-                    let (holds, narrow, names_it) = self.matches(&line.args);
+                    let (this, names_it) = self.matches(&line.args);
                     block = Block {
-                        holds: outer.holds.min(holds),
-                        narrow: outer.narrow || narrow,
+                        holds: outer.holds.min(this.holds),
+                        narrow: outer.narrow || this.narrow,
+                        exec: outer.exec || this.exec,
                     };
                     // one that only may hold is judged by what it sets, not as an entry that
                     // has to be whole
@@ -601,6 +609,10 @@ impl<'a> Own<'a> {
                     let Some((given, settled)) = self.given.get_mut(key) else {
                         continue;
                     };
+                    if block.holds != Holds::No && block.exec {
+                        self.exec
+                            .get_or_insert_with(|| (line.at.clone(), key.to_owned()));
+                    }
                     if block.holds != Holds::No && !*settled {
                         let value = if key == "proxycommand" {
                             line.args.join(" ")
@@ -625,11 +637,16 @@ impl<'a> Own<'a> {
         }
     }
 
-    /// Of a `Match` line: whether it holds, whether it goes by the host, and whether it names
+    /// Of a `Match` line: its block (narrow when it goes by the host), and whether it names
     /// `name` itself. Every criterion is looked at, in whatever order they stand. Only those on
     /// the host are evaluated; any other may or may not hold, and nothing is run to find out.
-    fn matches(&self, args: &[String]) -> (Holds, bool, bool) {
-        let (mut holds, mut narrow, mut names_it) = (Holds::Yes, false, false);
+    fn matches(&self, args: &[String]) -> (Block, bool) {
+        let mut names_it = false;
+        let mut block = Block {
+            holds: Holds::Yes,
+            narrow: false,
+            exec: false,
+        };
         let mut args = args.iter().map(String::as_str);
         while let Some(criterion) = args.next() {
             let (criterion, value) = match criterion.split_once('=') {
@@ -648,24 +665,29 @@ impl<'a> Own<'a> {
                     let list = value.or_else(|| args.next()).unwrap_or("");
                     match which {
                         "host" | "originalhost" => {
-                            narrow |= list != "*";
-                            names_it |= !negated && list.split(',').any(|p| p == self.name);
+                            block.narrow |= list != "*";
+                            names_it |= !negated
+                                && list.split(',').any(|p| p.eq_ignore_ascii_case(self.name));
                             self.listed_host(which, list)
                         }
-                        _ => Holds::Maybe,
+                        _ => {
+                            block.exec |= which == "exec";
+                            Holds::Maybe
+                        }
                     }
                 }
             };
-            holds = holds.min(match (negated, this) {
+            block.holds = block.holds.min(match (negated, this) {
                 (true, Holds::Yes) => Holds::No,
                 (true, Holds::No) => Holds::Yes,
                 (_, this) => this,
             });
         }
-        (holds, narrow, names_it)
+        (block, names_it)
     }
 
-    /// `originalhost` goes by the name as typed, `host` by the `HostName` found so far.
+    /// `originalhost` goes by the name as typed, `host` by the `HostName` found so far;
+    /// both without regard to case, unlike `Host`.
     fn listed_host(&self, which: &str, list: &str) -> Holds {
         let (given, settled) = &self.given["hostname"];
         let mut may_be: Vec<String> = Vec::new();
@@ -675,7 +697,11 @@ impl<'a> Own<'a> {
         if which != "host" || !settled {
             may_be.push(self.name.to_owned());
         }
-        let found: Vec<Holds> = may_be.iter().map(|n| listed(list.split(','), n)).collect();
+        let list = list.to_ascii_lowercase();
+        let found: Vec<Holds> = may_be
+            .iter()
+            .map(|n| listed(list.split(','), &n.to_ascii_lowercase()))
+            .collect();
         match found.first() {
             Some(first) if found.iter().all(|h| h == first) => *first,
             _ => Holds::Maybe,
@@ -698,6 +724,12 @@ impl<'a> Own<'a> {
 
     /// Why ours would cover an entry that goes elsewhere, when it would.
     fn conflict(&self, local_user: Option<&str>) -> Option<String> {
+        if let Some((at, key)) = &self.exec {
+            return Some(format!(
+                "{at} sets `{key}` where a `Match exec` holds, and whether it does for {} cannot be told, as its command is never run",
+                self.name
+            ));
+        }
         // an entry for the name itself has to go to the registered place, whole
         if let Some(at) = &self.entry {
             let part = |key: &str, default: Option<String>| {
@@ -1232,8 +1264,8 @@ impl Plan {
         let path = ssh_dir.join("config");
         let now = read_current(&path)?;
         let then = match (&now.held, remove) {
-            // the line that includes a file of the user's is the user's too
-            (held, true) if generated.foreign => held.clone(),
+            // only a file of ours says that the line is ours too
+            (held, true) if generated.foreign || generated.now.held.is_none() => held.clone(),
             (None, true) => None,
             (None, false) => Some((with_include(b"", ssh_dir), FILE_MODE)),
             (Some((b, mode)), true) => Some((without_include(b), *mode)),
@@ -1563,6 +1595,16 @@ pub(crate) fn run(apply: bool, remove: bool, as_json: bool) -> Result<(), String
         ));
     }
     let changed = plan.changes();
+    let kept = |b: &[u8]| lines(b).any(is_our_line);
+    if remove
+        && plan.generated.then == plan.generated.now.held
+        && plan.config.now.bytes().is_some_and(kept)
+    {
+        notes.push(format!(
+            "the Include line is kept: {} is not there as claudecat writes it, so the line may be yours",
+            plan.generated.path.display()
+        ));
+    }
     let backup = if apply {
         prepared.apply().map_err(said)?
     } else {
