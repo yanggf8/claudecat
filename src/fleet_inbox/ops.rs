@@ -1534,6 +1534,38 @@ pub(super) fn read_file<T: serde::de::DeserializeOwned>(path: &std::path::Path) 
     serde_json::from_reader(std::io::BufReader::new(f.take(FILE_MAX))).ok()
 }
 
+/// The reader's receipt on `board` as a delivering watcher of this row last saw it, with unread
+/// mail above it: what the watcher could not deliver yet (the patrol held the lock) is no
+/// history to the patrol's first sight of the board. Nothing from a watcher that is gone, that
+/// only watches, or whose view has a gap.
+pub(crate) fn put_off(
+    dir: &std::path::Path,
+    row: &crate::fleet_sessions::SessionRow,
+    board: &str,
+    now: u64,
+) -> Option<u64> {
+    if !safe_name(&row.session) {
+        return None;
+    }
+    let o: Observation = read_file(&dir.join(format!("inbox-watch-{}.json", row.session)))?;
+    let live = matches!(
+        state(o.checked, o.deadline, o.once, o.error.is_some(), now),
+        "once" | "polling"
+    );
+    if !o.deliver
+        || !live
+        || o.registration != row.updated_at
+        || o.scope.host != row.host
+        || o.scope.session != row.session
+    {
+        return None;
+    }
+    o.boards?
+        .iter()
+        .find(|b| b.board == board && !b.no_receipt && !b.truncated && !b.pending.is_empty())?
+        .receipt
+}
+
 pub(crate) fn board_check(
     dir: &std::path::Path,
     row: &crate::fleet_sessions::SessionRow,

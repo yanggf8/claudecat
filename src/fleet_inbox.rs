@@ -9,7 +9,7 @@ use std::time::Duration;
 
 mod ops;
 pub use ops::Pulse;
-pub(crate) use ops::{board_check, snapshot};
+pub(crate) use ops::{board_check, put_off, snapshot};
 pub(crate) mod route;
 
 #[derive(clap::Args)]

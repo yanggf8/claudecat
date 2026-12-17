@@ -20200,6 +20200,37 @@ fn acceptance_31_a_wake_put_off_survives_the_patrols_first_sight_of_the_board() 
     );
 }
 
+/// #44 by the other way: the patrol holds the lock when the watcher has mail to deliver, and
+/// then sees the board for the first time. History from before any watcher stays history.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_wake_put_off_by_a_running_patrol_is_not_history_to_it() {
+    use std::os::fd::AsRawFd;
+    let desk = Desk::new();
+    for s in ["alpha", "beta"] {
+        desk.register(s, s, &["--wake-on", &format!("aib:work:{s}")]);
+        desk.agent(s, s, s, "claude");
+    }
+    desk.say(1, "To: alpha,beta\nwork");
+    let name = claudecat::fleet_ensure::LOCK_FILE;
+    let found = Command::new("find")
+        .args([desk.rig.home.path().to_str().unwrap(), "-name", name])
+        .output()
+        .unwrap();
+    let path = text(&found.stdout).trim().to_owned();
+    let lock = std::fs::File::options().write(true).open(path).unwrap();
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let said = desk.deliver("alpha");
+    assert!(said.contains("patrol in progress"), "{said}");
+    drop(lock);
+    let o = desk.run(&["fleet", "ensure"]);
+    assert_eq!(code(&o), 0, "{} {}", text(&o.stdout), text(&o.stderr));
+    quiet_for(2);
+    desk.ensure();
+    assert_eq!(desk.lines("alpha").len(), 1, "{}", text(&o.stdout));
+    assert!(desk.keys("beta").is_empty(), "no watcher: history");
+}
+
 /// The same without the patrol in between: the watcher alone keeps the wake.
 #[cfg(target_os = "linux")]
 #[test]

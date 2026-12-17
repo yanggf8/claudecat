@@ -2606,8 +2606,26 @@ fn board_round(
     };
     let session = row.session.as_str();
     // the cursor of this board; another board (the row's `wake_on` was changed) starts afresh
+    let first = |state: &StateFile| state.boards.get(session).is_none_or(|b| b.board != board);
+    if first(state) {
+        // mail a watcher saw and could not deliver is not history (#44)
+        if let Some(receipt) =
+            crate::fleet_inbox::put_off(&env.paths.data_dir, row, &board, env.clock.now())
+        {
+            state.boards.insert(
+                session.to_owned(),
+                BoardState {
+                    board: board.to_owned(),
+                    cursor: receipt,
+                    pending: None,
+                    told: None,
+                    notify_at: None,
+                },
+            );
+        }
+    }
     let kept = state.boards.get(session).cloned();
-    let first_sight = kept.as_ref().is_none_or(|b| b.board != board);
+    let first_sight = first(state);
     let since = match &kept {
         Some(b) if !first_sight => Some(b.cursor),
         _ => None,
