@@ -18442,6 +18442,18 @@ fn inbox_status_says_why_known_unread_mail_of_another_host_is_not_delivered() {
             json!("history"),
         ),
         (
+            "history-part",
+            true,
+            json!({"patrol_cursor":"history-part","board_read":false}),
+            json!("history-part"),
+        ),
+        (
+            "part-watched",
+            true,
+            json!({"patrol_cursor":"history-part","deliver":true}),
+            Value::Null,
+        ),
+        (
             "watched",
             true,
             json!({"patrol_cursor":"history","deliver":true}),
@@ -18505,7 +18517,7 @@ fn inbox_status_says_why_known_unread_mail_of_another_host_is_not_delivered() {
             "failed-poll",
             true,
             json!({"patrol_cursor":"history","error":"pending-unavailable"}),
-            json!("unknown"),
+            json!("stale"),
         ),
     ] {
         let wake: &[&str] = if wake {
@@ -18554,7 +18566,23 @@ fn inbox_status_says_why_known_unread_mail_of_another_host_is_not_delivered() {
         "UPDATE claudecat_fleet SET updated_at='2026-01-01T00:00:00Z' WHERE host='history'",
     );
     let (rows, _) = status_of(&rig, &["--host", "history"], &[]);
-    assert_eq!(rows[0]["undelivered"], "unknown", "{}", rows[0]);
+    assert_eq!(rows[0]["undelivered"], "stale", "{}", rows[0]);
+    // unread then is not unread now; only where the poll counts is there unread mail to speak of
+    for (host, line) in [
+        (
+            "history",
+            "上次查到時有未讀，之後查詢失敗或過期，現在是否仍未讀不明",
+        ),
+        (
+            "failed-poll",
+            "上次查到時有未讀，之後查詢失敗或過期，現在是否仍未讀不明",
+        ),
+        ("old-build", "有未讀，是否會投遞不明"),
+    ] {
+        let o = rig.run(&["fleet", "inbox", "status", "--host", host]);
+        let out = text(&o.stdout);
+        assert!(out.lines().any(|l| l.trim() == line), "{host}: {out}");
+    }
 }
 
 #[test]
@@ -19328,6 +19356,7 @@ elif verb=="post":
  with open(H+"/posts","a") as f: f.write(" ".join(args).replace("\n","|")+"\n")
 elif verb=="wait":
  if "--no-receipt" not in args or "--reader" in args: sys.exit(5)
+ if flag("fail_wait"): sys.exit(3)
  path=get("--cursor-file");end=time.time()+int(get("--timeout"))
  def keep(n):
   with open(path,"w") as f: f.write(f"{n}\n")
@@ -20421,6 +20450,96 @@ fn acceptance_31_older_mail_found_later_is_still_not_history() {
     assert!(lines[0].contains("#1101 起"), "{lines:?}");
 }
 
+/// #45: with no receipt the way back starts only at the oldest id known by then. One found later
+/// that is older still is woken for too, whoever saw the board first, and nothing after it again.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_older_mail_found_after_the_way_back_is_woken_for_once() {
+    for case in ["patrol", "watcher", "receipt"] {
+        let desk = Desk::new();
+        desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+        stream_receipt(&desk.rig, "alpha", "work", None);
+        desk.agent("alpha", "a", "a", "claude");
+        let board = |upto: u64| {
+            let all: Vec<Value> = (1..=upto)
+                .map(|id| {
+                    let to = if id == 110 || id == 180 { "alpha" } else { "other" };
+                    json!({"board":"work","id":id,"author":"boss","body":format!("To: {to}\nx"),"created_at":id})
+                })
+                .collect();
+            let path = desk.rig.path_of("fakeboard/messages.json");
+            std::fs::write(path, json!(all).to_string()).unwrap();
+        };
+        // the stream has read to 100, and stopped
+        board(100);
+        desk.run(&["fleet", "inbox", "watch", "--session", "alpha", "--once"]);
+        board(190);
+        if case != "watcher" {
+            desk.ensure();
+        }
+        stream_flag(&desk.rig, "fail_wait", true);
+        desk.deliver("alpha");
+        assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [180]);
+        quiet_for(2);
+        desk.deliver("alpha");
+        let lines = desk.lines("a");
+        assert_eq!(lines.len(), 1, "{case}: {lines:?}");
+        assert!(lines[0].contains("#180 起"), "{case}: {lines:?}");
+        stream_flag(&desk.rig, "fail_wait", false);
+        if case == "receipt" {
+            stream_receipt(&desk.rig, "alpha", "work", Some(105));
+        }
+        for round in 0..5 {
+            if round == 3 {
+                // with or without a receipt from here on, it is the same mail
+                stream_receipt(&desk.rig, "alpha", "work", None);
+            }
+            desk.deliver("alpha");
+            quiet_for(2);
+            desk.ensure();
+        }
+        assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [110, 180]);
+        let lines = desk.lines("a");
+        assert_eq!(lines.len(), 2, "{case}: {lines:?}");
+        assert!(lines[1].contains("#110 起"), "{case}: {lines:?}");
+    }
+}
+
+/// #45: where only the older part of the unread mail was taken for history, only that part is
+/// said to stay undelivered: the patrol wakes for the newer.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_history_beside_newer_mail_is_said_of_the_older_part_only() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    let pane = desk.agent("alpha", "a", "a", "claude");
+    desk.say(1, "To: alpha\none");
+    desk.ensure();
+    desk.tmux(&["copy-mode", "-t", &pane]);
+    desk.say(2, "To: alpha\ntwo");
+    desk.run(&["fleet", "inbox", "watch", "--session", "alpha", "--once"]);
+    let why = "有未讀，其中較舊的不會投遞：巡檢第一次看板時把它當成歷史";
+    for args in [
+        &["fleet", "inbox", "status"][..],
+        &["fleet", "inbox", "doctor", "--session", "alpha"],
+    ] {
+        let out = text(&desk.run(args).stdout);
+        assert!(out.contains(why), "{out}");
+        assert!(!out.contains("有未讀但不會投遞"), "{out}");
+    }
+    let doctor = desk.run(&["fleet", "inbox", "doctor", "--session", "alpha", "--json"]);
+    let doctor: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(doctor["undelivered"], "history-part");
+    let envs = [("CLAUDECAT_TMUX_SOCKET_NAME", desk.socket.as_str())];
+    let row = status_of(&desk.rig, &[], &envs).0.remove(0);
+    assert_eq!(row["undelivered"], "history-part");
+    desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
+    desk.ensure();
+    let lines = desk.lines("a");
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("#2 起"), "{lines:?}");
+}
+
 /// #45: unread mail that is known and that nothing will deliver is said to be so, with the
 /// reason, by `status` and by `doctor`; where a wake is to come, or nobody can say, that is said.
 #[cfg(target_os = "linux")]
@@ -20489,8 +20608,16 @@ fn acceptance_31_unread_mail_that_is_not_delivered_is_said_with_its_reason() {
     }
     // the last poll failed: what was unread may have been read since
     stream_flag(&desk.rig, "fail_all", true);
+    let last = "上次查到時有未讀，之後查詢失敗或過期，現在是否仍未讀不明";
+    let doctor = &["fleet", "inbox", "doctor", "--session", "alpha"][..];
     poll();
-    assert_eq!(said(), both("unknown"));
+    assert_eq!(said(), both("stale"));
+    for args in [&["fleet", "inbox", "status"][..], doctor] {
+        let out = shown(args);
+        let lines: Vec<_> = out.lines().map(str::trim).collect();
+        assert!(lines.contains(&last), "{out}");
+        assert!(!lines.iter().any(|l| l.starts_with("有未讀")), "{out}");
+    }
     stream_flag(&desk.rig, "fail_all", false);
     // a watcher that delivers is on its way, and only the pane is not ready
     desk.tmux(&["copy-mode", "-t", &pane]);
@@ -20509,6 +20636,17 @@ fn acceptance_31_unread_mail_that_is_not_delivered_is_said_with_its_reason() {
     desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
     assert!(soon(|| desk.lines("a").len() == 1));
     let passed = || said() == both("passed");
+    assert!(soon(passed), "{:?}", said());
+    // newer mail is still to come for a pane that is not ready: not all of it is passed
+    desk.tmux(&["copy-mode", "-t", &pane]);
+    desk.say(2, "To: alpha\ntwo");
+    assert!(soon(|| stream_ids(&desk.rig, "alpha", "work") == [1, 2]));
+    assert_eq!(said(), (Value::Null, Value::Null));
+    let pulse = shown(&["fleet", "inbox", "watch", "--session", "alpha", "--status"]);
+    let pulse: Value = serde_json::from_str(&pulse).unwrap();
+    assert_eq!(pulse["last"]["patrol_cursor"], "ahead", "{pulse}");
+    desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
+    assert!(soon(|| desk.lines("a").len() == 2));
     assert!(soon(passed), "{:?}", said());
     drop(watcher);
     // what the registration says, and the pane

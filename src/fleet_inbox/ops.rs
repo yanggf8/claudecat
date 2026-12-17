@@ -1047,10 +1047,7 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
             if let Some(b) = obs.boards.as_deref().and_then(|v| v.first()) {
                 let oldest = b.pending.iter().map(|p| p.id).min();
                 if let (Some(r), Some(oldest)) = (row.row(), oldest) {
-                    // Without a receipt nothing tells how far the reader is: just before the
-                    // oldest unread id known, never the start of the board (#45).
-                    let base = b.receipt.unwrap_or(oldest - 1);
-                    if !crate::fleet_ensure::deliver_inbox(&r, base, oldest) {
+                    if !crate::fleet_ensure::deliver_inbox(&r, b.receipt, oldest) {
                         eprintln!("delivery deferred to a later poll or patrol");
                     }
                 }
@@ -1122,30 +1119,36 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
 }
 
 /// Where the patrol's cursor stands to the unread mail known of a session: `no-ensure` (it has not
-/// run in this boot), `unseen` (it has not seen the board), `history` (its first sight took mail
-/// of it for history), `passed` (dealt with, and nobody can say how), `ahead` or `unknown`.
+/// run in this boot), `unseen` (it has not seen the board), `history` (its first sight took all of
+/// it for history), `history-part` (only the older part), `passed` (all dealt with, and nobody can
+/// say how), `ahead` (some is still to be woken for, and none is history) or `unknown`.
 fn patrol_cursor(session: &str, boards: &[Board]) -> &'static str {
     let kept = match crate::fleet_ensure::kept_board(session) {
         Err(_) => return "unknown",
         Ok(None) => return "no-ensure",
         Ok(Some(kept)) => kept,
     };
-    let Some((kept, oldest)) = kept.and_then(|k| {
-        let b = boards.iter().find(|b| b.board == k.board)?;
-        Some((k, b.pending.iter().map(|p| p.id).min()?))
+    let Some((kept, oldest, newest)) = kept.and_then(|k| {
+        let ids = &boards.iter().find(|b| b.board == k.board)?.pending;
+        let ids = ids.iter().map(|p| p.id);
+        Some((k, ids.clone().min()?, ids.max()?))
     }) else {
         return "unseen";
     };
-    if kept.first_sight.is_some_and(|seen| oldest <= seen) {
+    let seen = kept.first_sight.unwrap_or(0);
+    if newest <= seen {
         "history"
-    } else if oldest <= kept.cursor {
+    } else if oldest <= seen {
+        "history-part"
+    } else if newest <= kept.cursor {
         "passed"
     } else {
         "ahead"
     }
 }
 /// Why unread mail known on `board` (`None` is every board) will not be delivered: `None` where no
-/// reason was found, which promises nothing, and `unknown` where it cannot be told. `target` is
+/// reason was found, which promises nothing, and `unknown` where it cannot be told. (`stale`, where
+/// the mail may have been read since it was seen, is for the caller to say.) `target` is
 /// `None` where that cannot be told, `watched` whether a delivering watcher runs, `patrolled`
 /// whether the patrol has read the board of late.
 fn undelivered(
@@ -1174,7 +1177,8 @@ fn undelivered(
         (_, "passed") => Some("passed"),
         (_, "no-ensure") if watched => Some("no-ensure"),
         // a delivering watcher goes back for it
-        (_, "unseen" | "history") if watched => None,
+        (_, "unseen" | "history" | "history-part") if watched => None,
+        (_, "history-part") => Some("history-part"),
         (_, "no-ensure" | "unseen" | "history") => Some("history"),
         (_, "ahead") if watched || patrolled => None,
         _ => Some("unknown"),
@@ -1189,6 +1193,10 @@ fn undelivered_text(reason: &str) -> String {
         "no-ensure" => "本次開機還沒執行過 fleet ensure",
         "history" => "巡檢第一次看板時會把既有訊息當成歷史，也沒有監聽以 --deliver 執行",
         "passed" => return "有未讀但不會再叫：巡檢的游標已經越過，先前可能叫過".into(),
+        "history-part" => {
+            return "有未讀，其中較舊的不會投遞：巡檢第一次看板時把它當成歷史，也沒有監聽以 --deliver 執行".into()
+        }
+        "stale" => return "上次查到時有未讀，之後查詢失敗或過期，現在是否仍未讀不明".into(),
         _ => return "有未讀，是否會投遞不明".into(),
     };
     format!("有未讀但不會投遞：{why}")
@@ -1529,7 +1537,7 @@ fn diagnose(
     let reason = if d.pending_error.is_some() {
         // what was unread may have been read since
         let some = stored.is_some_and(|bs| bs.iter().any(|b| !b.pending.is_empty()));
-        some.then_some("unknown")
+        some.then_some("stale")
     } else if known.is_empty() {
         None
     } else {
@@ -1901,7 +1909,7 @@ fn status(
             && (local || freshness == Some("recent") && sleeping == Some(false));
         let blocked = p.filter(|p| p.oldest.is_some()).and_then(|p| {
             if !seen_now {
-                return Some("unknown");
+                return Some("stale");
             }
             undelivered(
                 r,

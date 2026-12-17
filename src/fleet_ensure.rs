@@ -3355,9 +3355,9 @@ pub fn ensure_cmd(args: EnsureArgs) -> i32 {
 
 /// A watch tick may only run a board round. It must never run session
 /// creation, recovery, key rotation or boot actions as a side effect.
-pub(crate) fn deliver_inbox(row: &SessionRow, base: u64, oldest: u64) -> bool {
+pub(crate) fn deliver_inbox(row: &SessionRow, receipt: Option<u64>, oldest: u64) -> bool {
     with_environment(EnsureArgs::default(), |env| {
-        match inbox_round(env, row, base, oldest) {
+        match inbox_round(env, row, receipt, oldest) {
             Ok(()) => 0,
             Err(why) => {
                 eprintln!("fleet inbox watch: {why}");
@@ -3367,7 +3367,12 @@ pub(crate) fn deliver_inbox(row: &SessionRow, base: u64, oldest: u64) -> bool {
     }) == 0
 }
 
-fn inbox_round(env: &Env, expected: &SessionRow, base: u64, oldest: u64) -> Result<(), String> {
+fn inbox_round(
+    env: &Env,
+    expected: &SessionRow,
+    receipt: Option<u64>,
+    oldest: u64,
+) -> Result<(), String> {
     if env.os != "linux"
         || env.self_host.as_ref() != Some(&expected.host)
         || !expected.enabled
@@ -3400,7 +3405,7 @@ fn inbox_round(env: &Env, expected: &SessionRow, base: u64, oldest: u64) -> Resu
         return Err("registration changed".into());
     }
     // A round that typed nothing may have set the board's cursor: it is kept too.
-    let round = crate::fleet_wake::watch_round(env, &mut state, expected, base, oldest);
+    let round = crate::fleet_wake::watch_round(env, &mut state, expected, receipt, oldest);
     state
         .save(&path)
         .map_err(|_| "cannot persist board state")?;
@@ -4949,7 +4954,7 @@ mod tests {
                 supervisor: self.supervisor.borrow().clone(),
             };
             if let Some((row, receipt)) = &o.inbox_tick {
-                return match inbox_round(&env, row, *receipt, *receipt + 1) {
+                return match inbox_round(&env, row, Some(*receipt), *receipt + 1) {
                     Ok(()) => (0, vec![]),
                     Err(e) => (1, vec![e]),
                 };
