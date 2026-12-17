@@ -124,8 +124,12 @@ jobs:
             printf 'AI_BOARD_KEY=%s\n' "$AI_BOARD_KEY" > "$HOME/.secrets"
             cargo build --locked --release --manifest-path "$RUNNER_TEMP/ccr-config/Cargo.toml" -p ccclaude >/dev/null 2>&1 || return 0
             ln -sf "$RUNNER_TEMP/ccr-config/target/release/cc_claude" "$RUNNER_TEMP/llm4cc"
+            # A development branch is its owner's business; main is also the persona's.
+            # The ref is only compared, never printed: its name is free text.
+            to=ccgpu
+            if [ "${GITHUB_REF:-}" = refs/heads/main ]; then to=ccgpu,persona; fi
             {
-              echo "To: all"
+              echo "To: $to"
               echo "ilogpipe CI triage (claudecat/${{ matrix.os }}, ${GITHUB_SHA:-}): $1"
               echo "verdict=${verdict:-unavailable}"
               echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

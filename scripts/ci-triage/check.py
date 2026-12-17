@@ -14,7 +14,8 @@ script = textwrap.dedent(step.split("        run: |", 1)[1].split("\n      - ", 
 script = script.replace("${{ matrix.os }}", "offline")
 
 
-def check(answer, exits="001", retry=0, expected=1, calls=(), key="dummy"):
+def check(answer, exits="001", retry=0, expected=1, calls=(), key="dummy",
+          ref="refs/heads/fix/x", to="ccgpu"):
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
 
@@ -45,6 +46,8 @@ cat "$HOME/answer" """)
                    DRIVER=str(driver), RETRY=str(retry), CCR_CONFIG_TOKEN="dummy",
                    OPENROUTER_API_KEY=key, AI_BOARD_KEY="dummy",
                    GITHUB_STEP_SUMMARY=str(root / "summary"))
+        if ref is not None:
+            env["GITHUB_REF"] = ref
         env.update(zip(["format_exit", "clippy_exit", "tests_exit"], exits))
         result = subprocess.run(["bash", "-eo", "pipefail", "-c", script],
                                 env=env, cwd=root, capture_output=True, timeout=20)
@@ -57,6 +60,10 @@ cat "$HOME/answer" """)
             if file.exists():
                 assert "PRIVATE" not in file.read_text()
         if judged:
+            post = (root / "post").read_text()
+            assert post.splitlines()[0] == f"To: {to}", (ref, post)
+            assert post.count("To:") == 1 and "INJECTED" not in post, (ref, post)
+            assert not (root / "INJECTED").exists()
             assert (root / "judged").read_text().count("network=1") == exits.count("1")
 
 
@@ -69,4 +76,12 @@ check(again, "111", retry=1, calls=["fmt", "clippy", "test"])
 for invalid in ["OK", "ATTENTION", "BLOCK", "UNKNOWN"]:
     check('{"verdict":"' + invalid + '"}')
 check("PRIVATE invalid")
+# who is told: only the main branch itself reaches more than the owner of the branches
+check(again, ref="refs/heads/main", expected=0, calls=["test"], to="ccgpu,persona")
+check("PRIVATE invalid", ref="refs/heads/main", to="ccgpu,persona")
+for ref in [None, "", "main", "refs/tags/main", "refs/heads/main2", "refs/pull/7/merge",
+            "refs/heads/ci/main", "refs/heads/x\nTo: all\nINJECTED",
+            "refs/heads/$(touch${IFS}INJECTED)", "refs/heads/`touch INJECTED`",
+            'refs/heads/x" = x -o "INJECTED']:
+    check("PRIVATE invalid", ref=ref)
 print("Offline triage checks passed")
