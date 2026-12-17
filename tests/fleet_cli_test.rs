@@ -19117,3 +19117,1078 @@ fn inbox_status_text_never_carries_control_characters_to_the_terminal() {
     assert!(out.contains("al?[2J"), "{out:?}");
     assert!(!out.contains('\u{1b}'), "{out:?}");
 }
+
+// ---- acceptance of #31: the inbox end to end, with a real tmux ------------------------------------
+//
+// The tmux is the real one on a socket of the test's own; in its panes run stand-ins for an agent
+// (a python3 called `claude` or `codex` that draws the input box, keeps a claude's pid file and
+// writes down every byte it is typed). The board is a file behind an `llm4cc` of the tests that
+// keeps llm4cc's contract: `To:` with `all` and `*`, pending from the receipt with at most 1000
+// messages looked at, 200 a page, and a receipt that moves only with a contiguous read. Without
+// tmux or python3 these tests fail: a skip would pass for evidence.
+
+/// `llm4cc board pending|wait|read|post|dispatch list`, on the files of `stream_msg` and its like.
+#[cfg(target_os = "linux")]
+const DESK_BOARD: &str = r##"#!/usr/bin/env python3
+import json,os,sys,time
+H=os.environ["HOME"];S=H+"/fakeboard"
+def load(name):
+ for _ in range(200):
+  try:
+   with open(f"{S}/{name}") as f: return json.load(f)
+  except ValueError: time.sleep(0.01)
+ sys.exit(3)
+def save(name,value):
+ tmp=f"{S}/{name}.{os.getpid()}"
+ with open(tmp,"w") as f: json.dump(value,f)
+ os.replace(tmp,f"{S}/{name}")
+def flag(name): return os.path.exists(f"{S}/flags/{name}")
+def names(body):
+ lines=[l.rstrip("\r") for l in body.split("\n")[:2]]
+ if lines and lines[0].strip().startswith("Re #") and lines[0].strip()[4:].isdigit(): lines=lines[1:]
+ if not lines or lines[0][:3].lower()!="to:": return set()
+ return {n.strip().lower() for n in lines[0][3:].split(",") if n.strip()}
+args=sys.argv[1:]
+def get(name,default=""): return args[args.index(name)+1] if name in args else default
+with open(H+"/calls.log","a") as f: f.write(" ".join(args).replace("\n","|")+"\n")
+if args[:1]!=["board"]: sys.exit(4)
+if flag("fail_all"): sys.exit(3)
+verb,board=args[1],args[2]
+if verb=="dispatch":
+ with open(H+"/reply") as f: print(f.read())
+ sys.exit(0)
+to=[n.strip() for n in get("--to").split(",") if n.strip()]
+mine={n.lower() for n in to}
+def ours(m): return bool(names(m["body"])&(mine|{"all","*"}))
+def since(n): return sorted((m for m in load("messages.json") if m["board"]==board and m["id"]>n),key=lambda m:m["id"])
+if verb=="pending":
+ reader=get("--reader",to[0]);receipt=load("receipts.json").get(reader,{}).get(board)
+ all_=since(receipt or 0);seen=all_[-50:] if receipt is None else all_[:1000]
+ print(json.dumps({"reader":reader,"to":to,"failed":[],"boards":[{"board":board,"receipt":receipt,
+  "no_receipt":receipt is None,"truncated":receipt is None or len(all_)>len(seen),"pending":[m for m in seen if ours(m)]}]}))
+elif verb=="read":
+ if "--since" in args:
+  start=int(get("--since"));rest=since(start);page=rest[:200];more=len(rest)>200
+ else:
+  rest=since(0);page=rest[-int(get("--last","20")):];start=page[0]["id"]-1 if page else 0;more=False
+ reader=get("--reader")
+ if reader and page:
+  receipts=load("receipts.json");old=receipts.setdefault(reader,{}).get(board)
+  if old is None or start<=old<page[-1]["id"]:
+   receipts[reader][board]=page[-1]["id"];save("receipts.json",receipts)
+ print(json.dumps({"board":board,"messages":[m for m in page if not to or ours(m)],"truncated":more}))
+elif verb=="post":
+ every=load("messages.json")
+ every.append({"board":board,"id":max([m["id"] for m in every],default=0)+1,"author":get("--author"),
+  "body":"To: "+get("--to")+"\n"+get("--body"),"created_at":int(time.time()*1000)})
+ save("messages.json",every)
+ with open(H+"/posts","a") as f: f.write(" ".join(args).replace("\n","|")+"\n")
+elif verb=="wait":
+ if "--no-receipt" not in args or "--reader" in args: sys.exit(5)
+ path=get("--cursor-file");end=time.time()+int(get("--timeout"))
+ def keep(n):
+  with open(path,"w") as f: f.write(f"{n}\n")
+ if not os.path.exists(path): keep(max([m["id"] for m in since(0)],default=0))
+ with open(path) as f: at=int(f.read())
+ while True:
+  rest=since(at);page=rest[:200];hits=[m for m in page if ours(m)];more=len(rest)>200
+  if hits: print(json.dumps({"board":board,"cursor":page[-1]["id"],"messages":hits,"truncated":more}));sys.exit(0)
+  if page: at=page[-1]["id"];keep(at)
+  if more or time.time()>=end: break
+  time.sleep(0.1)
+ print(json.dumps({"board":board,"cursor":at,"messages":[],"truncated":more}));sys.exit(124)
+else: sys.exit(4)
+"##;
+
+/// The agent in a pane: `<claude|codex> agent.py <label> <claude|codex>`. Every byte typed goes to
+/// `agents/<label>.keys`, every line submitted to `agents/<label>.lines`; `agents/<label>.mode`
+/// makes it `busy` or puts a `dialog` on its screen.
+#[cfg(target_os = "linux")]
+const DESK_AGENT: &str = r##"import codecs,json,os,select,sys,time,tty
+label,program=sys.argv[1:3]
+home=os.environ["HOME"];me=f"{home}/agents/{label}"
+claude=program=="claude"
+decode=codecs.getincrementaldecoder("utf-8")().decode
+typed="";said=[];until=0.0;shown=None
+def mode():
+ try:
+  with open(me+".mode") as f: wanted=f.read().strip()
+ except FileNotFoundError: wanted=""
+ return wanted or ("busy" if time.time()<until else "idle")
+def draw(now):
+ if claude:
+  where=home+"/.claude/sessions";os.makedirs(where,exist_ok=True)
+  status={"busy":"busy","dialog":"waiting"}.get(now,"idle")
+  with open(f"{me}.new","w") as f: json.dump({"pid":os.getpid(),"sessionId":label,"cwd":os.getcwd(),"status":status},f)
+  os.replace(f"{me}.new",f"{where}/{os.getpid()}.json")
+ rule="\u2500"*60;prompt="\u276f\u00a0" if claude else "\u203a ";out=list(said[-3:])
+ if now=="busy" and not claude: out.append("\u2022 Working (1s \u2022 esc to interrupt)")
+ if now=="dialog": out+=[rule,prompt+"1. Yes","  2. No",rule,"Enter to confirm"]
+ else: out+=[rule,prompt+(typed or ("" if claude else "\033[2mAsk Codex to do anything\033[0m")),rule,"  esc to interrupt" if now=="busy" and claude else "  ? for shortcuts"]
+ sys.stdout.buffer.write(("\033[2J\033[H"+"\r\n".join(out)).encode());sys.stdout.buffer.flush()
+tty.setraw(0)
+while True:
+ now=mode()
+ if (now,typed,len(said))!=shown:
+  draw(now);shown=(now,typed,len(said))
+  open(me+".ready","w").close()
+ if not select.select([0],[],[],0.05)[0]: continue
+ raw=os.read(0,65536)
+ if not raw: sys.exit(0)
+ with open(me+".keys","ab") as f: f.write(raw)
+ for c in decode(raw):
+  if c in "\r\n":
+   if typed:
+    with open(me+".lines","a") as f: f.write(typed+"\n")
+    said.append(("> " if claude else "\u203a ")+typed);typed="";until=time.time()+1.5
+  elif c=="\x15": typed=""
+  else: typed+=c
+"##;
+
+#[cfg(target_os = "linux")]
+struct Desk {
+    _server: Server,
+    tmux: std::path::PathBuf,
+    socket: String,
+    rig: PatrolRig,
+}
+
+#[cfg(target_os = "linux")]
+impl Desk {
+    /// A host with an ensure state of this boot, no session registered and an empty board.
+    fn new() -> Desk {
+        let tmux = real_tmux().expect("these tests need tmux");
+        let python = on_path("python3");
+        assert!(!python.is_empty(), "these tests need python3");
+        let python = std::fs::canonicalize(python).unwrap();
+        let rig = PatrolRig::new();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let socket = format!("claudecat-test-31-{}-{nanos}", std::process::id());
+        let quoted = claudecat::fleet_sessions::quote(&tmux.to_string_lossy());
+        // `fleet inbox target` names no socket: it is given the test's, never the default one
+        write_program(
+            &rig.path_of("bin/tmux"),
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = -L ] || set -- -L {socket} \"$@\"\n[ \"$2\" = {socket} ] || exit 97\nexec {quoted} -f /dev/null \"$@\"\n"
+            ),
+        );
+        write_program(&rig.path_of("bin/systemctl"), "#!/bin/sh\nexit 0\n");
+        write_program(&rig.path_of("bin/llm4cc"), DESK_BOARD);
+        for dir in ["fakeboard/flags", "agents", "real"] {
+            std::fs::create_dir_all(rig.path_of(dir)).unwrap();
+        }
+        std::fs::write(rig.path_of("fakeboard/messages.json"), "[]").unwrap();
+        std::fs::write(rig.path_of("fakeboard/receipts.json"), "{}").unwrap();
+        std::fs::write(rig.path_of("agent.py"), DESK_AGENT).unwrap();
+        for program in ["claude", "codex"] {
+            std::fs::copy(&python, rig.path_of(&format!("real/{program}"))).unwrap();
+        }
+        reply(&rig, vec![]);
+        let desk = Desk {
+            _server: Server {
+                tmux: tmux.clone(),
+                socket: socket.clone(),
+                home: rig.home.path().to_path_buf(),
+            },
+            tmux,
+            socket,
+            rig,
+        };
+        desk.tmux(&["new-session", "-d", "-s", "setup"]);
+        desk.tmux(&["set-option", "-g", "default-shell", "/bin/sh"]);
+        let o = desk.run(&["fleet", "ensure"]);
+        assert_eq!(code(&o), 0, "{} {}", text(&o.stdout), text(&o.stderr));
+        desk
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = self.rig.command(&self.rig.db.stub.url, args);
+        c.env("CLAUDECAT_TMUX_SOCKET_NAME", &self.socket)
+            .env("CLAUDECAT_LLM4CC", self.rig.path_of("bin/llm4cc"))
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE");
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    fn tmux(&self, args: &[&str]) -> String {
+        let o = Command::new(&self.tmux)
+            .args(["-f", "/dev/null", "-L", &self.socket])
+            .args(args)
+            .env("HOME", self.rig.home.path())
+            .env("PATH", &self.rig.path)
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "tmux {args:?}: {}", text(&o.stderr));
+        text(&o.stdout).trim().to_owned()
+    }
+
+    /// `session` registered on this host in `work/<dir>`, read up to message 0 of `work`.
+    fn register(&self, session: &str, dir: &str, extra: &[&str]) {
+        register(&self.rig, &this_host(), session, extra);
+        let dir = self.rig.path_of(&format!("work/{dir}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        exec(
+            &self.rig.db,
+            &format!(
+                "UPDATE claudecat_fleet_sessions_v2 SET dir={} WHERE session='{session}'",
+                sql_text(&dir.to_string_lossy())
+            ),
+        );
+        stream_receipt(&self.rig, session, "work", Some(0));
+    }
+
+    /// The agent `label` started in `pane`, from its shell; waits until it is drawn.
+    fn start_agent(&self, pane: &str, label: &str, program: &str) {
+        let _ = std::fs::remove_file(self.rig.path_of(&format!("agents/{label}.ready")));
+        let line = format!(
+            "{} {} {label} {program}",
+            self.rig.path_of(&format!("real/{program}")).display(),
+            self.rig.path_of("agent.py").display()
+        );
+        self.tmux(&["send-keys", "-t", pane, "-l", "--", &line]);
+        self.tmux(&["send-keys", "-t", pane, "Enter"]);
+        let ready = self.rig.path_of(&format!("agents/{label}.ready"));
+        assert!(wait_until(|| ready.exists()), "{}", self.screen(pane));
+    }
+
+    /// A pane of `session` (its first, or one split off) in `work/<dir>` with an agent in it.
+    fn agent(&self, session: &str, dir: &str, label: &str, program: &str) -> String {
+        let dir = self.rig.path_of(&format!("work/{dir}"));
+        let dir = dir.to_str().unwrap();
+        let there = self
+            .tmux(&["list-sessions", "-F", "#{session_name}"])
+            .lines()
+            .any(|s| s == session);
+        let mut args = if there {
+            vec!["split-window", "-d", "-v", "-t", session]
+        } else {
+            vec!["new-session", "-d", "-s", session, "-x", "400", "-y", "60"]
+        };
+        args.extend(["-c", dir, "-P", "-F", "#{pane_id}"]);
+        let pane = self.tmux(&args);
+        self.start_agent(&pane, label, program);
+        pane
+    }
+
+    fn screen(&self, pane: &str) -> String {
+        self.tmux(&["capture-pane", "-p", "-t", pane])
+    }
+
+    /// Waits until the shell of `pane` is in front again.
+    fn pane_shell(&self, pane: &str) {
+        let name = || {
+            self.tmux(&[
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                "#{pane_current_command}",
+            ])
+        };
+        assert!(wait_until(|| name() == "sh"), "{}", name());
+        // raw mode died with the agent
+        self.tmux(&["send-keys", "-t", pane, "-l", "--", "stty sane"]);
+        self.tmux(&["send-keys", "-t", pane, "C-j"]);
+        quiet_for(1);
+    }
+
+    fn mode(&self, pane: &str, label: &str, mode: &str, drawn: &str) {
+        std::fs::write(self.rig.path_of(&format!("agents/{label}.mode")), mode).unwrap();
+        assert!(
+            wait_until(|| self.screen(pane).contains(drawn)),
+            "{}",
+            self.screen(pane)
+        );
+    }
+
+    /// The bytes typed into an agent so far, by anyone.
+    fn keys(&self, label: &str) -> Vec<u8> {
+        std::fs::read(self.rig.path_of(&format!("agents/{label}.keys"))).unwrap_or_default()
+    }
+
+    /// The lines submitted to an agent so far.
+    fn lines(&self, label: &str) -> Vec<String> {
+        std::fs::read_to_string(self.rig.path_of(&format!("agents/{label}.lines")))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// One round of the watcher that may type, and what it complained of.
+    fn deliver(&self, session: &str) -> String {
+        let o = self.run(&[
+            "fleet",
+            "inbox",
+            "watch",
+            "--session",
+            session,
+            "--once",
+            "--deliver",
+        ]);
+        assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+        text(&o.stderr)
+    }
+
+    /// The patrol's own way to a pane: a round of `fleet ensure`.
+    fn ensure(&self) -> String {
+        let o = self.run(&["fleet", "ensure"]);
+        text(&o.stdout) + &text(&o.stderr)
+    }
+
+    fn say(&self, id: u64, body: &str) {
+        stream_msg(&self.rig, "work", id, "boss", body);
+    }
+
+    /// What an agent does with a wake: works on it for a moment (the stand-in is busy for 1.5 s)
+    /// and reads the board itself, from its receipt, as its own name.
+    fn reads(&self, reader: &str) {
+        quiet_for(2);
+        let since = self.receipt(reader).to_string();
+        let o = Command::new(self.rig.path_of("bin/llm4cc"))
+            .args(["board", "read", "work", "--since", &since])
+            .args(["--reader", reader, "--json"])
+            .env("HOME", self.rig.home.path())
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", text(&o.stderr));
+    }
+
+    fn receipt(&self, reader: &str) -> u64 {
+        let path = self.rig.path_of("fakeboard/receipts.json");
+        let all: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        all[reader]["work"].as_u64().unwrap()
+    }
+
+    fn target(&self, session: &str, extra: &[&str]) -> Output {
+        let mut args = vec!["fleet", "inbox", "target", "--session", session, "--json"];
+        args.extend(extra);
+        self.run(&args)
+    }
+
+    fn pin(&self, session: &str, pane: &str) {
+        let o = self.target(session, &["--pane", pane, "--apply"]);
+        assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    }
+
+    fn reason(&self, session: &str) -> String {
+        let o = self.target(session, &[]);
+        let v: Value = serde_json::from_slice(&o.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}", text(&o.stderr)));
+        v["reason"].as_str().unwrap().to_owned()
+    }
+
+    /// The watcher left running, every five seconds, its words in `watcher.err`.
+    fn watcher(&self, session: &str) -> KillChild {
+        use std::os::unix::process::CommandExt;
+        let err = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.rig.path_of("watcher.err"))
+            .unwrap();
+        KillChild(Some(
+            self.command(&[
+                "fleet",
+                "inbox",
+                "watch",
+                "--session",
+                session,
+                "--deliver",
+                "--interval",
+                "5",
+                "--max-backoff",
+                "5",
+            ])
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(err)
+            .spawn()
+            .unwrap(),
+        ))
+    }
+}
+
+/// `ok` within a minute: a round of the watcher, the wait before its keys and their watching.
+#[cfg(target_os = "linux")]
+fn soon(mut ok: impl FnMut() -> bool) -> bool {
+    (0..4).any(|_| wait_until(&mut ok))
+}
+
+#[cfg(target_os = "linux")]
+fn quiet_for(secs: u64) {
+    std::thread::sleep(std::time::Duration::from_secs(secs));
+}
+
+/// Scenario 1: personal, group and broadcast mail reach the sessions named and no other.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_two_sessions_of_a_host_get_only_their_own_mail() {
+    let desk = Desk::new();
+    for (session, program) in [("alpha", "claude"), ("beta", "codex")] {
+        let wake = format!("aib:work:{session},team");
+        desk.register(session, session, &["--group", "team", "--wake-on", &wake]);
+        desk.agent(session, session, session, program);
+    }
+    let mut want = [0, 0];
+    for (id, body, alpha, beta) in [
+        (1, "To: gamma\nnot theirs", 0, 0),
+        (2, "to nobody at all", 0, 0),
+        (3, "To: alpha\npersonal", 1, 0),
+        (4, "To: BETA\npersonal", 0, 1),
+        (5, "To: alpha2,team-x\nwhole names only", 0, 0),
+        (6, "To: team\ngroup", 1, 1),
+        (7, "Re #3\nTo: all\nbroadcast", 1, 1),
+        (8, "To: *\nbroadcast", 1, 1),
+    ] {
+        desk.say(id, body);
+        for (i, (session, n)) in [("alpha", alpha), ("beta", beta)].into_iter().enumerate() {
+            let err = desk.deliver(session);
+            want[i] += n;
+            let lines = desk.lines(session);
+            assert_eq!(lines.len(), want[i], "#{id} {session}: {lines:?} {err}");
+            if n == 1 {
+                let last = lines.last().unwrap();
+                assert!(
+                    last.contains(&format!("#{id} 起給 {session},team")),
+                    "{last}"
+                );
+                assert!(last.contains(&format!("--reader {session} ")), "{last}");
+            }
+            // a wake is no read: the receipt moves only when the agent reads
+            assert!(desk.receipt(session) < id);
+            desk.reads(session);
+            assert_eq!(desk.receipt(session), id);
+        }
+    }
+    // nothing of a message is typed, only its number
+    let typed = [desk.keys("alpha"), desk.keys("beta")].concat();
+    let typed = String::from_utf8(typed).unwrap();
+    assert!(!typed.contains("personal") && !typed.contains("broadcast"));
+}
+
+/// Scenario 1, as documented: mail to a name that `wake_on` leaves out is seen and wakes nobody.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_group_mail_outside_wake_on_is_unread_but_types_nothing() {
+    let desk = Desk::new();
+    desk.register(
+        "alpha",
+        "a",
+        &["--group", "team", "--wake-on", "aib:work:alpha"],
+    );
+    desk.agent("alpha", "a", "a", "claude");
+    desk.say(1, "To: team\ngroup");
+    desk.deliver("alpha");
+    assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [1]);
+    assert!(desk.keys("a").is_empty());
+    desk.say(2, "To: alpha\npersonal");
+    desk.deliver("alpha");
+    assert_eq!(desk.lines("a").len(), 1);
+}
+
+/// Scenario 2: two agents in one directory of one session. Unbound nobody is typed into, bound
+/// only the bound one is, whichever pane has the focus and whichever way the wake comes.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_of_two_panes_only_the_bound_one_is_typed_into() {
+    for programs in [
+        ["claude", "claude"],
+        ["claude", "codex"],
+        ["codex", "codex"],
+    ] {
+        let desk = Desk::new();
+        desk.register("alpha", "same", &["--wake-on", "aib:work:alpha"]);
+        let a = desk.agent("alpha", "same", "a", programs[0]);
+        let b = desk.agent("alpha", "same", "b", programs[1]);
+        assert_eq!(desk.reason("alpha"), "ambiguous");
+        desk.say(1, "To: alpha\none");
+        assert!(desk.deliver("alpha").contains("ambiguous"));
+        desk.ensure();
+        assert!(desk.keys("a").is_empty() && desk.keys("b").is_empty());
+
+        desk.pin("alpha", &b);
+        assert_eq!(desk.reason("alpha"), "explicit");
+        desk.tmux(&["select-pane", "-t", &a]);
+        let err = desk.deliver("alpha");
+        assert_eq!(desk.lines("b").len(), 1, "{programs:?} {err}");
+        desk.reads("alpha");
+        desk.say(2, "To: alpha\ntwo");
+        let said = desk.ensure();
+        assert_eq!(desk.lines("b").len(), 2, "{programs:?} {said}");
+        desk.reads("alpha");
+        assert!(desk.keys("a").is_empty(), "{programs:?}");
+
+        // the other one chosen, the keys follow
+        let before = desk.keys("b");
+        desk.pin("alpha", &a);
+        desk.say(3, "To: alpha\nthree");
+        let err = desk.deliver("alpha");
+        assert_eq!(desk.lines("a").len(), 1, "{programs:?} {err}");
+        assert_eq!(desk.keys("b"), before, "{programs:?}");
+    }
+}
+
+/// Scenario 3: a draft, a dialog, a busy agent, copy mode and somebody at the keyboard each hold
+/// the wake back without a key, and it comes once they are gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_draft_a_dialog_or_a_busy_target_is_left_alone_until_clear() {
+    for program in ["claude", "codex"] {
+        let desk = Desk::new();
+        desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+        let pane = desk.agent("alpha", "a", "a", program);
+        let mut id = 0;
+        let mut held = |what: &str, undo: &dyn Fn()| {
+            id += 1;
+            desk.say(id, "To: alpha\nwork");
+            let (keys, lines) = (desk.keys("a"), desk.lines("a").len());
+            for _ in 0..2 {
+                desk.deliver("alpha");
+                desk.ensure();
+            }
+            assert_eq!(desk.keys("a"), keys, "{program}: typed over {what}");
+            assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [id]);
+            undo();
+            let err = desk.deliver("alpha");
+            assert_eq!(desk.lines("a").len(), lines + 1, "{program} {what}: {err}");
+            assert!(desk.lines("a")[lines].contains(&format!("#{id} ")));
+            desk.reads("alpha");
+        };
+        desk.tmux(&["send-keys", "-t", &pane, "-l", "--", "half a thought"]);
+        assert!(wait_until(|| desk.screen(&pane).contains("half a thought")));
+        held("a draft", &|| {
+            assert!(desk.screen(&pane).contains("half a thought"));
+            desk.tmux(&["send-keys", "-t", &pane, "C-u"]);
+            assert!(wait_until(|| !desk
+                .screen(&pane)
+                .contains("half a thought")));
+        });
+        desk.mode(&pane, "a", "dialog", "1. Yes");
+        held("a dialog", &|| desk.mode(&pane, "a", "", "for shortcuts"));
+        desk.mode(&pane, "a", "busy", "esc to interrupt");
+        held("a busy agent", &|| {
+            desk.mode(&pane, "a", "", "for shortcuts")
+        });
+        desk.tmux(&["copy-mode", "-t", &pane]);
+        held("copy mode", &|| {
+            desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
+        });
+        assert!(!desk.lines("a").iter().any(|l| l.contains("half a thought")));
+    }
+}
+
+/// Scenario 3: a person at the session's keyboard a moment ago, with nothing in the box yet.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_session_somebody_is_at_is_left_alone_until_they_leave() {
+    assert!(!on_path("script").is_empty(), "this test needs script");
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    desk.agent("alpha", "a", "a", "claude");
+    // the board is known to ensure (see `acceptance_31_a_wake_put_off_survives_the_patrols_first_sight_of_the_board` below for where it is not)
+    desk.ensure();
+    let attach = format!(
+        "stty rows 60 cols 400; exec {} -f /dev/null -L {} attach-session -t alpha",
+        desk.tmux.display(),
+        desk.socket
+    );
+    let mut client = Command::new("script")
+        .args(["-q", "-c", &attach, "/dev/null"])
+        .env("HOME", desk.rig.home.path())
+        .env("TERM", "xterm-256color")
+        .env_remove("TMUX")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut keyboard = client.stdin.take().unwrap();
+    let client = ChildGuard(client);
+    let attached = || desk.tmux(&["list-clients", "-F", "#{client_session}"]) == "alpha";
+    assert!(wait_until(attached));
+    // typed at the terminal and taken back, as a person does
+    keyboard.write_all(b"hm\x15").unwrap();
+    assert!(wait_until(|| desk.keys("a") == b"hm\x15"));
+    desk.say(1, "To: alpha\nwork");
+    desk.deliver("alpha");
+    desk.ensure();
+    assert_eq!(desk.keys("a"), b"hm\x15");
+    drop((keyboard, client));
+    assert!(wait_until(|| !attached()));
+    let err = desk.deliver("alpha");
+    assert_eq!(desk.lines("a").len(), 1, "{err}");
+}
+
+/// Scenario 4: watching, the wake, the read, the acceptance and the end each move a number of
+/// their own, and where one cannot be told it is null and the row is not clear.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_every_step_has_its_own_evidence_and_unknown_is_never_zero() {
+    let desk = Desk::new();
+    let rig = &desk.rig;
+    for sql in [WATCH_DDL, ESC_DDL] {
+        exec(&rig.db, sql);
+    }
+    mark_asleep(&rig.db, "nobody");
+    covered(rig, "work", now());
+    desk.register(
+        "alpha",
+        "a",
+        &["--squad", "bsr", "--wake-on", "aib:work:alpha"],
+    );
+    let pane = desk.agent("alpha", "a", "a", "claude");
+    let row = || status_of(rig, &[], &[]).0.remove(0);
+    let steps = |r: &Value| {
+        (
+            r["unread"].as_u64(),
+            r["awaiting_acceptance"].as_u64(),
+            r["in_progress"].as_u64(),
+            r["step"].as_str().unwrap().to_owned(),
+        )
+    };
+    let told = |u, a, d, s: &str| (Some(u), Some(a), Some(d), s.to_owned());
+
+    // nobody listens yet
+    let r = row();
+    assert_eq!(
+        (r["watch"].as_str(), &r["unread"]),
+        (Some("unknown"), &Value::Null)
+    );
+    assert_eq!(r["step"], "not-watching");
+    // listened and nothing there: the one state that is clear
+    desk.deliver("alpha");
+    assert_eq!(steps(&row()), told(0, 0, 0, "clear"));
+
+    // listened, not reminded: the target is busy
+    desk.mode(&pane, "a", "busy", "esc to interrupt");
+    desk.say(1, "To: alpha\n[dispatch] work");
+    reply(rig, vec![marked(1, &["alpha"], None, "open", None)]);
+    desk.deliver("alpha");
+    assert!(desk.lines("a").is_empty());
+    assert_eq!(steps(&row()), told(1, 1, 0, "awaiting"));
+    // reminded, not read
+    desk.mode(&pane, "a", "", "for shortcuts");
+    desk.deliver("alpha");
+    assert_eq!((desk.lines("a").len(), desk.receipt("alpha")), (1, 0));
+    assert_eq!(steps(&row()), told(1, 1, 0, "awaiting"));
+    let sent: String = rig
+        .db
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT status FROM claudecat_fleet_dispatch_delivery WHERE id='1' AND session='alpha'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(sent, "woken");
+    // read, not accepted
+    desk.reads("alpha");
+    desk.deliver("alpha");
+    assert_eq!(steps(&row()), told(0, 1, 0, "awaiting"));
+    // accepted, not done
+    reply(
+        rig,
+        vec![marked(1, &["alpha"], None, "accepted", Some("alpha"))],
+    );
+    assert_eq!(steps(&row()), told(0, 0, 1, "in-progress"));
+    reply(
+        rig,
+        vec![marked(1, &["alpha"], None, "done", Some("alpha"))],
+    );
+    assert_eq!(steps(&row()), told(0, 0, 0, "clear"));
+
+    // the board is out of reach: nothing is known, what was known is no number
+    stream_flag(rig, "fail_all", true);
+    let o = desk.run(&["fleet", "inbox", "watch", "--session", "alpha", "--once"]);
+    assert_ne!(code(&o), 0);
+    let r = row();
+    assert_eq!(
+        (&r["unread"], &r["step"]),
+        (&Value::Null, &json!("read-failed"))
+    );
+    assert!(
+        r["awaiting_acceptance"].is_null() && r["in_progress"].is_null(),
+        "{r}"
+    );
+    stream_flag(rig, "fail_all", false);
+    // no receipt
+    stream_receipt(rig, "alpha", "work", None);
+    desk.deliver("alpha");
+    let r = row();
+    assert_eq!(
+        (&r["unread"], &r["step"]),
+        (&Value::Null, &json!("no-receipt"))
+    );
+    // a watcher that went silent: its last numbers, zero among them, are too old to count
+    stream_receipt(rig, "alpha", "work", Some(1));
+    desk.deliver("alpha");
+    assert_eq!(steps(&row()), told(0, 0, 0, "clear"));
+    let path = rig.path_of("data/inbox-watch-alpha.json");
+    let mut obs = stream_obs(rig, "alpha");
+    for key in ["checked", "success", "deadline"] {
+        obs[key] = json!(obs[key].as_u64().unwrap() - 7200);
+    }
+    obs["once"] = json!(false);
+    std::fs::write(path, obs.to_string()).unwrap();
+    let r = row();
+    assert_eq!(
+        (&r["watch"], &r["unread"]),
+        (&json!("lost"), &Value::Null),
+        "{r}"
+    );
+    assert_ne!(r["step"], "clear", "{r}");
+}
+
+/// Scenario 5: the watcher is killed and started again with the board out of reach: what came in
+/// between wakes once, and what is seen twice wakes nobody again.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_killed_watcher_catches_up_and_wakes_once() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    desk.agent("alpha", "a", "a", "claude");
+    let woken = |n: usize| {
+        assert!(
+            soon(|| desk.lines("a").len() >= n),
+            "{:?}\n{}",
+            desk.lines("a"),
+            std::fs::read_to_string(desk.rig.path_of("watcher.err")).unwrap()
+        );
+        assert_eq!(desk.lines("a").len(), n);
+    };
+    let watcher = desk.watcher("alpha");
+    desk.say(1, "To: alpha\none");
+    woken(1);
+    desk.reads("alpha");
+    quiet_for(8);
+    drop(watcher); // SIGKILL
+    for id in 2..=4 {
+        desk.say(id, "To: alpha\nwhile it was dead");
+    }
+    stream_flag(&desk.rig, "fail_all", true);
+    let watcher = desk.watcher("alpha");
+    let failed = || stream_obs(&desk.rig, "alpha")["error"] == "pending-unavailable";
+    assert!(wait_until(failed));
+    quiet_for(8);
+    assert_eq!(desk.lines("a").len(), 1);
+    stream_flag(&desk.rig, "fail_all", false);
+    woken(2);
+    assert!(desk.lines("a")[1].contains("#2 "));
+    assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [2, 3, 4]);
+    // unread still, over several rounds
+    quiet_for(15);
+    assert_eq!(desk.lines("a").len(), 2);
+    drop(watcher);
+    // the same messages once more, from the first
+    for cursor in stream_cursors(&desk.rig, "alpha") {
+        std::fs::write(cursor, "0\n").unwrap();
+    }
+    let _watcher = desk.watcher("alpha");
+    quiet_for(15);
+    assert_eq!(desk.lines("a").len(), 2);
+    assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [2, 3, 4]);
+    // and it still listens
+    desk.reads("alpha");
+    desk.say(5, "To: alpha\nnew");
+    woken(3);
+    assert!(desk.lines("a")[2].contains("#5 "));
+}
+
+/// Scenario 5: a watcher stopped in its tracks, as by a host asleep, with more than a page of
+/// messages when it goes on. (SIGSTOP: the machine's clocks go on, as they do not in a sleep.)
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_frozen_watcher_catches_up_over_pages() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    desk.agent("alpha", "a", "a", "codex");
+    let watcher = desk.watcher("alpha");
+    let group = -(watcher.0.as_ref().unwrap().id() as i32);
+    let listening = || desk.rig.path_of("data/inbox-watch-alpha.json").exists();
+    assert!(wait_until(listening));
+    // SAFETY: `kill(2)` on the group the watcher was started in.
+    assert_eq!(unsafe { libc::kill(group, libc::SIGSTOP) }, 0);
+    let all: Vec<Value> = (1..=450_u64)
+        .map(|id| {
+            let to = if id == 220 || id == 450 { "alpha" } else { "other" };
+            json!({"board":"work","id":id,"author":"boss","body":format!("To: {to}\nx"),"created_at":id})
+        })
+        .collect();
+    let path = desk.rig.path_of("fakeboard/messages.json");
+    std::fs::write(path, json!(all).to_string()).unwrap();
+    quiet_for(10);
+    assert!(desk.keys("a").is_empty());
+    // SAFETY: as above.
+    assert_eq!(unsafe { libc::kill(group, libc::SIGCONT) }, 0);
+    assert!(soon(|| !desk.lines("a").is_empty()));
+    assert!(
+        desk.lines("a")[0].contains("#220 "),
+        "{:?}",
+        desk.lines("a")
+    );
+    assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [220, 450]);
+    // all of it read as the line says: the rest of the pages wakes nobody
+    for _ in 0..3 {
+        desk.reads("alpha");
+    }
+    assert_eq!(desk.receipt("alpha"), 450);
+    quiet_for(20);
+    assert_eq!(desk.lines("a").len(), 1);
+}
+
+/// Scenario 5, the worst moment: killed after the Enter and before the wake is on record.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "#31: the batch is typed again after the restart (README: at most BOARD_WAKE_MAX times)"]
+fn acceptance_31_a_watcher_killed_right_after_the_enter_wakes_once() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    desk.agent("alpha", "a", "a", "claude");
+    let watcher = desk.watcher("alpha");
+    desk.say(1, "To: alpha\none");
+    let lines = desk.rig.path_of("agents/a.lines");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !lines.exists() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    drop(watcher);
+    quiet_for(3);
+    let _watcher = desk.watcher("alpha");
+    quiet_for(20);
+    assert_eq!(desk.lines("a").len(), 1, "{:?}", desk.lines("a"));
+}
+
+/// Scenarios 6 and 7: an overdue dispatch is told once, to whoever is the flagship then, and the
+/// notice wakes that flagship's pane and not the one's before; an announcement and a broadcast
+/// are never told of.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_an_overdue_dispatch_wakes_the_flagship_of_the_day_once() {
+    let desk = Desk::new();
+    let me = this_host();
+    desk.rig.host(&me, "u@me");
+    desk.rig.host("gpu", "u@gpu");
+    assert_eq!(code(&desk.rig.assign(".", "gpu")), 0);
+    for (session, extra) in [
+        ("old", &["--flagship"][..]),
+        ("new", &[]),
+        ("alpha", &["--disable"]),
+    ] {
+        let wake = format!("aib:work:{session}");
+        let mut args = vec!["--squad", "bsr", "--wake-on", &wake];
+        args.extend(extra);
+        desk.register(session, session, &args);
+        desk.agent(session, session, session, "claude");
+    }
+    let patrol = || {
+        let o = desk
+            .command(&["fleet", "patrol"])
+            .env("CLAUDECAT_DISPATCH_TIMEOUT_SECS", "1")
+            .output()
+            .unwrap();
+        let err = text(&o.stderr);
+        assert!(!err.contains("dispatch check"), "{err}");
+        text(&o.stdout) + &err
+    };
+    let posts = || {
+        std::fs::read_to_string(desk.rig.path_of("posts"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.contains("--author fleet-dispatch"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let rounds = || {
+        let mut said = String::new();
+        for _ in 0..3 {
+            said += &patrol();
+        }
+        said + &desk.deliver("old") + &desk.deliver("new")
+    };
+    let woken = || (desk.lines("old").len(), desk.lines("new").len());
+    desk.say(1, "To: nobody\nthe tail the patrol starts from");
+    patrol();
+    desk.say(2, "To: alpha\nan announcement, 派工給大家");
+    desk.say(3, "To: all\n[dispatch] everyone");
+    let said = rounds();
+    assert_eq!(posts(), [""; 0], "{said}");
+    // the broadcast is mail to both all the same
+    assert_eq!(woken(), (1, 1), "{said}");
+    let read = || {
+        desk.reads("old");
+        desk.reads("new");
+    };
+    read();
+    desk.say(4, "To: alpha\n[dispatch] one");
+    let said = rounds();
+    assert_eq!(posts().len(), 1, "{said}");
+    assert!(posts()[0].contains("--to old ") && posts()[0].contains("work #4 "));
+    assert_eq!(woken(), (2, 1), "{said}");
+    read();
+    let to = format!("{me}/new");
+    let (rc, _, err) = coord(&desk.rig.db, &["transfer", "--squad", "bsr", "--to", &to]);
+    assert_eq!(rc, 0, "{err}");
+    let before = desk.keys("old");
+    desk.say(6, "To: alpha\n[dispatch] two");
+    let said = rounds();
+    assert_eq!(posts().len(), 2, "{said}");
+    assert!(posts()[1].contains("--to new ") && posts()[1].contains("work #6 "));
+    assert_eq!(woken(), (2, 2), "{said}");
+    assert_eq!(desk.keys("old"), before);
+    assert!(
+        desk.keys("alpha").is_empty(),
+        "a disabled session was typed into"
+    );
+}
+
+/// Scenario 7: the agent restarted in its pane, and the pane closed and made again, are another
+/// target: nobody is typed into, the neighbour least of all, until the pane is chosen again.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_rebuilt_pane_is_target_changed_until_it_is_chosen_again() {
+    let desk = Desk::new();
+    desk.register("alpha", "same", &["--wake-on", "aib:work:alpha"]);
+    let a = desk.agent("alpha", "same", "a", "claude");
+    // first seen alone: remembered without being chosen
+    desk.say(1, "To: alpha\none");
+    desk.deliver("alpha");
+    assert_eq!(desk.lines("a").len(), 1);
+    desk.reads("alpha");
+    let restart = |pane: &str, label: &str| {
+        let pid = desk.tmux(&["display-message", "-p", "-t", pane, "#{pane_pid}"]);
+        let agent = procs().foreground_pid(pid.parse().unwrap()).unwrap();
+        // SAFETY: `kill(2)` on the stand-in this test started in its own pane.
+        assert_eq!(unsafe { libc::kill(agent as i32, libc::SIGKILL) }, 0);
+        desk.pane_shell(pane);
+        desk.start_agent(pane, label, "claude");
+    };
+    let refused = |labels: &[&str]| {
+        let before: Vec<_> = labels.iter().map(|l| desk.keys(l)).collect();
+        assert_eq!(desk.reason("alpha"), "target-changed");
+        assert!(desk.deliver("alpha").contains("target-changed"));
+        let said = desk.ensure();
+        assert!(said.contains("target-changed"), "{said}");
+        let after: Vec<_> = labels.iter().map(|l| desk.keys(l)).collect();
+        assert_eq!(before, after);
+    };
+    restart(&a, "a2");
+    desk.say(2, "To: alpha\ntwo");
+    refused(&["a", "a2"]);
+    desk.pin("alpha", &a);
+    desk.deliver("alpha");
+    assert_eq!(desk.lines("a2").len(), 1);
+    desk.reads("alpha");
+
+    let _b = desk.agent("alpha", "same", "b", "claude");
+    desk.tmux(&["kill-pane", "-t", &a]);
+    desk.say(3, "To: alpha\nthree");
+    // the neighbour is the only candidate left, and is still not the one that was chosen
+    refused(&["a2", "b"]);
+    let c = desk.agent("alpha", "same", "c", "claude");
+    refused(&["a2", "b", "c"]);
+    desk.pin("alpha", &c);
+    desk.deliver("alpha");
+    assert_eq!((desk.lines("c").len(), desk.lines("b").len()), (1, 0));
+}
+
+/// Scenario 8: more than one `pending` page since the receipt. The ids are all there, the reply
+/// stays truncated, and the watcher holds the wake until the receipt has come near enough; the
+/// patrol's own round does not.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_truncated_pending_holds_the_watchers_wake_not_the_patrols() {
+    for by_patrol in [false, true] {
+        let desk = Desk::new();
+        desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+        desk.agent("alpha", "a", "a", "claude");
+        // the cursor of ensure, at the empty board
+        desk.ensure();
+        // one message for alpha, behind a thousand of other people's
+        let all: Vec<Value> = (1..=1101_u64)
+            .map(|id| {
+                let to = if id == 1101 { "alpha" } else { "other" };
+                json!({"board":"work","id":id,"author":"boss","body":format!("To: {to}\nx"),"created_at":id})
+            })
+            .collect();
+        let path = desk.rig.path_of("fakeboard/messages.json");
+        std::fs::write(path, json!(all).to_string()).unwrap();
+        for _ in 0..8 {
+            assert_eq!(desk.deliver("alpha").matches("deferred").count(), 0);
+        }
+        let obs = stream_obs(&desk.rig, "alpha");
+        assert_eq!(obs["boards"][0]["truncated"], true);
+        assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [1101]);
+        assert!(desk.keys("a").is_empty());
+        if by_patrol {
+            let mut said = String::new();
+            for _ in 0..8 {
+                said += &desk.ensure();
+            }
+            assert_eq!(desk.lines("a").len(), 1, "{said}");
+            eprintln!("by the patrol: {:?}", desk.lines("a"));
+        } else {
+            stream_receipt(&desk.rig, "alpha", "work", Some(101));
+            let mut err = String::new();
+            for _ in 0..8 {
+                err += &desk.deliver("alpha");
+            }
+            assert_eq!(desk.lines("a").len(), 1, "{err}");
+            eprintln!("by the watcher: {:?}", desk.lines("a"));
+        }
+    }
+}
+
+/// Scenario 3: mail the watcher put off must wait for the pane. The patrol's first sight of the
+/// board takes all of it for history, and the watcher goes on from the patrol's cursor.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "#31: a wake put off before ensure first saw the board is lost to that first sight"]
+fn acceptance_31_a_wake_put_off_survives_the_patrols_first_sight_of_the_board() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    let pane = desk.agent("alpha", "a", "a", "claude");
+    desk.tmux(&["copy-mode", "-t", &pane]);
+    desk.say(1, "To: alpha\nwork");
+    assert!(desk.deliver("alpha").contains("target not ready"));
+    desk.ensure();
+    desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
+    for _ in 0..3 {
+        desk.deliver("alpha");
+        desk.ensure();
+    }
+    assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [1]);
+    assert_eq!(
+        desk.lines("a").len(),
+        1,
+        "unread, the pane free, and no wake"
+    );
+}
+
+/// The same without the patrol in between: the watcher alone keeps the wake.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_wake_put_off_by_the_watcher_alone_comes_later() {
+    let desk = Desk::new();
+    desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
+    let pane = desk.agent("alpha", "a", "a", "claude");
+    desk.tmux(&["copy-mode", "-t", &pane]);
+    desk.say(1, "To: alpha\nwork");
+    assert!(desk.deliver("alpha").contains("target not ready"));
+    desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
+    desk.deliver("alpha");
+    assert_eq!(desk.lines("a").len(), 1);
+}
