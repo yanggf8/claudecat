@@ -19949,27 +19949,40 @@ fn acceptance_31_a_frozen_watcher_catches_up_over_pages() {
     assert_eq!(desk.lines("a").len(), 1);
 }
 
-/// Scenario 5, the worst moment: killed after the Enter and before the wake is on record.
+/// Scenario 5, the worst moment: killed after the Enter and before the wake is on record, again
+/// and again. The batch may be typed again after a restart, at most three times in all, and
+/// what is typed only says to read the board.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "#31: the batch is typed again after the restart (README: at most BOARD_WAKE_MAX times)"]
-fn acceptance_31_a_watcher_killed_right_after_the_enter_wakes_once() {
+fn acceptance_31_a_watcher_killed_after_every_enter_wakes_three_times_at_most() {
     let desk = Desk::new();
     desk.register("alpha", "a", &["--wake-on", "aib:work:alpha"]);
     desk.agent("alpha", "a", "a", "claude");
-    let watcher = desk.watcher("alpha");
     desk.say(1, "To: alpha\none");
-    let lines = desk.rig.path_of("agents/a.lines");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !lines.exists() {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut killed_after_enter = 0;
+    for _ in 0..5 {
+        let before = desk.lines("a").len();
+        let watcher = desk.watcher("alpha");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while desk.lines("a").len() == before && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(watcher);
+        killed_after_enter += usize::from(desk.lines("a").len() > before);
+        // the stand-in works on a line for 1.5 s
+        quiet_for(3);
     }
-    drop(watcher);
-    quiet_for(3);
-    let _watcher = desk.watcher("alpha");
-    quiet_for(20);
-    assert_eq!(desk.lines("a").len(), 1, "{:?}", desk.lines("a"));
+    let lines = desk.lines("a");
+    assert!(killed_after_enter >= 1, "nothing was typed");
+    assert!(lines.len() <= 3, "{lines:?}");
+    for line in &lines {
+        assert!(
+            line.starts_with("[claudecat wake] 看 work 板 #1 起給 alpha 的新訊息（aib read work"),
+            "{line}"
+        );
+    }
+    assert_eq!(stream_ids(&desk.rig, "alpha", "work"), [1], "still unread");
+    eprintln!("typed {} times", lines.len());
 }
 
 /// Scenarios 6 and 7: an overdue dispatch is told once, to whoever is the flagship then, and the
@@ -20173,7 +20186,7 @@ fn acceptance_31_a_wake_put_off_survives_the_patrols_first_sight_of_the_board() 
     let o = desk.run(&["fleet", "ensure"]);
     assert_eq!(code(&o), 0, "{} {}", text(&o.stdout), text(&o.stderr));
     assert_eq!(board(&state()), kept, "{}", text(&o.stdout));
-    assert!(desk.lines("a").is_empty(), "the pane is still in a mode");
+    assert!(desk.keys("a").is_empty(), "the pane is still in a mode");
     desk.tmux(&["send-keys", "-t", &pane, "-X", "cancel"]);
     for _ in 0..3 {
         desk.deliver("alpha");
