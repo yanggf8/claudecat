@@ -5,7 +5,13 @@ use crate::{
     fleet_sessions::{exported_aib_name, parse_wake_on, Listed},
 };
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, Instant},
+};
 
 #[derive(clap::Subcommand)]
 pub(super) enum Action {
@@ -248,15 +254,18 @@ impl Scope {
             board,
         })
     }
-    fn pending(&self) -> Result<Vec<Board>, String> {
+    fn llm(&self) -> Result<Llm4cc, String> {
         let home = PathBuf::from(cmd::home()?);
-        let llm = Llm4cc {
+        Ok(Llm4cc {
             program: std::env::var_os("CLAUDECAT_LLM4CC")
                 .filter(|_| std::env::var("CLAUDECAT_TEST_SEAMS").as_deref() == Ok("1"))
                 .map(PathBuf::from)
                 .unwrap_or_else(|| LLM4CC.into()),
             search: vec![home.join(".local/bin"), home.join(".cargo/bin")],
-        };
+        })
+    }
+    fn pending(&self) -> Result<Vec<Board>, String> {
+        let llm = self.llm()?;
         let mut query = llm.command(&[
             "board",
             "pending",
@@ -284,7 +293,6 @@ impl Scope {
         }
         if reply.reader != self.reader
             || self.to != reply.to
-            || reply.boards.is_empty()
             || self.board.is_some() && reply.boards.len() != 1
         {
             return Err("scope-mismatch".into());
@@ -312,8 +320,149 @@ impl Scope {
         }
         Ok(boards)
     }
+    /// One `board wait --no-receipt` call. It never carries a reader and so
+    /// never moves a receipt; of its messages only ids and times are kept.
+    /// Exit 2 is an llm4cc without the flag (`Unsupported`), 124 a normal
+    /// timeout with its JSON still parsed, anything else `Unavailable`.
+    fn wait(&self, cursor: &Path, timeout_secs: u64, every: u64) -> WaitOutcome {
+        let owned: Vec<String> = vec![
+            "board".into(),
+            "wait".into(),
+            self.board.as_deref().unwrap_or("--all-boards").into(),
+            "--to".into(),
+            self.to.join(","),
+            "--no-receipt".into(),
+            "--include-self".into(),
+            "--cursor-file".into(),
+            cursor.to_string_lossy().into_owned(),
+            "--timeout".into(),
+            timeout_secs.to_string(),
+            "--interval".into(),
+            every.to_string(),
+            "--json".into(),
+        ];
+        let Ok(llm) = self.llm() else {
+            return WaitOutcome::Unavailable;
+        };
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let mut query = llm.command(&refs);
+        query.stdout(Stdio::piped()).stderr(Stdio::piped());
+        // llm4cc keeps its own `--timeout` clock; this bounds only a hung child.
+        let bounded = Duration::from_secs(timeout_secs) + Duration::from_secs(10);
+        match crate::fleet_wake::run_with_timeout(query, bounded) {
+            Err(_) => WaitOutcome::Unavailable,
+            Ok((Some(2), _)) => WaitOutcome::Unsupported,
+            Ok((Some(0) | Some(124), bytes)) => match self.decode_wait(&bytes) {
+                Ok(page) => WaitOutcome::Page(page),
+                Err(_) => WaitOutcome::Unavailable,
+            },
+            Ok(_) => WaitOutcome::Unavailable,
+        }
+    }
+    fn decode_wait(&self, bytes: &[u8]) -> Result<WaitPage, String> {
+        #[derive(Deserialize)]
+        struct WaitMessage {
+            id: u64,
+            #[serde(default)]
+            created_at: Option<u64>,
+        }
+        if let Some(board) = &self.board {
+            #[derive(Deserialize)]
+            struct Single {
+                board: String,
+                #[serde(default)]
+                cursor: Option<u64>,
+                messages: Vec<WaitMessage>,
+                #[serde(default)]
+                truncated: bool,
+                #[serde(default)]
+                failed: Vec<serde::de::IgnoredAny>,
+            }
+            let reply: Single = serde_json::from_slice(bytes).map_err(|_| "bad wait")?;
+            if reply.board != *board || !safe_name(&reply.board) || !reply.failed.is_empty() {
+                return Err("bad wait".into());
+            }
+            if reply.messages.iter().any(|m| m.id == 0) {
+                return Err("bad wait".into());
+            }
+            let mut cursors = BTreeMap::new();
+            if let Some(c) = reply.cursor {
+                cursors.insert(board.clone(), c);
+            }
+            let hits = reply
+                .messages
+                .into_iter()
+                .map(|m| WaitHit {
+                    board: board.clone(),
+                    id: m.id,
+                    created_at: m.created_at,
+                })
+                .collect();
+            return Ok(WaitPage {
+                hits,
+                cursors,
+                truncated_more: reply.truncated,
+            });
+        }
+        #[derive(Deserialize)]
+        struct AllHit {
+            board: String,
+            id: u64,
+            #[serde(default)]
+            created_at: Option<u64>,
+        }
+        #[derive(Deserialize)]
+        struct All {
+            cursors: BTreeMap<String, u64>,
+            hits: Vec<AllHit>,
+            #[serde(default)]
+            truncated_boards: Vec<String>,
+            #[serde(default)]
+            failed: Vec<serde::de::IgnoredAny>,
+        }
+        let reply: All = serde_json::from_slice(bytes).map_err(|_| "bad wait")?;
+        if !reply.failed.is_empty()
+            || reply.cursors.keys().any(|b| !safe_name(b))
+            || reply.truncated_boards.iter().any(|b| !safe_name(b))
+            || reply.hits.iter().any(|h| h.id == 0 || !safe_name(&h.board))
+        {
+            return Err("bad wait".into());
+        }
+        Ok(WaitPage {
+            truncated_more: !reply.truncated_boards.is_empty(),
+            hits: reply
+                .hits
+                .into_iter()
+                .map(|h| WaitHit {
+                    board: h.board,
+                    id: h.id,
+                    created_at: h.created_at,
+                })
+                .collect(),
+            cursors: reply.cursors,
+        })
+    }
 }
-#[derive(Serialize, Deserialize)]
+
+/// One page of a `board wait`: hits to merge first, the cursors llm4cc printed
+/// for the caller to commit only after persisting, and whether unscanned
+/// backlog may remain past this page.
+struct WaitPage {
+    hits: Vec<WaitHit>,
+    cursors: BTreeMap<String, u64>,
+    truncated_more: bool,
+}
+struct WaitHit {
+    board: String,
+    id: u64,
+    created_at: Option<u64>,
+}
+enum WaitOutcome {
+    Page(WaitPage),
+    Unsupported,
+    Unavailable,
+}
+#[derive(Serialize, Deserialize, Clone)]
 struct Observation {
     #[serde(default)]
     deliver: bool,
@@ -326,6 +475,15 @@ struct Observation {
     once: bool,
     error: Option<String>,
     boards: Option<Vec<Board>>,
+    /// The `board wait --no-receipt` stream this round: `ok`, `unsupported`
+    /// (an llm4cc without the flag) or `unavailable`. Absent in files written
+    /// before the stream existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream: Option<String>,
+    /// The unread messages from before the cursor was made are stored, or the cursor is put back
+    /// to where the stream will bring them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    backfilled: bool,
 }
 fn cache(session: &str) -> PathBuf {
     data_dir::data_dir().join(format!("inbox-watch-{session}.json"))
@@ -354,15 +512,10 @@ fn state(checked: u64, deadline: u64, once: bool, error: bool, now: u64) -> &'st
         "polling"
     }
 }
-// A partial reply is never evidence that the unseen tail was read.
-fn retain_incomplete(boards: &mut Vec<Board>, prior: &[Board]) {
-    for old in prior {
-        if !boards.iter().any(|b| b.board == old.board) {
-            let mut missing = old.clone();
-            missing.truncated = true;
-            boards.push(missing);
-        }
-    }
+// A partial reply is never evidence that the unseen tail was read. A board left out of a reply
+// is: `pending --all-boards` leaves out exactly the boards whose receipt is at their latest
+// message, and names one it could not read in `failed`, which `decode` refuses whole.
+fn retain_incomplete(boards: &mut [Board], prior: &[Board]) {
     for b in boards.iter_mut().filter(|b| b.no_receipt || b.truncated) {
         if let Some(old) = prior.iter().find(|old| old.board == b.board) {
             b.pending.extend(
@@ -376,6 +529,203 @@ fn retain_incomplete(boards: &mut Vec<Board>, prior: &[Board]) {
         }
     }
 }
+/// How many `board wait` pages one round catches up on before pending; the
+/// rest continues next round. A page scans at most 200 messages.
+const CATCHUP_PAGES: usize = 10;
+/// Seconds between two looks at the board while listening (llm4cc's own default), or the
+/// `--interval` where that is shorter.
+const LISTEN_EVERY: u64 = 20;
+/// Lower bound between two watch rounds, so a busy board cannot hot-loop.
+const MIN_ROUND: Duration = Duration::from_secs(5);
+
+fn scope_hash(scope: &Scope) -> String {
+    // FNV-1a over the canonical scope JSON: stable across runs and versions
+    // of this binary, unlike a randomized hasher.
+    let text = serde_json::to_string(scope).unwrap_or_default();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+fn cursor_path(scope: &Scope) -> PathBuf {
+    data_dir::data_dir().join(format!(
+        "inbox-watch-{}-{}.cursor",
+        scope.session,
+        scope_hash(scope)
+    ))
+}
+/// A cursor file of another scope is never reused: drop this session's files
+/// that are not the current scope's (best effort; the one-process lock keeps
+/// a second watcher from racing the sweep).
+fn cleanup_stale_cursors(session: &str, keep: &Path) {
+    let prefix = format!("inbox-watch-{session}-");
+    let Ok(entries) = fs::read_dir(data_dir::data_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // The hash is matched whole: `a-` also begins the files of a session `a-b`.
+        let ours = name
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(".cursor"))
+            .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+        if path.as_path() != keep && ours {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+/// The text llm4cc expects back in the cursor file for a page's hits: the
+/// printed single-board cursor, or one `<board> <id>` line per board. Every
+/// board with a hit must have a printed cursor, or nothing is committed.
+fn cursor_content(page: &WaitPage, scope: &Scope) -> Result<String, String> {
+    if let Some(board) = &scope.board {
+        return page
+            .cursors
+            .get(board)
+            .map(|id| format!("{id}\n"))
+            .ok_or_else(|| "no printed cursor".to_string());
+    }
+    for hit in &page.hits {
+        if !page.cursors.contains_key(&hit.board) {
+            return Err("no printed cursor".into());
+        }
+    }
+    Ok(page
+        .cursors
+        .iter()
+        .map(|(board, id)| format!("{board} {id}\n"))
+        .collect())
+}
+/// Commit a cursor the way llm4cc advanced it: a `0600` temporary file in the
+/// same directory, synced and renamed over the cursor file.
+fn commit_cursor(path: &Path, content: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = path.parent().ok_or("cursor has no directory")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp = parent.join(format!(
+        "inbox-watch-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let written = (|| -> Result<(), String> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e.to_string())
+        }
+    }
+}
+/// llm4cc itself writes or advances the cursor file when a page has no hits
+/// (and the first baseline); tighten whatever it left to `0600`.
+fn tighten_cursor(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_file() {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+/// Merge stream hits into stored boards by (board, id): delivery is at least
+/// once, so a hit seen again after a crash between persist and commit is
+/// stored once. Only ids and times are ever kept.
+fn merge_hits(boards: &mut Vec<Board>, hits: &[WaitHit]) {
+    for hit in hits {
+        let board = match boards.iter_mut().find(|b| b.board == hit.board) {
+            Some(b) => b,
+            None => {
+                boards.push(Board {
+                    receipt: None,
+                    board: hit.board.clone(),
+                    no_receipt: true,
+                    truncated: false,
+                    pending: vec![],
+                });
+                boards.last_mut().unwrap()
+            }
+        };
+        if !board.pending.iter().any(|p| p.id == hit.id) {
+            board.pending.push(Item {
+                id: hit.id,
+                created_at: hit.created_at,
+            });
+        }
+    }
+    for b in boards.iter_mut() {
+        b.pending.sort_by_key(|p| p.id);
+        b.pending.dedup_by_key(|p| p.id);
+    }
+}
+/// The first poll that succeeds sets where the stream starts; `polled` is its reply before any
+/// merge. A cursor made by the wait before it is at the latest message: where the reply shows
+/// only part of what came before, it goes back to the receipt, or without one to just before the
+/// oldest id shown. With no cursor, because that wait failed, one is made here, so that a later
+/// wait cannot start past what came in between; a board the reply leaves out then starts from its
+/// first message. Too far back is always safe: an id that comes again is stored once.
+fn start_cursor(cursor: &Path, scope: &Scope, polled: &[Board]) -> Result<(), String> {
+    let oldest = |b: &Board| b.pending.iter().map(|p| p.id.saturating_sub(1)).min();
+    let mut at: BTreeMap<String, u64> = BTreeMap::new();
+    if let Ok(meta) = fs::symlink_metadata(cursor) {
+        if !meta.is_file() {
+            return Err("cursor is not a file".into());
+        }
+        let text = fs::read_to_string(cursor).map_err(|e| e.to_string())?;
+        for line in text.lines() {
+            let (board, id) = match &scope.board {
+                Some(board) => (board.as_str(), line),
+                None => line.split_once(' ').ok_or("bad cursor")?,
+            };
+            let id = id.trim().parse().map_err(|_| "bad cursor")?;
+            at.insert(board.into(), id);
+        }
+        for b in polled.iter().filter(|b| b.truncated || b.no_receipt) {
+            if let (Some(id), Some(back)) = (at.get_mut(&b.board), b.receipt.or_else(|| oldest(b)))
+            {
+                *id = back.min(*id);
+            }
+        }
+    } else {
+        for b in polled {
+            let id = b.receipt.or_else(|| oldest(b)).unwrap_or(0);
+            at.insert(b.board.clone(), id);
+        }
+    }
+    let content: String = match &scope.board {
+        Some(board) => format!("{}\n", at.get(board).ok_or("bad cursor")?),
+        None => at.iter().map(|(b, id)| format!("{b} {id}\n")).collect(),
+    };
+    commit_cursor(cursor, &content)
+}
+fn persist_observation(path: &Path, obs: &Observation) -> Result<(), String> {
+    let text = serde_json::to_string(obs).map_err(|e| e.to_string())?;
+    if text.len() as u64 > FILE_MAX {
+        // it would read as no observation at all, with the cursor past its ids
+        return Err("observation too large to read back, nothing stored".into());
+    }
+    data_dir::write_atomic(path, &text).map_err(|e| e.to_string())
+}
+
 #[derive(clap::Args)]
 pub(super) struct Watch {
     #[arg(long)]
@@ -535,7 +885,15 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .ok_or("watch already running for session")?;
     let mut delay = interval;
+    let listen_every = interval.min(LISTEN_EVERY);
+    let mut last_start: Option<Instant> = None;
     loop {
+        if let Some(prev) = last_start {
+            if let Some(left) = MIN_ROUND.checked_sub(prev.elapsed()) {
+                std::thread::sleep(left);
+            }
+        }
+        last_start = Some(Instant::now());
         let rows = match rows() {
             Ok(v) => v,
             Err(_) if !once => {
@@ -548,40 +906,122 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
         };
         let row = lookup(&rows, host, session)?;
         let scope = args.check(row)?;
-        let prior = cached(&scope).filter(|o| row.updated_at.as_ref() == Some(&o.registration));
+        let registration = row.updated_at.clone().ok_or("unknown registration")?;
+        let target = row.row().and_then(|r| {
+            route::local(&r, route::Mode::Inspect, false)
+                .ok()?
+                .target
+                .as_ref()
+                .map(label)
+        });
+        // The stored ids belong to the scope, not to the registration: the cursor has passed
+        // them, so a `sessions set` that leaves the names alone must not drop them.
+        let prior = cached(&scope);
+        let prior_boards = prior.as_ref().and_then(|o| o.boards.clone());
+        let mut backfilled = prior.as_ref().is_some_and(|o| o.backfilled);
+        let prior = prior.filter(|o| o.registration == registration);
+        let prior_success = prior.as_ref().and_then(|o| o.success);
+        let prior_error = prior.as_ref().and_then(|o| o.error.clone());
+        let mut working: Vec<Board> = prior_boards.clone().unwrap_or_default();
+        // Catch up on the receipt-free stream before polling pending: the
+        // first wait also writes the cursor baseline before anything is read.
+        // A page's hits are persisted before its cursor is committed, so a
+        // stop in between replays them at least once (merged by id above).
+        // A stream failure never stops the pending poll below.
+        let cursor = cursor_path(&scope);
+        cleanup_stale_cursors(session, &cursor);
+        let mut stream: Option<String> = None;
+        let mut stream_failed = false;
+        if fs::symlink_metadata(&cursor).is_ok_and(|m| !m.is_file()) {
+            stream = Some("unavailable".into());
+            stream_failed = true;
+        }
+        // a cursor that is about to be made starts at the latest message
+        backfilled &= cursor.exists();
+        for _ in 0..CATCHUP_PAGES {
+            if stream_failed {
+                break;
+            }
+            match scope.wait(&cursor, 1, listen_every) {
+                WaitOutcome::Unsupported => {
+                    stream = Some("unsupported".into());
+                    stream_failed = true;
+                }
+                WaitOutcome::Unavailable => {
+                    stream = Some("unavailable".into());
+                    stream_failed = true;
+                }
+                WaitOutcome::Page(page) => {
+                    stream = Some("ok".into());
+                    tighten_cursor(&cursor);
+                    if page.hits.is_empty() {
+                        if !page.truncated_more {
+                            break;
+                        }
+                        continue;
+                    }
+                    merge_hits(&mut working, &page.hits);
+                    let checked = crate::gate::unix_now();
+                    let intermediate = Observation {
+                        deliver: args.deliver,
+                        registration: registration.clone(),
+                        target: target.clone(),
+                        scope: scope.clone(),
+                        checked,
+                        success: prior_success,
+                        deadline: checked + delay * 2 + 60,
+                        once,
+                        error: prior_error.clone(),
+                        boards: Some(working.clone()),
+                        stream: Some("ok".into()),
+                        backfilled,
+                    };
+                    persist_observation(&path, &intermediate)?;
+                    if cursor_content(&page, &scope)
+                        .and_then(|c| commit_cursor(&cursor, &c))
+                        .is_err()
+                    {
+                        stream = Some("unavailable".into());
+                        stream_failed = true;
+                        break;
+                    }
+                }
+            }
+        }
         let result = scope.pending();
         let now = crate::gate::unix_now();
         let (success, boards, error) = match result {
             Ok(mut boards) => {
-                retain_incomplete(
-                    &mut boards,
-                    prior
-                        .as_ref()
-                        .and_then(|o| o.boards.as_deref())
-                        .unwrap_or_default(),
-                );
+                // before the marker is stored: a stop in between does it again
+                if !backfilled {
+                    backfilled = start_cursor(&cursor, &scope, &boards).is_ok();
+                    if !backfilled {
+                        stream = Some("unavailable".into());
+                        stream_failed = true;
+                        let _ = fs::remove_file(&cursor);
+                    }
+                }
+                retain_incomplete(&mut boards, &working);
                 delay = interval;
                 (Some(now), Some(boards), None)
             }
             Err(e) => {
                 delay = delay.saturating_mul(2).min(max_backoff.max(interval));
                 (
-                    prior.as_ref().and_then(|o| o.success),
-                    prior.and_then(|o| o.boards),
+                    prior_success,
+                    if working.is_empty() {
+                        prior_boards
+                    } else {
+                        Some(working)
+                    },
                     Some(e),
                 )
             }
         };
-        let obs = Observation {
+        let mut obs = Observation {
             deliver: args.deliver,
-            registration: row.updated_at.clone().ok_or("unknown registration")?,
-            target: row.row().and_then(|r| {
-                route::local(&r, route::Mode::Inspect, false)
-                    .ok()?
-                    .target
-                    .as_ref()
-                    .map(label)
-            }),
+            registration,
+            target,
             scope,
             checked: now,
             success,
@@ -589,12 +1029,10 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
             once,
             error,
             boards,
+            stream: stream.clone(),
+            backfilled,
         };
-        data_dir::write_atomic(
-            &path,
-            &serde_json::to_string(&obs).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        persist_observation(&path, &obs)?;
         // A failed poll can retain old IDs for diagnosis, never for input.
         // The observation must be durable before touching ensure's cursor.
         if obs.deliver && obs.error.is_none() {
@@ -615,10 +1053,64 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
             output(&obs)?;
             return obs.error.map_or(Ok(()), Err);
         }
-        if let Some(e) = obs.error {
+        if let Some(e) = &obs.error {
             eprintln!("{session} {e}, retry in {delay}s")
         }
-        std::thread::sleep(Duration::from_secs(delay));
+        if stream_failed {
+            std::thread::sleep(Duration::from_secs(delay));
+            continue;
+        }
+        // Listen instead of sleeping: a hit is persisted and its cursor
+        // committed at once, then the next round catches up and polls. A
+        // stream failure here is recorded, then the rest is slept plainly.
+        let listen_deadline = Instant::now() + Duration::from_secs(delay);
+        let mut listen_boards: Vec<Board> = obs.boards.clone().unwrap_or_default();
+        while Instant::now() < listen_deadline {
+            let remaining = listen_deadline.saturating_duration_since(Instant::now());
+            let call_timeout = remaining.as_secs().clamp(1, 300);
+            let outcome = obs.scope.wait(&cursor, call_timeout, listen_every);
+            let failed_label = match &outcome {
+                WaitOutcome::Unsupported => Some("unsupported"),
+                WaitOutcome::Unavailable => Some("unavailable"),
+                WaitOutcome::Page(_) => None,
+            };
+            match outcome {
+                WaitOutcome::Page(page) => {
+                    obs.stream = Some("ok".into());
+                    tighten_cursor(&cursor);
+                    if page.hits.is_empty() {
+                        if page.truncated_more {
+                            break;
+                        }
+                        continue;
+                    }
+                    merge_hits(&mut listen_boards, &page.hits);
+                    obs.boards = Some(listen_boards.clone());
+                    obs.checked = crate::gate::unix_now();
+                    obs.deadline = obs.checked + delay * 2 + 60;
+                    persist_observation(&path, &obs)?;
+                    if cursor_content(&page, &obs.scope)
+                        .and_then(|c| commit_cursor(&cursor, &c))
+                        .is_err()
+                    {
+                        obs.stream = Some("unavailable".into());
+                        let _ = persist_observation(&path, &obs);
+                    }
+                    break;
+                }
+                WaitOutcome::Unsupported | WaitOutcome::Unavailable => {
+                    obs.stream = Some(failed_label.unwrap_or("unavailable").into());
+                    obs.checked = crate::gate::unix_now();
+                    obs.deadline = obs.checked + delay * 2 + 60;
+                    let _ = persist_observation(&path, &obs);
+                    let left = listen_deadline.saturating_duration_since(Instant::now());
+                    if !left.is_zero() {
+                        std::thread::sleep(left);
+                    }
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -653,6 +1145,7 @@ struct Report {
     board_read: Option<ReadHealth>,
     pending_error: Option<String>,
     boards: Option<Vec<Board>>,
+    stream: Option<String>,
     findings: Vec<String>,
 }
 impl Report {
@@ -720,6 +1213,9 @@ impl Report {
                 c.success.map_or("?".into(), crate::fleet::rfc3339_utc),
                 c.failed
             );
+        }
+        if let Some(stream) = &self.stream {
+            println!("stream={stream}")
         }
         if let Some(r) = &self.route {
             println!("delivery={}", r.reason);
@@ -860,6 +1356,7 @@ fn diagnose(
         }
     }
     let obs = cached(&scope).filter(|o| row.updated_at.as_ref() == Some(&o.registration));
+    d.stream = obs.as_ref().and_then(|o| o.stream.clone());
     d.watch = health(obs.as_ref(), crate::gate::unix_now()).into();
     if matches!(d.watch.as_str(), "lost" | "degraded" | "stale") {
         d.findings.push(format!(
@@ -929,6 +1426,8 @@ pub struct Pulse {
     oldest: Option<(String, Item)>,
     no_receipt: bool,
     truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream: Option<String>,
 }
 impl Pulse {
     pub(crate) fn findings(&self, host: &str, session: &str, now: u64, out: &mut Findings) {
@@ -988,6 +1487,10 @@ impl Pulse {
                         | "board-mismatch"
                 )
             })
+            && self
+                .stream
+                .as_deref()
+                .is_none_or(|s| matches!(s, "ok" | "unsupported" | "unavailable"))
             && self.success.is_none_or(|s| s <= self.checked)
             && self.deadline >= self.checked
             && self.deadline - self.checked <= 172860
@@ -1005,6 +1508,9 @@ struct ReadHealth {
     target: Option<String>,
 }
 
+/// The largest file `read_file` takes, over a million stored ids.
+const FILE_MAX: u64 = 64 * 1024 * 1024;
+
 pub(super) fn read_file<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1016,7 +1522,7 @@ pub(super) fn read_file<T: serde::de::DeserializeOwned>(path: &std::path::Path) 
     if !f.metadata().ok()?.is_file() {
         return None;
     }
-    serde_json::from_reader(f.take(4 * 1024 * 1024)).ok()
+    serde_json::from_reader(std::io::BufReader::new(f.take(FILE_MAX))).ok()
 }
 
 pub(crate) fn board_check(
@@ -1114,11 +1620,12 @@ fn watch_pulse(host: &str, session: &str) -> Option<Pulse> {
         error: o.error,
         target: o.target,
         unread: boards
-            .filter(|bs| !bs.is_empty() && !no_receipt && !truncated)
+            .filter(|_| !no_receipt && !truncated)
             .map(|bs| bs.iter().map(|b| b.pending.len()).sum()),
         oldest,
         no_receipt,
         truncated,
+        stream: o.stream,
     };
     pulse.valid().then_some(pulse)
 }
@@ -1264,7 +1771,7 @@ fn status(
         result.push(serde_json::json!({
             "host":r.host,"session":r.session,"squad":r.squad,"target":target,"mode":mode(r),
             "watch":watch,"delivery":delivery,"board_read":read,"last_success":last,"error":error,"unread":unread,"oldest":oldest,
-            "board":p.and_then(|p|p.board.as_ref()),"no_receipt":p.filter(|p|p.checked>0).map(|p|p.no_receipt),"truncated":p.filter(|p|p.checked>0).map(|p|p.truncated),
+            "board":p.and_then(|p|p.board.as_ref()),"no_receipt":p.filter(|p|p.checked>0).map(|p|p.no_receipt),"truncated":p.filter(|p|p.checked>0).map(|p|p.truncated),"stream":p.and_then(|p|p.stream.as_ref()),
             "awaiting_acceptance":null,"in_progress":null,"overdue":null,"escalated":null,
             "snapshot":freshness,"sleep_expected":sleeping
         }));
@@ -1304,8 +1811,7 @@ mod tests {
             [1, 2]
         );
         assert_eq!(next[1].pending.len(), 1);
-        assert!(next[2].truncated);
-        assert_eq!(next[2].pending[0].id, 7);
+        assert_eq!(next.len(), 2, "a board left out was read to its end");
     }
 
     #[test]
@@ -1347,6 +1853,17 @@ mod tests {
     }
 
     #[test]
+    fn an_observation_too_large_to_read_back_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("o.json");
+        let text = r#"{"deliver":false,"registration":"","target":null,"scope":{"session":"s","host":"h","to":[],"reader":"s","board":null},"once":false,"checked":1,"success":null,"deadline":2,"error":null,"boards":null}"#;
+        let mut o: Observation = serde_json::from_str(text).unwrap();
+        persist_observation(&path, &o).unwrap();
+        o.target = Some("x".repeat(FILE_MAX as usize));
+        assert!(persist_observation(&path, &o).is_err());
+        assert!(read_file::<Observation>(&path).unwrap().target.is_none());
+    }
+    #[test]
     fn stale_and_absent_observers_are_distinct() {
         let mut o = Observation {
             deliver: false,
@@ -1365,6 +1882,8 @@ mod tests {
             deadline: 42,
             error: None,
             boards: None,
+            stream: None,
+            backfilled: false,
         };
         assert_eq!(health(None, 100), "unknown");
         assert_eq!(health(Some(&o), 42), "polling");

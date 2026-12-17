@@ -2675,8 +2675,8 @@ pub fn cmd_run() -> i32 {
                 .hosts
                 .iter()
                 .any(|r| r.host == snap.host && r.result == OK)
-                || !crate::fleet_view::parse_rfc3339_utc(&snap.updated_at)
-                    .is_some_and(|t| now.abs_diff(t) <= limit)
+                || crate::fleet_view::parse_rfc3339_utc(&snap.updated_at)
+                    .is_none_or(|t| now.abs_diff(t) > limit)
             {
                 continue;
             }

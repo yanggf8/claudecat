@@ -16642,6 +16642,7 @@ fn manual_dispatch_patrol_follows_transfer_and_reserves_a_single_notice() {
         ),
         (&me, "alpha", &["--squad", "bsr", "--disable"]),
         (&me, "beta", &["--squad", "bsr", "--disable"]),
+        (&me, "gamma", &["--group", "project", "--disable"]),
     ] {
         let (rc, _, err) = set_in(&rig.db, host, session, opts);
         assert_eq!(rc, 0, "{err}");
@@ -16657,7 +16658,7 @@ case "$4 $5" in
 "--last 1") echo '{"board":"work","messages":[],"truncated":false}';;
 "--since 0") cat "$HOME/page";;
 "--since 5") cat "$HOME/replies";;
-"--since 9") echo '{"board":"work","messages":[],"truncated":false}';;
+"--since 10") echo '{"board":"work","messages":[],"truncated":false}';;
 *) exit 3;;
 esac;;
 pending) echo '{"boards":[{"board":"work","receipt":99}]}';;
@@ -16679,6 +16680,7 @@ esac
             "{}",
             text(&o.stderr)
         );
+        text(&o.stderr)
     };
     patrol("1");
     let messages: Vec<_> = [
@@ -16691,6 +16693,7 @@ esac
         ("boss", "Re #3\nTo: alpha\n取消"),
         ("beta", "Re #1\n已讀"),
         ("claudecat@patrol", "Re #1\nresponded"),
+        ("boss", "To: gamma\n[dispatch] hi"),
     ]
     .iter()
     .enumerate()
@@ -16708,15 +16711,51 @@ esac
         json!({"board":"work","messages":&messages[5..],"truncated":false}).to_string(),
     )
     .unwrap();
-    patrol("9999999999");
+    let err = patrol("9999999999");
+    // gamma has no squad: said once, when the message is observed. The
+    // announcement (#5) and the all-broadcast (#4) stay silent.
+    assert_eq!(
+        err.matches("dispatch work #10 session=gamma: no squad, overdue cannot be escalated")
+            .count(),
+        1,
+        "{err}"
+    );
+    assert!(!err.contains("dispatch work #5"), "{err}");
+    assert!(!err.contains("dispatch work #4"), "{err}");
     rig.db.conn.lock().unwrap().execute(
         "INSERT INTO claudecat_fleet_dispatch_delivery VALUES ('work','1',?,'alpha','responded')",
         [&me]).unwrap();
     assert!(!rig.path_of("posts").exists());
+    // With no single enabled flagship the overdue job is kept, nobody is
+    // notified, and patrol says so once this round.
+    let (rc, _, err) = set_in(&rig.db, "nuc", "leader", &["--squad", "bsr", "--disable"]);
+    assert_eq!(rc, 0, "{err}");
+    let err = patrol("1");
+    assert_eq!(
+        err.matches(
+            "dispatch overdue work #1 session=alpha: squad bsr has no single enabled flagship; kept, nobody notified"
+        )
+        .count(),
+        1,
+        "{err}"
+    );
+    assert!(!rig.path_of("posts").exists());
+    let (rc, _, err) = set_in(
+        &rig.db,
+        "nuc",
+        "leader",
+        &["--squad", "bsr", "--flagship", "--wake-on", "aib:work:NUC"],
+    );
+    assert_eq!(rc, 0, "{err}");
     let (rc, _, err) = coord(&rig.db, &["transfer", "--squad", "bsr", "--to", "gpu/next"]);
     assert_eq!(rc, 0, "{err}");
     patrol("1");
-    patrol("1");
+    let err = patrol("1");
+    assert!(
+        !err.contains("no squad, overdue cannot be escalated"),
+        "{err}"
+    );
+    assert!(!err.contains("has no single enabled flagship"), "{err}");
     let posts = std::fs::read_to_string(rig.path_of("posts")).unwrap();
     assert_eq!(posts.lines().count(), 1, "{posts}");
     assert!(
@@ -17316,6 +17355,759 @@ echo '{"reason":"PRIVATE","verdict": "ATTENTION"}'
     );
     std::fs::write(rig.path_of("fail"), "").unwrap();
     assert!(!run(true));
+}
+
+/// A fake `llm4cc board` for the inbox-watch stream tests: a small board kept in
+/// files under `$HOME/fakeboard`, implementing `pending` (latest 50 with no
+/// receipt, 1000 with one) and `wait --no-receipt --cursor-file` (baseline on a
+/// missing cursor file, at most 200 scanned per call, cursor advanced by the
+/// caller on hits and by itself without). Every call is logged to
+/// `$HOME/calls.log`; failure modes are flag files under `fakeboard/flags`.
+const STREAM_FAKE: &str = r##"#!/usr/bin/env python3
+import json,os,sys,time
+H=os.environ["HOME"];S=os.path.join(H,"fakeboard");F=os.path.join(S,"flags")
+def msgs():
+ try:
+  with open(os.path.join(S,"messages.json")) as f: return json.load(f)
+ except Exception: return []
+def recs():
+ try:
+  with open(os.path.join(S,"receipts.json")) as f: return json.load(f)
+ except Exception: return {}
+def flag(n): return os.path.exists(os.path.join(F,n))
+def get(a,n): return a[a.index(n)+1] if n in a and a.index(n)+1<len(a) else ""
+def tos(m):
+ out=set()
+ for line in m.get("body","").splitlines()[:3]:
+  s=line.strip()
+  if s.lower().startswith("to:"): out|={x.strip().lower() for x in s[3:].split(",") if x.strip()}
+ return out
+args=sys.argv[1:]
+open(os.path.join(H,"calls.log"),"a").write(" ".join(args)+"\n")
+if len(args)<2 or args[0]!="board": sys.exit(4)
+to=[x.strip().lower() for x in get(args,"--to").split(",") if x.strip()]
+def addressed(m,selfok): return bool(tos(m)&set(to)) or (selfok and m.get("author","").lower() in to)
+def wcur(path,text):
+ fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600);os.write(fd,text.encode());os.close(fd)
+if args[1]=="pending":
+ if flag("fail_pending") or flag("fail_all"): sys.exit(3)
+ reader=get(args,"--reader");allr=recs().get(reader,{})
+ boards=sorted({m["board"] for m in msgs()}) if "--all-boards" in args else [args[2]]
+ out=[]
+ for b in boards:
+  rec=allr.get(b) if b in allr else None
+  if "--all-boards" in args and rec is not None and rec>=max([m["id"] for m in msgs() if m["board"]==b],default=0): continue
+  ms=sorted([m for m in msgs() if m["board"]==b and (rec is None or m["id"]>rec) and addressed(m,False)],key=lambda m:m["id"])
+  lim=50 if rec is None else 1000;shown=(ms[-lim:] if rec is None else ms[:lim])
+  out.append({"board":b,"receipt":rec,"no_receipt":rec is None,"truncated":len(ms)>len(shown),"pending":[{"id":m["id"],"author":m["author"],"body":m["body"],"created_at":m["created_at"]} for m in shown]})
+ print(json.dumps({"reader":reader,"to":get(args,"--to").split(","),"boards":out,"failed":[]}));sys.exit(0)
+if args[1]!="wait": sys.exit(4)
+if flag("fail_wait_exit2"): sys.exit(2)
+if flag("fail_wait_exit3") or flag("fail_all"): sys.exit(3)
+if flag("bad_wait_json"): print("not-json");sys.exit(0)
+if "--no-receipt" not in args:
+ rs=recs();rs.setdefault(to[0],{}).update({m["board"]:m["id"] for m in msgs()})
+ open(os.path.join(S,"receipts.json"),"w").write(json.dumps(rs))
+cfile=get(args,"--cursor-file");timeout=int(get(args,"--timeout") or "1");selfok="--include-self" in args
+def scan(b,cur):
+ ms=sorted([m for m in msgs() if m["board"]==b and m["id"]>cur],key=lambda m:m["id"])
+ sc=ms[:200];hits=[m for m in sc if addressed(m,selfok)]
+ adv=sc[-1]["id"] if sc else cur
+ return hits,adv,(hits[-1]["id"] if hits else adv),len(ms)>200
+deadline=time.time()+timeout
+if "--all-boards" not in args:
+ b=args[2]
+ if os.path.exists(cfile):
+  try: cur=int(open(cfile).read().strip() or "0")
+  except Exception: sys.exit(3)
+ else:
+  cur=max([m["id"] for m in msgs() if m["board"]==b],default=0);wcur(cfile,f"{cur}\n")
+  open(os.path.join(H,"calls.log"),"a").write(f"wait-baseline {b} {cur}\n")
+  if flag("race"):
+   os.remove(os.path.join(F,"race"));ms=msgs();ms.append({"board":b,"id":cur+1,"author":"boss","body":f"To: {to[0]}\nrace-after-baseline","created_at":1797476965770+cur});json.dump(ms,open(os.path.join(S,"messages.json"),"w"))
+ while True:
+  hits,adv,printed,trunc=scan(b,cur)
+  if hits or timeout<=1 or time.time()>=deadline: break
+  time.sleep(0.05)
+ if hits: print(json.dumps({"board":b,"cursor":printed,"messages":hits,"timed_out":False,"truncated":trunc}));sys.exit(0)
+ wcur(cfile,f"{adv}\n");print(json.dumps({"board":b,"cursor":adv,"messages":[],"timed_out":True,"truncated":trunc}));sys.exit(124)
+curs={}
+if os.path.exists(cfile):
+ try:
+  for line in open(cfile):
+   p=line.split()
+   if len(p)==2: curs[p[0]]=int(p[1])
+ except Exception: sys.exit(3)
+else:
+ curs={b:max(m["id"] for m in msgs() if m["board"]==b) for b in {m["board"] for m in msgs()}}
+ wcur(cfile,"".join(f"{b} {i}\n" for b,i in curs.items()))
+boards=sorted({m["board"] for m in msgs()})
+while True:
+ res={b:scan(b,curs.get(b,0)) for b in boards}
+ if any(v[0] for v in res.values()) or timeout<=1 or time.time()>=deadline: break
+ time.sleep(0.05)
+hits=[m for b in boards for m in res[b][0]]
+if hits: print(json.dumps({"boards":boards,"cursors":{b:res[b][2] for b in boards},"hits":hits,"timed_out":False,"truncated_boards":[b for b in boards if res[b][3]]}));sys.exit(0)
+wcur(cfile,"".join(f"{b} {res[b][2]}\n" for b in boards))
+print(json.dumps({"boards":boards,"cursors":{b:res[b][2] for b in boards},"hits":[],"timed_out":True,"truncated_boards":[b for b in boards if res[b][3]]}));sys.exit(124)
+"##;
+
+fn stream_install(rig: &PatrolRig) {
+    write_program(&rig.path_of("fake_llm4cc.py"), STREAM_FAKE);
+    write_program(
+        &rig.path_of("bin/llm4cc"),
+        "#!/bin/sh\nexec python3 \"$HOME/fake_llm4cc.py\" \"$@\"\n",
+    );
+    std::fs::create_dir_all(rig.path_of("fakeboard/flags")).unwrap();
+    std::fs::write(rig.path_of("fakeboard/messages.json"), "[]").unwrap();
+    std::fs::write(rig.path_of("fakeboard/receipts.json"), "{}").unwrap();
+}
+fn stream_register(rig: &PatrolRig, wake_on: bool) {
+    let opts: &[&str] = if wake_on {
+        &["--group", "project", "--wake-on", "aib:work:alpha"]
+    } else {
+        &["--group", "project"]
+    };
+    let (rc, _, err) = set_in(&rig.db, &this_host(), "alpha", opts);
+    assert_eq!(rc, 0, "{err}");
+}
+fn stream_msg(rig: &PatrolRig, board: &str, id: u64, author: &str, body: &str) {
+    let path = rig.path_of("fakeboard/messages.json");
+    let mut all: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    all.as_array_mut().unwrap().push(json!({
+        "board":board,"id":id,"author":author,"body":body,
+        "created_at":1797476965770_u64 + id
+    }));
+    std::fs::write(&path, all.to_string()).unwrap();
+}
+fn stream_receipt(rig: &PatrolRig, reader: &str, board: &str, receipt: Option<u64>) {
+    let path = rig.path_of("fakeboard/receipts.json");
+    let mut all: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    match receipt {
+        Some(r) => all[reader][board] = json!(r),
+        None => {
+            if let Some(per) = all.get_mut(reader).and_then(Value::as_object_mut) {
+                per.remove(board);
+            }
+        }
+    }
+    std::fs::write(&path, all.to_string()).unwrap();
+}
+fn stream_flag(rig: &PatrolRig, name: &str, on: bool) {
+    let path = rig.path_of(&format!("fakeboard/flags/{name}"));
+    if on {
+        std::fs::write(&path, "").unwrap();
+    } else {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+fn stream_calls(rig: &PatrolRig) -> String {
+    std::fs::read_to_string(rig.path_of("calls.log")).unwrap_or_default()
+}
+fn stream_obs(rig: &PatrolRig, session: &str) -> Value {
+    let path = rig.path_of(&format!("data/inbox-watch-{session}.json"));
+    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+}
+fn stream_ids(rig: &PatrolRig, session: &str, board: &str) -> Vec<u64> {
+    let obs = stream_obs(rig, session);
+    let boards = obs["boards"].as_array().expect("observation boards");
+    let board = boards
+        .iter()
+        .find(|b| b["board"] == board)
+        .unwrap_or_else(|| panic!("no board {board} in {obs}"));
+    board["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_u64().unwrap())
+        .collect()
+}
+fn stream_cursors(rig: &PatrolRig, session: &str) -> Vec<std::path::PathBuf> {
+    let prefix = format!("inbox-watch-{session}-");
+    let mut out: Vec<_> = std::fs::read_dir(rig.path_of("data"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy();
+            n.starts_with(&prefix) && n.ends_with(".cursor")
+        })
+        .collect();
+    out.sort();
+    out
+}
+fn stream_cursor_text(rig: &PatrolRig, session: &str) -> String {
+    let files = stream_cursors(rig, session);
+    assert_eq!(files.len(), 1, "cursor files: {files:?}");
+    std::fs::read_to_string(&files[0]).unwrap()
+}
+fn stream_once(rig: &PatrolRig, session: &str, extra: &[&str]) -> Output {
+    let mut args = vec!["fleet", "inbox", "watch", "--session", session, "--once"];
+    args.extend(extra);
+    rig.run(&args)
+}
+
+#[test]
+fn inbox_watch_first_start_writes_baseline_before_pending_and_keeps_backlog() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    stream_receipt(&rig, "alpha", "work", Some(0));
+    for id in 1..=3 {
+        stream_msg(&rig, "work", id, "boss", "To: alpha\nbacklog");
+    }
+    // Arrives after the baseline is written but before anything is read: the
+    // fake appends it inside its first wait, right after writing the baseline.
+    stream_flag(&rig, "race", true);
+    let out = stream_once(&rig, "alpha", &[]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let calls = stream_calls(&rig);
+    let wait_at = calls.find("board wait work").expect(&calls);
+    let baseline_at = calls.find("wait-baseline work 3").expect(&calls);
+    let pending_at = calls.find("board pending work").expect(&calls);
+    assert!(wait_at < baseline_at && baseline_at < pending_at, "{calls}");
+    assert_eq!(stream_cursor_text(&rig, "alpha"), "4\n");
+    // Unread backlog from pending (and the race hit from the stream) is kept.
+    assert_eq!(stream_ids(&rig, "alpha", "work"), [1, 2, 3, 4]);
+    assert_eq!(stream_obs(&rig, "alpha")["stream"], "ok");
+}
+
+#[test]
+fn inbox_watch_restart_after_persist_before_cursor_commit_stores_hit_once() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    // no receipt: the stored ids are kept and merged, pending does not replace them
+    for id in 1..=3 {
+        stream_msg(&rig, "work", id, "boss", "To: alpha\nbacklog");
+    }
+    // the first round puts its new cursor back before the oldest, the second reads from there
+    for at in ["0\n", "3\n"] {
+        assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+        assert_eq!(stream_cursor_text(&rig, "alpha"), at);
+    }
+    stream_msg(&rig, "work", 4, "boss", "To: alpha\nnew");
+    // The state a kill between "persisted" and "cursor committed" leaves: the
+    // hit is already in the observation, the cursor still points before it.
+    let obs_path = rig.path_of("data/inbox-watch-alpha.json");
+    let mut obs: Value = serde_json::from_slice(&std::fs::read(&obs_path).unwrap()).unwrap();
+    obs["boards"][0]["pending"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":4,"created_at":1797476965774_u64}));
+    std::fs::write(&obs_path, obs.to_string()).unwrap();
+    let out = stream_once(&rig, "alpha", &[]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let ids = stream_ids(&rig, "alpha", "work");
+    assert_eq!(ids, [1, 2, 3, 4]);
+    assert_eq!(ids.iter().filter(|&&id| id == 4).count(), 1);
+    assert_eq!(stream_cursor_text(&rig, "alpha"), "4\n");
+}
+
+#[test]
+fn inbox_watch_persist_failure_leaves_cursor_unchanged() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    stream_receipt(&rig, "alpha", "work", Some(0));
+    for id in 1..=3 {
+        stream_msg(&rig, "work", id, "boss", "To: alpha\nbacklog");
+    }
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    assert_eq!(stream_cursor_text(&rig, "alpha"), "3\n");
+    stream_msg(&rig, "work", 4, "boss", "To: alpha\nnew");
+    // The observation path is a directory: persisting the catch-up page fails,
+    // so the cursor must not be committed past the hit.
+    let obs_path = rig.path_of("data/inbox-watch-alpha.json");
+    std::fs::remove_file(&obs_path).unwrap();
+    std::fs::create_dir(&obs_path).unwrap();
+    let out = stream_once(&rig, "alpha", &[]);
+    assert_ne!(code(&out), 0);
+    assert_eq!(stream_cursor_text(&rig, "alpha"), "3\n");
+    std::fs::remove_dir(&obs_path).unwrap();
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    assert_eq!(stream_ids(&rig, "alpha", "work"), [1, 2, 3, 4]);
+    assert_eq!(stream_cursor_text(&rig, "alpha"), "4\n");
+}
+
+#[test]
+fn inbox_watch_disconnect_keeps_ids_and_recovers_the_gap() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    stream_receipt(&rig, "alpha", "work", Some(0));
+    for id in 1..=2 {
+        stream_msg(&rig, "work", id, "boss", "To: alpha\nbacklog");
+    }
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    for id in 3..=4 {
+        stream_msg(&rig, "work", id, "boss", "To: alpha\ngap");
+    }
+    stream_flag(&rig, "fail_all", true);
+    let out = stream_once(&rig, "alpha", &[]);
+    assert_ne!(code(&out), 0, "{}", text(&out.stdout));
+    let obs = stream_obs(&rig, "alpha");
+    assert_eq!(obs["stream"], "unavailable");
+    assert_eq!(obs["error"], "pending-unavailable");
+    assert_eq!(stream_ids(&rig, "alpha", "work"), [1, 2]);
+    stream_flag(&rig, "fail_all", false);
+    let out = stream_once(&rig, "alpha", &[]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert_eq!(stream_obs(&rig, "alpha")["stream"], "ok");
+    assert_eq!(stream_ids(&rig, "alpha", "work"), [1, 2, 3, 4]);
+    assert_eq!(stream_cursor_text(&rig, "alpha"), "4\n");
+}
+
+#[test]
+fn inbox_watch_long_sleep_no_receipt_board_loses_nothing_over_pages() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    // No receipt for alpha on work: pending shows only the latest 50.
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    assert_eq!(stream_cursor_text(&rig, "alpha"), "0\n");
+    for id in 1..=250 {
+        stream_msg(&rig, "work", id, "boss", "To: alpha\nflood");
+    }
+    let out = stream_once(&rig, "alpha", &[]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let obs = serde_json::from_slice::<Value>(&out.stdout).unwrap();
+    assert_eq!(obs["stream"], "ok");
+    let ids = stream_ids(&rig, "alpha", "work");
+    assert_eq!(ids, (1..=250).collect::<Vec<u64>>());
+    assert_eq!(stream_cursor_text(&rig, "alpha"), "250\n");
+    let waits = stream_calls(&rig)
+        .lines()
+        .filter(|l| l.starts_with("board wait work"))
+        .count();
+    // Baseline round (1) plus catch-up pages of at most 200 scanned:
+    // 200 + 50 hits, then a quiet poll.
+    assert!(waits >= 4, "wait calls: {waits}");
+}
+
+#[test]
+fn inbox_watch_board_added_under_all_boards_starts_from_its_first_message() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, false);
+    stream_receipt(&rig, "alpha", "work", Some(0));
+    // no receipt on the new board: pending shows its latest 50 only
+    for id in 1..=2 {
+        stream_msg(&rig, "work", id, "boss", "To: alpha\nbacklog");
+    }
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    stream_msg(&rig, "work", 3, "boss", "To: alpha\nnew");
+    for id in 1..=60 {
+        stream_msg(&rig, "newboard", id, "boss", "To: alpha\nfirst");
+    }
+    let out = stream_once(&rig, "alpha", &[]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert_eq!(stream_obs(&rig, "alpha")["stream"], "ok");
+    assert_eq!(stream_ids(&rig, "alpha", "work"), [1, 2, 3]);
+    assert_eq!(
+        stream_ids(&rig, "alpha", "newboard"),
+        (1..=60).collect::<Vec<u64>>()
+    );
+    let cursor = stream_cursor_text(&rig, "alpha");
+    assert!(cursor.contains("work 3"), "{cursor}");
+    assert!(cursor.contains("newboard 60"), "{cursor}");
+}
+
+#[test]
+fn inbox_watch_old_llm4cc_without_wait_keeps_polling_as_unsupported() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    stream_receipt(&rig, "alpha", "work", Some(0));
+    for id in 1..=2 {
+        stream_msg(&rig, "work", id, "boss", "To: alpha\nbacklog");
+    }
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    assert_eq!(stream_cursor_text(&rig, "alpha"), "2\n");
+    stream_msg(&rig, "work", 3, "boss", "To: alpha\nnew");
+    stream_flag(&rig, "fail_wait_exit2", true);
+    let receipts_before = std::fs::read_to_string(rig.path_of("fakeboard/receipts.json")).unwrap();
+    let out = stream_once(&rig, "alpha", &[]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let obs: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(obs["stream"], "unsupported");
+    assert_eq!(stream_ids(&rig, "alpha", "work"), [1, 2, 3]);
+    assert_eq!(stream_cursor_text(&rig, "alpha"), "2\n");
+    assert_eq!(
+        std::fs::read_to_string(rig.path_of("fakeboard/receipts.json")).unwrap(),
+        receipts_before
+    );
+    let doctor = rig
+        .command(
+            &rig.db.stub.url,
+            &["fleet", "inbox", "doctor", "--session", "alpha", "--json"],
+        )
+        .output()
+        .unwrap();
+    assert_eq!(code(&doctor), 0, "{}", text(&doctor.stderr));
+    let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(report["stream"], "unsupported");
+    let status = rig.run(&["fleet", "inbox", "status", "--json"]);
+    assert_eq!(code(&status), 0, "{}", text(&status.stderr));
+    let rows: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(rows[0]["stream"], "unsupported");
+    stream_flag(&rig, "fail_wait_exit2", false);
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    assert_eq!(stream_obs(&rig, "alpha")["stream"], "ok");
+    assert_eq!(stream_cursor_text(&rig, "alpha"), "3\n");
+}
+
+#[test]
+fn inbox_watch_stream_never_carries_a_reader_and_never_stores_bodies() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    stream_receipt(&rig, "alpha", "work", Some(0));
+    stream_msg(&rig, "work", 1, "boss", "To: alpha\nSECRET-BODY-xyzzy");
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    stream_msg(
+        &rig,
+        "work",
+        2,
+        "SECRET-AUTHOR-xyzzy",
+        "To: alpha\nSECRET-BODY-xyzzy",
+    );
+    let out = stream_once(&rig, "alpha", &[]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert!(!text(&out.stdout).contains("SECRET"));
+    assert!(!text(&out.stderr).contains("SECRET"));
+    for entry in std::fs::read_dir(rig.path_of("data")).unwrap() {
+        let entry = entry.unwrap();
+        let body = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        assert!(
+            !body.contains("SECRET"),
+            "secret in {}",
+            entry.path().display()
+        );
+    }
+    let receipts: Value =
+        serde_json::from_slice(&std::fs::read(rig.path_of("fakeboard/receipts.json")).unwrap())
+            .unwrap();
+    assert_eq!(receipts, json!({"alpha":{"work":0}}), "a receipt moved");
+    let calls = stream_calls(&rig);
+    assert!(calls.contains("board pending work"), "{calls}");
+    for line in calls.lines().filter(|l| l.starts_with("board wait")) {
+        assert!(line.contains("--no-receipt"), "{line}");
+        assert!(line.contains("--include-self"), "{line}");
+        assert!(!line.contains("--reader"), "{line}");
+    }
+    assert_eq!(stream_ids(&rig, "alpha", "work"), [1, 2]);
+}
+
+#[test]
+fn inbox_watch_first_start_brings_a_backlog_past_one_pending_page() {
+    for (wake_on, case) in [
+        (true, "plain"),
+        (false, "plain"),
+        (true, "race"),
+        (true, "fail_wait_exit3"),
+        (true, "fail_wait_exit2"),
+        (true, "upgrade, then pending fails"),
+    ] {
+        let rig = PatrolRig::new();
+        stream_install(&rig);
+        stream_register(&rig, wake_on);
+        stream_receipt(&rig, "alpha", "work", Some(0));
+        let all: Vec<Value> = (1..=1100_u64)
+            .map(|id| json!({"board":"work","id":id,"author":"boss","body":"To: alpha\nold","created_at":id}))
+            .collect();
+        std::fs::write(
+            rig.path_of("fakeboard/messages.json"),
+            json!(all).to_string(),
+        )
+        .unwrap();
+        let cut = case.starts_with("upgrade");
+        stream_flag(&rig, if cut { "fail_wait_exit3" } else { case }, true);
+        assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+        if cut {
+            stream_flag(&rig, "fail_wait_exit3", false);
+            // what a version without the stream leaves
+            let mut obs = stream_obs(&rig, "alpha");
+            obs.as_object_mut().unwrap().remove("backfilled").unwrap();
+            let path = rig.path_of("data/inbox-watch-alpha.json");
+            std::fs::write(path, obs.to_string()).unwrap();
+            std::fs::remove_file(&stream_cursors(&rig, "alpha")[0]).unwrap();
+            stream_flag(&rig, "fail_pending", true);
+            assert_ne!(code(&stream_once(&rig, "alpha", &[])), 0);
+            assert_eq!(stream_cursor_text(&rig, "alpha"), "1100\n");
+            stream_flag(&rig, "fail_pending", false);
+        }
+        let last = if case == "race" { 1101 } else { 1100 };
+        assert!(stream_ids(&rig, "alpha", "work").len() < last as usize);
+        if !cut {
+            stream_flag(&rig, case, false);
+        }
+        // after a failed first wait, one round makes the cursor and one reads from it
+        for _ in 0..2 {
+            assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+        }
+        assert_eq!(
+            stream_ids(&rig, "alpha", "work"),
+            (1..=last).collect::<Vec<u64>>(),
+            "wake_on={wake_on} {case}"
+        );
+    }
+}
+
+#[test]
+fn inbox_watch_without_a_receipt_keeps_what_came_while_waits_failed() {
+    for (wake_on, first) in [(true, 50), (true, 0), (false, 50), (false, 0)] {
+        let rig = PatrolRig::new();
+        stream_install(&rig);
+        stream_register(&rig, wake_on);
+        // for somebody else, so that the board is there
+        stream_msg(&rig, "work", 1, "boss", "To: other\nhello");
+        for id in 2..2 + first {
+            stream_msg(&rig, "work", id, "boss", "To: alpha\nearly");
+        }
+        stream_flag(&rig, "fail_wait_exit3", true);
+        assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+        assert_eq!(stream_ids(&rig, "alpha", "work").len() as u64, first);
+        // 70 more before the first wait that works, and pending shows the latest 50 only
+        for id in 2 + first..72 + first {
+            stream_msg(&rig, "work", id, "boss", "To: alpha\nlater");
+        }
+        stream_flag(&rig, "fail_wait_exit3", false);
+        assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+        assert_eq!(
+            stream_ids(&rig, "alpha", "work"),
+            (2..72 + first).collect::<Vec<u64>>(),
+            "wake_on={wake_on} first={first}"
+        );
+    }
+}
+
+#[test]
+fn inbox_watch_with_every_board_read_is_no_failure_and_zero_unread() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, false);
+    stream_receipt(&rig, "alpha", "work", Some(0));
+    stream_msg(&rig, "work", 1, "boss", "To: alpha\none");
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    stream_receipt(&rig, "alpha", "work", Some(1));
+    let out = stream_once(&rig, "alpha", &[]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let obs = stream_obs(&rig, "alpha");
+    assert_eq!(obs["boards"], json!([]));
+    assert_eq!(obs["error"], Value::Null);
+    exec(&rig.db, claudecat::fleet_store::CREATE_SQL);
+    mark_asleep(&rig.db, "another");
+    push_snapshot(
+        &rig.db,
+        &pushed_snapshot(now(), &this_host(), 0, vec![], vec![]),
+    );
+    let status = rig.run(&["fleet", "inbox", "status", "--json"]);
+    let rows: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(rows[0]["unread"], 0, "{rows}");
+}
+
+#[test]
+fn inbox_watch_is_not_held_by_a_cursor_path_that_is_no_file() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    stream_msg(&rig, "work", 1, "boss", "To: alpha\nfirst");
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    let cursor = stream_cursors(&rig, "alpha").remove(0);
+    std::fs::remove_file(&cursor).unwrap();
+    std::fs::remove_file(rig.path_of("data/inbox-watch-alpha.json")).unwrap();
+    let fifo = std::ffi::CString::new(cursor.to_str().unwrap()).unwrap();
+    // SAFETY: a valid path that ends in a NUL; `mkfifo` keeps nothing of it.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let mut child = rig
+        .command(
+            &rig.db.stub.url,
+            &["fleet", "inbox", "watch", "--session", "alpha", "--once"],
+        )
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ended = wait_until(|| child.try_wait().unwrap().is_some());
+    if !ended {
+        let _ = child.kill();
+    }
+    let status = child.wait().unwrap();
+    assert!(ended && status.success(), "{status}");
+    assert_eq!(stream_obs(&rig, "alpha")["stream"], "unavailable");
+    assert_eq!(stream_ids(&rig, "alpha", "work"), [1]);
+}
+
+#[test]
+fn inbox_watch_reads_a_page_with_large_bodies() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    // 18 MiB in one page, and more messages than pending shows without a receipt
+    let body = format!("To: alpha\n{}", "x".repeat(300 * 1024));
+    let all: Vec<Value> = (1..=60_u64)
+        .map(|id| json!({"board":"work","id":id,"author":"boss","body":body,"created_at":id}))
+        .collect();
+    std::fs::write(
+        rig.path_of("fakeboard/messages.json"),
+        json!(all).to_string(),
+    )
+    .unwrap();
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    assert_eq!(stream_obs(&rig, "alpha")["stream"], "ok");
+    assert_eq!(
+        stream_ids(&rig, "alpha", "work"),
+        (1..=60).collect::<Vec<u64>>()
+    );
+}
+
+#[test]
+fn inbox_watch_sweeps_only_its_own_sessions_old_cursors() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    stream_receipt(&rig, "alpha", "work", Some(0));
+    std::fs::create_dir_all(rig.path_of("data")).unwrap();
+    let old = rig.path_of("data/inbox-watch-alpha-0123456789abcdef.cursor");
+    let other = rig.path_of("data/inbox-watch-alpha-b-0123456789abcdef.cursor");
+    for file in [&old, &other] {
+        std::fs::write(file, "7\n").unwrap();
+    }
+    let out = stream_once(&rig, "alpha", &[]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert!(!old.exists(), "the cursor of another scope was kept");
+    assert!(other.exists(), "the cursor of session alpha-b was removed");
+}
+
+#[test]
+fn inbox_watch_keeps_stored_ids_when_the_same_scope_is_registered_again() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    for id in 1..=80 {
+        stream_msg(&rig, "work", id, "boss", "To: alpha\nflood");
+    }
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    assert_eq!(stream_ids(&rig, "alpha", "work").len(), 80);
+    // `sessions set` again, the names as they were: the cursor is past all 80 and pending
+    // shows only the last 50
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_sessions_v2 SET updated_at = '2026-12-18T00:00:00Z'",
+    );
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    assert_eq!(
+        stream_obs(&rig, "alpha")["registration"],
+        "2026-12-18T00:00:00Z"
+    );
+    assert_eq!(
+        stream_ids(&rig, "alpha", "work"),
+        (1..=80).collect::<Vec<u64>>()
+    );
+}
+
+#[test]
+fn inbox_watch_drops_the_ids_of_a_board_read_to_its_end() {
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, false);
+    stream_receipt(&rig, "alpha", "work", Some(0));
+    stream_receipt(&rig, "alpha", "other", Some(0));
+    stream_msg(&rig, "work", 1, "boss", "To: alpha\none");
+    stream_msg(&rig, "other", 2, "boss", "To: alpha\ntwo");
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    assert_eq!(stream_ids(&rig, "alpha", "work"), [1]);
+    // read to the end: `pending --all-boards` does not name the board any more
+    stream_receipt(&rig, "alpha", "work", Some(1));
+    assert_eq!(code(&stream_once(&rig, "alpha", &[])), 0);
+    let obs = stream_obs(&rig, "alpha");
+    let boards = obs["boards"].as_array().unwrap();
+    assert_eq!(boards.len(), 1, "{obs}");
+    assert_eq!(boards[0]["board"], "other");
+    assert_eq!(boards[0]["truncated"], false);
+}
+
+#[test]
+fn inbox_watch_listen_picks_up_a_message_before_the_interval() {
+    use std::os::unix::process::CommandExt;
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    stream_receipt(&rig, "alpha", "work", Some(0));
+    stream_msg(&rig, "work", 1, "boss", "To: alpha\nfirst");
+    let started = std::time::Instant::now();
+    let watcher = KillChild(Some(
+        rig.command(
+            &rig.db.stub.url,
+            &[
+                "fleet",
+                "inbox",
+                "watch",
+                "--session",
+                "alpha",
+                "--interval",
+                "30",
+            ],
+        )
+        .env("CLAUDECAT_LLM4CC", rig.path_of("bin/llm4cc"))
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap(),
+    ));
+    let seen = |id: u64| {
+        let path = rig.path_of("data/inbox-watch-alpha.json");
+        let Ok(bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        let Ok(obs) = serde_json::from_slice::<Value>(&bytes) else {
+            return false;
+        };
+        obs["boards"].as_array().is_some_and(|bs| {
+            bs.iter().any(|b| {
+                b["board"] == "work"
+                    && b["pending"]
+                        .as_array()
+                        .is_some_and(|ps| ps.iter().any(|p| p["id"] == id))
+            })
+        })
+    };
+    let until = |id: u64| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        while !seen(id) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "id {id} never reached the observation"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    until(1);
+    stream_msg(&rig, "work", 2, "boss", "To: alpha\nsecond");
+    until(2);
+    // The listening hit is persisted (and its cursor committed) at once: the
+    // observation shows id 2 before any second pending round has run, not
+    // after a plain sleep of the whole interval.
+    let pendings = stream_calls(&rig)
+        .lines()
+        .filter(|l| l.starts_with("board pending work"))
+        .count();
+    assert_eq!(pendings, 1, "{}", stream_calls(&rig));
+    // the commit comes right after the observation is on disk
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while stream_cursor_text(&rig, "alpha") != "2\n" && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(stream_cursor_text(&rig, "alpha"), "2\n");
+    drop(watcher);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

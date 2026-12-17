@@ -534,7 +534,35 @@ impl Llm4cc {
 /// `llm4cc` run to its end, its stdout as `command` has it: `Ok` what it wrote there (nothing,
 /// where it is closed); `Err` why its answer cannot be used. Over `POST_TIMEOUT` it is killed
 /// and the read is tried again by the next round.
-pub(crate) fn run(mut command: Command) -> Result<Vec<u8>, String> {
+pub(crate) fn run(command: Command) -> Result<Vec<u8>, String> {
+    match run_bounded(command, POST_TIMEOUT)? {
+        (Some(0), said, _) => Ok(said),
+        (_, _, true) => Err("permission-denied".into()),
+        (Some(code), _, _) => Err(format!("llm4cc exited {code}")),
+        (None, _, _) => Err("llm4cc was killed by a signal".to_owned()),
+    }
+}
+
+/// Like [`run`], but for a call that is expected to block on its own clock (a
+/// `board wait` listening for its `--timeout`): it is killed and reaped only
+/// past `timeout`, and the exit code is returned with the stdout instead of
+/// being turned into an error, so 124 (a normal timeout) and 2 (usage) stay
+/// distinguishable from a failure.
+pub(crate) fn run_with_timeout(
+    command: Command,
+    timeout: Duration,
+) -> Result<(Option<i32>, Vec<u8>), String> {
+    run_bounded(command, timeout).map(|(code, said, _)| (code, said))
+}
+
+/// One `llm4cc` run under `timeout`, sharing [`run`]'s spawn, stderr sniff and
+/// stdout reader: `(exit code, stdout, permission-denied seen on stderr)`.
+/// Over the timeout the child is killed and waited for (reaped) here, so no
+/// caller is left with a zombie or a load-bearing orphan.
+fn run_bounded(
+    mut command: Command,
+    timeout: Duration,
+) -> Result<(Option<i32>, Vec<u8>, bool), String> {
     let mut child = command
         .spawn()
         .map_err(|e| format!("llm4cc cannot be run: {e}"))?;
@@ -561,7 +589,7 @@ pub(crate) fn run(mut command: Command) -> Result<Vec<u8>, String> {
         });
         rx
     });
-    let deadline = Instant::now() + POST_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     // Its stdout is read while it runs: a reply past the pipe's buffer (a read of a board can be
     // 150 KB) blocks llm4cc on its write for as long as nobody reads, and it would never exit.
     let (sender, reader) = std::sync::mpsc::channel();
@@ -577,31 +605,30 @@ pub(crate) fn run(mut command: Command) -> Result<Vec<u8>, String> {
     }
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => {
+            Ok(Some(status)) => {
+                let denied = !status.success()
+                    && denied
+                        .is_some_and(|rx| rx.recv_timeout(Duration::from_millis(200)) == Ok(true));
                 // the pipe ends with the child; a process of its own that holds it open is
                 // waited for no longer than the deadline (at least a second)
-                let left = deadline
-                    .saturating_duration_since(Instant::now())
-                    .max(Duration::from_secs(1));
-                // closed (no pipe was asked for) is nothing said
-                return match reader.recv_timeout(left) {
-                    Ok(said) => Ok(said),
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
-                        "llm4cc did not end within {} s",
-                        POST_TIMEOUT.as_secs()
-                    )),
+                let left = if status.success() {
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_secs(1))
+                } else {
+                    // a failed run is told at once, whatever still holds its pipe
+                    Duration::from_secs(1)
                 };
-            }
-            Ok(Some(status)) => {
-                if denied.is_some_and(|rx| rx.recv_timeout(Duration::from_millis(200)) == Ok(true))
-                {
-                    return Err("permission-denied".into());
-                }
-                return Err(match status.code() {
-                    Some(code) => format!("llm4cc exited {code}"),
-                    None => "llm4cc was killed by a signal".to_owned(),
-                });
+                // closed (no pipe was asked for) is nothing said
+                let said = match reader.recv_timeout(left) {
+                    Ok(said) => said,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Vec::new(),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) if status.success() => {
+                        return Err(format!("llm4cc did not end within {} s", timeout.as_secs()));
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Vec::new(),
+                };
+                return Ok((status.code(), said, denied));
             }
             Ok(None) => {}
             Err(e) => return Err(format!("llm4cc cannot be waited for: {e}")),
@@ -609,10 +636,7 @@ pub(crate) fn run(mut command: Command) -> Result<Vec<u8>, String> {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!(
-                "llm4cc did not end within {} s",
-                POST_TIMEOUT.as_secs()
-            ));
+            return Err(format!("llm4cc did not end within {} s", timeout.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(20));
     }

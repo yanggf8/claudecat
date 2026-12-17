@@ -242,7 +242,15 @@ claudecat fleet inbox status --host .
 claudecat fleet inbox status --squad bsr --json
 ```
 
-預設只觀察。前景執行用 Ctrl-C 停止，重跑即可恢復。Linux 和 macOS 都能查收，不需要 systemd。同一台每個 session 只允許一個程序。每輪用 `llm4cc board pending` 補查，預設查 `wake_on` 的板，若未設定則查所有板。輪詢間隔以秒計，失敗時加倍至退避上限，成功後恢復原間隔。
+預設只觀察。前景執行用 Ctrl-C 停止，重跑即可恢復。Linux 和 macOS 都能查收，不需要 systemd。同一台每個 session 只允許一個程序。預設查 `wake_on` 的板，若未設定則查所有板。輪詢間隔以秒計，失敗時加倍至退避上限，成功後恢復原間隔。
+
+每輪先接續上次的位置，補齊中斷期間的訊息，再查 `pending`，之後持續監聽到下一輪，有新訊息就提早處理。監聽約每 20 秒看一次板（`--interval` 較短時依 `--interval`），兩輪至少隔 5 秒。`--once` 只補齊和查詢，不監聽。
+
+- **不漏、不重複**：用 `llm4cc board wait --no-receipt` 監聽，不移動任何人的回條。先存待辦編號和時間，再推進監聽位置。中途當掉時會重收同一則，依「板＋編號」去重。
+- **起點**：第一次先記下目前位置，再查 `pending` 補既有未讀。一次列不完的板會退回回條的位置，接著補完。沒有回條的板分不出已讀和未讀，第一次從最新 50 則中最舊的一則開始。執行中新增的板從第一則開始。每輪最多補 10 頁（每頁掃 200 則），其餘下輪接續。
+- **何時移除**：有回條且未截斷的板，以 `pending` 的結果為準。沒有回條或被截斷的板，會保留已存編號。
+- **監聽位置**存在資料目錄的 `inbox-watch-<session>-<範圍>.cursor`。收件名或板改變時從新的起點開始，舊檔會刪除。
+- **`stream` 欄位**（`watch --once`、`doctor`、`status --json`）：`ok` 正常，`unsupported` 是 llm4cc 太舊、不支援這種監聽，`unavailable` 是連線或檔案失敗。後兩者仍照間隔查 `pending`，下一輪再試。
 
 Linux 有 systemd 使用者管理員時，可改成背景執行。下面三條依序示範啟動、查狀態、停止。背景服務以使用者管理員的環境執行，程序失敗自動重試，停止後保留待辦。服務只維持到使用者管理員停止，重開機後要重新啟動。沒有 systemd 時可使用前景模式，原有巡檢照常進行。
 
@@ -254,7 +262,7 @@ claudecat fleet inbox watch --session ccgpu --stop
 
 **選用自動投遞**。先用 `doctor` 確認 Linux 主機的 session 已啟用、`wake_on` 及收件名一致、目標正確，且本次開機已執行過 `fleet ensure`。在前景命令或 `--start` 加上 `--deliver` 才會直接嘗試喚醒。只通知登記板上符合 `wake_on` 的訊息。監聽先把待辦編號和時間寫入本機，才取得與巡檢相同的鎖，重查登記並共用游標、提醒間隔和輸入保護。首次沒有游標時從讀者回條開始。巡檢正在執行、目標忙碌或離線時留待下輪。停用時停止服務，再以不帶 `--deliver` 的命令重啟即可。這些操作不會變更登記或停用既有巡檢。
 
-查詢不推進使用者回條。投遞會沿用巡檢專用的 `claudecat-ensure` 讀者。回條缺失、結果截斷或查詢失敗時，保留已知待辦，輪詢端不主動送鍵。仍受 `pending` 每板查詢上限限制，未接上無回條的串流游標。已讀、一般回覆和正式接單分開判定，現有巡檢的派工逾時未回覆提醒照舊。
+查詢不推進使用者回條。投遞會沿用巡檢專用的 `claudecat-ensure` 讀者。回條缺失、結果截斷或查詢失敗時，保留已知待辦，輪詢端不主動送鍵。已讀、一般回覆和正式接單分開判定，現有巡檢的派工逾時未回覆提醒照舊。
 
 `status` 不逐台連線。遠端資料來自新版 `fleet push`，含收件目標、輪詢結果和最近一次投遞流程讀板紀錄（`board_read`），不含板文或終端內容。輪詢失聯而有配置巡檢時顯示 `patrol-fallback`，需搭配最近成功時間確認是否已補查。舊版、資料缺失、快照過期、允許睡眠、回條缺失或結果截斷時，未讀數顯示 `?` 或 JSON `null`。正式待接、處理中、逾時及已升級數量在看板提供可驗證接單資料前維持未知。
 
@@ -577,6 +585,8 @@ claudecat fleet inbox --session bsrthink --codex -- resume
 - `To:` 必須能唯一對應小隊成員的 session、別名或該板的 wake-on 收件名。首行內文用 `[dispatch]`、`[派工]`、`派工：` 或 `NUC 派工給 bsrthink` 等明確格式。一般公告與 `all`、`*` 廣播略過。
 - 收件人以 session 名或可辨識的身分回覆 `Re #訊息ID` 並附內文，即停止追蹤。原派工者可同樣回覆，內文以 `[cancel]`、`取消` 或 `撤回` 開頭。同機多個 session 請用 `aib post ... --author bsrthink --reply-to 9708` 明示作者。打字、畫面回應、idle、讀取進度都不算回覆。
 - 通知前重查該小隊的旗艦。沒有唯一且啟用的旗艦就保留待辦。通知送到旗艦 wake-on 的第一個有效地址，未設定時用原板與旗艦 session 名。通知含板名、訊息 ID、收件名、最後一次喚醒結果和讀取進度，無紀錄時標示 `unknown`。
+- 小隊沒有唯一且啟用的旗艦時，逾期待辦保留、不寄出通知，巡檢每輪在 stderr 印一行 `fleet patrol: dispatch overdue <board> #<id> session=<s>: squad <q> has no single enabled flagship; kept, nobody notified`；旗艦出現後，下一輪照常只通知一次。
+- 派工收件人唯一對應到未設定小隊的登記列時，沒有總管可升級，巡檢在觀察到該訊息時印一次 `fleet patrol: dispatch <board> #<id> session=<s>: no squad, overdue cannot be escalated`；一般公告、`all` 與 `*` 廣播不印。
 - 共用 Turso 的 `claudecat_fleet_dispatch_watch` 保存游標與待回覆資料，`claudecat_fleet_dispatch_delivery` 保存送達狀態，兩者都不保存內文。巡檢讀完分頁才告警。發送前以條件更新取得唯一發送權，避免重啟、主備重疊或交接重送。若發送結果不明，巡檢記錄 `dispatch notice unconfirmed`，不自動重送。取得發送權後若程序中斷，這次通知可能漏送。
 
 ### 分隊（squad）

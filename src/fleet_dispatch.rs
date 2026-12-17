@@ -64,6 +64,9 @@ struct Message {
 struct Watch {
     cursor: u64,
     jobs: Vec<Job>,
+    /// Said once the cursor past their message is stored, by the patrol that stored it.
+    #[serde(skip)]
+    notes: Vec<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Job {
@@ -188,11 +191,29 @@ impl Watch {
                 });
             }
         } else if explicit(&m.body) {
+            let mut said = BTreeSet::new();
             for to in to_names(&m.body).into_iter().filter(|n| safe_name(n)) {
                 let mut candidates = rows.iter().filter(|r| {
                     r.squad.as_deref().is_some_and(|s| squads.contains(s)) && matches(r, to, board)
                 });
-                let Some(r) = candidates.next() else { continue };
+                let Some(r) = candidates.next() else {
+                    // Exactly one registered row, and it has no squad: an
+                    // overdue dispatch to it cannot be escalated to anyone.
+                    let mut matched = rows.iter().filter(|r| matches(r, to, board));
+                    if let Some(one) = matched.next() {
+                        if one.squad.is_none()
+                            && safe_name(&one.session)
+                            && matched.next().is_none()
+                            && said.insert(format!("{}/{}", one.host, one.session))
+                        {
+                            self.notes.push(format!(
+                                "fleet patrol: dispatch {board} #{} session={}: no squad, overdue cannot be escalated",
+                                m.id, one.session
+                            ));
+                        }
+                    }
+                    continue;
+                };
                 if candidates.next().is_some()
                     || !safe_name(&r.session)
                     || self
@@ -314,6 +335,9 @@ fn check<H: Http>(
     let Some(mut version) = save(store, board, old.as_deref(), &state)? else {
         return Ok(());
     };
+    for note in state.notes.drain(..) {
+        eprintln!("{note}");
+    }
     // A reply could still be on the next page.
     if page.truncated {
         return Ok(());
@@ -350,6 +374,10 @@ fn check<H: Http>(
             })
             .unwrap_or_else(|| "unknown".into());
         let Some((dest, to)) = route(&store.squad_rows()?.0, &j.squad, board) else {
+            eprintln!(
+                "fleet patrol: dispatch overdue {board} #{} session={}: squad {} has no single enabled flagship; kept, nobody notified",
+                j.id, j.session, j.squad
+            );
             i += 1;
             continue;
         };
