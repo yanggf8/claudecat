@@ -18579,7 +18579,8 @@ fn inbox_status_shows_unknown_and_never_zero_when_the_dispatch_list_fails() {
         "unavailable",
         &[("CLAUDECAT_DISPATCH_LIST_TIMEOUT_MS", "500")],
     );
-    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    // well under the 20 s it has without the seam
+    assert!(started.elapsed() < std::time::Duration::from_secs(15));
 }
 
 #[test]
@@ -18595,10 +18596,12 @@ fn inbox_status_a_row_with_unresolved_names_does_not_break_the_others() {
         &rig,
         vec![marked(1, &["alpha", "beta"], None, "open", None)],
     );
-    let (rows, _) = status_of(&rig, &[], &[]);
+    let (rows, err) = status_of(&rig, &[], &[]);
     assert_eq!(row_of(&rows, "h", "alpha")["awaiting_acceptance"], 1);
     let b = row_of(&rows, "h", "beta");
     assert_eq!(counts(b), (Value::Null, Value::Null, Value::Null), "{b}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains("h/beta") && err.contains("names"), "{err}");
 }
 
 fn watch_state(rig: &PatrolRig, jobs: Value) {
@@ -18953,6 +18956,75 @@ fn inbox_dispatch_patrol_posts_once_even_when_the_escalation_table_refuses_every
             .count(),
         1
     );
+}
+
+#[test]
+fn inbox_dispatch_patrol_writes_a_record_that_failed_on_its_next_round() {
+    let inserts = std::sync::atomic::AtomicUsize::new(0);
+    let (rig, _) = overdue_patrol(faulty(move |_, sql| {
+        (sql.starts_with("INSERT INTO claudecat_fleet_dispatch_escalations")
+            && sql.contains("unconfirmed")
+            && inserts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0)
+            .then(|| "busy".to_owned())
+    }));
+    let covered = || -> i64 {
+        let db = rig.db.conn.lock().unwrap();
+        db.query_row(
+            "SELECT count(*) FROM claudecat_fleet_dispatch_escalations WHERE id=''",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    patrol_once(&rig);
+    // told, not recorded: nothing may call that zero
+    assert!(records(&rig).is_empty());
+    assert_eq!(covered(), 0);
+    patrol_once(&rig);
+    let r = records(&rig);
+    assert_eq!((r.len(), r[0].0.as_str()), (1, "3"), "{r:?}");
+    assert_eq!(covered(), 1);
+    patrol_once(&rig);
+    assert_eq!(records(&rig).len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(rig.path_of("posts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn inbox_status_a_bad_stored_row_is_unknown_only_where_its_board_is_watched() {
+    let rig = list_rig();
+    for (session, squad, wake) in [
+        ("alpha", "bsr", "aib:work:alpha"),
+        ("beta", "wf", "aib:other:beta"),
+    ] {
+        register(&rig, "h", session, &["--squad", squad, "--wake-on", wake]);
+    }
+    exec(&rig.db, ESC_DDL);
+    covered(&rig, "work", now());
+    covered(&rig, "other", now());
+    watch_state(&rig, json!([job(7, "h", "alpha", 100)]));
+    let both = || {
+        let (rows, _) = status_of(&rig, &[], &[]);
+        ["alpha", "beta"].map(|s| {
+            let r = row_of(&rows, "h", s);
+            (r["overdue"].clone(), r["escalated"].clone())
+        })
+    };
+    assert_eq!(both(), [(json!(1), json!(0)), (json!(0), json!(0))]);
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_dispatch_watch VALUES('other','nonsense')",
+    );
+    exec(
+        &rig.db,
+        "INSERT INTO claudecat_fleet_dispatch_escalations (board,id) VALUES('other','x')",
+    );
+    assert_eq!(both(), [(json!(1), json!(0)), (Value::Null, Value::Null)]);
 }
 
 #[test]

@@ -67,41 +67,45 @@ pub(crate) fn text_jobs(board: &str, state: &str) -> Option<Vec<TextJob>> {
     )
 }
 
-/// The compare-and-swap that takes `job` out of the watch row, and the record of it, which is
-/// written only where that swap took effect and no patrol has written it yet.
+/// The compare-and-swap that takes `job` out of `jobs`, and the record of it. `next` still holds
+/// the job as `unrecorded`, so a record that fails here is written by the next round.
 fn escalate(board: &str, old: &str, next: &str, job: &Job, now: u64) -> Vec<Value> {
-    let id = job.id.to_string();
     vec![
         stmt(
             "UPDATE claudecat_fleet_dispatch_watch SET state=? WHERE board=? AND state=?",
             &[next, board, old],
         ),
-        stmt(
-            "INSERT INTO claudecat_fleet_dispatch_escalations
-             (board,id,host,session,squad,\"to\",sender,posted,escalated_at,status)
-             SELECT ?,?,?,?,?,?,?,?,?,'unconfirmed'
-             WHERE EXISTS (SELECT 1 FROM claudecat_fleet_dispatch_watch WHERE board=? AND state=?)
-             AND NOT EXISTS (SELECT 1 FROM claudecat_fleet_dispatch_escalations
-                             WHERE board=? AND id=? AND host=? AND session=?)",
-            &[
-                board,
-                &id,
-                &job.host,
-                &job.session,
-                &job.squad,
-                &job.to,
-                &job.sender,
-                &job.posted.to_string(),
-                &now.to_string(),
-                board,
-                next,
-                board,
-                &id,
-                &job.host,
-                &job.session,
-            ],
-        ),
+        record_escalation(board, next, job, now),
     ]
+}
+/// The record of `job`, written only while the watch row holds `state` and once per job.
+fn record_escalation(board: &str, state: &str, job: &Job, now: u64) -> Value {
+    let id = job.id.to_string();
+    stmt(
+        "INSERT INTO claudecat_fleet_dispatch_escalations
+         (board,id,host,session,squad,\"to\",sender,posted,escalated_at,status)
+         SELECT ?,?,?,?,?,?,?,?,?,'unconfirmed'
+         WHERE EXISTS (SELECT 1 FROM claudecat_fleet_dispatch_watch WHERE board=? AND state=?)
+         AND NOT EXISTS (SELECT 1 FROM claudecat_fleet_dispatch_escalations
+                         WHERE board=? AND id=? AND host=? AND session=?)",
+        &[
+            board,
+            &id,
+            &job.host,
+            &job.session,
+            &job.squad,
+            &job.to,
+            &job.sender,
+            &job.posted.to_string(),
+            &now.to_string(),
+            board,
+            state,
+            board,
+            &id,
+            &job.host,
+            &job.session,
+        ],
+    )
 }
 /// The escalated jobs of `board` that no reply has closed; none where they cannot be read.
 fn unclosed<H: Http>(store: &Store<'_, H>, board: &str) -> Vec<Job> {
@@ -185,6 +189,9 @@ struct Message {
 struct Watch {
     cursor: u64,
     jobs: Vec<Job>,
+    /// Escalated, and not yet known to be in the escalation table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unrecorded: Vec<Job>,
     /// Said once the cursor past their message is stored, by the patrol that stored it.
     #[serde(skip)]
     notes: Vec<String>,
@@ -194,7 +201,7 @@ struct Watch {
     #[serde(skip)]
     closed: Vec<Job>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 struct Job {
     id: u64,
     squad: String,
@@ -315,8 +322,9 @@ impl Watch {
         let (parent, line) = headers(&m.body);
         if let Some(id) = parent {
             if !line.is_empty() {
-                self.jobs
-                    .retain(|j| j.id != id || !resolves(j, &m.author, line, rows, board));
+                for waiting in [&mut self.jobs, &mut self.unrecorded] {
+                    waiting.retain(|j| j.id != id || !resolves(j, &m.author, line, rows, board));
+                }
                 let (closed, open) = std::mem::take(&mut self.escalated)
                     .into_iter()
                     .partition(|j| j.id == id && resolves(j, &m.author, line, rows, board));
@@ -455,6 +463,14 @@ fn check<H: Http>(
     page.messages.sort_by_key(|m| m.id);
     // Nothing about the record of escalations may stop or repeat a notice: its errors are dropped.
     let _ = store.pipeline(vec![execute(ESCALATIONS)]);
+    if let Some(stored) = &old {
+        let now = crate::gate::unix_now();
+        state.unrecorded.retain(|j| {
+            store
+                .pipeline(vec![record_escalation(board, stored, j, now)])
+                .is_err()
+        });
+    }
     state.escalated = unclosed(store, board);
     let squads = rows
         .iter()
@@ -529,6 +545,7 @@ fn check<H: Http>(
             break;
         }
         let job = state.jobs.remove(i);
+        state.unrecorded.push(job.clone());
         let next = serde_json::to_string(&state).map_err(|_| "bad state")?;
         let mut results = store
             .pipeline_results(escalate(board, &version, &next, &job, now))?
@@ -536,6 +553,9 @@ fn check<H: Http>(
         let swapped = results.next().ok_or("missing result")??;
         if affected_rows(&swapped)? != 1 {
             return Ok(());
+        }
+        if matches!(results.next(), Some(Ok(_))) {
+            state.unrecorded.pop();
         }
         version = next;
         let body = format!(
@@ -557,9 +577,12 @@ fn check<H: Http>(
             )]);
         }
     }
-    // Every job was looked at: the check of this board is complete.
-    if i >= state.jobs.len() {
-        covered(store, board, now);
+    if save(store, board, Some(&version), &state)?.is_none() {
+        return Ok(());
+    }
+    // Every job was looked at and every escalation is on record: the check is complete.
+    if i >= state.jobs.len() && state.unrecorded.is_empty() {
+        covered(store, board, crate::gate::unix_now());
     }
     Ok(())
 }

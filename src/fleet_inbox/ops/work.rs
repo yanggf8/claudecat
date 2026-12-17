@@ -132,6 +132,8 @@ struct Escalations {
     unclosed: Vec<Record>,
     /// When a patrol last completed its check of each board.
     covered: BTreeMap<String, u64>,
+    /// Boards with a row that cannot be read.
+    bad: BTreeSet<String>,
 }
 impl Escalations {
     fn read() -> Option<Self> {
@@ -139,21 +141,30 @@ impl Escalations {
         let mut found = Self {
             unclosed: vec![],
             covered: BTreeMap::new(),
+            bad: BTreeSet::new(),
         };
         for r in rows {
             let text = |i: usize| r[i]["value"].as_str().map(String::from);
-            let (board, id) = (text(0)?, text(1)?);
-            if id.is_empty() {
-                let at: u64 = text(4)?.parse().ok()?;
-                let latest = found.covered.entry(board).or_default();
-                *latest = at.max(*latest);
-            } else {
-                found.unclosed.push(Record {
-                    board,
-                    id: id.parse().ok()?,
-                    host: text(2)?,
-                    session: text(3)?,
-                });
+            let board = text(0)?;
+            let known = match text(1) {
+                Some(id) if id.is_empty() => {
+                    text(4).and_then(|at| at.parse().ok()).map(|at: u64| {
+                        let latest = found.covered.entry(board.clone()).or_default();
+                        *latest = at.max(*latest);
+                    })
+                }
+                id => (|| {
+                    found.unclosed.push(Record {
+                        board: board.clone(),
+                        id: id?.parse().ok()?,
+                        host: text(2)?,
+                        session: text(3)?,
+                    });
+                    Some(())
+                })(),
+            };
+            if known.is_none() {
+                found.bad.insert(board);
             }
         }
         Some(found)
@@ -164,13 +175,24 @@ impl Escalations {
             .filter(|e| e.host == row.host && e.session == row.session)
     }
 }
-fn jobs() -> Option<Vec<TextJob>> {
-    let rows = select("SELECT board, state FROM claudecat_fleet_dispatch_watch").ok()?;
-    let mut all = vec![];
-    for r in rows {
-        all.extend(text_jobs(r[0]["value"].as_str()?, r[1]["value"].as_str()?)?);
+#[derive(Default)]
+struct Jobs {
+    all: Vec<TextJob>,
+    /// Boards whose state cannot be read.
+    bad: BTreeSet<String>,
+}
+fn jobs() -> Option<Jobs> {
+    let mut found = Jobs::default();
+    for r in select("SELECT board, state FROM claudecat_fleet_dispatch_watch").ok()? {
+        let board = r[0]["value"].as_str()?;
+        match r[1]["value"].as_str().and_then(|s| text_jobs(board, s)) {
+            Some(jobs) => found.all.extend(jobs),
+            None => {
+                found.bad.insert(board.into());
+            }
+        }
     }
-    Some(all)
+    Some(found)
 }
 
 #[derive(Serialize)]
@@ -205,10 +227,12 @@ pub(super) struct Counts {
 /// Everything read once for all the rows shown.
 pub(super) struct Work<'a> {
     rows: &'a [Listed],
+    /// Shown rows whose names cannot be resolved, as `host/session`.
+    unresolved: Vec<String>,
     names: BTreeMap<(&'a str, &'a str), Vec<String>>,
     everyone: Vec<String>,
     items: Result<Vec<Item>, &'static str>,
-    jobs: Option<Vec<TextJob>>,
+    jobs: Option<Jobs>,
     escalations: Option<Escalations>,
     timeout: Result<u64, &'static str>,
     now: u64,
@@ -246,15 +270,21 @@ impl<'a> Work<'a> {
                 .as_ref()
                 .is_some_and(|e| e.of(r).next().is_some())
                 || timeout.is_ok_and(|t| {
-                    jobs.iter().flatten().any(|j| {
+                    jobs.iter().flat_map(|j| &j.all).any(|j| {
                         j.host == r.host
                             && j.session == r.session
                             && now.saturating_sub(j.posted) >= t
                     })
                 })
         });
+        let unresolved = shown
+            .iter()
+            .filter(|r| !names.contains_key(&(r.host.as_str(), r.session.as_str())))
+            .map(|r| format!("{}/{}", r.host, r.session).replace(char::is_control, "?"))
+            .collect();
         Self {
             rows,
+            unresolved,
             names,
             everyone,
             items: list(&asked, all),
@@ -266,7 +296,16 @@ impl<'a> Work<'a> {
         }
     }
 
-    /// Why a number of every row is unknown, one line each on stderr.
+    /// The boards the squad of `row` watches: where its text dispatches are tracked.
+    fn watched(&self, row: &Listed) -> BTreeSet<String> {
+        self.rows
+            .iter()
+            .filter(|r| row.squad.is_some() && r.squad == row.squad)
+            .filter_map(|r| Some(parse_wake_on(r.wake_on.as_deref()?).ok()?.0))
+            .collect()
+    }
+
+    /// Why numbers are unknown, one line each on stderr.
     pub fn explain(&self) {
         if let Err(e) = self.items {
             let why = match e {
@@ -275,6 +314,11 @@ impl<'a> Work<'a> {
                 _ => "llm4cc could not list them",
             };
             eprintln!("fleet inbox status: dispatch list {e}: {why}");
+        }
+        for row in &self.unresolved {
+            eprintln!(
+                "fleet inbox status: {row}: its AIB names cannot be resolved, dispatches unknown"
+            );
         }
         if let Err(e) = self.timeout {
             eprintln!("fleet inbox status: {e}, overdue unknown");
@@ -315,9 +359,15 @@ impl<'a> Work<'a> {
                 .filter(|i| i.state == State::Open && past(i.marked_at) == Some(true))
                 .count();
             // a mark of this row's on the same message, in any state, replaces the job
-            let texts = self
-                .jobs
-                .as_ref()?
+            let jobs = self.jobs.as_ref()?;
+            // without a squad nothing says which boards could hold a job of this row
+            if !jobs.bad.is_empty()
+                && (row.squad.is_none() || !jobs.bad.is_disjoint(&self.watched(row)))
+            {
+                return None;
+            }
+            let texts = jobs
+                .all
                 .iter()
                 .filter(|j| j.host == row.host && j.session == row.session)
                 .filter(|j| self.now.saturating_sub(j.posted) >= timeout)
@@ -384,19 +434,13 @@ impl<'a> Work<'a> {
     /// The unclosed escalations of the row nobody has taken up since, known only where a patrol
     /// that records them has lately checked every board its squad watches.
     fn escalated(&self, row: &Listed, marks: Option<(&Vec<Item>, &Vec<String>)>) -> Option<usize> {
-        let squad = row.squad.as_ref()?;
         let found = self.escalations.as_ref()?;
-        let boards: BTreeSet<String> = self
-            .rows
-            .iter()
-            .filter(|r| r.squad.as_ref() == Some(squad))
-            .filter_map(|r| Some(parse_wake_on(r.wake_on.as_deref()?).ok()?.0))
-            .collect();
+        let boards = self.watched(row);
         let fresh = |b: &String| {
-            found
-                .covered
-                .get(b)
-                .is_some_and(|&at| at <= self.now + 60 && self.now.saturating_sub(at) <= self.stale)
+            !found.bad.contains(b)
+                && found.covered.get(b).is_some_and(|&at| {
+                    at <= self.now + 60 && self.now.saturating_sub(at) <= self.stale
+                })
         };
         if boards.is_empty() || !boards.iter().all(fresh) {
             return None;
