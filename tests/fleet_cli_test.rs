@@ -19016,6 +19016,18 @@ fn inbox_status_a_bad_stored_row_is_unknown_only_where_its_board_is_watched() {
         })
     };
     assert_eq!(both(), [(json!(1), json!(0)), (json!(0), json!(0))]);
+    // told but not on record yet: unknown, however fresh the last complete check is
+    exec(
+        &rig.db,
+        &format!(
+            "UPDATE claudecat_fleet_dispatch_watch SET state={}",
+            sql_text(
+                &json!({"cursor":5,"jobs":[],"unrecorded":[job(7, "h", "alpha", 100)]}).to_string()
+            )
+        ),
+    );
+    assert_eq!(both(), [(json!(0), Value::Null), (json!(0), json!(0))]);
+    watch_state(&rig, json!([job(7, "h", "alpha", 100)]));
     exec(
         &rig.db,
         "INSERT INTO claudecat_fleet_dispatch_watch VALUES('other','nonsense')",

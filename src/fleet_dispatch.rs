@@ -49,10 +49,12 @@ pub(crate) struct TextJob {
     pub session: String,
     pub posted: u64,
 }
-/// The jobs of one stored watch state, `None` for a state that does not parse.
-pub(crate) fn text_jobs(board: &str, state: &str) -> Option<Vec<TextJob>> {
+/// The jobs of one stored watch state and whether every escalation from it is on record; `None`
+/// for a state that does not parse.
+pub(crate) fn text_jobs(board: &str, state: &str) -> Option<(Vec<TextJob>, bool)> {
     let watch: Watch = serde_json::from_str(state).ok()?;
-    Some(
+    let recorded = watch.unrecorded.is_empty();
+    Some((
         watch
             .jobs
             .into_iter()
@@ -64,7 +66,8 @@ pub(crate) fn text_jobs(board: &str, state: &str) -> Option<Vec<TextJob>> {
                 posted: j.posted,
             })
             .collect(),
-    )
+        recorded,
+    ))
 }
 
 /// The compare-and-swap that takes `job` out of `jobs`, and the record of it. `next` still holds

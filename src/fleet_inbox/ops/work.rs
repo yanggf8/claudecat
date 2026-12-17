@@ -180,13 +180,20 @@ struct Jobs {
     all: Vec<TextJob>,
     /// Boards whose state cannot be read.
     bad: BTreeSet<String>,
+    /// Boards with an escalation that is not on record yet.
+    unrecorded: BTreeSet<String>,
 }
 fn jobs() -> Option<Jobs> {
     let mut found = Jobs::default();
     for r in select("SELECT board, state FROM claudecat_fleet_dispatch_watch").ok()? {
         let board = r[0]["value"].as_str()?;
         match r[1]["value"].as_str().and_then(|s| text_jobs(board, s)) {
-            Some(jobs) => found.all.extend(jobs),
+            Some((jobs, recorded)) => {
+                found.all.extend(jobs);
+                if !recorded {
+                    found.unrecorded.insert(board.into());
+                }
+            }
             None => {
                 found.bad.insert(board.into());
             }
@@ -435,9 +442,12 @@ impl<'a> Work<'a> {
     /// that records them has lately checked every board its squad watches.
     fn escalated(&self, row: &Listed, marks: Option<(&Vec<Item>, &Vec<String>)>) -> Option<usize> {
         let found = self.escalations.as_ref()?;
+        let jobs = self.jobs.as_ref()?;
         let boards = self.watched(row);
         let fresh = |b: &String| {
             !found.bad.contains(b)
+                && !jobs.bad.contains(b)
+                && !jobs.unrecorded.contains(b)
                 && found.covered.get(b).is_some_and(|&at| {
                     at <= self.now + 60 && self.now.saturating_sub(at) <= self.stale
                 })
