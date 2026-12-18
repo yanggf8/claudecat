@@ -22327,3 +22327,124 @@ fn ssh_config_keeps_a_proxy_the_system_config_gives() {
         assert_eq!(rig.files().len(), 1);
     }
 }
+
+/// The flags of the project and join commands (#47), read from the help: no store is reached.
+#[test]
+fn project_and_join_help_list_their_flags() {
+    let home = tempfile::tempdir().unwrap();
+    let help = |args: &[&str]| {
+        let out = claudecat_command(home.path())
+            .env("HOME", home.path())
+            .args(args)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for (args, listed) in [
+        (
+            &["fleet", "project"][..],
+            &["show", "register", "backfill"][..],
+        ),
+        (&["fleet", "project", "show"], &["--dir", "--json"]),
+        (
+            &["fleet", "project", "register"],
+            &[
+                "--squad",
+                "--project",
+                "--dir",
+                "--as",
+                "--by",
+                "--quote",
+                "--replace",
+            ],
+        ),
+        (&["fleet", "project", "backfill"], &["--apply"]),
+        (&["fleet", "join"], &["--dir", "--as", "--json"]),
+    ] {
+        let said = help(args);
+        for word in listed {
+            assert!(said.contains(word), "{args:?} lacks {word}: {said}");
+        }
+    }
+}
+
+/// An identity argument that does not read is a usage error (#47), before any store.
+#[test]
+fn bad_owner_is_usage_exit_2() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        &["fleet", "join", "--as", "foo"][..],
+        &["fleet", "whoami", "--as", "foo"],
+        &[
+            "fleet",
+            "project",
+            "register",
+            "--squad",
+            "s",
+            "--project",
+            "k",
+            "--as",
+            "foo",
+        ],
+        &["fleet", "role", "candidate", "--squad", "s", "--as", "foo"],
+        &["fleet", "role", "elect", "--squad", "s", "--as", "foo"],
+        &[
+            "fleet",
+            "role",
+            "appoint",
+            "--squad",
+            "s",
+            "--to",
+            "foo",
+            "--by",
+            "supervisor",
+            "--quote",
+            "q",
+        ],
+        &[
+            "fleet", "role", "object", "--squad", "s", "--as", "foo", "--quote", "q",
+        ],
+        &["fleet", "role", "host-coordinator", "claim", "--as", "foo"],
+        &[
+            "fleet",
+            "role",
+            "host-coordinator",
+            "claim",
+            "--as",
+            "h/s",
+            "--host",
+            "a b",
+        ],
+        &[
+            "fleet",
+            "role",
+            "host-coordinator",
+            "release",
+            "--as",
+            "foo",
+        ],
+        &["fleet", "role", "host-coordinator", "show", "--host", "a b"],
+        &[
+            "fleet",
+            "role",
+            "steward",
+            "set",
+            "--to",
+            "foo",
+            "--by",
+            "supervisor",
+            "--quote",
+            "q",
+        ],
+    ] {
+        let out = claudecat_command(home.path())
+            .env("HOME", home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
+    }
+}

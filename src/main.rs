@@ -207,6 +207,35 @@ enum FleetAction {
     Cort(claudecat::fleet_cort::Rollout),
     /// Inspect or explicitly manage Codex defaults for the executing account
     CodexAccess(claudecat::fleet_codex::Access),
+    /// Which squad looks after a project: shown, registered, or filled in from the session rows
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
+    /// The fleet's roles: a squad's captain, a host's coordinator and the steward
+    Role {
+        #[command(subcommand)]
+        action: RoleAction,
+    },
+    /// Put a session in the squad that looks after its project
+    Join {
+        /// The project's directory; the current one when not given
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// The session that joins (`.` as HOST is this machine)
+        #[arg(long = "as", value_name = "HOST/SESSION")]
+        owner: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// What a session is: its squad, the captain, its host's coordinator and the steward
+    Whoami {
+        /// The session asked about (`.` as HOST is this machine)
+        #[arg(long = "as", value_name = "HOST/SESSION")]
+        owner: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// The cort, codex, turso, wrangler and agy versions each machine reports, and whether codex,
     /// turso and wrangler are logged in
     #[command(args_conflicts_with_subcommands = true)]
@@ -295,6 +324,174 @@ enum SessionsAction {
         host: String,
         session: String,
     },
+}
+
+#[derive(Subcommand)]
+enum ProjectAction {
+    /// The project of a directory and the squad registered for it
+    Show {
+        /// The project's directory; the current one when not given
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Register a project to a squad (the first registration stands)
+    Register {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// The project key (`host/owner/repo`, or `dir:PATH`)
+        #[arg(long, required_unless_present = "dir", conflicts_with = "dir")]
+        project: Option<String>,
+        /// The directory whose project is registered
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// The session that registers (`.` as HOST is this machine)
+        #[arg(
+            long = "as",
+            value_name = "HOST/SESSION",
+            required_unless_present = "by",
+            conflicts_with = "by"
+        )]
+        owner: Option<String>,
+        /// The supervisor registers; needs --quote
+        #[arg(long, value_parser = ["supervisor"], requires = "quote")]
+        by: Option<String>,
+        /// The supervisor's words
+        #[arg(long, requires = "by")]
+        quote: Option<String>,
+        /// Write over another squad's registration (only with --by supervisor)
+        #[arg(long)]
+        replace: bool,
+    },
+    /// The registrations this machine's session rows speak for: a preview unless --apply
+    Backfill {
+        #[arg(long)]
+        apply: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RoleAction {
+    /// Register as the reserve captain of a squad for a project (first come, first served)
+    Candidate {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// The project's directory; the current one when not given
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// The session that registers (`.` as HOST is this machine)
+        #[arg(long = "as", value_name = "HOST/SESSION")]
+        owner: String,
+    },
+    /// The reserve captain asks to be elected (the squad must be on two hosts or more)
+    Elect {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// The reserve captain (`.` as HOST is this machine)
+        #[arg(long = "as", value_name = "HOST/SESSION")]
+        owner: String,
+    },
+    /// The supervisor names a squad's captain
+    Appoint {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// The session that becomes captain (`.` as HOST is this machine)
+        #[arg(long, value_name = "HOST/SESSION")]
+        to: String,
+        #[arg(long, required = true, value_parser = ["supervisor"])]
+        by: String,
+        /// The supervisor's words
+        #[arg(long)]
+        quote: String,
+    },
+    /// Object to a squad's captain: the registration is revoked and the squad is told
+    Object {
+        /// The squad (1-32 of a-z 0-9 -)
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: String,
+        /// The squad member that objects (`.` as HOST is this machine)
+        #[arg(
+            long = "as",
+            value_name = "HOST/SESSION",
+            required_unless_present = "by",
+            conflicts_with = "by"
+        )]
+        owner: Option<String>,
+        /// The supervisor objects
+        #[arg(long, value_parser = ["supervisor"])]
+        by: Option<String>,
+        /// The reason, or the supervisor's words
+        #[arg(long)]
+        quote: String,
+    },
+    /// The one session that handles a machine's own affairs
+    HostCoordinator {
+        #[command(subcommand)]
+        action: HostCoordinatorAction,
+    },
+    /// The steward of the fleet, named by the supervisor
+    Steward {
+        #[command(subcommand)]
+        action: StewardAction,
+    },
+    /// Every squad's captain, the host coordinators and the steward
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HostCoordinatorAction {
+    /// Take a machine's coordinator where nobody holds it (the supervisor may reassign)
+    Claim {
+        /// The machine (`.`, or not given, is this one)
+        #[arg(long)]
+        host: Option<String>,
+        /// The session that becomes coordinator, on that machine
+        #[arg(long = "as", value_name = "HOST/SESSION")]
+        owner: String,
+        /// The supervisor assigns; needs --quote
+        #[arg(long, value_parser = ["supervisor"], requires = "quote")]
+        by: Option<String>,
+        /// The supervisor's words
+        #[arg(long, requires = "by")]
+        quote: Option<String>,
+    },
+    /// Give up the coordinator this session holds
+    Release {
+        /// The holder (`.` as HOST is this machine)
+        #[arg(long = "as", value_name = "HOST/SESSION")]
+        owner: String,
+    },
+    /// Who coordinates a machine
+    Show {
+        /// The machine (`.`, or not given, is this one)
+        #[arg(long)]
+        host: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum StewardAction {
+    /// The supervisor names the steward and what it looks after
+    Set {
+        /// The session that becomes steward (`.` as HOST is this machine)
+        #[arg(long, value_name = "HOST/SESSION")]
+        to: String,
+        #[arg(long, required = true, value_parser = ["supervisor"])]
+        by: String,
+        /// The supervisor's words
+        #[arg(long)]
+        quote: String,
+    },
+    /// Who the steward is and what it looks after
+    Show,
 }
 
 #[derive(Subcommand)]
@@ -1017,6 +1214,68 @@ fn main() {
                 ConfigAction::Install => claudecat::fleet_cmd::config_install(),
                 ConfigAction::Status => claudecat::fleet_cmd::config_status(),
             },
+            Some(FleetAction::Project { action }) => match action {
+                ProjectAction::Show { dir, json } => claudecat::fleet_role_cmd::show(dir, json),
+                ProjectAction::Register {
+                    squad,
+                    project,
+                    dir,
+                    owner,
+                    by: _,
+                    quote,
+                    replace,
+                } => {
+                    claudecat::fleet_role_cmd::register(squad, project, dir, owner, quote, replace)
+                }
+                ProjectAction::Backfill { apply } => claudecat::fleet_role_cmd::backfill_cmd(apply),
+            },
+            Some(FleetAction::Role { action }) => match action {
+                RoleAction::Candidate { squad, dir, owner } => {
+                    claudecat::fleet_role_cmd::candidate_cmd(squad, dir, owner)
+                }
+                RoleAction::Elect { squad, owner } => {
+                    claudecat::fleet_role_cmd::elect_cmd(squad, owner)
+                }
+                RoleAction::Appoint {
+                    squad,
+                    to,
+                    by: _,
+                    quote,
+                } => claudecat::fleet_role_cmd::appoint_cmd(squad, to, quote),
+                RoleAction::Object {
+                    squad,
+                    owner,
+                    by: _,
+                    quote,
+                } => claudecat::fleet_role_cmd::object_cmd(squad, owner, quote),
+                RoleAction::HostCoordinator { action } => match action {
+                    HostCoordinatorAction::Claim {
+                        host,
+                        owner,
+                        by: _,
+                        quote,
+                    } => claudecat::fleet_role_cmd::host_claim_cmd(host, owner, quote),
+                    HostCoordinatorAction::Release { owner } => {
+                        claudecat::fleet_role_cmd::host_release_cmd(owner)
+                    }
+                    HostCoordinatorAction::Show { host } => {
+                        claudecat::fleet_role_cmd::host_show_cmd(host)
+                    }
+                },
+                RoleAction::Steward { action } => match action {
+                    StewardAction::Set { to, by: _, quote } => {
+                        claudecat::fleet_role_cmd::steward_set_cmd(to, quote)
+                    }
+                    StewardAction::Show => claudecat::fleet_role_cmd::steward_show_cmd(),
+                },
+                RoleAction::Show { json } => claudecat::fleet_role_cmd::role_show_cmd(json),
+            },
+            Some(FleetAction::Whoami { owner, json }) => {
+                claudecat::fleet_role_cmd::whoami_cmd(owner, json)
+            }
+            Some(FleetAction::Join { dir, owner, json }) => {
+                claudecat::fleet_role_cmd::join_cmd(dir, owner, json)
+            }
             Some(FleetAction::Coordinator { action }) => match action {
                 CoordinatorAction::Set {
                     squad,
@@ -1138,5 +1397,45 @@ fn main() {
                 }
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The exit code clap gives the arguments after `fleet role`, `None` where they parse.
+    fn refused(args: &str) -> Option<i32> {
+        let all = ["claudecat", "fleet", "role"];
+        Cli::try_parse_from(all.into_iter().chain(args.split(' ')))
+            .err()
+            .map(|e| e.exit_code())
+    }
+
+    #[test]
+    fn appoint_requires_quote() {
+        let full = "appoint --squad s --to h/s --by supervisor --quote q";
+        assert_eq!(refused(full), None);
+        assert_eq!(
+            refused("appoint --squad s --to h/s --by supervisor"),
+            Some(2)
+        );
+        assert_eq!(refused("appoint --squad s --to h/s --quote q"), Some(2));
+        assert_eq!(
+            refused("appoint --squad s --to h/s --by agent --quote q"),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn object_takes_one_of_as_and_by_with_a_quote() {
+        assert_eq!(refused("object --squad s --as h/s --quote q"), None);
+        assert_eq!(refused("object --squad s --by supervisor --quote q"), None);
+        assert_eq!(refused("object --squad s --quote q"), Some(2));
+        assert_eq!(refused("object --squad s --as h/s"), Some(2));
+        assert_eq!(
+            refused("object --squad s --as h/s --by supervisor --quote q"),
+            Some(2)
+        );
     }
 }

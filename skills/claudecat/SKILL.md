@@ -48,6 +48,13 @@ claudecat fleet patrol                                # one round; exits 1 on an
 - `fleet ensure` and `fleet patrol` start what is missing and never stop, restart or type into anything that runs. To find out what a round came to read `~/.local/share/claudecat/fleet-patrol-result.json` or `claudecat fleet patrol show`; `claudecat fleet` prints one line per role above its table.
 - `claudecat fleet` (which machine has room) stays the query for dispatch; nothing here assigns work.
 
+## At session start
+
+1. `claudecat fleet join --as <H/S>` (`.` as H is this machine) puts the session in the squad that looks after the project of the current directory.
+2. Only when it answers that no squad looks after the project: `claudecat fleet role candidate --squad <name> --as <H/S>` registers a reserve captain. A captain is one the supervisor appointed or the agents elected (`role elect`).
+
+claudecat judges the roles; cort only shows `claudecat fleet whoami --as <H/S> --json`. `claudecat fleet role show` lists every squad's captain, the host coordinators and the steward.
+
 ## Boundaries
 
 - Project memory is the separate `cort` skill (`cort memory`); `claudecat memory` hands everything but `eval-report` to `cort memory`.

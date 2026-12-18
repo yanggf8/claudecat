@@ -2142,7 +2142,7 @@ fn ssh_address_for(host: &str) -> Result<String, String> {
 
 /// An owner `HOST/SESSION` as given: exactly one `/`, both sides non-empty, the
 /// host held to `host_arg`'s rule (`.` is this machine, normalized to its name).
-fn coordinator_owner(owner: &str) -> Result<String, String> {
+pub(crate) fn coordinator_owner(owner: &str) -> Result<String, String> {
     let parts: Vec<&str> = owner.split('/').collect();
     let [host, session] = parts.as_slice() else {
         return Err(format!(
@@ -2555,9 +2555,22 @@ pub fn coordinator_show(squad: String, full: bool, json: bool, cort_root: Option
             .collect();
         let sources = crate::fleet_coordinator::list_sources(s, &squad)?;
         let items = crate::fleet_coordinator::list_items(s, &squad, true)?;
-        Ok((coordinator, flagship, members, sources, items, tools, mine))
+        // Roles that cannot be read leave the captain untold, not the view unshown.
+        let label = crate::fleet_role_cmd::squad_captain_label(s, &squad)
+            .map_err(|e| eprintln!("fleet {what}: warning: cannot read the roles: {e}"))
+            .ok();
+        Ok((
+            coordinator,
+            flagship,
+            members,
+            sources,
+            items,
+            tools,
+            mine,
+            label,
+        ))
     });
-    let (coordinator, flagship, members, sources, items, tools, mine) = match outcome {
+    let (coordinator, flagship, members, sources, items, tools, mine, label) = match outcome {
         Ok(outcome) => outcome,
         Err(e) => return fail(&e),
     };
@@ -2590,6 +2603,7 @@ pub fn coordinator_show(squad: String, full: bool, json: bool, cort_root: Option
             tools.as_ref(),
             full,
         );
+        crate::fleet_role_cmd::add_captain_label(&mut value, label.as_deref());
         if let Some(warning) = warning {
             value["flagship_warning"] = warning.into();
         }
@@ -2601,18 +2615,19 @@ pub fn coordinator_show(squad: String, full: bool, json: bool, cort_root: Option
             serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
         );
     } else {
+        let shown = crate::fleet_coordinator::render_show(
+            &squad,
+            coordinator.as_ref(),
+            flagship.as_ref(),
+            &members,
+            &sources,
+            &items,
+            tools.as_ref(),
+            full,
+        );
         print!(
             "{}",
-            crate::fleet_coordinator::render_show(
-                &squad,
-                coordinator.as_ref(),
-                flagship.as_ref(),
-                &members,
-                &sources,
-                &items,
-                tools.as_ref(),
-                full,
-            )
+            crate::fleet_role_cmd::with_captain_line(&shown, label.as_deref())
         );
         if let Some(lease) = lease {
             println!("{}", lease.line());
