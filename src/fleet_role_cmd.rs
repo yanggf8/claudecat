@@ -622,11 +622,12 @@ fn view_text(view: &RolesView) -> String {
         .iter()
         .map(|s| {
             format!(
-                "{}  {}  旗艦 {}  {} 台",
+                "{}  {}  旗艦 {}  啟用 {} 台／共 {} 台",
                 printable(&s.squad),
                 s.label,
                 printable(s.flagship.as_deref().unwrap_or("-")),
-                s.hosts
+                s.hosts,
+                s.all_hosts
             )
         })
         .collect();
@@ -1784,7 +1785,7 @@ mod tests {
             role_show(&db.store(), false).unwrap(),
             reply(
                 0,
-                "tools  隊長（監督指定）  旗艦 h/c  1 台\n同機協調員：h/c\n總管：h/c：工具"
+                "tools  隊長（監督指定）  旗艦 h/c  啟用 1 台／共 1 台\n同機協調員：h/c\n總管：h/c：工具"
             )
         );
         let empty = Sqlite::new();

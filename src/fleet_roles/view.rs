@@ -48,6 +48,8 @@ pub struct SquadRole {
     pub label: String,
     /// The distinct hosts of the squad's enabled rows.
     pub hosts: usize,
+    /// The distinct hosts of all the squad's rows, enabled or not.
+    pub all_hosts: usize,
 }
 
 /// Every role in the fleet as it is shown.
@@ -71,7 +73,7 @@ impl RolesView {
                         "basis": c.basis, "quote": c.quote, "by": c.by})
                 });
                 json!({"squad": s.squad, "flagship": s.flagship, "label": s.label,
-                    "hosts": s.hosts, "captain": captain})
+                    "hosts": s.hosts, "all_hosts": s.all_hosts, "captain": captain})
             })
             .collect();
         let host_coordinators: Vec<Value> = self
@@ -107,6 +109,7 @@ pub fn steward_text(steward: Option<&RoleRow>) -> String {
 struct Members {
     flagship: Option<String>,
     hosts: BTreeSet<String>,
+    all_hosts: BTreeSet<String>,
 }
 
 /// Read the squads and the roles in one pipeline. A squad that is not text is no squad and a
@@ -131,6 +134,7 @@ pub fn roles_view<H: Http>(store: &Store<'_, H>) -> Result<RolesView, String> {
             ));
         };
         let members = squads.entry(squad).or_default();
+        members.all_hosts.insert(host.clone());
         if cell(row, 3) == Cell::Integer(1) {
             members.flagship = Some(format!("{host}/{session}"));
         }
@@ -180,6 +184,7 @@ pub fn roles_view<H: Http>(store: &Store<'_, H>) -> Result<RolesView, String> {
                 flagship: members.flagship,
                 captain,
                 hosts: members.hosts.len(),
+                all_hosts: members.all_hosts.len(),
             }
         })
         .collect();
@@ -281,7 +286,7 @@ mod tests {
         db.exec("INSERT INTO claudecat_fleet_roles VALUES ('fleet', 'steward', 'nuc', 'persona', 'held', 'supervisor', 'the tools', 'supervisor', 1, 1)");
 
         let view = roles_view(&db.store()).unwrap();
-        let seen: Vec<(&str, Option<&str>, usize, &str)> = view
+        let seen: Vec<(&str, Option<&str>, usize, usize, &str)> = view
             .squads
             .iter()
             .map(|s| {
@@ -289,6 +294,7 @@ mod tests {
                     s.squad.as_str(),
                     s.flagship.as_deref(),
                     s.hosts,
+                    s.all_hosts,
                     s.label.as_str(),
                 )
             })
@@ -296,9 +302,10 @@ mod tests {
         assert_eq!(
             seen,
             vec![
-                ("bsr", None, 1, "無隊長"),
-                ("new", None, 0, "預備隊長（未經指定或選出）"),
-                ("tools", Some("nuc/persona"), 2, "隊長（監督指定）"),
+                ("bsr", None, 1, 1, "無隊長"),
+                ("new", None, 0, 0, "預備隊長（未經指定或選出）"),
+                // mac's row is disabled: counted in all, not in the enabled
+                ("tools", Some("nuc/persona"), 2, 3, "隊長（監督指定）"),
             ]
         );
         assert_eq!(view.host_coordinators.len(), 1);
@@ -360,7 +367,14 @@ mod tests {
         for squad in json["squads"].as_array().unwrap() {
             assert_eq!(
                 keys(squad),
-                ["captain", "flagship", "hosts", "label", "squad"]
+                [
+                    "all_hosts",
+                    "captain",
+                    "flagship",
+                    "hosts",
+                    "label",
+                    "squad"
+                ]
             );
         }
         assert_eq!(json["squads"][0]["captain"], Value::Null);
