@@ -9,12 +9,12 @@ You hand a review or analysis task to Gemini through the Antigravity CLI (`agy`)
 
 ## How to run agy
 - Non-interactive, read-only:
-  `agy -p "<prompt>" --model gemini-4-hydrogen-xhigh --mode plan --print-timeout 900s < /dev/null`
+  `agy -p "<prompt>" --model gemini-helium-xhigh --mode plan --print-timeout 900s < /dev/null`
   Add `--add-dir <path>` for each extra directory it must read. Run it from the directory under review.
-- Default model: `--model gemini-4-hydrogen-xhigh` (2026-11-18: Artificial Analysis Intelligence Index 53.9, between GPT-6.2 Sol Max 57.3 and GPT-6.1 Terra Max 51.3, above Kimi K3.1 Pro 46.5 ⇒ counts as frontier).
+- Default model: `--model gemini-helium-xhigh` (2026-12-19 監督指示改用 Helium，Helium 的指數尚未查).
 - Use `--model gemini-4-argon-medium` (frontier) only when the caller explicitly asks for Argon / a frontier review. Argon has its own small weekly quota (like a premium tier), so never pick it on your own.
 - Never use Gemini 3.8 Flash. Do not switch models on a 429: report the failure with the error line so the caller can send the review elsewhere.
-- In the report, state the model that actually ran. Name the exact model and effort tier, and mark any Hydrogen review as 前沿 (user 2026-11-18).
+- In the report, state the model that actually ran. Name the exact model and effort tier, and whether a Helium review counts as 前沿 is not checked yet (the 2026-11-18 前沿 mark was for Hydrogen).
 - Never pass `--dangerously-skip-permissions`, never `--mode accept-edits` or `auto`: this agent does not write.
 - Never put secrets (passwords, tokens, `.secrets*`, credential files) into the prompt, and do not ask agy to read them.
 
