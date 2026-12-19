@@ -96,6 +96,7 @@ fn tool_info(
         path: None,
         logged_in,
         login_expires_at: login_expires_at.map(str::to_owned),
+        login_probe: None,
     }
 }
 
@@ -436,6 +437,8 @@ fn claudecat_command(home: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
     cmd.env("CORT_BIN", present_cort(home));
     cmd.env("CLAUDECAT_FLEET_AUTOPUSH", "0");
+    // the developer's own wrangler login is never where a test looks
+    cmd.env_remove("XDG_CONFIG_HOME");
     cmd
 }
 
@@ -16364,7 +16367,11 @@ echo '{report}'
 
 fn wrangler_inventory(path: &str) -> claudecat::fleet_tools::Tools {
     let mut tools = known_tools();
-    let mut wrangler = tool_info(Some("4.85.0"), Some(true), Some("2020-01-02T03:04:05.123Z"));
+    let mut wrangler = tool_info(
+        Some("4.85.0"),
+        Some(false),
+        Some("2020-01-02T03:04:05.123Z"),
+    );
     wrangler.path = Some(path.into());
     tools.wrangler = Some(wrangler);
     tools
@@ -16471,6 +16478,119 @@ fn wrangler_expiry_surfaces_in_tools_and_patrol_without_hiding_ensure_failures()
     assert_eq!(code(&o), 1);
     assert!(text(&o.stdout).contains("EXPIRED"));
     assert_ne!(said_of(&rig.result(), "gpu").unwrap().0, json!("attention"));
+}
+
+#[test]
+fn an_unverified_wrangler_login_is_only_shown_and_an_invalid_one_is_patrols_attention() {
+    use claudecat::fleet_tools::{LoginProbe, ProbeResult};
+    let rig = PatrolRig::new();
+    rig.host(&this_host(), "u@me");
+    let row = |probe: Option<ProbeResult>| {
+        let mut tools = wrangler_inventory("/x");
+        let wrangler = tools.wrangler.as_mut().unwrap();
+        wrangler.logged_in = Some(true);
+        wrangler.login_probe = probe.map(|result| LoginProbe {
+            at: "2026-02-03T04:05:06Z".into(),
+            result,
+        });
+        tools
+    };
+    rig.host("gpu", "u@gpu");
+    put_row_tools(&rig.db, "gpu", 1, Some(row(None)));
+    rig.session("gpu", "work", 1);
+    assert_eq!(code(&rig.assign(".", "gpu")), 0);
+    let out = text(&rig.run(&["fleet", "tools"]).stdout);
+    assert!(out.contains("gpu: Wrangler login unverified"), "{out}");
+    let json: Value =
+        serde_json::from_slice(&rig.run(&["fleet", "tools", "--json"]).stdout).unwrap();
+    assert!(json[0]["wrangler_attention"].is_null(), "{json}");
+    assert!(json[0]["wrangler_unverified"]
+        .as_str()
+        .unwrap()
+        .contains("unverified"));
+    let out = text(&rig.run(&["fleet", "patrol"]).stdout);
+    assert!(!out.contains("Wrangler"), "{out}");
+    assert_ne!(said_of(&rig.result(), "gpu").unwrap().0, json!("attention"));
+
+    rig.db
+        .conn
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM claudecat_fleet WHERE host = 'gpu'", [])
+        .unwrap();
+    put_row_tools(&rig.db, "gpu", 1, Some(row(Some(ProbeResult::Invalid))));
+    let out = text(&rig.run(&["fleet", "tools"]).stdout);
+    assert!(out.contains("gpu: Wrangler login INVALID"), "{out}");
+    let json: Value =
+        serde_json::from_slice(&rig.run(&["fleet", "tools", "--json"]).stdout).unwrap();
+    assert!(json[0]["wrangler_attention"]
+        .as_str()
+        .unwrap()
+        .contains("2026-02-03"));
+    assert!(json[0]["wrangler_unverified"].is_null(), "{json}");
+    let out = text(&rig.run(&["fleet", "patrol"]).stdout);
+    assert!(
+        out.contains("gpu: attention") && out.contains("wrangler login"),
+        "{out}"
+    );
+}
+
+#[test]
+fn push_asks_an_expired_wrangler_login_once_and_tells_the_answer_without_the_email() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".wrangler/config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("default.toml"),
+        "refresh_token = \"SECRET-REFRESH\"\nexpiration_time = \"2020-01-02T03:04:05Z\"\n",
+    )
+    .unwrap();
+    let bin = home.path().join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_program(
+        &bin.join("wrangler"),
+        "#!/bin/sh\n[ \"$1\" = --version ] && { echo 4.173.1; exit 0; }\n\
+         echo x >> \"$HOME/whoami-calls\"\necho 'owner@example.com'\n\
+         echo 'You are not authenticated. Please run `wrangler login`.'\n",
+    );
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let s = stub(vec![], 200);
+    let push = || {
+        claudecat_command(home.path())
+            .args(["fleet", "push"])
+            .env("CLAUDECAT_FLEET_URL", &s.url)
+            .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+            .env("CLAUDECAT_DATA_DIR", home.path().join("data"))
+            .env("CLAUDECAT_GATE_DIR", home.path().join("gate"))
+            .env("CLAUDECAT_TEST_SEAMS", "1")
+            .env("HOME", home.path())
+            .env("PATH", &path)
+            .output()
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let o = push();
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        assert!(!text(&o.stdout).contains("example.com"));
+        assert!(!text(&o.stderr).contains("example.com"));
+    }
+    let calls = std::fs::read_to_string(home.path().join("whoami-calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1);
+    let reqs = s.requests.lock().unwrap();
+    for req in reqs.iter() {
+        let sent = req.1.to_string();
+        assert!(!sent.contains("example.com") && !sent.contains("SECRET-REFRESH"));
+    }
+    let payload: Value = serde_json::from_str(
+        reqs.last().unwrap().1["requests"][1]["stmt"]["args"][2]["value"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        payload["tools"]["wrangler"]["login_probe"]["result"],
+        "invalid"
+    );
 }
 
 #[test]

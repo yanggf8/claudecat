@@ -148,6 +148,9 @@ pub fn push_with(timeout_secs: u64, in_process: bool) -> i32 {
         }
     };
     let refresh_sleep = effective_refresh(in_process, automatic);
+    // Before collecting and outside its deadline (at most once a day, see there), so the
+    // answer is on the row this very push writes.
+    crate::fleet_tools::probe_wrangler_login();
     match push_run(
         timeout_secs,
         config,
@@ -1982,8 +1985,11 @@ fn show_tools(rows: &[Summary], json: bool, filtered: bool) -> i32 {
             .iter()
             .map(|row| {
                 let mut value = serde_json::json!(row);
-                if let Some(note) = crate::fleet_wrangler::expiry(row.tools.as_ref(), now) {
-                    value["wrangler_attention"] = note.into();
+                use crate::fleet_wrangler::LoginNote;
+                match crate::fleet_wrangler::expiry(row.tools.as_ref(), now) {
+                    Some(LoginNote::Attention(note)) => value["wrangler_attention"] = note.into(),
+                    Some(LoginNote::Unverified(note)) => value["wrangler_unverified"] = note.into(),
+                    None => {}
                 }
                 value
             })

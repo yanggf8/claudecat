@@ -1463,6 +1463,7 @@ mod tests {
                     path: None,
                     logged_in: Some(true),
                     login_expires_at: None,
+                    login_probe: None,
                 }),
                 turso: None,
                 wrangler: Some(ToolInfo {
@@ -1470,6 +1471,7 @@ mod tests {
                     path: None,
                     logged_in: None,
                     login_expires_at: None,
+                    login_probe: None,
                 }),
                 cort: None,
                 agy: Some(Some(ToolInfo {
@@ -1477,6 +1479,7 @@ mod tests {
                     path: None,
                     logged_in: None,
                     login_expires_at: None,
+                    login_probe: None,
                 })),
             }),
             ..snap
@@ -1512,6 +1515,7 @@ mod tests {
                     path: None,
                     logged_in: None,
                     login_expires_at: None,
+                    login_probe: None,
                 })),
             ),
         ] {

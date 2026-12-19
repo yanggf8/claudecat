@@ -19,6 +19,11 @@
 //! wrangler probes read a credential file only to take a bool and an expiry date out of it. No
 //! token value is ever stored in a `ToolInfo`, let alone serialized.
 //!
+//! One probe does more than read: wrangler's `expiration_time` is its access token's, about an
+//! hour, renewed by itself on the next use, so a past date says nothing of an idle machine.
+//! There `fleet push` runs `wrangler whoami`, at most once a day (`probe_wrangler_login`), and
+//! keeps only valid, invalid or unknown and when -- the output, with its email, is dropped.
+//!
 //! For turso the bool tracks token presence, not the JWT `exp`: 2026-12-08 ssh probes found four
 //! machines whose token `exp` was up to a month past yet `turso db list` still exited 0, so
 //! acceptance does not follow JWT exp and the decoded date is informational only.
@@ -51,6 +56,54 @@ pub struct ToolInfo {
     /// When the login expires (RFC 3339 UTC), where the tool's own files tell it. Never a token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_expires_at: Option<String>,
+    /// What running the tool itself last said of the login (`wrangler whoami`, and only for
+    /// wrangler): `None` where it was not asked, or what it said no longer counts. A row of a
+    /// build before this field has no such key and reads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_probe: Option<LoginProbe>,
+}
+
+/// One answer of the tool about its login and when it was asked (RFC 3339 UTC). The answer
+/// alone: nothing of what the tool printed is kept.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LoginProbe {
+    pub at: String,
+    pub result: ProbeResult,
+}
+
+/// `unknown` is "cannot tell", never "invalid"; a word of a later build reads as it too.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProbeResult {
+    Valid,
+    Invalid,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Which platform's default config directory wrangler uses, a value so both are tested on one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Platform {
+    Linux,
+    MacOs,
+}
+
+impl Platform {
+    fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Linux
+        }
+    }
+
+    /// The default config directory, below home.
+    fn config_dir(self) -> &'static str {
+        match self {
+            Self::Linux => ".config",
+            Self::MacOs => "Library/Preferences",
+        }
+    }
 }
 
 /// The tools every machine depends on, as one machine reports them. A tool that is `None` here is
@@ -181,6 +234,19 @@ pub(crate) fn collect_tools_within(budget: Duration) -> Option<Tools> {
         budget.min(TOTAL_BUDGET).saturating_sub(begin.elapsed()),
     );
     tools.cort = Some(cort);
+    // What the last `whoami` said, from the data directory: collecting never runs it.
+    if let Some(wrangler) = tools.wrangler.as_mut() {
+        if wrangler.logged_in == Some(true) {
+            wrangler.login_probe = wrangler_config_path(
+                home.as_deref(),
+                xdg_config_home.as_deref(),
+                Platform::current(),
+            )
+            .and_then(|login| {
+                cached_wrangler_probe(&probe_state_path(), &login, crate::gate::unix_now())
+            });
+        }
+    }
     Some(tools)
 }
 
@@ -425,6 +491,7 @@ pub(crate) fn collect_tools_with_program_path(
         path: resolved_path(&codex_program),
         logged_in: codex_logged_in,
         login_expires_at: None,
+        login_probe: None,
     });
     let turso = turso_version.map(|version| {
         let (logged_in, login_expires_at) = if version.is_some() {
@@ -437,6 +504,7 @@ pub(crate) fn collect_tools_with_program_path(
             path: resolved_path(&turso_program),
             logged_in,
             login_expires_at,
+            login_probe: None,
         }
     });
     let wrangler = wrangler_version.map(|version| {
@@ -450,6 +518,7 @@ pub(crate) fn collect_tools_with_program_path(
             path: resolved_path(&wrangler_program),
             logged_in,
             login_expires_at,
+            login_probe: None,
         }
     });
     // `agy` has no login probe to ask after its version: `logged_in` stays untold, never a guess.
@@ -458,6 +527,7 @@ pub(crate) fn collect_tools_with_program_path(
         path: resolved_path(&agy_program),
         logged_in: None,
         login_expires_at: None,
+        login_probe: None,
     });
     Tools {
         codex,
@@ -809,16 +879,24 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Where wrangler's config file is read from: under an absolute `xdg_config_home` where one is
-/// in effect (`$XDG_CONFIG_HOME/.wrangler/config/default.toml`), else under `home`
-/// (`~/.config/.wrangler/config/default.toml`). A relative `xdg_config_home` is ignored -- it
-/// names no place this collector can tell a config from. `None` where neither place can be named.
-fn wrangler_config_path(home: Option<&Path>, xdg_config_home: Option<&Path>) -> Option<PathBuf> {
-    let base = match xdg_config_home.filter(|p| p.is_absolute()) {
-        Some(xdg) => xdg.to_path_buf(),
-        None => home?.join(".config"),
+/// Where wrangler's config file is read from, in wrangler's own order (`getGlobalConfigPath`):
+/// `~/.wrangler` where that is a directory -- then there alone, a login file or not -- else
+/// `.wrangler` under an absolute `xdg_config_home`, else under the platform's config directory
+/// (`~/.config` on Linux, `~/Library/Preferences` on macOS; wrangler's xdg-app-paths takes
+/// `XDG_CONFIG_HOME` on both). A relative `xdg_config_home` is ignored -- it names no place
+/// this collector can tell a config from. `None` where no place can be named.
+fn wrangler_config_path(
+    home: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    platform: Platform,
+) -> Option<PathBuf> {
+    let legacy = home.map(|h| h.join(".wrangler")).filter(|dir| dir.is_dir());
+    let dir = match (legacy, xdg_config_home.filter(|p| p.is_absolute())) {
+        (Some(dir), _) => dir,
+        (None, Some(xdg)) => xdg.join(".wrangler"),
+        (None, None) => home?.join(platform.config_dir()).join(".wrangler"),
     };
-    Some(base.join(".wrangler/config/default.toml"))
+    Some(dir.join("config/default.toml"))
 }
 
 /// Wrangler's login, from its config file alone: no subprocess, no network. Logged in is a
@@ -832,10 +910,15 @@ fn wrangler_login(
     home: Option<&Path>,
     xdg_config_home: Option<&Path>,
 ) -> (Option<bool>, Option<String>) {
-    let Some(path) = wrangler_config_path(home, xdg_config_home) else {
-        return (None, None);
-    };
-    let bytes = match std::fs::read(&path) {
+    match wrangler_config_path(home, xdg_config_home, Platform::current()) {
+        Some(path) => read_wrangler_login(&path),
+        None => (None, None),
+    }
+}
+
+/// `wrangler_login` of the one file.
+fn read_wrangler_login(path: &Path) -> (Option<bool>, Option<String>) {
+    let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(_) => return (None, None),
     };
@@ -876,6 +959,216 @@ fn unquote(value: &str) -> &str {
         }
     }
     value
+}
+
+/// What one `wrangler whoami` may take, apart from every other probe's budget. Long on
+/// purpose: killed midway, the refresh token it has just been issued can be lost. Wrangler gives
+/// its own token request up after 30 s (`TOKEN_REQUEST_TIMEOUT_MS`), so past that, and its
+/// start, the new token is written or there is none.
+pub(crate) const LOGIN_PROBE_BUDGET: Duration = Duration::from_secs(45);
+/// How long one answer -- valid, invalid or cannot tell -- stands before wrangler is asked again.
+const LOGIN_PROBE_EVERY_SECS: u64 = 24 * 60 * 60;
+const PROBE_SHELL: &str = "/bin/sh";
+/// The script of one `whoami`: in home (`$1`), with the `PATH` wrangler's own directory leads
+/// (`$2`), without the variables that would answer for another login than the file's (API
+/// credentials, another profile, another API), stderr with stdout as wrangler says its
+/// failures there. Its debug lines are asked for, as they alone tell the HTTP status of a failed
+/// refresh, and its own log file is off: that would keep the email on disk. Nothing from a file
+/// or Turso is in the script itself.
+const PROBE_SCRIPT: &str = "cd \"$1\" || exit 1; PATH=\"$2\"; export PATH; \
+    unset CLOUDFLARE_API_TOKEN CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL CF_API_TOKEN CF_API_KEY \
+    CF_EMAIL CLOUDFLARE_AUTH_PROFILE CLOUDFLARE_API_BASE_URL CF_API_BASE_URL; \
+    WRANGLER_WRITE_LOGS=false; WRANGLER_LOG=debug; export WRANGLER_WRITE_LOGS WRANGLER_LOG; \
+    exec \"$3\" whoami 2>&1";
+
+fn wrangler_probe_args(home: &Path, path: &std::ffi::OsStr, program: &str) -> Vec<String> {
+    [
+        "-c",
+        PROBE_SCRIPT,
+        "sh",
+        &home.to_string_lossy(),
+        &path.to_string_lossy(),
+        program,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// What a `whoami` run says of the login, from wrangler 4.173.1's own words alone (compared
+/// with every run of whitespace as one space, as wrangler wraps its errors). Invalid only
+/// where it says there is no login, or the auth server itself refused the refresh token (HTTP
+/// 400 or 401): wrangler has the same words for a refresh that met a 5xx or a challenge page,
+/// which says nothing of the login. An auth server that could not be reached, a timeout, a
+/// start that failed and any other words are unknown too.
+/// The output holds the account's email: it is read here and dropped.
+fn whoami_result(outcome: &BoundedOutcome) -> ProbeResult {
+    let BoundedOutcome::Ran(status, out) = outcome else {
+        return ProbeResult::Unknown;
+    };
+    let said = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let says = |words: &str| said.contains(words);
+    let refresh_failed = says("Your auth token has expired and could not be refreshed, and the environment is non-interactive.");
+    let no_login = says("You are not authenticated. Please run `wrangler login`.")
+        || says("Could not authenticate because no credentials were found");
+    // the debug line of a token request that was answered, but not with success
+    let answered = said.split("Failed to fetch auth token: ").nth(1);
+    let refused = answered.map(|rest| rest.starts_with("400") || rest.starts_with("401"));
+    if refresh_failed || no_login {
+        match refused {
+            Some(true) => ProbeResult::Invalid,
+            None if !refresh_failed => ProbeResult::Invalid,
+            _ => ProbeResult::Unknown,
+        }
+    } else if status.success() && says("You are logged in with ") {
+        ProbeResult::Valid
+    } else {
+        ProbeResult::Unknown
+    }
+}
+
+/// The last answer as kept in the data directory: when (unix seconds) and what, and the login
+/// file it was about, with that file's modification time before wrangler was started.
+#[derive(Serialize, Deserialize)]
+struct KeptProbe {
+    at: u64,
+    result: ProbeResult,
+    login: PathBuf,
+    written: Option<u64>,
+}
+
+/// When a file was last written, in unix nanoseconds: a login in the same second as a probe is
+/// still another one.
+fn written_nanos(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let since = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_nanos()).ok()
+}
+
+/// The kept answer, where it still counts: about this very login file, asked within the last day
+/// (one from the future is a changed clock and does not count), and not an `invalid` of a file
+/// written since wrangler was started -- the owner has logged in. A `valid` outlives a newer
+/// file, as asking renews the file.
+fn cached_wrangler_probe(state: &Path, login: &Path, now: u64) -> Option<LoginProbe> {
+    let kept: KeptProbe = serde_json::from_slice(&std::fs::read(state).ok()?).ok()?;
+    if kept.login != login || now.checked_sub(kept.at)? >= LOGIN_PROBE_EVERY_SECS {
+        return None;
+    }
+    if kept.result == ProbeResult::Invalid && written_nanos(login) != kept.written {
+        return None;
+    }
+    Some(LoginProbe {
+        at: crate::fleet::rfc3339_utc(kept.at),
+        result: kept.result,
+    })
+}
+
+/// What the probe is run from, so a test decides every one of them.
+struct ProbeSetup<'a> {
+    home: &'a Path,
+    xdg_config_home: Option<&'a Path>,
+    path: Option<&'a std::ffi::OsStr>,
+    state: &'a Path,
+    platform: Platform,
+}
+
+/// Ask wrangler about its login where the file cannot say: it holds a refresh token, its
+/// access token's time is past, and no answer of the last day stands. The attempt is written
+/// down (as unknown) before wrangler is started and nothing is started where it cannot be, so
+/// no failure makes it run twice a day.
+fn probe_wrangler_login_with(
+    runner: &dyn Fn(&str, &[&str], Duration) -> BoundedOutcome,
+    setup: &ProbeSetup,
+    now: u64,
+) {
+    let Some(login) = wrangler_config_path(Some(setup.home), setup.xdg_config_home, setup.platform)
+    else {
+        return;
+    };
+    let (Some(true), Some(expires)) = read_wrangler_login(&login) else {
+        return;
+    };
+    if !crate::fleet_wrangler::expires_at(&expires).is_some_and(|at| at <= now)
+        || cached_wrangler_probe(setup.state, &login, now).is_some()
+    {
+        return;
+    }
+    let program = tool_program("wrangler", setup.path, Some(setup.home));
+    if !Path::new(&program).is_absolute() {
+        return;
+    }
+    // Two pushes at once ask once. The data directory may not be there yet.
+    if let Some(dir) = setup.state.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+    }
+    let Ok(Some(_lock)) = crate::fleet_ensure::take_lock(&setup.state.with_extension("lock"))
+    else {
+        return;
+    };
+    if cached_wrangler_probe(setup.state, &login, now).is_some() {
+        return;
+    }
+    let written = written_nanos(&login);
+    let keep = |result: ProbeResult| {
+        let kept = KeptProbe {
+            at: now,
+            result,
+            login: login.clone(),
+            written,
+        };
+        serde_json::to_string(&kept)
+            .ok()
+            .and_then(|text| crate::data_dir::write_atomic(setup.state, &text).ok())
+    };
+    if keep(ProbeResult::Unknown).is_none() {
+        return;
+    }
+    let path = path_for_program(&program, setup.path);
+    let args = wrangler_probe_args(setup.home, &path, &program);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let _ = keep(whoami_result(&runner(
+        PROBE_SHELL,
+        &args,
+        LOGIN_PROBE_BUDGET,
+    )));
+}
+
+fn probe_state_path() -> PathBuf {
+    crate::data_dir::data_dir().join("wrangler-login-probe.json")
+}
+
+/// This process's home, where it is absolute.
+fn absolute_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// `probe_wrangler_login_with` on this machine, for `fleet push` to run before it collects:
+/// outside collecting's deadline, so it takes nothing from any other probe. It goes to the
+/// network and may rewrite wrangler's login file (the refreshed token).
+pub(crate) fn probe_wrangler_login() {
+    // a fixture's `/proc`: the collector tells no tools, so none are asked
+    if std::env::var_os("CLAUDECAT_PROC_ROOT").is_some() {
+        return;
+    }
+    let Some(home) = absolute_home() else {
+        return;
+    };
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+    let path = std::env::var_os("PATH");
+    probe_wrangler_login_with(
+        &|program, args, budget| run_bounded(program, args, budget),
+        &ProbeSetup {
+            home: &home,
+            xdg_config_home: xdg.as_deref(),
+            path: path.as_deref(),
+            state: &probe_state_path(),
+            platform: Platform::current(),
+        },
+        crate::gate::unix_now(),
+    );
 }
 
 #[cfg(test)]
@@ -964,7 +1257,10 @@ mod tests {
     fn wrangler_home(toml: Option<&str>) -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();
         if let Some(toml) = toml {
-            let dir = home.path().join(".config/.wrangler/config");
+            let dir = home
+                .path()
+                .join(Platform::current().config_dir())
+                .join(".wrangler/config");
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("default.toml"), toml).unwrap();
         }
@@ -1101,6 +1397,7 @@ mod tests {
                     path: None,
                     logged_in: None,
                     login_expires_at: None,
+                    login_probe: None,
                 }),
                 "not probed is unknown, not absent"
             );
@@ -1112,6 +1409,7 @@ mod tests {
                 path: None,
                 logged_in: None,
                 login_expires_at: None,
+                login_probe: None,
             })),
             "agy too is told, and unknown rather than absent"
         );
@@ -1306,6 +1604,7 @@ mod tests {
                 path: None,
                 logged_in: None,
                 login_expires_at: None,
+                login_probe: None,
             }),
             turso: None,
             wrangler: Some(ToolInfo {
@@ -1313,6 +1612,7 @@ mod tests {
                 path: None,
                 logged_in: Some(true),
                 login_expires_at: Some("2027-01-02T03:04:05Z".into()),
+                login_probe: None,
             }),
             cort: None,
             agy: Some(None),
@@ -1358,6 +1658,7 @@ mod tests {
                 path: None,
                 logged_in: None,
                 login_expires_at: None,
+                login_probe: None,
             })),
             ..tools
         };
@@ -1993,6 +2294,7 @@ mod tests {
                 path: Some(local.to_string_lossy().into_owned()),
                 logged_in: None,
                 login_expires_at: None,
+                login_probe: None,
             })),
             "the hung agy itself is a probe that failed, not absent"
         );
@@ -2039,27 +2341,31 @@ mod tests {
         let xdg = tempfile::tempdir().unwrap();
         // an absolute XDG_CONFIG_HOME is the base, ahead of `~/.config`
         assert_eq!(
-            wrangler_config_path(Some(home.path()), Some(xdg.path())),
+            wrangler_config_path(Some(home.path()), Some(xdg.path()), Platform::Linux),
             Some(xdg.path().join(".wrangler/config/default.toml"))
         );
         // a relative one is not a place a config can be told from: it is ignored
         assert_eq!(
-            wrangler_config_path(Some(home.path()), Some(Path::new("relative/xdg"))),
+            wrangler_config_path(
+                Some(home.path()),
+                Some(Path::new("relative/xdg")),
+                Platform::Linux
+            ),
             Some(home.path().join(".config/.wrangler/config/default.toml"))
         );
         // unset: `~/.config`, as before
         assert_eq!(
-            wrangler_config_path(Some(home.path()), None),
+            wrangler_config_path(Some(home.path()), None, Platform::Linux),
             Some(home.path().join(".config/.wrangler/config/default.toml"))
         );
         // no home and an absolute XDG: the XDG place still answers; neither: nothing to read
         assert_eq!(
-            wrangler_config_path(None, Some(xdg.path())),
+            wrangler_config_path(None, Some(xdg.path()), Platform::Linux),
             Some(xdg.path().join(".wrangler/config/default.toml"))
         );
-        assert_eq!(wrangler_config_path(None, None), None);
+        assert_eq!(wrangler_config_path(None, None, Platform::Linux), None);
         assert_eq!(
-            wrangler_config_path(None, Some(Path::new("relative/xdg"))),
+            wrangler_config_path(None, Some(Path::new("relative/xdg")), Platform::Linux),
             None
         );
     }
@@ -2396,5 +2702,333 @@ mod tests {
                 ssh_check_command().as_str(),
             ]
         );
+    }
+
+    #[test]
+    fn wrangler_home_dir_wins_over_the_platform_config_even_without_a_login_file() {
+        let home = tempfile::tempdir().unwrap();
+        let xdg = tempfile::tempdir().unwrap();
+        let file = |dir: &str| home.path().join(dir).join("config/default.toml");
+        fs::create_dir_all(home.path().join(".wrangler")).unwrap();
+        for platform in [Platform::Linux, Platform::MacOs] {
+            assert_eq!(
+                wrangler_config_path(Some(home.path()), Some(xdg.path()), platform),
+                Some(file(".wrangler"))
+            );
+        }
+        // both places hold a login, the old one long expired: `~/.wrangler` is the one read
+        for (dir, expires) in [
+            (".wrangler", "2027-01-02T03:04:05Z"),
+            (".config/.wrangler", "2020-01-02T03:04:05Z"),
+        ] {
+            fs::create_dir_all(home.path().join(dir).join("config")).unwrap();
+            fs::write(
+                file(dir),
+                format!("refresh_token = \"t\"\nexpiration_time = \"{expires}\"\n"),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            wrangler_login(Some(home.path()), None).1.as_deref(),
+            Some("2027-01-02T03:04:05Z")
+        );
+    }
+
+    #[test]
+    fn a_wrangler_home_that_is_a_file_is_not_used_and_each_platform_has_its_default() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join(".wrangler"), "").unwrap();
+        assert_eq!(
+            wrangler_config_path(Some(home.path()), None, Platform::Linux),
+            Some(home.path().join(".config/.wrangler/config/default.toml"))
+        );
+        assert_eq!(
+            wrangler_config_path(Some(home.path()), None, Platform::MacOs),
+            Some(
+                home.path()
+                    .join("Library/Preferences/.wrangler/config/default.toml")
+            )
+        );
+        let xdg = Path::new("/xdg");
+        assert_eq!(
+            wrangler_config_path(Some(home.path()), Some(xdg), Platform::MacOs),
+            Some(xdg.join(".wrangler/config/default.toml"))
+        );
+    }
+
+    const NOT_AUTHENTICATED: &str =
+        "Getting User settings...\nYou are not authenticated. Please run `wrangler login`.\n";
+    const LOGGED_IN: &str =
+        "👋 You are logged in with an OAuth Token, associated with the email owner@example.com.\n";
+
+    fn ran(success: bool, out: &str) -> BoundedOutcome {
+        BoundedOutcome::Ran(status_of(success), out.to_owned())
+    }
+
+    #[test]
+    fn only_wranglers_own_words_say_valid_or_invalid() {
+        assert_eq!(whoami_result(&ran(true, LOGGED_IN)), ProbeResult::Valid);
+        let refused = |status: &str| {
+            format!("Failed to fetch auth token: {status}\nNot logged in. Your auth token has expired and could not be refreshed, and the\n  environment is non-interactive. Run `wrangler login`")
+        };
+        for said in [
+            NOT_AUTHENTICATED,
+            &refused("400 Bad Request"),
+            &refused("401 Unauthorized"),
+            "Not logged in. Could not authenticate because no credentials were found and the environment is non-interactive.",
+        ] {
+            for success in [true, false] {
+                assert_eq!(whoami_result(&ran(success, said)), ProbeResult::Invalid, "{said}");
+            }
+        }
+        for outcome in [
+            // the same words for an auth server in trouble, and where no status was told
+            ran(false, &refused("503 Service Unavailable")),
+            ran(false, &refused("403 Forbidden")),
+            ran(false, &refused("")),
+            ran(false, refused("").split_once('\n').unwrap().1),
+            ran(true, &format!("Failed to fetch auth token: 502 Bad Gateway\n{NOT_AUTHENTICATED}")),
+            ran(false, "Not logged in. Your auth token has expired and could not be refreshed because the Cloudflare auth server could not be reached."),
+            ran(false, "TypeError: fetch failed"),
+            ran(false, LOGGED_IN),
+            ran(true, "something new"),
+            ran(false, ""),
+            BoundedOutcome::Failed,
+            BoundedOutcome::NotFound,
+        ] {
+            assert_eq!(whoami_result(&outcome), ProbeResult::Unknown, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn the_probe_child_gets_no_overriding_credentials_and_runs_in_home() {
+        let home = tempfile::tempdir().unwrap();
+        let program = home.path().join("wrangler");
+        crate::fleet_tmux::write_program(
+            &program,
+            "#!/bin/sh\npwd -P\necho \"args=$*\"\necho \"PATH=$PATH\"\nenv\necho on-stderr >&2\ncat\n",
+        );
+        let names = [
+            "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_API_KEY",
+            "CLOUDFLARE_EMAIL",
+            "CF_API_TOKEN",
+            "CF_API_KEY",
+            "CF_EMAIL",
+            "CLOUDFLARE_AUTH_PROFILE",
+            "CLOUDFLARE_API_BASE_URL",
+            "CF_API_BASE_URL",
+        ];
+        let args = wrangler_probe_args(
+            home.path(),
+            std::ffi::OsStr::new("/usr/bin:/bin"),
+            &program.to_string_lossy(),
+        );
+        let mut command = Command::new(PROBE_SHELL);
+        command.args(&args).stdin(std::process::Stdio::null());
+        for name in names {
+            command.env(name, "leaked-value");
+        }
+        command.env("WRANGLER_WRITE_LOGS", "true");
+        let out = String::from_utf8(command.output().unwrap().stdout).unwrap();
+        let cwd = home.path().canonicalize().unwrap();
+        assert_eq!(out.lines().next(), cwd.to_str(), "{out}");
+        assert!(out.contains("args=whoami\n"), "{out}");
+        assert!(out.contains("PATH=/usr/bin:/bin\n"), "{out}");
+        assert!(out.contains("on-stderr"), "stderr is read too: {out}");
+        assert!(!out.contains("leaked-value"), "{out}");
+        // wrangler's own log file would keep the email
+        assert!(out.contains("WRANGLER_WRITE_LOGS=false\n"), "{out}");
+        assert!(out.contains("WRANGLER_LOG=debug\n"), "{out}");
+    }
+
+    struct ProbeRig {
+        home: tempfile::TempDir,
+        clock: std::cell::Cell<u64>,
+        calls: std::cell::Cell<u32>,
+        /// The owner logs in while wrangler runs: the file's new modification time.
+        login_meanwhile: std::cell::Cell<Option<u64>>,
+    }
+
+    impl ProbeRig {
+        /// A login whose access token expired long before `NOW`, its file older than that.
+        fn new(toml: &str) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let program = home.path().join(".local/bin/wrangler");
+            fs::create_dir_all(program.parent().unwrap()).unwrap();
+            fs::write(&program, "never run: the runner is a fake").unwrap();
+            let rig = Self {
+                home,
+                clock: std::cell::Cell::new(NOW),
+                calls: std::cell::Cell::new(0),
+                login_meanwhile: std::cell::Cell::new(None),
+            };
+            rig.login(toml, NOW - 100);
+            rig
+        }
+        fn login_path(&self) -> PathBuf {
+            self.home.path().join(".wrangler/config/default.toml")
+        }
+        fn state(&self) -> PathBuf {
+            self.home.path().join("data/wrangler-login-probe.json")
+        }
+        fn login(&self, toml: &str, mtime: u64) {
+            fs::create_dir_all(self.login_path().parent().unwrap()).unwrap();
+            fs::write(self.login_path(), toml).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(self.login_path())
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(mtime))
+                .unwrap();
+        }
+        fn probe(&self, answer: &BoundedOutcome) {
+            probe_wrangler_login_with(
+                &|program, args, budget| {
+                    self.calls.set(self.calls.get() + 1);
+                    // written down before wrangler is started: a run cut short counts too
+                    assert_eq!(self.cached(), Some(ProbeResult::Unknown));
+                    assert_eq!(program, PROBE_SHELL);
+                    assert!(args.last().is_some_and(|p| p.ends_with("/wrangler")));
+                    // wrangler's own 30 s for the token request ends first
+                    assert!(budget >= Duration::from_secs(40));
+                    if let Some(mtime) = self.login_meanwhile.take() {
+                        self.login(EXPIRED_LOGIN, mtime);
+                    }
+                    answer.clone()
+                },
+                &ProbeSetup {
+                    home: self.home.path(),
+                    xdg_config_home: None,
+                    path: None,
+                    state: &self.state(),
+                    platform: Platform::Linux,
+                },
+                self.clock.get(),
+            );
+        }
+        fn cached(&self) -> Option<ProbeResult> {
+            cached_wrangler_probe(&self.state(), &self.login_path(), self.clock.get())
+                .map(|p| p.result)
+        }
+    }
+
+    const EXPIRED_LOGIN: &str =
+        "refresh_token = \"secret-refresh\"\nexpiration_time = \"2020-01-02T03:04:05.000Z\"\n";
+
+    #[test]
+    fn the_probe_runs_only_for_an_expired_login_with_a_refresh_token() {
+        for toml in [
+            "refresh_token = \"t\"\nexpiration_time = \"2099-01-02T03:04:05Z\"\n",
+            "refresh_token = \"\"\nexpiration_time = \"2020-01-02T03:04:05Z\"\n",
+            "expiration_time = \"2020-01-02T03:04:05Z\"\n",
+            "refresh_token = \"t\"\n",
+            "refresh_token = \"t\"\nexpiration_time = \"soon\"\n",
+        ] {
+            let rig = ProbeRig::new(toml);
+            rig.probe(&ran(true, LOGGED_IN));
+            assert_eq!(rig.calls.get(), 0, "{toml}");
+            assert_eq!(rig.cached(), None, "{toml}");
+        }
+        let rig = ProbeRig::new(EXPIRED_LOGIN);
+        rig.probe(&ran(true, LOGGED_IN));
+        assert_eq!(rig.calls.get(), 1);
+        assert_eq!(rig.cached(), Some(ProbeResult::Valid));
+        let kept = fs::read_to_string(rig.state()).unwrap();
+        assert!(
+            !kept.contains("example.com") && !kept.contains("secret"),
+            "{kept}"
+        );
+    }
+
+    #[test]
+    fn every_answer_counts_once_a_day_and_is_reused_until_then() {
+        for (answer, result) in [
+            (ran(true, LOGGED_IN), ProbeResult::Valid),
+            (ran(true, NOT_AUTHENTICATED), ProbeResult::Invalid),
+            (BoundedOutcome::Failed, ProbeResult::Unknown),
+        ] {
+            let rig = ProbeRig::new(EXPIRED_LOGIN);
+            rig.probe(&answer);
+            rig.clock.set(NOW + 86_399);
+            rig.probe(&answer);
+            assert_eq!(rig.calls.get(), 1, "{result:?}");
+            assert_eq!(rig.cached(), Some(result));
+            rig.clock.set(NOW + 86_400);
+            assert_eq!(rig.cached(), None, "a day old says nothing");
+            rig.probe(&answer);
+            assert_eq!(rig.calls.get(), 2);
+        }
+    }
+
+    #[test]
+    fn a_new_login_drops_an_old_invalid_and_keeps_an_old_valid() {
+        for (answer, after) in [
+            (ran(true, NOT_AUTHENTICATED), None),
+            (ran(true, LOGGED_IN), Some(ProbeResult::Valid)),
+        ] {
+            let rig = ProbeRig::new(EXPIRED_LOGIN);
+            rig.probe(&answer);
+            rig.clock.set(NOW + 60);
+            rig.login(EXPIRED_LOGIN, NOW + 30);
+            assert_eq!(rig.cached(), after);
+            rig.probe(&answer);
+            assert_eq!(rig.calls.get(), if after.is_none() { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn an_invalid_is_dropped_by_a_login_in_the_same_second_or_while_wrangler_ran() {
+        let refused = ran(true, NOT_AUTHENTICATED);
+        let rig = ProbeRig::new(EXPIRED_LOGIN);
+        rig.probe(&refused);
+        assert_eq!(rig.cached(), Some(ProbeResult::Invalid));
+        fs::File::options()
+            .write(true)
+            .open(rig.login_path())
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::new(NOW - 100, 1_000))
+            .unwrap();
+        assert_eq!(rig.cached(), None, "the same second, another write");
+
+        let rig = ProbeRig::new(EXPIRED_LOGIN);
+        rig.login_meanwhile.set(Some(NOW - 1));
+        rig.probe(&refused);
+        assert_eq!(rig.cached(), None, "the refusal was of the login before");
+    }
+
+    #[test]
+    fn an_answer_is_about_the_one_login_file() {
+        for answer in [ran(true, NOT_AUTHENTICATED), ran(true, LOGGED_IN)] {
+            let rig = ProbeRig::new(EXPIRED_LOGIN);
+            rig.probe(&answer);
+            assert!(rig.cached().is_some());
+            let other = rig.home.path().join("other.toml");
+            fs::copy(rig.login_path(), &other).unwrap();
+            let written = fs::metadata(rig.login_path()).unwrap().modified().unwrap();
+            let file = fs::File::options().write(true).open(&other).unwrap();
+            file.set_modified(written).unwrap();
+            assert_eq!(cached_wrangler_probe(&rig.state(), &other, NOW), None);
+        }
+    }
+
+    #[test]
+    fn a_cached_answer_is_told_on_the_row_with_its_time_and_an_old_row_reads_without_one() {
+        let rig = ProbeRig::new(EXPIRED_LOGIN);
+        rig.probe(&ran(true, NOT_AUTHENTICATED));
+        let probe = cached_wrangler_probe(&rig.state(), &rig.login_path(), NOW).unwrap();
+        assert_eq!(probe.at, crate::fleet::rfc3339_utc(NOW));
+        let info: ToolInfo = serde_json::from_str(r#"{"logged_in":true}"#).unwrap();
+        assert_eq!(info.login_probe, None);
+        let told = ToolInfo {
+            login_probe: Some(probe),
+            ..info
+        };
+        let json = serde_json::to_string(&told).unwrap();
+        assert!(json.contains("\"result\":\"invalid\""), "{json}");
+        assert_eq!(serde_json::from_str::<ToolInfo>(&json).unwrap(), told);
+        // a later build's word is "cannot tell", not a row that cannot be read
+        let later = serde_json::from_str::<ToolInfo>(&json.replace("invalid", "revoked")).unwrap();
+        assert_eq!(later.login_probe.unwrap().result, ProbeResult::Unknown);
     }
 }

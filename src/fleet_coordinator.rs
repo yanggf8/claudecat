@@ -1908,6 +1908,7 @@ mod tests {
                 path: None,
                 logged_in: Some(false),
                 login_expires_at: None,
+                login_probe: None,
             }),
             turso: None,
             wrangler: None,
@@ -1923,6 +1924,7 @@ mod tests {
                 path: None,
                 logged_in: Some(true),
                 login_expires_at: None,
+                login_probe: None,
             }),
             ..tools
         };

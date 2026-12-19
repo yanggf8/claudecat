@@ -1084,7 +1084,10 @@ pub fn render_tools_table(rows: &[Summary]) -> String {
     }
     let now = crate::gate::unix_now();
     for row in sorted {
-        if let Some(note) = crate::fleet_wrangler::expiry(row.tools.as_ref(), now) {
+        use crate::fleet_wrangler::LoginNote;
+        if let Some(LoginNote::Attention(note) | LoginNote::Unverified(note)) =
+            crate::fleet_wrangler::expiry(row.tools.as_ref(), now)
+        {
             out.push_str(&format!(
                 "{}: {note}\n",
                 crate::fleet_sessions::printable(&row.host)
@@ -1471,6 +1474,7 @@ mod tests {
             path: None,
             logged_in,
             login_expires_at: login_expires_at.map(str::to_owned),
+            login_probe: None,
         }
     }
 

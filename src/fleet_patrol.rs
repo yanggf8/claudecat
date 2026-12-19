@@ -67,8 +67,9 @@ pub const REMOTE_COMMAND: &str = "sh -c \"exec \\\"$HOME/.cargo/bin/claudecat\\\
 pub const PUSH_COMMAND: &str = "sh -c \"exec \\\"$HOME/.cargo/bin/claudecat\\\" fleet push\"";
 /// The most one asked host may take to answer the push; past it the child and its process
 /// group are killed and reaped. All asked hosts run at the same time, so the whole step
-/// takes about this long, not the sum over hosts.
-pub const PUSH_TIMEOUT: Duration = Duration::from_secs(30);
+/// takes about this long, not the sum over hosts. Room for the push's own 10 s, the `wrangler
+/// whoami` it may run once a day before them (`fleet_tools::LOGIN_PROBE_BUDGET`) and the ssh.
+pub const PUSH_TIMEOUT: Duration = Duration::from_secs(75);
 /// The most one host may take; past it the child and its process group are killed.
 pub const HOST_TIMEOUT: Duration = Duration::from_secs(600);
 /// The round's budget. Once this much of `fleet patrol` has run (what it reads from Turso
@@ -2556,7 +2557,10 @@ pub fn cmd_run() -> i32 {
     // hide a failed ensure, change reachability or cause an extra dispatch.
     let now = crate::gate::unix_now();
     for snapshot in &snapshots {
-        let Some(note) = crate::fleet_wrangler::expiry(snapshot.snapshot.tools.as_ref(), now)
+        use crate::fleet_wrangler::LoginNote;
+        // an unverified login is no `attention`: the tools table alone says it
+        let Some(LoginNote::Attention(note)) =
+            crate::fleet_wrangler::expiry(snapshot.snapshot.tools.as_ref(), now)
         else {
             continue;
         };
@@ -7485,7 +7489,12 @@ mod tests {
     /// the round's margin.
     #[test]
     fn a_round_out_of_budget_asks_no_host_to_push() {
-        assert_eq!(PUSH_TIMEOUT, Duration::from_secs(30));
+        assert!(
+            PUSH_TIMEOUT
+                >= crate::fleet_tools::LOGIN_PROBE_BUDGET
+                    + Duration::from_secs(crate::fleet_cmd::DEFAULT_TIMEOUT_SECS + 10),
+            "a push that asks wrangler first still ends in time: {PUSH_TIMEOUT:?}"
+        );
         assert!(
             PUSH_TIMEOUT
                 + sleep_post_outer_timeout(SLEEP_POST_BUDGET)
@@ -7528,7 +7537,7 @@ mod tests {
         );
         assert_eq!(
             push_failure_line("mac", &Outcome::TimedOut, PUSH_TIMEOUT).unwrap(),
-            "fleet patrol: mac: asking it to push failed: ssh did not end within 30 s and was killed"
+            "fleet patrol: mac: asking it to push failed: ssh did not end within 75 s and was killed"
         );
         assert_eq!(
             push_failure_line("mac", &Outcome::Exited(None), PUSH_TIMEOUT).unwrap(),

@@ -3,7 +3,7 @@
 use crate::fleet_cmd::{self, fail, with_store};
 use crate::fleet_sessions::printable;
 use crate::fleet_tmux::{run_bounded, run_bounded_with_path, BoundedOutcome};
-use crate::fleet_tools::{self, Tools};
+use crate::fleet_tools::{self, ProbeResult, Tools};
 use crate::fleet_view::{parse_rfc3339_utc, State};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -116,8 +116,17 @@ impl Action {
     }
 }
 
-pub(crate) fn expiry(tools: Option<&Tools>, now: u64) -> Option<String> {
-    let raw = tools?.wrangler.as_ref()?.login_expires_at.as_deref()?;
+/// What is said of a wrangler login: `Attention` is the owner's to act on; `Unverified` is a
+/// thing not known, said in the tools table and never a patrol's `attention`.
+#[derive(Debug, PartialEq)]
+pub(crate) enum LoginNote {
+    Attention(String),
+    Unverified(String),
+}
+
+/// wrangler's `expiration_time` as unix seconds, fractions dropped; `None` where it is not an
+/// RFC 3339 UTC time.
+pub(crate) fn expires_at(raw: &str) -> Option<u64> {
     let utc = raw.strip_suffix('Z')?;
     let whole = match utc.split_once('.') {
         Some((whole, digits))
@@ -127,7 +136,40 @@ pub(crate) fn expiry(tools: Option<&Tools>, now: u64) -> Option<String> {
         }
         _ => utc,
     };
-    let expires = parse_rfc3339_utc(&format!("{whole}Z"))?;
+    parse_rfc3339_utc(&format!("{whole}Z"))
+}
+
+/// A login with a refresh token renews its access token itself, so its date alone warns of
+/// nothing: only `whoami` having refused it does, and a past date nothing has vouched for is
+/// `Unverified`. Without a refresh token (`logged_in` false) the date is all there is. Where
+/// `logged_in` cannot be told, nothing is said.
+pub(crate) fn expiry(tools: Option<&Tools>, now: u64) -> Option<LoginNote> {
+    let info = tools?.wrangler.as_ref()?;
+    let renews = info.logged_in?;
+    let probe = info.login_probe.as_ref().filter(|_| renews);
+    if let Some(probe) = probe {
+        match probe.result {
+            ProbeResult::Invalid => {
+                return Some(LoginNote::Attention(format!(
+                    "Wrangler login INVALID, whoami failed {} UTC — owner: run wrangler login on this host",
+                    printable(probe.at.get(..10).unwrap_or(&probe.at))
+                )))
+            }
+            ProbeResult::Valid => return None,
+            ProbeResult::Unknown => {}
+        }
+    }
+    let raw = info.login_expires_at.as_deref()?;
+    let expires = expires_at(raw)?;
+    // parsed above, so the first ten characters are the date
+    let date = raw.get(..10)?;
+    if renews {
+        return (expires <= now).then(|| {
+            LoginNote::Unverified(format!(
+                "Wrangler login unverified, access token expired {date} UTC (renews itself on use)"
+            ))
+        });
+    }
     let tag = if expires <= now {
         "EXPIRED"
     } else if expires - now <= 30 * 86400 {
@@ -135,10 +177,9 @@ pub(crate) fn expiry(tools: Option<&Tools>, now: u64) -> Option<String> {
     } else {
         return None;
     };
-    Some(format!(
-        "Wrangler {tag} {} UTC — owner: check login, run wrangler login if needed",
-        &whole[..10]
-    ))
+    Some(LoginNote::Attention(format!(
+        "Wrangler {tag} {date} UTC — owner: check login, run wrangler login if needed"
+    )))
 }
 
 fn identity(host: &str, path: &str) -> String {
@@ -609,15 +650,13 @@ mod tests {
     #[test]
     fn expiry_boundaries_and_sources() {
         let tools: Tools = serde_json::from_value(
-            serde_json::json!({"wrangler":{"login_expires_at":"2027-01-02T03:04:05.000Z"}}),
+            serde_json::json!({"wrangler":{"logged_in":false,"login_expires_at":"2027-01-02T03:04:05.000Z"}}),
         )
         .unwrap();
         let end = parse_rfc3339_utc("2027-01-02T03:04:05Z").unwrap();
         assert!(expiry(Some(&tools), end - 30 * 86400 - 1).is_none());
-        assert!(expiry(Some(&tools), end - 30 * 86400)
-            .unwrap()
-            .contains("EXPIRING"));
-        assert!(expiry(Some(&tools), end).unwrap().contains("EXPIRED"));
+        assert!(attention(expiry(Some(&tools), end - 30 * 86400)).contains("EXPIRING"));
+        assert!(attention(expiry(Some(&tools), end)).contains("EXPIRED"));
         assert!(expiry(None, end).is_none());
         assert_eq!(
             global_prefix(Path::new("/opt/homebrew/bin/wrangler"), Tool::Wrangler),
@@ -631,5 +670,55 @@ mod tests {
         ] {
             assert!(global_prefix(Path::new(path), Tool::Wrangler).is_none());
         }
+    }
+
+    fn attention(note: Option<LoginNote>) -> String {
+        match note {
+            Some(LoginNote::Attention(note)) => note,
+            other => panic!("not an attention: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_login_that_renews_itself_is_judged_by_what_whoami_said_not_by_the_date() {
+        let end = parse_rfc3339_utc("2027-01-02T03:04:05Z").unwrap();
+        let note = |logged_in: Option<bool>, result: Option<&str>, now: u64| {
+            let mut wrangler = serde_json::json!({"login_expires_at":"2027-01-02T03:04:05Z"});
+            if let Some(v) = logged_in {
+                wrangler["logged_in"] = v.into();
+            }
+            if let Some(result) = result {
+                wrangler["login_probe"] =
+                    serde_json::json!({"at":"2027-01-03T00:00:00Z","result":result});
+            }
+            let tools: Tools =
+                serde_json::from_value(serde_json::json!({ "wrangler": wrangler })).unwrap();
+            expiry(Some(&tools), now)
+        };
+        // not expired, or whoami said it is good: nothing, and never EXPIRING
+        assert_eq!(note(Some(true), None, end - 60), None);
+        assert_eq!(note(Some(true), Some("unknown"), end - 60), None);
+        assert_eq!(note(Some(true), Some("valid"), end + 60), None);
+        // expired and nothing says it is good: unverified, not an attention
+        for result in [None, Some("unknown")] {
+            match note(Some(true), result, end) {
+                Some(LoginNote::Unverified(text)) => {
+                    assert!(
+                        text.contains("unverified") && text.contains("2027-01-02"),
+                        "{text}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let text = attention(note(Some(true), Some("invalid"), end + 60));
+        assert!(
+            text.contains("2027-01-03")
+                && text.contains("wrangler login")
+                && text.contains("owner:"),
+            "{text}"
+        );
+        // cannot tell whether logged in: the date warns of nothing
+        assert_eq!(note(None, None, end + 60), None);
     }
 }
