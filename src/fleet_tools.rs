@@ -626,9 +626,10 @@ impl SshCheck {
 /// single quote. For each tool it prints one `SSH_TOOLS <name> …` line: the first line of
 /// `<tool> --version` where `command -v` found it and the command succeeded, `failed` where
 /// it exited nonzero, `off-path` for an executable in a known fallback directory, and `missing` otherwise.
+/// Wrangler's own log file is off, as in a local probe.
 pub fn ssh_check_command() -> String {
     let mut script = String::from(
-        "ssh_tools() { n=$1; v=$2; if command -v \"$n\" >/dev/null 2>&1; then \
+        "WRANGLER_WRITE_LOGS=false; export WRANGLER_WRITE_LOGS; ssh_tools() { n=$1; v=$2; if command -v \"$n\" >/dev/null 2>&1; then \
          if o=$(\"$n\" \"$v\" 2>/dev/null); then \
          printf \"SSH_TOOLS %s ok %s\\n\" \"$n\" \"$(printf %s \"$o\" | head -n 1)\"; \
          else printf \"SSH_TOOLS %s failed\\n\" \"$n\"; fi; \
@@ -3010,6 +3011,24 @@ mod tests {
             file.set_modified(written).unwrap();
             assert_eq!(cached_wrangler_probe(&rig.state(), &other, NOW), None);
         }
+    }
+
+    #[test]
+    fn the_ssh_check_asks_wranglers_version_with_its_log_file_off() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::fleet_tmux::write_program(
+            &dir.path().join("wrangler"),
+            "#!/bin/sh\necho \"logs=${WRANGLER_WRITE_LOGS-unset}\"\n",
+        );
+        let out = Command::new("/bin/sh")
+            .args(["-c", &ssh_check_command()])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .env("HOME", dir.path())
+            .env_remove("WRANGLER_WRITE_LOGS")
+            .output()
+            .unwrap();
+        let tools = parse_ssh_check_output(&String::from_utf8(out.stdout).unwrap());
+        assert_eq!(tools["wrangler"].version.as_deref(), Some("logs=false"));
     }
 
     #[test]

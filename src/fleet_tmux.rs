@@ -533,6 +533,10 @@ fn run_bounded_inner(
     if let Some(path) = path {
         command.env("PATH", path);
     }
+    // wrangler writes a log file per run, `--version` too: asked every minute, they pile up.
+    if std::path::Path::new(program).file_name() == Some("wrangler".as_ref()) {
+        command.env("WRANGLER_WRITE_LOGS", "false");
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BoundedInner::NotFound,
@@ -1147,6 +1151,33 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn wrangler_alone_is_run_with_its_own_log_file_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let told = |name: &str| {
+            let program = dir.path().join(name);
+            write_program(
+                &program,
+                "#!/bin/sh\necho \"${WRANGLER_WRITE_LOGS-unset}\"\n",
+            );
+            let program = program.to_string_lossy().into_owned();
+            let budget = Duration::from_secs(10);
+            let path = std::ffi::OsStr::new("/usr/bin:/bin");
+            [
+                run_bounded(&program, &["--version"], budget),
+                run_bounded_with_path(&program, &["--version"], budget, path),
+            ]
+            .map(|outcome| match outcome {
+                BoundedOutcome::Ran(_, out) => out.trim().to_owned(),
+                other => panic!("{other:?}"),
+            })
+        };
+        assert_eq!(told("wrangler"), ["false", "false"]);
+        // another tool's environment is what it was
+        let inherited = std::env::var("WRANGLER_WRITE_LOGS").unwrap_or_else(|_| "unset".into());
+        assert_eq!(told("codex"), [inherited.clone(), inherited]);
     }
 
     #[test]
