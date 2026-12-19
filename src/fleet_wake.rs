@@ -57,7 +57,7 @@ use crate::fleet_actual::{
 };
 use crate::fleet_afk::Supervisor;
 use crate::fleet_ensure::{append_log, write_private, Env, RowOutcome, StateFile};
-use crate::fleet_proc::ProcSnapshot;
+use crate::fleet_proc::{ProcSnapshot, ProcTree};
 use crate::fleet_report::{BootWake, Check, Verdict, Woke};
 use crate::fleet_sessions::{
     exported_aib_name, parse_notify, parse_wake_on, printable, Listed, SessionRow, DEFAULT_NUDGE,
@@ -805,17 +805,20 @@ fn pane_of<'p>(procs: &ProcSnapshot, panes: &[&'p Pane], pid: u32) -> Option<&'p
     }
 }
 
-/// Whether a client of `session` typed within `attended_window`. `Err`: the skip, as it is
-/// logged.
-fn attended(env: &Env, session: &str) -> Result<bool, String> {
+/// Whether a client that looks at the window of `pane` typed within `attended_window`
+/// (`fleet_tmux::attended`). `Err`: the skip, as it is logged.
+fn attended(env: &Env, pane: &Pane) -> Result<bool, String> {
     let clients = env
         .tmux
         .clients()
         .map_err(|_| "skip:clients-unreadable".to_owned())?;
-    let now = env.clock.now();
-    Ok(clients.iter().any(|c| {
-        c.session == session && now.saturating_sub(c.activity) < env.timing.attended_window
-    }))
+    Ok(crate::fleet_tmux::attended(
+        &clients,
+        &pane.session,
+        &pane.window_id,
+        env.clock.now(),
+        env.timing.attended_window,
+    ))
 }
 
 /// One reading of a session: the process tree, its panes and its outermost claudes.
@@ -839,6 +842,20 @@ impl Look {
         }
     }
 
+    /// The same reading narrowed to the row's own panes (`in_row_window`): a claude of
+    /// another window is not counted.
+    fn in_row(mut self, row: &SessionRow) -> Look {
+        let own: Vec<u32> = in_row_window(row, &self.panes())
+            .iter()
+            .map(|p| p.pane_pid)
+            .collect();
+        self.panes.retain(|p| own.contains(&p.pane_pid));
+        self.claudes = outermost(&self.procs, &claudes_below(&self.procs, &own));
+        self
+    }
+
+    /// The reading for a board wake: the separately pinned pane where one is, which may be in
+    /// any window, else the row's own panes.
     fn for_board(env: &Env, row: &SessionRow, pid: u32) -> Result<Self, String> {
         let mut look = Self::now(env, &row.session);
         if let Some(target) = crate::fleet_inbox::route::patrol(env, row, &look.procs, false)? {
@@ -851,8 +868,9 @@ impl Look {
                 return Err("skip:target-changed".into());
             }
             look.claudes = outermost(&look.procs, &claudes_below(&look.procs, &[target.pane_pid]));
+            return Ok(look);
         }
-        Ok(look)
+        Ok(look.in_row(row))
     }
 
     fn panes(&self) -> Vec<&Pane> {
@@ -883,8 +901,8 @@ fn guard_of(env: &Env, pane_pid: u32, comm: String) -> Guard {
 
 /// What stands in the way of typing into `pid`'s pane, from one reading of the machine: `Ok` the
 /// pane and the claude's own name for tmux's guard, `Err` the reason to skip, as it is logged.
-/// Claude is idle at its prompt (its pid file's status), the session is not held, no client typed
-/// in it within `attended_window`, the pane is not in a mode and not dead, and the claude is the
+/// Claude is idle at its prompt (its pid file's status), the session is not held, no client that looks at
+/// its window typed within `attended_window`, the pane is not in a mode and not dead, and the claude is the
 /// foreground process of the pane's terminal, so the keys land in its prompt and in nothing else.
 fn can_type<'p>(
     env: &Env,
@@ -899,16 +917,12 @@ fn can_type<'p>(
     if panes.iter().any(|p| p.held) {
         return Err("skip:held".to_owned());
     }
-    let session = panes
-        .first()
-        .map(|p| p.session.as_str())
-        .unwrap_or_default();
-    if attended(env, session)? {
-        return Err("skip:attended".to_owned());
-    }
     let Some(pane) = pane_of(procs, panes, pid) else {
         return Err("skip:no-single-pane".to_owned());
     };
+    if attended(env, pane)? {
+        return Err("skip:attended".to_owned());
+    }
     if pane.in_mode || pane.dead {
         return Err("skip:pane-busy".to_owned());
     }
@@ -931,9 +945,14 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
     let session_panes: Vec<&Pane> = panes.iter().filter(|p| p.session == row.session).collect();
     let procs = env.procs.snapshot();
     let pane_pids: Vec<u32> = session_panes.iter().map(|p| p.pane_pid).collect();
-    // Recovery remains session-wide. Only the board may follow a separately
-    // pinned pane, even when the original Claude is still running.
+    // Recovery types only into the row's window, where it names one. Only the board may follow
+    // a separately pinned pane, even when the original Claude is still running.
     let claudes = outermost(&procs, &claudes_below(&procs, &pane_pids));
+    let own_pids: Vec<u32> = in_row_window(row, &session_panes)
+        .iter()
+        .map(|p| p.pane_pid)
+        .collect();
+    let own = outermost(&procs, &claudes_below(&procs, &own_pids));
     let mut allow_board = row.wake_on.is_some();
     if allow_board {
         match crate::fleet_inbox::route::patrol(env, row, &procs, true) {
@@ -944,7 +963,8 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
                 allow_board = false;
             }
             Ok(Some(target))
-                if !claudes.is_empty() && (target.program == "codex" || claudes.len() > 1) =>
+                if !claudes.is_empty()
+                    && (target.program == "codex" || claudes.len() > 1 || own != claudes) =>
             {
                 allow_board = false;
                 let waker = if target.program == "codex" {
@@ -981,10 +1001,24 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             Ok(None) => {}
         }
     }
-    let pid = match claudes.as_slice() {
+    let pid = match own.as_slice() {
         [one] => *one,
-        [] if allow_board => {
-            codex_wake_row(env, state, row, &pane_pids, &procs, outcome);
+        [] => {
+            // a claude of another window is not this row's: left alone, and said
+            if !claudes.is_empty() {
+                let log = Log {
+                    env,
+                    session: &row.session,
+                    health: "-",
+                };
+                log.line(None, NOT_IN_ROW_WINDOW);
+                outcome
+                    .detail
+                    .push_str(&format!("; wake: {NOT_IN_ROW_WINDOW}"));
+            }
+            if allow_board {
+                codex_wake_row(env, state, row, &own_pids, &procs, outcome);
+            }
             return;
         }
         _ => return,
@@ -1119,16 +1153,16 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
 /// classified codex (`fleet_actual::classify_program`, the hint telling an nvm `node` from
 /// any other node). The claude and codex are the only programs the board wake types into;
 /// anything else keeps its `notify`-only answer.
-fn is_codex(env: &Env, procs: &ProcSnapshot, pid: u32) -> bool {
+fn is_codex(tree: &dyn ProcTree, procs: &ProcSnapshot, pid: u32) -> bool {
     procs.comm(pid).is_some_and(|comm| {
-        classify_program(comm, env.procs.program_hint(pid).as_deref()).as_deref() == Some("codex")
+        classify_program(comm, tree.program_hint(pid).as_deref()).as_deref() == Some("codex")
     })
 }
 
 /// The codex processes in front of the panes `pane_pids` — the foreground process of a
 /// pane, or the pane's own where it is the codex (a pane started with codex as its
 /// command) — each once, lowest pid first.
-fn codex_pids(env: &Env, procs: &ProcSnapshot, pane_pids: &[u32]) -> Vec<u32> {
+pub(crate) fn codex_pids(tree: &dyn ProcTree, procs: &ProcSnapshot, pane_pids: &[u32]) -> Vec<u32> {
     let mut found: Vec<u32> = Vec::new();
     for &pane_pid in pane_pids {
         let candidates = [procs.foreground_pid(pane_pid), Some(pane_pid)];
@@ -1136,7 +1170,7 @@ fn codex_pids(env: &Env, procs: &ProcSnapshot, pane_pids: &[u32]) -> Vec<u32> {
             if cand == pane_pid && !procs.is_foreground(cand) {
                 continue;
             }
-            if is_codex(env, procs, cand) && !found.contains(&cand) {
+            if is_codex(tree, procs, cand) && !found.contains(&cand) {
                 found.push(cand);
             }
         }
@@ -1162,7 +1196,7 @@ fn codex_wake_row(
     if row.wake_on.is_none() {
         return;
     }
-    let pid = match codex_pids(env, procs, pane_pids).as_slice() {
+    let pid = match codex_pids(env.procs, procs, pane_pids).as_slice() {
         [one] => *one,
         _ => return,
     };
@@ -1199,11 +1233,26 @@ fn codex_wake_row(
     }
 }
 
+/// The skip of a row that names a window while the claude or codex there is runs elsewhere.
+const NOT_IN_ROW_WINDOW: &str = "skip:not-in-row-window";
+
+/// The row's own panes among those of its session: those of the window it names, else all of
+/// them. What is judged of the row's claude or codex, and typed into it, goes by these
+/// (`fleet_ensure` too).
+pub(crate) fn in_row_window<'p>(row: &SessionRow, session: &[&'p Pane]) -> Vec<&'p Pane> {
+    session
+        .iter()
+        .copied()
+        .filter(|p| row.window.as_ref().is_none_or(|w| *w == p.window))
+        .collect()
+}
+
 /// Type the supervisor-return summary `text` into `row`'s pane, where that can safely be
 /// done (#16): the same typing paths as a board wake — a claude through `can_type` +
 /// `submit_nudge`, a codex (the manual-takeover case) through `fresh_codex_target` +
 /// `submit_codex_nudge` — idle and alone in front of its pane, the session not held and
-/// not attended. `Ok(())` is 已通知： the text went into the box and was submitted
+/// not attended. Where the row names a window, only the claude or codex of that window is
+/// the row's (`skip:not-in-row-window` where there is one only elsewhere). `Ok(())` is 已通知： the text went into the box and was submitted
 /// (a claude `woken`; a codex responded or its box emptied with the prompt taken in).
 /// Anything else is `Err` with the skip as it is logged, and nothing is retried here:
 /// the caller keeps the summary pending and tries again on a later tick. No `wake_on`
@@ -1217,17 +1266,16 @@ pub fn deliver_return_text(env: &Env, row: &SessionRow, text: &str) -> Result<()
     if session_panes.iter().any(|p| p.held) {
         return Err("skip:held".to_owned());
     }
-    if attended(env, &row.session)? {
-        return Err("skip:attended".to_owned());
-    }
     let procs = env.procs.snapshot();
-    let pane_pids: Vec<u32> = session_panes.iter().map(|p| p.pane_pid).collect();
-    // a claude below the panes: exactly one, idle, through `can_type`
+    let session_pids: Vec<u32> = session_panes.iter().map(|p| p.pane_pid).collect();
+    let own = in_row_window(row, &session_panes);
+    let pane_pids: Vec<u32> = own.iter().map(|p| p.pane_pid).collect();
+    // a claude below the row's panes: exactly one, idle, through `can_type`
     let claudes = outermost(&procs, &claudes_below(&procs, &pane_pids));
     if let [pid] = claudes.as_slice() {
         let pid = *pid;
         let files = files_of(env, &procs, pid);
-        let (pane, comm) = can_type(env, &session_panes, &procs, pid, &files)?;
+        let (pane, comm) = can_type(env, &own, &procs, pid, &files)?;
         let claude = ClaudeId {
             pid,
             start: procs.procs.get(&pid).and_then(|p| p.start),
@@ -1253,7 +1301,7 @@ pub fn deliver_return_text(env: &Env, row: &SessionRow, text: &str) -> Result<()
         return Err("skip:several-claudes".to_owned());
     }
     // a codex in front of a pane (the #17 path)
-    match codex_pids(env, &procs, &pane_pids).as_slice() {
+    match codex_pids(env.procs, &procs, &pane_pids).as_slice() {
         [pid] => {
             let pid = *pid;
             let codex = ClaudeId {
@@ -1261,7 +1309,7 @@ pub fn deliver_return_text(env: &Env, row: &SessionRow, text: &str) -> Result<()
                 start: procs.procs.get(&pid).and_then(|p| p.start),
             };
             let (pane_id, pane_pid, comm) =
-                fresh_codex_target(env, &codex, Look::now(env, &row.session))?;
+                fresh_codex_target(env, &codex, Look::now(env, &row.session).in_row(row))?;
             let guard = Guard {
                 pane_pid,
                 idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
@@ -1272,6 +1320,12 @@ pub fn deliver_return_text(env: &Env, row: &SessionRow, text: &str) -> Result<()
                 CodexOutcome::NotSubmitted => Err("skip:not-submitted".to_owned()),
                 CodexOutcome::Skip { action, .. } => Err(action),
             }
+        }
+        [] if row.window.is_some()
+            && (!claudes_below(&procs, &session_pids).is_empty()
+                || !codex_pids(env.procs, &procs, &session_pids).is_empty()) =>
+        {
+            Err(NOT_IN_ROW_WINDOW.to_owned())
         }
         [] => Err("skip:no-claude-or-codex".to_owned()),
         _ => Err("skip:several-codex".to_owned()),
@@ -1358,30 +1412,32 @@ struct BootTarget {
     nudge: String,
 }
 
-/// One reading for the boot wake. The session's claude is its one outermost claude, as for every
-/// wake; where several run (in two windows, say) none is chosen. Where the row names a window the
-/// claude has to be in it. Then `can_type`. `Err` is the skip, as it is logged.
+/// One reading for the boot wake. The row's claude is the one outermost claude of its own panes
+/// (`in_row_window`: those of the window it names, else the session's); where several run there
+/// none is chosen, and one only in another window is `skip:not-in-row-window`. A hold of any pane
+/// of the session stands. Then `can_type`. `Err` is the skip, as it is logged.
 fn boot_target(env: &Env, sleeper: &mut Sleeper, booted_at: u64) -> Result<BootTarget, String> {
     let row = &sleeper.row;
     let look = Look::now(env, &row.session);
-    let panes = look.panes();
     // asked before the claude's status: a person at it is no reason to wait for its prompt
-    if panes.iter().any(|p| p.held) {
+    if look.panes.iter().any(|p| p.held) {
         return Err("skip:held".to_owned());
     }
-    if attended(env, &row.session)? {
-        return Err("skip:attended".to_owned());
-    }
+    let elsewhere = !look.claudes.is_empty();
+    let look = look.in_row(row);
+    let panes = look.panes();
     let pid = match look.claudes.as_slice() {
         [one] => *one,
+        [] if elsewhere => return Err(NOT_IN_ROW_WINDOW.to_owned()),
         [] => return Err("skip:no-claude".to_owned()),
         _ => return Err("skip:several-claudes".to_owned()),
     };
     let Some(pane) = pane_of(&look.procs, &panes, pid) else {
         return Err("skip:no-single-pane".to_owned());
     };
-    if row.window.as_ref().is_some_and(|w| *w != pane.window) {
-        return Err("skip:not-in-row-window".to_owned());
+    // asked before the claude's status, as `held`
+    if attended(env, pane)? {
+        return Err("skip:attended".to_owned());
     }
     let nudge = wake_text(&boot_base(row, booted_at), &env.supervisor);
     let files = files_of(env, &look.procs, pid);
@@ -2223,7 +2279,7 @@ fn fresh_codex_target(
     let pane_pids: Vec<u32> = look.panes.iter().map(|p| p.pane_pid).collect();
     let same = look.procs.procs.get(&pid).and_then(|p| p.start) == codex.start
         && look.claudes.is_empty()
-        && codex_pids(env, &look.procs, &pane_pids) == [pid];
+        && codex_pids(env.procs, &look.procs, &pane_pids) == [pid];
     if !same {
         return Err("skip:changed-since-board-read".to_owned());
     }
@@ -2231,13 +2287,12 @@ fn fresh_codex_target(
     if mine.iter().any(|p| p.held) {
         return Err("skip:held".to_owned());
     }
-    let session = mine.first().map(|p| p.session.as_str()).unwrap_or_default();
-    if attended(env, session)? {
-        return Err("skip:attended".to_owned());
-    }
     let Some(pane) = pane_of(&look.procs, &mine, pid) else {
         return Err("skip:no-single-pane".to_owned());
     };
+    if attended(env, pane)? {
+        return Err("skip:attended".to_owned());
+    }
     if pane.in_mode || pane.dead {
         return Err("skip:pane-busy".to_owned());
     }
@@ -3330,7 +3385,7 @@ fn type_nudge(
     }
     // the last reading before the keys, after the file was synced (which is slow): the same
     // claude, in the same state, at the same stop, in a pane that is its own
-    let look = Look::now(env, &row.session);
+    let look = Look::now(env, &row.session).in_row(row);
     let again = files_of(env, &look.procs, pid);
     let same = look.claudes == [pid]
         && look.procs.procs.get(&pid).and_then(|p| p.start) == claude.start
@@ -3798,7 +3853,7 @@ fn same_codex(env: &Env, codex: &ClaudeId) -> bool {
     if codex.start.is_some() && proc.start != codex.start {
         return false;
     }
-    is_codex(env, &procs, codex.pid)
+    is_codex(env.procs, &procs, codex.pid)
 }
 
 /// What one `submit_codex_nudge` came to.
@@ -6139,6 +6194,8 @@ mod tests {
         echo: Cell<bool>,
         keys: RefCell<Vec<String>>,
         panes: RefCell<Vec<Pane>>,
+        /// The pane's program is a claude: its box is drawn, and the guard names it.
+        claude: Cell<bool>,
     }
 
     impl ScriptTmux {
@@ -6152,10 +6209,15 @@ mod tests {
                 echo: Cell::new(false),
                 keys: RefCell::new(Vec::new()),
                 panes: RefCell::new(Vec::new()),
+                claude: Cell::new(false),
             }
         }
 
         fn screen(&self) -> String {
+            if self.claude.get() {
+                let rule = "\u{2500}".repeat(40);
+                return format!("{rule}\n\u{276f}\u{a0}{}\n{rule}\n", self.input.borrow());
+            }
             let working = self.working_polls.get() > 0;
             if working {
                 self.working_polls.set(self.working_polls.get() - 1);
@@ -6194,7 +6256,8 @@ mod tests {
         }
 
         fn send_keys(&self, _pane_id: &str, keys: Keys, guard: &Guard) -> Result<Sent, String> {
-            assert_eq!(guard.comm, "codex", "the guard names the pane's program");
+            let comm = if self.claude.get() { "claude" } else { "codex" };
+            assert_eq!(guard.comm, comm, "the guard names the pane's program");
             let name = match keys {
                 Keys::ClearLine => "C-u".to_owned(),
                 Keys::Literal(text) => {
@@ -6498,6 +6561,95 @@ mod tests {
             tmux.keys.borrow().is_empty(),
             "nothing typed into a busy codex"
         );
+    }
+
+    #[test]
+    fn a_return_summary_goes_only_to_the_rows_window() {
+        let pane = |window: &str, n: u32, pane_pid: u32| Pane {
+            session: "main".to_owned(),
+            session_id: "$1".to_owned(),
+            window_id: format!("@{n}"),
+            pane_id: format!("%{n}"),
+            pane_pid,
+            in_mode: false,
+            dead: false,
+            attached: 0,
+            held: false,
+            window_index: n,
+            active: true,
+            window: window.to_owned(),
+        };
+        let row = |window: &str| SessionRow {
+            host: "me".to_owned(),
+            session: "main".to_owned(),
+            window: Some(window.to_owned()),
+            dir: "/work".to_owned(),
+            name: "flagship".to_owned(),
+            start: crate::fleet_sessions::Start::Continue,
+            launcher: "claude".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            nudge: None,
+            notify: None,
+            wake_on: None,
+            group: None,
+            aib_aliases: Vec::new(),
+            enabled: true,
+            updated_at: "2026-12-14T00:00:00Z".to_owned(),
+            squad: Some("bsr".to_owned()),
+        };
+        let text = "監督回來摘要（bsr）：進行中 T-1";
+        // the one idle claude, or the one codex, runs in window `dev`
+        for program in ["claude", "codex"] {
+            let mut h = CodexHarness::new();
+            h.procs.0.procs.get_mut(&4242).unwrap().comm = program.to_owned();
+            fs::write(
+                std::path::Path::new(&h.home).join(".claude/sessions/4242.json"),
+                r#"{"pid":4242,"sessionId":"s1","cwd":"/work","status":"idle"}"#,
+            )
+            .unwrap();
+            // the row's window `claude` is gone, then there with a shell only
+            for panes in [
+                vec![pane("dev", 1, 100)],
+                vec![pane("dev", 1, 100), pane("claude", 2, 200)],
+            ] {
+                let tmux = ScriptTmux::new();
+                tmux.claude.set(program == "claude");
+                *tmux.panes.borrow_mut() = panes;
+                let env = h.env(&tmux);
+                assert_eq!(
+                    deliver_return_text(&env, &row("claude"), text),
+                    Err("skip:not-in-row-window".to_owned()),
+                    "{program}"
+                );
+                assert!(tmux.keys.borrow().is_empty(), "{program}");
+            }
+            // the same reading with the row on that window does type
+            let tmux = ScriptTmux::new();
+            tmux.claude.set(program == "claude");
+            tmux.working_after_enter.set(1);
+            *tmux.panes.borrow_mut() = vec![pane("dev", 1, 100)];
+            let env = h.env(&tmux);
+            let done = deliver_return_text(&env, &row("dev"), text);
+            assert!(!tmux.keys.borrow().is_empty(), "{program}: {done:?}");
+            // and beside a claude of another window, which is not this row's
+            let other = h.procs.0.procs[&4242].clone();
+            h.procs.0.procs.insert(
+                5555,
+                crate::fleet_proc::Proc {
+                    comm: "claude".to_owned(),
+                    ..other
+                },
+            );
+            h.procs.0.ppids.insert(5555, 200);
+            let tmux = ScriptTmux::new();
+            tmux.claude.set(program == "claude");
+            tmux.working_after_enter.set(1);
+            *tmux.panes.borrow_mut() = vec![pane("dev", 1, 100), pane("claude", 2, 200)];
+            let env = h.env(&tmux);
+            let done = deliver_return_text(&env, &row("dev"), text);
+            assert!(!tmux.keys.borrow().is_empty(), "{program}: {done:?}");
+        }
     }
 
     #[test]

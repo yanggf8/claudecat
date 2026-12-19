@@ -103,23 +103,45 @@ pub fn parse_panes(out: &str) -> Result<Vec<Pane>, String> {
 pub struct Client {
     pub session: String,
     pub activity: u64,
+    /// The window it is shown (`#{window_id}`: the current one of its session). `None`: tmux
+    /// did not say, or said something that is no window id, and it may be any window of the
+    /// session.
+    pub window_id: Option<String>,
 }
 
-/// A client's last activity, then the session it is attached to: the moment has no space in
-/// it, the name may.
-pub const CLIENT_FORMAT: &str = "#{client_activity} #{client_session}";
+/// A client's last activity, the window it is shown, then the session it is attached to: the
+/// first two have no space in them, the name may.
+pub const CLIENT_FORMAT: &str = "#{client_activity} #{window_id} #{client_session}";
+
+/// Whether somebody uses window `window_id` of `session`: a client that looks at it, in
+/// whatever session (grouped sessions share their windows), and was active less than `within`
+/// seconds before `now`. A client whose window tmux did not say counts for every window of its
+/// session.
+pub fn attended(clients: &[Client], session: &str, window_id: &str, now: u64, within: u64) -> bool {
+    clients.iter().any(|c| {
+        let looks = match &c.window_id {
+            Some(shown) => shown == window_id,
+            None => c.session == session,
+        };
+        looks && now.saturating_sub(c.activity) < within
+    })
+}
 
 pub fn parse_clients(out: &str) -> Result<Vec<Client>, String> {
     out.lines()
         .map(|line| {
-            let (activity, session) = line.split_once(' ').unwrap_or((line, ""));
-            activity
+            let (activity, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let (window_id, session) = rest.split_once(' ').unwrap_or((rest, ""));
+            let activity = activity
                 .parse::<u64>()
-                .map(|activity| Client {
-                    session: session.to_owned(),
-                    activity,
-                })
-                .map_err(|_| format!("client_activity is {:?}", printable(activity)))
+                .map_err(|_| format!("client_activity is {:?}", printable(activity)))?;
+            // a token that is no window id says nothing of which window is shown
+            let window_id = is_id(window_id, '@').then(|| window_id.to_owned());
+            Ok(Client {
+                session: session.to_owned(),
+                activity,
+                window_id,
+            })
         })
         .collect()
 }
@@ -147,14 +169,20 @@ pub struct Guard {
     pub pane_pid: u32,
     /// A session whose last activity is at or before this moment (seconds) counts as unattended.
     ///
+    /// Somebody uses the pane while a session that has its window as the current one is
+    /// attached and was active since then (`guard_condition`); what happens in a session that
+    /// shows another window is not counted. Every session is asked, so a grouped session, or a
+    /// window linked into another, counts for its own clients.
+    ///
     /// tmux has no client's last keystroke in a pane's formats. What it has is `session_activity`,
-    /// the last time anything happened in the session (output in any of its windows, a window
-    /// chosen). So a session nobody is attached to is typed into, and one somebody is attached to
-    /// only when nothing happened in it for the whole quarter of an hour: stricter than the
-    /// client's own `client_activity` the row was judged by, and a session that keeps printing
-    /// under an idle client is left alone (`attended`). On a tmux without `session_activity`
-    /// (older than 3.1) an attached session is always left alone: an empty activity is refused,
-    /// not read as an old one.
+    /// the last time anything happened in the session (a key of any of its clients, a window
+    /// chosen): stricter than the client's own `client_activity` the row was judged by, so a
+    /// client idle at the window while another of the same session types is left alone
+    /// (`attended`). What it cannot say is where the keys went before the window was changed:
+    /// a line half typed in a window the person has left is not seen here. On a tmux without
+    /// `session_activity` (older than 3.1) an attached session is always left alone: an empty
+    /// activity is refused, not read as an old one. Where tmux does not loop over sessions,
+    /// windows and panes (`#{S:}`), the pane's session is asked as a whole, as before.
     ///
     /// The comparison is tmux's `<=` on two moments as epoch seconds. Both have ten digits
     /// until 2286, so they sort the same way read as numbers or as a string of digits.
@@ -196,25 +224,32 @@ pub fn tmux_quote(s: &str) -> String {
 /// The format `if-shell -F` is given: true only while the pane is as it was read, is nobody's to
 /// use, and is a shell the line is written for. tmux's comparisons and conjunctions take their
 /// two sides between commas.
-pub fn guard_condition(guard: &Guard) -> String {
+pub fn guard_condition(guard: &Guard, pane_id: &str) -> String {
     let same = |what: &str, value: &str| format!("#{{==:#{{{what}}},{value}}}");
     let and = |all: String, term: String| format!("#{{&&:{all},{term}}}");
+    // an activity that cannot be read is not an old one: without the first term an empty one
+    // compared as 0 and let the keys go into an attached session. The wake's own presses do
+    // not move it: `session_activity` does not change on `send-keys` or on the pane's output,
+    // only `window_activity` does (measured on a real tmux), so the guard does not refuse the
+    // second press of a wake after its first
+    let idle = format!(
+        "#{{&&:#{{!=:#{{session_activity}},}},#{{<=:#{{session_activity}},{}}}}}",
+        // tmux counts in signed 64 bits: a moment beyond them is any moment at all
+        i64::try_from(guard.idle_since).unwrap_or(i64::MAX / 2)
+    );
+    let here = same("pane_id", pane_id);
+    // one `y` for each place the pane is listed: nothing where tmux cannot loop
+    let found = format!("#{{S:#{{W:#{{P:#{{?{here},y,}}}}}}}}");
+    // one `x` for each attached session that shows the pane's window and was active since
+    let used = format!(
+        "#{{S:#{{?#{{!=:#{{session_attached}},0}},#{{W:#{{?window_active,#{{P:#{{?{here},#{{?{idle},,x}},}}}},}}}},}}}}"
+    );
+    let whole_session = format!("#{{||:{},{idle}}}", same("session_attached", "0"));
     let mut terms = vec![
         same("pane_in_mode", "0"),
         same("pane_dead", "0"),
         same("pane_pid", &guard.pane_pid.to_string()),
-        format!(
-            "#{{||:{},#{{&&:{},#{{<=:#{{session_activity}},{}}}}}}}",
-            same("session_attached", "0"),
-            // an activity that cannot be read is not an old one: without this term an empty
-            // one compared as 0 and let the keys go into an attached session. The wake's own
-            // presses do not move it: `session_activity` does not change on `send-keys` or on
-            // the pane's output, only `window_activity` does (measured on a real tmux), so the
-            // guard does not refuse the second press of a wake after its first
-            "#{!=:#{session_activity},}",
-            // tmux counts in signed 64 bits: a moment beyond them is any moment at all
-            i64::try_from(guard.idle_since).unwrap_or(i64::MAX / 2)
-        ),
+        format!("#{{?#{{!=:{found},}},#{{==:{used},}},{whole_session}}}"),
     ];
     if cfg!(target_os = "linux") {
         // `pane_current_command` is tmux's name for the process in front of the pane, which on
@@ -980,7 +1015,7 @@ impl Tmux for RealTmux<'_> {
             "-F",
             "-t",
             pane_id,
-            &guard_condition(guard),
+            &guard_condition(guard, pane_id),
             &keys,
             &format!("display-message -p {REFUSED}"),
         ])?;
@@ -1006,7 +1041,7 @@ impl Tmux for RealTmux<'_> {
             "-F",
             "-t",
             pane_id,
-            &guard_condition(guard),
+            &guard_condition(guard, pane_id),
             &format!("{press} ; display-message -p {TYPED}"),
             &format!("display-message -p {REFUSED}"),
         ])?;
@@ -1193,28 +1228,50 @@ mod tests {
 
     #[test]
     fn clients_are_parsed_with_their_last_activity() {
-        let out = "1764700000 bsr\n1764700001 other session\n1764700002 \n";
+        let out =
+            "1764700000 @1 bsr\n1764700001 @12 other session\n1764700002  \n1764700003 @x bsr\n";
+        let client = |session: &str, activity, window: Option<&str>| Client {
+            session: session.to_owned(),
+            activity,
+            window_id: window.map(str::to_owned),
+        };
         assert_eq!(
             parse_clients(out).unwrap(),
             vec![
-                Client {
-                    session: "bsr".to_owned(),
-                    activity: 1_764_700_000
-                },
-                Client {
-                    session: "other session".to_owned(),
-                    activity: 1_764_700_001
-                },
-                Client {
-                    session: String::new(),
-                    activity: 1_764_700_002
-                },
+                client("bsr", 1_764_700_000, Some("@1")),
+                client("other session", 1_764_700_001, Some("@12")),
+                // a window tmux did not say is not a window that is someone else's
+                client("", 1_764_700_002, None),
+                // nor is one that is no window id
+                client("bsr", 1_764_700_003, None),
             ]
         );
         assert!(parse_clients("").unwrap().is_empty());
-        for bad in ["x bsr", "12x bsr", "yesterday"] {
+        for bad in ["x @1 bsr", "12x @1 bsr", "yesterday"] {
             assert!(parse_clients(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn somebody_uses_a_window_only_while_a_client_looks_at_it_and_was_active() {
+        let client = |session: &str, window: Option<&str>, activity| {
+            [Client {
+                session: session.to_owned(),
+                activity,
+                window_id: window.map(str::to_owned),
+            }]
+        };
+        let used = |c: &[Client]| attended(c, "bsr", "@2", 1000, 900);
+        assert!(used(&client("bsr", Some("@2"), 101)));
+        // a grouped session's client at the same window
+        assert!(used(&client("grp", Some("@2"), 101)));
+        // the same session, another window
+        assert!(!used(&client("bsr", Some("@1"), 1000)));
+        // idle for the whole window
+        assert!(!used(&client("bsr", Some("@2"), 100)));
+        // its window not told: any window of its session, and of no other
+        assert!(used(&client("bsr", None, 1000)));
+        assert!(!used(&client("other", None, 1000)));
     }
 
     #[test]
@@ -1647,11 +1704,17 @@ mod tests {
             tmux_quote(line),
             "'cd -- '\\''/o'\\''\\'\\'''\\''brien'\\'' && { '\\''claude'\\'' '\\''-n'\\'' '\\''x; y #z {w} $v'\\'' || true; }'"
         );
-        let condition = guard_condition(&guard);
+        let condition = guard_condition(&guard, "%3");
         // The last term is Linux's only: there tmux's name for the pane's process is the one the
         // tree read, from /proc. Elsewhere it is not compared, as `guard_condition` says.
-        let compared = "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},42},#{&&:#{||:#{==:#{session_attached},0},#{&&:#{!=:#{session_activity},},#{<=:#{session_activity},1700000000}}},#{==:#{pane_current_command},bash}}}}}";
-        let not_compared = "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},42},#{||:#{==:#{session_attached},0},#{&&:#{!=:#{session_activity},},#{<=:#{session_activity},1700000000}}}}}}";
+        // the clients are asked session by session, only those that show the pane's window;
+        // the pane's own session as a whole only where tmux cannot loop
+        let attended = "#{?#{!=:#{S:#{W:#{P:#{?#{==:#{pane_id},%3},y,}}}},},#{==:#{S:#{?#{!=:#{session_attached},0},#{W:#{?window_active,#{P:#{?#{==:#{pane_id},%3},#{?#{&&:#{!=:#{session_activity},},#{<=:#{session_activity},1700000000}},,x},}},}},}},},#{||:#{==:#{session_attached},0},#{&&:#{!=:#{session_activity},},#{<=:#{session_activity},1700000000}}}}";
+        let start =
+            "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_dead},0},#{&&:#{==:#{pane_pid},42},";
+        let compared =
+            format!("{start}#{{&&:{attended},#{{==:#{{pane_current_command}},bash}}}}}}}}}}");
+        let not_compared = format!("{start}{attended}}}}}}}");
         assert_eq!(
             condition,
             if cfg!(target_os = "linux") {
@@ -2505,6 +2568,134 @@ while True:
         );
     }
 
+    /// #46: who is using a pane is who looks at its window, not who types anywhere in its
+    /// session. A real client (the pane of a second private server, attached to the first)
+    /// types in one window while the guard is asked about the other; then it looks at that
+    /// one, and then a client of a grouped session does while the first is away.
+    #[test]
+    fn only_a_client_looking_at_the_target_window_keeps_the_keys_out() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let Some((server, tmux)) = private(&home) else {
+            eprintln!("SKIP: tmux is not installed");
+            return;
+        };
+        let Some((_outer_server, outer)) = private(&t.path().join("outer")) else {
+            eprintln!("SKIP: tmux is not installed");
+            return;
+        };
+        tmux.start_session("bsr", home.to_str().unwrap()).unwrap();
+        let session_id = tmux
+            .panes()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.session == "bsr")
+            .unwrap()
+            .session_id;
+        tmux.new_window(&session_id, "claude", home.to_str().unwrap())
+            .unwrap();
+        let panes = tmux.panes().unwrap();
+        let pane = |window: bool| {
+            panes
+                .iter()
+                .find(|p| p.session == "bsr" && (p.window == "claude") == window)
+                .unwrap()
+                .clone()
+        };
+        let (other, target) = (pane(false), pane(true));
+        // a terminal of its own that attaches, so that its keys are a client's keys
+        let attach = |session: &str| {
+            outer
+                .start_session(session, home.to_str().unwrap())
+                .unwrap();
+            let shown = outer
+                .panes()
+                .unwrap()
+                .into_iter()
+                .find(|p| p.session == session)
+                .unwrap();
+            wait_prompt(&outer, &shown);
+            let line = format!(
+                "env -u TMUX tmux -f /dev/null -L {} attach -t {session}",
+                server.0
+            );
+            outer
+                .checked(&["send-keys", "-t", &shown.pane_id, &line, "Enter"])
+                .unwrap();
+            assert!(
+                wait_until(|| tmux.clients().unwrap().iter().any(|c| c.session == session)),
+                "no client attached to {session}"
+            );
+            shown
+        };
+        let typist = attach("bsr");
+        let comm = settled_shell(&tmux, &target);
+        wait_prompt(&tmux, &target);
+        let guard = || Guard {
+            pane_pid: target.pane_pid,
+            idle_since: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                - 900,
+            comm: comm.clone(),
+        };
+        let types = || {
+            outer
+                .checked(&["send-keys", "-t", &typist.pane_id, "-l", "x"])
+                .unwrap();
+        };
+        let window_of = |session: &str| {
+            tmux.clients()
+                .unwrap()
+                .into_iter()
+                .find(|c| c.session == session)
+                .unwrap()
+                .window_id
+        };
+        let send = || tmux.send_keys(&target.pane_id, Keys::Literal("y"), &guard());
+        let show = |session: &str, window_id: &str| {
+            tmux.checked(&["select-window", "-t", &format!("{session}:{window_id}")])
+                .unwrap();
+        };
+
+        // typing in the other window of the same session
+        show("bsr", &other.window_id);
+        types();
+        assert_eq!(window_of("bsr"), Some(other.window_id.clone()));
+        assert_eq!(
+            send(),
+            Ok(Sent::Typed),
+            "typing elsewhere held the keys back"
+        );
+        // looking at the target window, recently active
+        show("bsr", &target.window_id);
+        types();
+        assert_eq!(window_of("bsr"), Some(target.window_id.clone()));
+        assert_eq!(
+            send(),
+            Ok(Sent::Refused),
+            "typed under the client looking at it"
+        );
+        // the first client is away again; one of a grouped session looks at the target
+        show("bsr", &other.window_id);
+        tmux.checked(&["new-session", "-d", "-s", "grp", "-t", "bsr"])
+            .unwrap();
+        show("grp", &target.window_id);
+        attach("grp");
+        assert_eq!(window_of("grp"), Some(target.window_id.clone()));
+        // the first types after that, so tmux takes its session, which shows the other
+        // window, for the pane's: the grouped one still counts
+        types();
+        assert_eq!(
+            send(),
+            Ok(Sent::Refused),
+            "a grouped session's client was missed"
+        );
+        show("grp", &other.window_id);
+        assert_eq!(send(), Ok(Sent::Typed), "nobody looks at it now");
+    }
+
     #[test]
     fn in_one_guarded_command_the_line_arrives_intact_and_a_refusal_types_nothing() {
         let t = tempfile::tempdir().unwrap();
@@ -2642,7 +2833,7 @@ while True:
     /// the session and its last activity replaced by `attached` and `activity` (a number, or a
     /// format that comes to nothing, as `session_activity` does where there is none).
     fn holds(tmux: &RealTmux, pane: &Pane, guard: &Guard, attached: &str, activity: &str) -> bool {
-        let condition = guard_condition(guard)
+        let condition = guard_condition(guard, &pane.pane_id)
             .replace("#{session_attached}", attached)
             .replace("#{session_activity}", activity);
         let said = tmux
@@ -2729,5 +2920,28 @@ while True:
         }
         // with nobody attached the activity is not asked for
         assert!(holds(&tmux, &pane, &guard(0), "0", "#{claudecat_nothing}"));
+        // a tmux that cannot loop over the panes (the loop comes to nothing): the pane's
+        // session is asked as a whole, so nothing is typed into a used one for want of a loop
+        let looping = guard_condition(&guard(activity - 3600), &pane.pane_id);
+        let found = format!(
+            "#{{S:#{{W:#{{P:#{{?#{{==:#{{pane_id}},{}}},y,}}}}}}}}",
+            pane.pane_id
+        );
+        assert!(looping.contains(&found), "{looping}");
+        let cannot = looping
+            .replace(&found, "#{claudecat_nothing}")
+            .replace("#{session_attached}", "1");
+        let said = tmux
+            .checked(&[
+                "if-shell",
+                "-F",
+                "-t",
+                &pane.pane_id,
+                &cannot,
+                "display-message -p YES",
+                "display-message -p NO",
+            ])
+            .unwrap();
+        assert_eq!(said.trim(), "NO", "{cannot}");
     }
 }

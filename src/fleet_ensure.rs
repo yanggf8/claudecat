@@ -14,6 +14,7 @@ use crate::fleet_tmux::{
     within_deadline, ChildWatch, Client, DirectScope, Guard, Keys, Pane, RealTmux, ScopeRunner,
     Sent, Systemd, SystemdHost, SystemdScope, Tmux,
 };
+use crate::fleet_wake::{codex_pids, in_row_window};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1025,6 +1026,8 @@ pub fn no_rc_count(rows: &[DesiredSession]) -> usize {
 
 /// One reading of tmux and the processes, by which a row is judged.
 struct View<'a> {
+    /// What tells an nvm codex, whose comm is `node`, by its hint.
+    tree: &'a dyn ProcTree,
     panes: &'a [Pane],
     clients: &'a [Client],
     procs: &'a ProcSnapshot,
@@ -1041,6 +1044,12 @@ enum Judged {
     CodexHere,
     /// The pid, and the tmux session it is in (`None`: none).
     Elsewhere(u32, Option<String>),
+    /// A claude that runs below a pane of the session outside the row's named window, with no
+    /// claude in that window: any such claude where the window is not there, and one in the
+    /// row's directory where it is. Not told apart from this row's claude (someone may have
+    /// started it by hand), it is settled like `Elsewhere`: the row is not ok, nothing is
+    /// typed into it and no second one is started beside it.
+    WrongWindow(Stray),
     /// The pid of a claude whose directory cannot be read, below no pane of this session: the
     /// host's answer cannot be told (4.1 step 5.4).
     Indeterminate(u32),
@@ -1049,6 +1058,47 @@ enum Judged {
     Busy(String),
     /// The target is an idle shell (`Some`) or does not exist yet (`None`).
     Start(Option<Target>),
+}
+
+/// The claude of a `Judged::WrongWindow`.
+struct Stray {
+    pid: u32,
+    /// The index of the tmux window it is in.
+    index: u32,
+    /// The row's window name, and whether a window of that name is there.
+    window: String,
+    there: bool,
+}
+
+/// The line to copy that makes `stray`'s window the row's, or the other way out. A window of
+/// the row's name that is there is renamed out of the way first: two of one name are neither.
+fn stray_fix(session: &str, stray: &Stray) -> String {
+    let word = |s: &str| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:".contains(c);
+        if s.chars().all(plain) {
+            s.to_owned()
+        } else {
+            crate::fleet_sessions::quote(s)
+        }
+    };
+    let (session, window) = (printable(session), printable(&stray.window));
+    let target = |name: &str| word(&format!("{session}:{name}"));
+    let mut fix = format!(
+        "tmux rename-window -t {} {}",
+        target(&stray.index.to_string()),
+        word(&window)
+    );
+    if stray.there {
+        fix = format!(
+            "tmux rename-window -t {} {} && {fix}",
+            target(&window),
+            word(&format!("{window}-old"))
+        );
+    }
+    format!(
+        "to fix: `{fix}`, or record the row again without `--window` (`claudecat fleet sessions set . {} …`; `set` replaces the whole row, so give its other options again)",
+        word(&session)
+    )
 }
 
 /// The pane keys would go into.
@@ -1115,6 +1165,46 @@ impl View<'_> {
         }
     }
 
+    /// The claude of another window that keeps a row with a named window, and no claude in
+    /// it, from being started (`Judged::WrongWindow`). `there`: the named window exists, and
+    /// only a claude in the row's directory does. Where it does not exist, so does a claude of
+    /// a directory that cannot be read, and any claude of a session with one window (that
+    /// window would be renamed to the row's and taken over); among several windows a claude of
+    /// another directory is someone else's, and the row's window is opened beside it.
+    fn stray(&self, row: &SessionRow, session: &[&Pane], there: bool) -> Option<Stray> {
+        let window = row.window.as_ref()?;
+        let pane_pids: Vec<u32> = session.iter().map(|p| p.pane_pid).collect();
+        let claudes = crate::fleet_actual::claudes_below(self.procs, &pane_pids);
+        let key = dir_key(&row.dir, self.home);
+        let here: Vec<u32> = self
+            .procs
+            .claudes()
+            .into_iter()
+            .filter(|(_, cwd)| *cwd == key)
+            .map(|(pid, _)| pid)
+            .collect();
+        let unreadable = self.procs.claudes_unreadable();
+        let mut windows: Vec<&str> = session.iter().map(|p| p.window_id.as_str()).collect();
+        windows.sort_unstable();
+        windows.dedup();
+        crate::fleet_actual::outermost(self.procs, &claudes)
+            .into_iter()
+            .filter(|pid| {
+                here.contains(pid) || (!there && (windows.len() == 1 || unreadable.contains(pid)))
+            })
+            .find_map(|pid| {
+                let pane = session
+                    .iter()
+                    .find(|p| self.procs.is_below(pid, p.pane_pid))?;
+                Some(Stray {
+                    pid,
+                    index: pane.window_index,
+                    window: window.clone(),
+                    there,
+                })
+            })
+    }
+
     /// 4.1 steps 5.2–5.5 and 4.2, in that order.
     fn judge(&self, row: &SessionRow) -> Judged {
         let session: Vec<&Pane> = self
@@ -1126,18 +1216,32 @@ impl View<'_> {
             Ok(target) => target,
             Err(reason) => return Judged::Invalid(reason),
         };
-        // 5.3 this session first: claude below any pane of it, the whole tree
-        if session
-            .iter()
-            .any(|p| self.procs.has_claude_below(p.pane_pid))
-        {
+        // 5.3 this session first: claude below a pane of it, the whole tree. Where the row
+        // names a window, only that window's panes are this row's — a claude below another
+        // pane of the session is not told apart from this row's claude (someone may have
+        // started it by hand), so nothing is typed into it. One of another window in the row's
+        // directory may be the same conversation: no second one is started. A claude of
+        // another directory is someone else's, and the row's window is started or opened
+        // beside it — except where the named window is not there and the session has only one
+        // window, for `create_target` would rename that one to the row's name, taking over
+        // the pane it runs in (`stray`).
+        let own = in_row_window(row, &session);
+        let claude_below = |panes: &[&Pane]| {
+            panes
+                .iter()
+                .any(|p| self.procs.has_claude_below(p.pane_pid))
+        };
+        if claude_below(&own) {
             return Judged::ClaudeHere;
         }
-        // a codex in front of one of its panes is running its session, not a shell to start
-        // over: settled (busy), and only the board wake goes there (`fleet_wake`)
-        if session
+        if let Some(stray) = self.stray(row, &session, !own.is_empty()) {
+            return Judged::WrongWindow(stray);
+        }
+        // a codex in front of one of the row's panes is running its session, not a shell to
+        // start over: settled (busy), and only the board wake goes there (`fleet_wake`)
+        if own
             .iter()
-            .any(|p| codex_in_front_of(self.procs, p.pane_pid))
+            .any(|p| codex_in_front_of(self.tree, self.procs, p.pane_pid))
         {
             return Judged::CodexHere;
         }
@@ -1159,9 +1263,17 @@ impl View<'_> {
         if let Some(&pid) = self.procs.claudes_unreadable().first() {
             return Judged::Indeterminate(pid);
         }
-        // 5.5 someone using it: attached and typing in the last quarter of an hour, a hold
-        if self.clients.iter().any(|c| {
-            c.session == row.session && self.now.saturating_sub(c.activity) < self.attended_window
+        // 5.5 someone using it: a client that looks at the target window and was active in the
+        // last quarter of an hour, a hold. With no window to type into yet there is none to
+        // look at: it is made without being shown (`new-window -d`)
+        if target.is_some_and(|pane| {
+            crate::fleet_tmux::attended(
+                self.clients,
+                &row.session,
+                &pane.window_id,
+                self.now,
+                self.attended_window,
+            )
         }) {
             return Judged::Attended;
         }
@@ -1189,16 +1301,10 @@ impl View<'_> {
     }
 }
 
-/// Whether the process in front of `pane_pid`'s terminal classifies as codex: the
-/// foreground process below the pane where one runs, else the pane's own process (a pane
-/// started with codex as its command). By comm alone here — no hint to tell an nvm
-/// `node` codex — `fleet_wake` rejudges with the hint before it types; a missed routing
-/// only leaves the pane as busy as it was.
-fn codex_in_front_of(procs: &ProcSnapshot, pane_pid: u32) -> bool {
-    let cand = procs.foreground_pid(pane_pid).unwrap_or(pane_pid);
-    procs.comm(cand).is_some_and(|comm| {
-        crate::fleet_actual::classify_program(comm, None).as_deref() == Some("codex")
-    })
+/// Whether a codex runs in front of `pane_pid`'s terminal, as the board wake tells it
+/// (`fleet_wake::codex_pids`): the hint tells an nvm codex, whose comm is `node`.
+fn codex_in_front_of(tree: &dyn ProcTree, procs: &ProcSnapshot, pane_pid: u32) -> bool {
+    !codex_pids(tree, procs, &[pane_pid]).is_empty()
 }
 
 /// 4.2 for the pane's process tree alone, from one reading: the pane's process is a shell the
@@ -1248,6 +1354,7 @@ fn judge_now(env: &Env, row: &SessionRow, quiet: bool) -> Result<Judged, String>
     };
     let procs = env.procs.snapshot();
     Ok(View {
+        tree: env.procs,
         panes: &panes,
         clients: &clients,
         procs: &procs,
@@ -1263,8 +1370,20 @@ fn settled(outcome: &mut RowOutcome, judged: &Judged) -> bool {
     let (state, detail): (&'static str, String) = match judged {
         Judged::Start(_) => return false,
         Judged::Invalid(reason) => (INVALID, reason.clone()),
-        Judged::ClaudeHere => (OK, "claude runs in the session".to_owned()),
-        Judged::CodexHere => (BUSY, "codex runs in the session".to_owned()),
+        Judged::ClaudeHere => (
+            OK,
+            match &outcome.window {
+                Some(window) => format!("claude runs in the row's window `{window}`"),
+                None => "claude runs in the session".to_owned(),
+            },
+        ),
+        Judged::CodexHere => (
+            BUSY,
+            match &outcome.window {
+                Some(window) => format!("codex runs in the row's window `{window}`"),
+                None => "codex runs in the session".to_owned(),
+            },
+        ),
         Judged::Elsewhere(pid, session) => (
             ELSEWHERE,
             format!(
@@ -1275,6 +1394,22 @@ fn settled(outcome: &mut RowOutcome, judged: &Judged) -> bool {
                     .unwrap_or_else(|| "no tmux session at all".to_owned())
             ),
         ),
+        Judged::WrongWindow(stray) => (
+            ELSEWHERE,
+            format!(
+                "pid {} runs claude in a window of this session that is not the row's window \
+                 `{}` ({}): it cannot be told apart from this row's claude, so nothing is typed \
+                 into it and no second one is started; {}",
+                stray.pid,
+                printable(&stray.window),
+                if stray.there {
+                    "which is there without a claude"
+                } else {
+                    "which is not there"
+                },
+                stray_fix(&outcome.session, stray)
+            ),
+        ),
         Judged::Indeterminate(pid) => (
             INDETERMINATE,
             format!(
@@ -1283,7 +1418,7 @@ fn settled(outcome: &mut RowOutcome, judged: &Judged) -> bool {
         ),
         Judged::Attended => (
             ATTENDED,
-            "a client attached to the session typed within the last 15 minutes".to_owned(),
+            "a client looking at the row's window was active within the last 15 minutes".to_owned(),
         ),
         Judged::Held => (
             HELD,
@@ -1300,7 +1435,7 @@ fn settled(outcome: &mut RowOutcome, judged: &Judged) -> bool {
 }
 
 /// 4.8 on a row whose Claude runs in its session, from one reading: what the claude below the
-/// row's panes says of its remote control, under the variant rule (`remote_control`). The one
+/// row's own panes (`in_row_window`) says of its remote control, under the variant rule (`remote_control`). The one
 /// place every `no-rc` judgement goes through.
 fn remote_control_result(
     tree: &dyn ProcTree,
@@ -1311,10 +1446,13 @@ fn remote_control_result(
     if !asks_remote_control(&row.args) {
         return RemoteControl::Unknown;
     }
-    let panes: Vec<u32> = view
+    let session: Vec<&Pane> = view
         .panes
         .iter()
         .filter(|p| p.session == row.session)
+        .collect();
+    let panes: Vec<u32> = in_row_window(row, &session)
+        .iter()
         .map(|p| p.pane_pid)
         .collect();
     remote_control(tree, view.procs, &panes, sessions)
@@ -1364,6 +1502,7 @@ fn remote_control_now(env: &Env, row: &SessionRow, outcome: &mut RowOutcome) {
     };
     let procs = env.procs.snapshot();
     let view = View {
+        tree: env.procs,
         panes: &panes,
         clients: &[],
         procs: &procs,
@@ -1374,8 +1513,12 @@ fn remote_control_now(env: &Env, row: &SessionRow, outcome: &mut RowOutcome) {
     match remote_control_result(env.procs, &view, row, &env.paths.claude_sessions) {
         RemoteControl::Off(pid) => {
             outcome.state = NO_RC;
+            let place = match &outcome.window {
+                Some(window) => format!("the row's window `{window}`"),
+                None => "the session".to_owned(),
+            };
             outcome.detail = format!(
-                "claude runs in the session (pid {pid}), but remote control is off though the row asks for {REMOTE_CONTROL_FLAG}: turn it on there (/remote-control); ensure does not type into a running Claude"
+                "claude runs in {place} (pid {pid}), but remote control is off though the row asks for {REMOTE_CONTROL_FLAG}: turn it on there (/remote-control); ensure does not type into a running Claude"
             );
         }
         RemoteControl::Gateway(pid) => {
@@ -1386,7 +1529,7 @@ fn remote_control_now(env: &Env, row: &SessionRow, outcome: &mut RowOutcome) {
 }
 
 /// Whether one row's Claude runs as the row asks, by the reading `view`: its pane is there, an
-/// outermost claude below the panes of its session (the test `judge` and the report go by) is the
+/// outermost claude below the row's own panes (`in_row_window`, as `judge` goes by) is the
 /// foreground program of its pane and runs under the remote control name the row asks for. A
 /// claude that has exited is not in the reading at all (`ProcFs`). A row without remote control
 /// stays what it was found (`no-rc`, exit 4) — a gateway claude (API-token login) is exempt,
@@ -1428,7 +1571,10 @@ fn check_row(env: &Env, view: &View, row: &SessionRow, outcome: &mut RowOutcome)
         }
         return failed("no tmux pane");
     }
-    let pane_pids: Vec<u32> = session.iter().map(|p| p.pane_pid).collect();
+    let pane_pids: Vec<u32> = in_row_window(row, &session)
+        .iter()
+        .map(|p| p.pane_pid)
+        .collect();
     let claudes = crate::fleet_actual::outermost(
         view.procs,
         &crate::fleet_actual::claudes_below(view.procs, &pane_pids),
@@ -1536,6 +1682,7 @@ fn post_check(
                 }
                 (Some(row), Ok(panes)) => {
                     let view = View {
+                        tree: env.procs,
                         panes,
                         clients: &[],
                         procs: &procs,
@@ -1865,6 +2012,10 @@ fn still_starting(env: &Env, made: Option<u64>) -> bool {
 /// that one window renamed to the row's name and reused, not a second empty window beside
 /// it. With several windows nothing is guessed among them: the named window is created,
 /// as before.
+///
+/// A codex in the session keeps its window from being taken over (the named one is created).
+/// A claude that showed in the one window since the row was judged keeps anything from being
+/// done: the reading that follows finds it there (`Judged::WrongWindow`).
 fn create_target(env: &Env, row: &SessionRow) -> Result<(), String> {
     let dir = expand(&row.dir, &env.home);
     let panes = env.tmux.panes()?;
@@ -1900,8 +2051,18 @@ fn create_target(env: &Env, row: &SessionRow) -> Result<(), String> {
             .collect();
         windows.sort_unstable();
         windows.dedup();
+        // a window with a codex in it is not taken over under the row's name: that codex would
+        // be the row's from then on, and typed into
+        let procs = env.procs.snapshot();
+        let codex = panes
+            .iter()
+            .any(|p| p.session == row.session && codex_in_front_of(env.procs, &procs, p.pane_pid));
+        let claude = panes
+            .iter()
+            .any(|p| p.session == row.session && procs.has_claude_below(p.pane_pid));
         match (existed && !named, windows.as_slice()) {
-            (true, [only]) => env.tmux.rename_window(only, window)?,
+            (true, [_]) if claude => {}
+            (true, [only]) if !codex => env.tmux.rename_window(only, window)?,
             _ if !named => env.tmux.new_window(&session_id, window, &dir)?,
             _ => {}
         }
@@ -2581,12 +2742,16 @@ struct Restarted {
 }
 
 /// The restart decision for one running claude, from one reading: the pane it is in (the
-/// row's window, or the session's only window where the named one is gone — the window
-/// `create_target` reuses), its pid file's health and kind (idle at the prompt, with
-/// nothing in the background) and its screen (no dialog, not working). Anything else is
-/// a refusal (`Err`, nothing typed): busy, a dialog waiting, background shells a restart
-/// would kill, a claude that cannot be told idle, several claudes, a held or busy pane.
-/// No claude below the pane is `EnsureOnly`: the ensure run starts it.
+/// row's window alone — where the named window is gone, no other window of the session is
+/// taken as the target: a claude below another pane of it cannot be told apart from this
+/// row's claude, so nothing at all is typed into it, and with no claude below any pane of
+/// the session the plan is `EnsureOnly`, the ensure run starting it in the session's one
+/// window as `create_target` renames it to the row's name), its pid file's health and kind
+/// (idle at the prompt, with nothing in the background) and its screen (no dialog, not
+/// working). Anything else is a refusal (`Err`, nothing typed): busy, a dialog waiting,
+/// background shells a restart would kill, a claude that cannot be told idle, several
+/// claudes, a held or busy pane. No claude below the pane is `EnsureOnly`: the ensure run
+/// starts it.
 fn restart_plan(env: &Env, row: &SessionRow) -> Result<RestartPlan, String> {
     use crate::fleet_actual::{
         claude_files, claudes_below, outermost, API_ERROR, BUSY as HEALTH_BUSY, COMPACT_STUCK,
@@ -2597,6 +2762,7 @@ fn restart_plan(env: &Env, row: &SessionRow) -> Result<RestartPlan, String> {
     let procs = env.procs.snapshot();
     let clients = env.tmux.clients().unwrap_or_default();
     let view = View {
+        tree: env.procs,
         panes: &panes,
         clients: &clients,
         procs: &procs,
@@ -2607,9 +2773,28 @@ fn restart_plan(env: &Env, row: &SessionRow) -> Result<RestartPlan, String> {
     let target = match view.target(row, &session) {
         Ok(Some(pane)) => Some(pane.clone()),
         Ok(None) => {
-            // the row's window is gone: the session's only window is the pane its claude
-            // is in (the one the ensure run will reuse and rename); with several, which
-            // pane a claude below the session is in is not guessed
+            // the row's named window is gone: no other window of the session is taken as
+            // the target — a claude below another pane of it cannot be told apart from
+            // this row's claude (it may even run in this row's directory, one someone
+            // started by hand), so nothing at all is typed into it. A row that names no
+            // window is here only with no pane in the session at all, so no claude
+            // either. No claude below any pane: `EnsureOnly`, the ensure run starting it
+            // in the session's one window, which `create_target` renames to the row's
+            // name and reuses (the pane it starts in is the one taken here, for the
+            // restart's report); with several windows, which pane it starts in is not
+            // guessed here
+            let Some(window) = row.window.as_deref() else {
+                return Ok(RestartPlan::EnsureOnly { pane_pid: None });
+            };
+            if let Some(stray) = view.stray(row, &session, false) {
+                return Err(format!(
+                    "claude pid {} runs in session `{}` but the row's window `{}` is not there: it cannot be told apart from this row's claude, so nothing is typed; {}",
+                    stray.pid,
+                    printable(&row.session),
+                    printable(window),
+                    stray_fix(&row.session, &stray)
+                ));
+            }
             let mut windows: Vec<&str> = session.iter().map(|p| p.window_id.as_str()).collect();
             windows.sort_unstable();
             windows.dedup();
@@ -2621,17 +2806,7 @@ fn restart_plan(env: &Env, row: &SessionRow) -> Result<RestartPlan, String> {
                     .find(|p| p.active)
                     .or_else(|| session.iter().copied().find(|p| p.window_id == *only))
                     .cloned(),
-                _ => {
-                    let pane_pids: Vec<u32> = session.iter().map(|p| p.pane_pid).collect();
-                    if outermost(&procs, &claudes_below(&procs, &pane_pids)).is_empty() {
-                        None
-                    } else {
-                        return Err(printable(&format!(
-                            "a claude runs in session `{}` but not in a window that can be told apart; nothing is typed",
-                            row.session
-                        )));
-                    }
-                }
+                _ => None,
             }
         }
         Err(reason) => return Err(printable(&reason)),
@@ -2651,6 +2826,25 @@ fn restart_plan(env: &Env, row: &SessionRow) -> Result<RestartPlan, String> {
     }
     match outermost(&procs, &claudes_below(&procs, &[pane.pane_pid])).as_slice() {
         [] => {
+            // as ensure judges it: no claude in the row's window, one of its directory in
+            // another -- nothing would be started, so the restart is refused
+            let own: Vec<&Pane> = session
+                .iter()
+                .copied()
+                .filter(|p| row.window.as_ref() == Some(&p.window))
+                .collect();
+            let own_pids: Vec<u32> = own.iter().map(|p| p.pane_pid).collect();
+            if !own.is_empty() && claudes_below(&procs, &own_pids).is_empty() {
+                if let Some(stray) = view.stray(row, &session, true) {
+                    return Err(format!(
+                        "claude pid {} runs in this row's directory in another window of session `{}`, not in the row's window `{}`: nothing is typed; {}",
+                        stray.pid,
+                        printable(&row.session),
+                        printable(&stray.window),
+                        stray_fix(&row.session, &stray)
+                    ));
+                }
+            }
             Ok(RestartPlan::EnsureOnly {
                 pane_pid: Some(pane.pane_pid),
             })
@@ -3025,6 +3219,7 @@ pub fn desired_sessions(
     let snapshot = procs.snapshot();
     let timing = Timing::default();
     let view = View {
+        tree: procs,
         panes: &panes,
         clients: &clients,
         procs: &snapshot,
@@ -3044,14 +3239,15 @@ pub fn desired_sessions(
         .map(|l| {
             let name = state_name(procs, &view, &state, l, sessions);
             let row = l.row();
-            // what actually runs below the session's panes, the same processes `judge` looks
-            // below: told for a row that can be read — a disabled one too, whose Claude may run
+            // what actually runs below the row's own panes (`in_row_window`: those of the
+            // window it names, else the session's), the same processes `judge` calls the
+            // row's: told for a row that can be read — a disabled one too, whose Claude may run
             // there all the same — and never for one that cannot, whose session is not to be
             // known
-            let actual = row.as_ref().map(|_| {
-                let pane_pids: Vec<u32> = panes
+            let actual = row.as_ref().map(|row| {
+                let session: Vec<&Pane> = panes.iter().filter(|p| p.session == l.session).collect();
+                let pane_pids: Vec<u32> = in_row_window(row, &session)
                     .iter()
-                    .filter(|p| p.session == l.session)
                     .map(|p| p.pane_pid)
                     .collect();
                 crate::fleet_actual::actual(procs, &snapshot, home, &pane_pids, now, stuck_secs)
@@ -3178,6 +3374,7 @@ fn state_name(
         Judged::ClaudeHere => OK,
         Judged::CodexHere => BUSY,
         Judged::Elsewhere(..) => ELSEWHERE,
+        Judged::WrongWindow(..) => ELSEWHERE,
         Judged::Indeterminate(_) => INDETERMINATE,
         Judged::Attended => ATTENDED,
         Judged::Held => HELD,
@@ -3754,6 +3951,8 @@ mod tests {
         variants: RefCell<BTreeMap<u32, ClaudeVariant>>,
         /// The model of a claude, by pid; absent is `None` (cannot be told).
         models: RefCell<BTreeMap<u32, String>>,
+        /// The executable path and command line of a process, by pid.
+        hints: RefCell<BTreeMap<u32, String>>,
     }
 
     impl W {
@@ -3802,6 +4001,7 @@ mod tests {
                 rc_names: RefCell::new(BTreeMap::new()),
                 variants: RefCell::new(BTreeMap::new()),
                 models: RefCell::new(BTreeMap::new()),
+                hints: RefCell::new(BTreeMap::new()),
             }
         }
 
@@ -3976,6 +4176,16 @@ mod tests {
             self.clients.borrow_mut().push(Client {
                 session: session.to_owned(),
                 activity,
+                window_id: None,
+            });
+        }
+
+        /// A client that is shown window `window_id`.
+        fn client_at(&self, session: &str, window_id: &str, activity: u64) {
+            self.clients.borrow_mut().push(Client {
+                session: session.to_owned(),
+                activity,
+                window_id: Some(window_id.to_owned()),
             });
         }
 
@@ -4431,6 +4641,10 @@ mod tests {
 
         fn claude_model(&self, pid: u32) -> Option<String> {
             self.0.models.borrow().get(&pid).cloned()
+        }
+
+        fn program_hint(&self, pid: u32) -> Option<String> {
+            self.0.hints.borrow().get(&pid).cloned()
         }
     }
 
@@ -5566,6 +5780,48 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn restart_refuses_a_claude_of_another_window_of_the_session_when_the_rows_window_is_gone() {
+        // the row names window `claude`; that window is not there, and a claude someone
+        // started by hand runs in the session's other window, idle as any restart wants:
+        // it is not told apart from this row's claude, so no other window is taken as the
+        // target and `/exit` goes into nobody's claude
+        let h = H::new();
+        let dir = format!("{}/dev", h.home());
+        fs::create_dir_all(&dir).unwrap();
+        let pane = h.w.pane("bsr", "dev", "zsh", Some(&dir));
+        let claude = h.w.prog(pane, "claude", Some(&dir));
+        claude_files(&h, claude, "idle", &dir, &[]);
+        h.push(vec![with(cells("bsr", "~/bsr"), 2, text("claude"))]);
+        let (code, said) = h.run(&restart_opts("me", "bsr"));
+        assert_eq!(code, 1, "{said:?}");
+        let index = h.w.panes.borrow()[0].window_index;
+        assert!(
+            said.iter().any(|l| l.contains("refused")
+                && l.contains("the row's window `claude`")
+                && l.contains(&format!("`tmux rename-window -t bsr:{index} claude`"))),
+            "{said:?}"
+        );
+        assert!(
+            h.w.keys().is_empty() && h.w.sent().is_empty(),
+            "nothing was typed: {:?} {:?}",
+            h.w.keys(),
+            h.w.sent()
+        );
+        assert!(
+            h.w.procs.borrow().procs.contains_key(&claude),
+            "the claude someone started by hand is still there"
+        );
+        assert!(
+            !h.w.calls()
+                .iter()
+                .any(|c| c.starts_with("rename-window") || c.starts_with("new-window")),
+            "no window is taken over: {:?}",
+            h.w.calls()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_session_that_runs_claude_is_left_alone_however_deep_and_where() {
         let h = H::new();
         let w = &h.w;
@@ -5608,6 +5864,758 @@ mod tests {
             .calls()
             .iter()
             .all(|c| !c.starts_with("start-session") && !c.starts_with("new-window")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_row_window_without_a_claude_is_not_started_beside_one_of_its_directory() {
+        // the row's window `claude` is there with a shell; a claude runs in the session's
+        // other window: in the row's directory it may be this row's conversation
+        let run = |dir: &str, opts: &Opts| {
+            let h = H::new();
+            let home = |s: &str| {
+                fs::create_dir_all(h.tmp.path().join(format!("home/{s}"))).unwrap();
+                format!("{}/{s}", h.home())
+            };
+            let (row_dir, other) = (home("bsr"), home(dir));
+            h.w.pane("bsr", "claude", "zsh", Some(&row_dir));
+            let dev = h.w.pane("bsr", "dev", "zsh", Some(&other));
+            let claude = h.w.prog(dev, "claude", Some(&other));
+            claude_files(&h, claude, "idle", &other, &[]);
+            h.push(vec![with(cells("bsr", "~/bsr"), 2, text("claude"))]);
+            let (code, said) = h.run(opts);
+            let index = h.w.panes.borrow()[1].window_index;
+            let sent = (h.w.keys().len(), h.w.sent().len());
+            (code, said, sent, index)
+        };
+        let (code, said, sent, index) = run("bsr", &Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr/claude"), sent),
+            (3, "running-elsewhere", (0, 0)),
+            "{said:?}"
+        );
+        // the window of that name is renamed out of the way first: no two of one name
+        let fix = format!(
+            "`tmux rename-window -t bsr:claude claude-old && tmux rename-window -t bsr:{index} claude`"
+        );
+        assert!(said.iter().any(|l| l.contains(&fix)), "{said:?}");
+        // a restart starts nothing there either, and says why
+        let (code, said, sent, index) = run("bsr", &restart_opts("me", "bsr"));
+        assert_eq!((code, sent), (1, (0, 0)), "{said:?}");
+        assert!(
+            said.iter().any(|l| l.contains("refused")
+                && l.contains(&format!("tmux rename-window -t bsr:{index} claude"))),
+            "{said:?}"
+        );
+        // a claude of another directory is someone else's: the row's window is started
+        let (code, said, sent, _) = run("dev", &Opts::default());
+        assert_eq!(sent.1, 1, "{code} {said:?}");
+    }
+
+    /// A codex in the row's window settles the row as running; a stopped claude of another
+    /// window of the session is still not the row's to wake.
+    /// The row `bsr` of window `claude`, its claude in that window (`own`) and another one, of
+    /// another directory, in the session's window `dev`: the home of the row's claude, its pid and
+    /// pane id.
+    #[cfg(target_os = "linux")]
+    fn two_claude_windows(h: &H, status: &str, lines: &[Value]) -> (String, u32, String) {
+        let home = |s: &str| {
+            fs::create_dir_all(h.tmp.path().join(format!("home/{s}"))).unwrap();
+            format!("{}/{s}", h.home())
+        };
+        let (row_dir, other) = (home("bsr"), home("dev"));
+        let dev = h.w.pane("bsr", "dev", "zsh", Some(&other));
+        let theirs = h.w.prog(dev, "claude", Some(&other));
+        claude_files(h, theirs, "busy", &other, &[]);
+        let pane = h.w.pane("bsr", "claude", "zsh", Some(&row_dir));
+        let id = h.w.panes.borrow().last().unwrap().pane_id.clone();
+        let claude = h.w.prog(pane, "claude", Some(&row_dir));
+        claude_files(h, claude, status, &row_dir, lines);
+        h.w.never_spawns.set(true);
+        (row_dir, claude, id)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stuck_claude_of_the_rows_window_is_woken_beside_a_claude_of_another_window() {
+        let h = H::new();
+        let line = compact_line(&h, "c-1", 60);
+        let (_, _, own) = two_claude_windows(&h, "idle", &[line]);
+        let row = with(wake_cells("bsr", None, None), 2, text("claude"));
+        let (_, said) = wake_run(&h, row);
+        let sent = h.w.sent();
+        assert!(
+            !sent.is_empty() && sent.iter().all(|(pane, _)| *pane == own),
+            "{sent:?} {:?} {said:?}",
+            wake_actions(&h)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_board_message_reaches_the_claude_of_the_rows_window_beside_another_claude() {
+        let h = H::new();
+        let (_, _, own) = two_claude_windows(&h, "idle", &[]);
+        let row = || {
+            with(
+                board_cells("bsr", "aib:claude-code:catgpu"),
+                2,
+                text("claude"),
+            )
+        };
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (_, said) = wake_run(&h, row());
+        assert_eq!(h.w.sent(), [(own, board_nudge(101, "catgpu"))], "{said:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_codex_of_another_window_is_not_the_rows_and_gets_no_board_message() {
+        // the row's window `claude` is not there; the session's one window runs a codex
+        // somebody started by hand: the row's window is opened beside it, not by taking it over
+        let h = H::new();
+        let dir = format!("{}/bsr", h.home());
+        fs::create_dir_all(&dir).unwrap();
+        let codex = codex_on_board(&h);
+        h.w.enter_works_on_screen.set(true);
+        h.w.never_spawns.set(true);
+        let row = || {
+            with(
+                board_cells("bsr", "aib:claude-code:catgpu"),
+                2,
+                text("claude"),
+            )
+        };
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        let (_, said) = wake_run(&h, row());
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert!(
+            !said.iter().any(|l| l.contains("codex runs in the session")),
+            "{said:?}"
+        );
+        assert!(
+            h.w.sent().iter().all(|(pane, _)| *pane != codex),
+            "{:?}",
+            h.w.sent()
+        );
+        assert!(
+            !h.w.calls().iter().any(|c| c.starts_with("rename-window")),
+            "{:?}",
+            h.w.calls()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_codex_of_the_rows_window_gets_the_board_message_beside_a_claude_of_another_window() {
+        let h = H::new();
+        let home = |s: &str| {
+            fs::create_dir_all(h.tmp.path().join(format!("home/{s}"))).unwrap();
+            format!("{}/{s}", h.home())
+        };
+        let (row_dir, other) = (home("bsr"), home("dev"));
+        let dev = h.w.pane("bsr", "dev", "zsh", Some(&other));
+        let theirs = h.w.prog(dev, "claude", Some(&other));
+        claude_files(&h, theirs, "busy", &other, &[]);
+        let pane = h.w.pane("bsr", "claude", "zsh", Some(&row_dir));
+        let own = h.w.panes.borrow().last().unwrap().pane_id.clone();
+        h.w.prog(pane, "codex", Some(&row_dir));
+        h.w.codex_screen.set(true);
+        h.w.enter_works_on_screen.set(true);
+        let row = || {
+            with(
+                board_cells("bsr", "aib:claude-code:catgpu"),
+                2,
+                text("claude"),
+            )
+        };
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (_, said) = wake_run(&h, row());
+        assert_eq!(h.w.sent(), [(own, board_nudge(101, "catgpu"))], "{said:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn remote_control_on_in_another_window_does_not_cover_the_rows_claude() {
+        let h = H::new();
+        let (_, claude, _) = two_claude_windows(&h, "idle", &[]);
+        for (pid, cwd) in h.w.procs.borrow().claudes() {
+            let bridge = if pid == claude {
+                json!(null)
+            } else {
+                json!("b1")
+            };
+            session_file(
+                &h,
+                pid,
+                json!({"pid": pid, "cwd": cwd, "bridgeSessionId": bridge}),
+            );
+        }
+        h.push(vec![with(rc_cells("bsr"), 2, text("claude"))]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr/claude")),
+            (NO_RC_EXIT, NO_RC),
+            "{said:?}"
+        );
+        assert!(
+            said.iter()
+                .any(|l| l.contains("claude runs in the row's window `claude` (pid")),
+            "{said:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_check_is_not_passed_by_a_foreground_claude_of_another_window() {
+        let h = H::new();
+        let (_, claude, _) = two_claude_windows(&h, "idle", &[]);
+        // the row's claude is in the background of its pane: the shell is in front again
+        {
+            let mut procs = h.w.procs.borrow_mut();
+            let shell = procs.ppids[&claude];
+            let shell = procs.procs.get_mut(&shell).unwrap();
+            shell.tpgid = Some(shell.pgid);
+            let pgid = shell.pgid;
+            procs.procs.get_mut(&claude).unwrap().tpgid = Some(pgid);
+        }
+        h.push(vec![with(cells("bsr", "~/bsr"), 2, text("claude"))]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, POSTCHECK_FAILED, "{said:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("claude is not the foreground program of its pane")),
+            "{said:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_wake_types_only_into_a_claude_of_the_rows_window() {
+        for (window, woken) in [("claude", false), ("main", true)] {
+            let h = H::new();
+            let home = |s: &str| {
+                fs::create_dir_all(h.tmp.path().join(format!("home/{s}"))).unwrap();
+                format!("{}/{s}", h.home())
+            };
+            let (row_dir, other) = (home("bsr"), home("dev"));
+            let pane = h.w.pane("bsr", "main", "zsh", Some(&other));
+            let claude = h.w.prog(pane, "claude", Some(&other));
+            claude_files(&h, claude, "idle", &other, &[compact_line(&h, "c-1", 60)]);
+            if window == "claude" {
+                let own = h.w.pane("bsr", "claude", "zsh", Some(&row_dir));
+                h.w.prog(own, "codex", Some(&row_dir));
+            }
+            h.w.never_spawns.set(true);
+            let row = with(wake_cells("bsr", None, None), 2, text(window));
+            let (_, said) = wake_run(&h, row);
+            assert_eq!(!h.w.sent().is_empty(), woken, "{window}: {said:?}");
+            if !woken {
+                assert!(h.w.keys().is_empty(), "{said:?}");
+                assert_eq!(wake_actions(&h), ["skip:not-in-row-window"], "{said:?}");
+            }
+        }
+    }
+
+    /// The row `bsr` of window `claude`; `dev` and `ops` windows are there, no `claude` one, and
+    /// somebody's claude runs in `dev`, in `their_dir` (`None`: it cannot be read).
+    #[cfg(target_os = "linux")]
+    fn a_claude_among_several_windows(h: &H, their_dir: Option<&str>) -> (u32, String) {
+        for dir in ["bsr", "dev"] {
+            fs::create_dir_all(h.tmp.path().join(format!("home/{dir}"))).unwrap();
+        }
+        let cwd = their_dir.map(|d| format!("{}/{d}", h.home()));
+        let dev = h.w.pane("bsr", "dev", "zsh", cwd.as_deref());
+        let theirs = h.w.prog(dev, "claude", cwd.as_deref());
+        let id = h.w.panes.borrow().last().unwrap().pane_id.clone();
+        h.w.pane("bsr", "ops", "zsh", None);
+        (theirs, id)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_missing_window_is_opened_beside_a_claude_of_another_directory_among_several() {
+        for restart in [false, true] {
+            let h = H::new();
+            let (theirs, dev) = a_claude_among_several_windows(&h, Some("dev"));
+            claude_files(&h, theirs, "idle", &format!("{}/dev", h.home()), &[]);
+            let row = with(cells("bsr", "~/bsr"), 2, text("claude"));
+            h.push(vec![row.clone()]);
+            h.push(vec![row]);
+            let opts = if restart {
+                restart_opts("me", "bsr")
+            } else {
+                Opts::default()
+            };
+            let (code, said) = h.run(&opts);
+            assert_eq!(code, 0, "{restart}: {said:?}");
+            assert!(
+                h.w.calls().contains(&"new-window $1 claude".to_owned()),
+                "{restart}: {:?}",
+                h.w.calls()
+            );
+            assert!(
+                !h.w.calls().iter().any(|c| c.starts_with("rename-window")),
+                "{:?}",
+                h.w.calls()
+            );
+            assert_eq!(h.w.sent().len(), 1, "{restart}: {said:?}");
+            assert!(
+                h.w.sent().iter().all(|(pane, _)| *pane != dev) && h.w.keys().is_empty(),
+                "typed into another window: {said:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn among_several_windows_a_claude_of_the_rows_or_an_unreadable_directory_still_blocks() {
+        for their_dir in [Some("bsr"), None] {
+            let h = H::new();
+            a_claude_among_several_windows(&h, their_dir);
+            h.push(vec![with(cells("bsr", "~/bsr"), 2, text("claude"))]);
+            let (code, said) = h.run(&Opts::default());
+            assert_eq!(
+                (code, state(&said, "bsr/claude")),
+                (3, "running-elsewhere"),
+                "{their_dir:?}: {said:?}"
+            );
+            assert!(h.w.sent().is_empty(), "{said:?}");
+            assert!(
+                !h.w.calls().iter().any(|c| c.starts_with("new-window")),
+                "{:?}",
+                h.w.calls()
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_showing_in_the_only_window_after_the_judgement_keeps_it_from_being_renamed() {
+        let h = H::new();
+        let dir = format!("{}/dev", h.home());
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(h.tmp.path().join("home/bsr")).unwrap();
+        let pane = h.w.pane("bsr", "zsh", "zsh", None);
+        // the reading `create_target` takes: the one after `judge_now`'s (panes, clients) and
+        // its own `panes`
+        let started = Cell::new(false);
+        h.w.at_snapshot.replace(Some(Box::new(move |w: &W| {
+            if !started.get() && w.calls().ends_with(&["clients".into(), "panes".into()]) {
+                started.set(true);
+                w.prog(pane, "claude", Some(&dir));
+            }
+        })));
+        h.push(vec![with(cells("bsr", "~/bsr"), 2, text("claude"))]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(h.w.claude_pids().len(), 1, "the claude was put there");
+        assert_eq!(
+            (code, state(&said, "bsr/claude")),
+            (3, "running-elsewhere"),
+            "{said:?}"
+        );
+        assert!(h.w.sent().is_empty() && h.w.keys().is_empty(), "{said:?}");
+        assert!(
+            !h.w.calls()
+                .iter()
+                .any(|c| c.starts_with("rename-window") || c.starts_with("new-window")),
+            "{:?}",
+            h.w.calls()
+        );
+    }
+
+    /// A `node` process in front of `pane` whose hint names codex, as an nvm install's is.
+    #[cfg(target_os = "linux")]
+    fn node_codex(h: &H, pane: u32, cwd: &str) {
+        let pid = h.w.prog(pane, "node", Some(cwd));
+        h.w.hints.borrow_mut().insert(
+            pid,
+            "/x/bin/node /x/lib/node_modules/@openai/codex/bin/codex.js".to_owned(),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_node_codex_is_a_codex_to_the_judgement_and_to_the_window_takeover() {
+        for window in ["zsh", "claude"] {
+            let h = H::new();
+            let dir = format!("{}/bsr", h.home());
+            fs::create_dir_all(&dir).unwrap();
+            let pane = h.w.pane("bsr", window, "zsh", Some(&dir));
+            let theirs = h.w.panes.borrow()[0].pane_id.clone();
+            node_codex(&h, pane, &dir);
+            h.push(vec![with(cells("bsr", "~/bsr"), 2, text("claude"))]);
+            let (_, said) = h.run(&Opts::default());
+            assert!(
+                !h.w.calls().iter().any(|c| c.starts_with("rename-window")),
+                "{:?}",
+                h.w.calls()
+            );
+            assert!(h.w.sent().iter().all(|(p, _)| *p != theirs), "{said:?}");
+            assert_eq!(
+                said.iter()
+                    .any(|l| l.contains("codex runs in the row's window `claude`")),
+                window == "claude",
+                "{said:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_reported_as_running_is_the_rows_windows_alone_where_it_names_one() {
+        for (window, running) in [(Some("claude"), false), (None, true)] {
+            let h = H::new();
+            let dir = format!("{}/dev", h.home());
+            fs::create_dir_all(&dir).unwrap();
+            h.w.pane("bsr", "claude", "zsh", None);
+            let dev = h.w.pane("bsr", "dev", "zsh", Some(&dir));
+            let theirs = h.w.prog(dev, "claude", Some(&dir));
+            claude_files(&h, theirs, "idle", &dir, &[]);
+            let row = cells("bsr", "~/bsr");
+            h.push(vec![match window {
+                Some(w) => with(row, 2, text(w)),
+                None => row,
+            }]);
+            h.run(&Opts::default());
+            // the fake starts the row's claude where it typed: take it away again
+            for pid in h.w.claude_pids() {
+                if pid != theirs {
+                    h.w.kill(pid);
+                }
+            }
+            let told = reported(&h);
+            assert_eq!(told.running, Some(running), "{window:?}: {told:?}");
+            assert_eq!(told.pid, running.then_some(theirs), "{window:?}");
+            assert_eq!(
+                told.flag.as_deref(),
+                (!running).then_some(DESIRED_NOT_RUNNING),
+                "{window:?}"
+            );
+            assert_eq!(told.health.is_some(), running, "{window:?}: {told:?}");
+        }
+    }
+
+    /// tmux's inbox inventory of the session `bsr` as its panes and processes are now.
+    #[cfg(target_os = "linux")]
+    fn inventory_now(h: &H) {
+        let procs = h.w.procs.borrow();
+        let lines: Vec<String> =
+            h.w.panes
+                .borrow()
+                .iter()
+                .filter_map(|p| {
+                    let pid = procs.foreground_pid(p.pane_pid)?;
+                    Some(format!(
+                        "4242|10|bsr|{}|{}|{}|{}|0|{}|{}|{}",
+                        p.session_id,
+                        p.window_id,
+                        p.pane_id,
+                        p.pane_pid,
+                        procs.comm(pid)?,
+                        procs.procs[&pid].cwd.as_deref()?,
+                        p.window
+                    ))
+                })
+                .collect();
+        h.w.inbox.replace(Some(lines.join("\n")));
+    }
+
+    /// The `dev` window's claude of `their_dir` and, with `own`, the row's window with its own:
+    /// the dev claude's pid and pane, and the own pane.
+    #[cfg(target_os = "linux")]
+    fn board_windows(h: &H, their_dir: &str, own: bool) -> (u32, String, Option<String>) {
+        let home = |s: &str| {
+            fs::create_dir_all(h.tmp.path().join(format!("home/{s}"))).unwrap();
+            format!("{}/{s}", h.home())
+        };
+        let (row_dir, other) = (home("bsr"), home(their_dir));
+        let dev = h.w.pane("bsr", "dev", "zsh", Some(&other));
+        let theirs = h.w.prog(dev, "claude", Some(&other));
+        claude_files(h, theirs, "idle", &other, &[]);
+        let dev_id = h.w.panes.borrow().last().unwrap().pane_id.clone();
+        let own_id = own.then(|| {
+            let pane = h.w.pane("bsr", "claude", "zsh", Some(&row_dir));
+            let claude = h.w.prog(pane, "claude", Some(&row_dir));
+            claude_files(h, claude, "idle", &row_dir, &[]);
+            h.w.panes.borrow().last().unwrap().pane_id.clone()
+        });
+        h.w.never_spawns.set(true);
+        inventory_now(h);
+        (theirs, dev_id, own_id)
+    }
+
+    /// A binding of the pane `id` and the claude `pid` in it, pinned or learned.
+    #[cfg(target_os = "linux")]
+    fn bind(h: &H, id: &str, pid: u32, explicit: bool) {
+        let p =
+            h.w.panes
+                .borrow()
+                .iter()
+                .find(|p| p.pane_id == id)
+                .cloned()
+                .unwrap();
+        let cwd = h.w.procs.borrow().procs[&pid].cwd.clone().unwrap();
+        let data = h.tmp.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(
+            crate::fleet_inbox::route::path(&data, "bsr"),
+            json!({"explicit": explicit, "target": {
+                "host": "me", "session": "bsr", "server": 4242, "created": 10,
+                "session_id": p.session_id, "window_id": p.window_id, "pane": p.pane_id,
+                "pane_pid": p.pane_pid, "program": "claude", "pid": pid, "cwd": cwd,
+                "window": p.window,
+            }})
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// One watcher tick for the row `bsr` of window `claude`, after an ensure run that set the
+    /// board's cursor: what the watcher said.
+    #[cfg(target_os = "linux")]
+    fn watched_tick(h: &H, prepare: impl FnOnce()) -> Vec<String> {
+        let row = || with(board_cells("bsr", "aib:claude-code:bsr"), 2, text("claude"));
+        let expected = read_cells(
+            &[Value::Array(row())],
+            &Allow::default(),
+            &h.home(),
+            Some("me"),
+        )[0]
+        .row()
+        .unwrap();
+        let inventory = h.w.inbox.replace(None);
+        board_reply(h, vec![board_msg(100, "boss", "other")]);
+        wake_run(h, row());
+        // without an inventory that round routed nothing: the board's cursor is set here
+        h.w.inbox.replace(inventory);
+        prepare();
+        board_reply(h, vec![board_msg(101, "boss", "bsr")]);
+        board_receipt(h, Ok(Some(100)));
+        h.push(vec![row()]);
+        h.run(&Opts {
+            inbox_tick: Some((expected, 100)),
+            ..Default::default()
+        })
+        .1
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_watcher_neither_binds_nor_types_into_another_window_where_the_rows_is_gone() {
+        for stale in [false, true] {
+            let h = H::new();
+            let (theirs, dev, _) = board_windows(&h, "bsr", false);
+            let file = crate::fleet_inbox::route::path(&h.tmp.path().join("data"), "bsr");
+            let said = watched_tick(&h, || {
+                if stale {
+                    bind(&h, &dev, theirs, false);
+                }
+            });
+            assert!(said.join(" ").contains("no-candidate"), "{said:?}");
+            assert!(h.w.sent().is_empty() && h.w.keys().is_empty(), "{said:?}");
+            assert_eq!(file.exists(), stale, "{said:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_watcher_delivers_to_the_rows_window_and_elsewhere_only_to_a_pinned_pane() {
+        for (their_dir, binding) in [
+            ("bsr", None),
+            ("dev", None),
+            ("bsr", Some(false)),
+            ("bsr", Some(true)),
+        ] {
+            let h = H::new();
+            let (theirs, dev, own) = board_windows(&h, their_dir, true);
+            let said = watched_tick(&h, || {
+                if let Some(explicit) = binding {
+                    bind(&h, &dev, theirs, explicit);
+                }
+            });
+            let to = if binding == Some(true) {
+                dev
+            } else {
+                own.unwrap()
+            };
+            let typed: Vec<String> = h.w.sent().into_iter().map(|(pane, _)| pane).collect();
+            assert_eq!(typed, [to], "{their_dir} {binding:?}: {said:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_boot_wake_goes_to_the_claude_of_the_rows_window_beside_another() {
+        for (own, others, typed, skip) in [
+            (1, 1, true, ""),
+            (0, 1, false, "skip:not-in-row-window"),
+            (2, 0, false, "skip:several-claudes"),
+        ] {
+            let h = H::new();
+            watched(&h);
+            h.w.server.set(true);
+            h.boot_wakes.set(true);
+            h.w.never_spawns.set(true);
+            let dir = format!("{}/bsr", h.home());
+            fs::create_dir_all(&dir).unwrap();
+            let pane = h.w.pane("bsr", "claude", "zsh", Some(&dir));
+            let id = h.w.panes.borrow().last().unwrap().pane_id.clone();
+            let mut claudes = Vec::new();
+            for _ in 0..own {
+                claudes.push(h.w.prog(pane, "claude", Some(&dir)));
+            }
+            let dev = h.w.pane("bsr", "dev", "zsh", Some(&dir));
+            for _ in 0..others {
+                claudes.push(h.w.prog(dev, "claude", Some(&dir)));
+            }
+            for pid in &claudes {
+                claude_files(&h, *pid, "idle", &dir, &[]);
+            }
+            // the row is `ok` at ensure's check only with its claude there: gone before the
+            // wake where the case is one of none
+            if own == 0 {
+                let mine = h.w.prog(pane, "claude", Some(&dir));
+                claude_files(&h, mine, "idle", &dir, &[]);
+                let marker = h.marker();
+                h.w.at_snapshot.replace(Some(Box::new(move |w: &W| {
+                    if marker.exists() {
+                        w.kill(mine);
+                    }
+                })));
+            } else {
+                works_after(&h, 1, "bsr", claudes[0]);
+            }
+            let row = with(wake_cells("bsr", None, Some(NOTIFY)), 2, text("claude"));
+            let (_, said) = boot(&h, vec![row]);
+            assert_eq!(!h.w.sent().is_empty(), typed, "{own}/{others}: {said:?}");
+            if typed {
+                assert!(h.w.sent().iter().all(|(p, _)| *p == id), "{:?}", h.w.sent());
+            } else {
+                assert!(
+                    boot_actions(&h).iter().any(|a| a.contains(skip)),
+                    "{own}/{others}: {:?} {said:?}",
+                    boot_actions(&h)
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_below_the_panes_of_the_row_named_window_keeps_the_row_ok() {
+        let h = H::new();
+        let w = &h.w;
+        // the row's window `claude`, its claude a grandchild through a wrapper; a claude
+        // someone started by hand in the session's other window does not make the row
+        // anything: only the row's window is its own
+        let home = |s: &str| {
+            fs::create_dir_all(h.tmp.path().join(format!("home/{s}"))).unwrap();
+            h.tmp
+                .path()
+                .join(format!("home/{s}"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let p = w.pane("bsr", "claude", "zsh", Some(&home("bsr")));
+        let wrapper = w.prog(p, "zcode", Some(&home("bsr")));
+        w.prog(wrapper, "claude", Some(&home("bsr")));
+        let dev = w.pane("bsr", "dev", "zsh", Some(&home("dev")));
+        w.prog(dev, "claude", Some(&home("dev")));
+        h.push(vec![with(cells("bsr", "~/bsr"), 2, text("claude"))]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(states(&said), [("bsr/claude".to_owned(), "ok".to_owned())]);
+        assert!(
+            said.iter()
+                .any(|l| l.contains("claude runs in the row's window `claude`")),
+            "{said:?}"
+        );
+        assert!(
+            h.w.keys().is_empty() && h.w.sent().is_empty(),
+            "typed into a running session: {said:?}"
+        );
+        assert!(
+            !h.w.calls()
+                .iter()
+                .any(|c| c.starts_with("rename-window") || c.starts_with("new-window")),
+            "{:?}",
+            h.w.calls()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn where_the_row_names_a_window_a_claude_of_another_window_of_its_session_is_not_its_claude() {
+        // the row names window `claude`; it is not there, and a claude runs in another
+        // window of the session -- someone started it by hand: it cannot be told apart
+        // from this row's claude, so the row is not ok, nothing is typed into it and its
+        // window is not reopened beside it either
+        let h = H::new();
+        let w = &h.w;
+        let home = |s: &str| {
+            fs::create_dir_all(h.tmp.path().join(format!("home/{s}"))).unwrap();
+            h.tmp
+                .path()
+                .join(format!("home/{s}"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let dev = w.pane("bsr", "dev", "zsh", Some(&home("dev")));
+        let claude = w.prog(dev, "claude", Some(&home("dev")));
+        h.push(vec![with(cells("bsr", "~/bsr"), 2, text("claude"))]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 3, "{said:?}");
+        assert_eq!(
+            states(&said),
+            [("bsr/claude".to_owned(), "running-elsewhere".to_owned())]
+        );
+        let index = w.panes.borrow()[0].window_index;
+        assert!(
+            said.iter().any(|l| l.contains(&format!("pid {claude}"))
+                && l.contains("the row's window `claude`")
+                && l.contains(&format!("`tmux rename-window -t bsr:{index} claude`"))
+                && l.contains("without `--window`")),
+            "{said:?}"
+        );
+        assert!(
+            h.w.keys().is_empty() && h.w.sent().is_empty(),
+            "nothing was typed: {:?} {:?}",
+            h.w.keys(),
+            h.w.sent()
+        );
+        assert!(
+            !h.w.calls()
+                .iter()
+                .any(|c| c.starts_with("rename-window") || c.starts_with("new-window")),
+            "no window reopened: {:?}",
+            h.w.calls()
+        );
+        // a claude of the row's own directory in another window is the same: a second
+        // one is not started beside what may be this row's claude
+        let h = H::new();
+        let home = |s: &str| {
+            fs::create_dir_all(h.tmp.path().join(format!("home/{s}"))).unwrap();
+            h.tmp
+                .path()
+                .join(format!("home/{s}"))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let dev = h.w.pane("bsr", "dev", "zsh", Some(&home("bsr")));
+        h.w.prog(dev, "claude", Some(&home("bsr")));
+        h.push(vec![with(cells("bsr", "~/bsr"), 2, text("claude"))]);
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(
+            (code, state(&said, "bsr/claude"), h.w.sent().len()),
+            (3, "running-elsewhere", 0),
+            "{said:?}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -5885,6 +6893,7 @@ mod tests {
         h.w.later_clients.borrow_mut().push(vec![Client {
             session: "bsr".to_owned(),
             activity: h.now.get(),
+            window_id: None,
         }]);
         h.push(my_rows(&["bsr"]));
         let (code, said) = h.run(&Opts::default());
@@ -8247,6 +9256,70 @@ mod tests {
         stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
         wake_run(&h, wake_cells("bsr", None, None));
         assert_eq!(h.w.sent()[0].1, DEFAULT_NUDGE);
+    }
+
+    /// #46: a person typing in another window of the session is not at the row's pane: the
+    /// start, the stuck wake, the boot wake and the codex board wake all go; a client that
+    /// looks at the pane's window, of this session or a grouped one, holds each of them back.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_client_at_the_target_window_counts_for_the_start_and_for_every_wake() {
+        for at_target in [false, true] {
+            let look = |h: &H, session: &str| {
+                let shown = h.w.panes.borrow().last().unwrap().window_id.clone();
+                let window = if at_target { shown } else { "@999".to_owned() };
+                h.w.client_at(session, &window, h.now.get());
+            };
+
+            let h = H::new();
+            h.w.pane("bsr", "0", "zsh", None);
+            look(&h, "bsr");
+            h.push(my_rows(&["bsr"]));
+            let (code, said) = h.run(&Opts::default());
+            assert_eq!(h.w.sent().is_empty(), at_target, "start: {code} {said:?}");
+            if at_target {
+                assert_eq!(state(&said, "bsr"), "attended", "{said:?}");
+                assert!(
+                    said.iter()
+                        .any(|l| l.contains("a client looking at the row's window")),
+                    "{said:?}"
+                );
+            }
+
+            let h = H::new();
+            stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);
+            look(&h, "grouped");
+            let (_, said) = wake_run(&h, wake_cells("bsr", None, None));
+            assert_eq!(h.w.sent().is_empty(), at_target, "stuck wake: {said:?}");
+            if at_target {
+                assert_eq!(wake_actions(&h), ["skip:attended"]);
+            }
+
+            let h = H::new();
+            watched(&h);
+            let (claude, _) = restored(&h, "bsr");
+            works_after(&h, 1, "bsr", claude);
+            look(&h, "bsr");
+            let (_, said) = boot(&h, vec![telling("bsr", NOTIFY)]);
+            assert_eq!(h.w.keys().is_empty(), at_target, "boot wake: {said:?}");
+            if at_target {
+                assert_eq!(boot_actions(&h), ["boot-wake:skip:attended"]);
+            }
+
+            let h = H::new();
+            codex_on_board(&h);
+            h.w.enter_works_on_screen.set(true);
+            let row = || board_cells("bsr", "aib:claude-code:catgpu");
+            board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+            wake_run(&h, row());
+            look(&h, "bsr");
+            board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+            let (_, said) = wake_run(&h, row());
+            assert_eq!(h.w.keys().is_empty(), at_target, "codex wake: {said:?}");
+            if at_target {
+                assert!(wake_actions(&h).iter().any(|a| a == "skip:attended"));
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -15475,13 +16548,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_session_whose_claude_cannot_be_told_apart_or_is_in_another_window_is_not_typed() {
-        // a claude in each of two windows: which one is the row's is not guessed
+        // two claudes in the row's window: which one is the row's is not guessed
         let h = H::new();
         h.w.server.set(true);
         h.boot_wakes.set(true);
-        for window in ["one", "two"] {
-            let shell = h.w.pane("duo", window, "zsh", None);
-            h.w.prog(shell, "claude", Some(&format!("/{window}")));
+        let shell = h.w.pane("duo", "one", "zsh", None);
+        for dir in ["/one", "/two"] {
+            h.w.prog(shell, "claude", Some(dir));
         }
         boot(&h, vec![with(telling("duo", NOTIFY), 2, text("one"))]);
         assert!(h.w.keys().is_empty());
@@ -15489,14 +16562,17 @@ mod tests {
             wake_lines(&one_post(&h)),
             "叫醒後有動：無\n叫醒後沒動：\n  duo/one: 沒有打字：session 裡不只一個 claude，分不出是哪一個\n沒有叫醒：無"
         );
-        // one claude, in a window the row does not name
+        // one claude, in a window the row does not name: that window is not the row's
+        // `claude`, which is not there, so ensure judges the row running-elsewhere — not
+        // ok — and the boot wake never selects it (its own window guard is left for what
+        // changes between the check and the wake)
         let h = H::new();
         restored(&h, "bsr");
         boot(&h, vec![with(telling("bsr", NOTIFY), 2, text("claude"))]);
         assert!(h.w.keys().is_empty());
         assert_eq!(
             wake_lines(&one_post(&h)),
-            "叫醒後有動：無\n叫醒後沒動：\n  bsr/claude: 沒有打字：claude 不在列指定的 window\n沒有叫醒：無"
+            "叫醒後有動：無\n叫醒後沒動：無\n沒有叫醒：無"
         );
     }
 

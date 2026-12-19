@@ -113,7 +113,16 @@ pub(super) fn bound_label(dir: &Path, row: &SessionRow) -> Option<String> {
     .then(|| format!("{}/{}", t.pane, t.program))
 }
 
-fn choose(candidates: Vec<Target>, project: &Path, binding: Option<&Binding>) -> Route {
+/// The one delivery target of `candidates`. An explicit binding may be of any window. Without
+/// one, a row that names a `window` chooses among that window's candidates alone, so that a
+/// claude somebody started in another window neither takes the delivery nor makes it
+/// `ambiguous`; `candidates` still lists them all.
+fn choose(
+    candidates: Vec<Target>,
+    project: &Path,
+    window: Option<&str>,
+    binding: Option<&Binding>,
+) -> Route {
     let mut result = Route {
         candidates,
         target: None,
@@ -121,14 +130,19 @@ fn choose(candidates: Vec<Target>, project: &Path, binding: Option<&Binding>) ->
     };
     let pick = match binding {
         Some(b) if b.explicit => result.candidates.iter().find(|p| p.matches(&b.target)),
-        _ => match result.candidates.as_slice() {
-            [one] => Some(one),
-            [] => None,
-            _ => {
-                result.reason = "ambiguous".into();
-                return result;
+        _ => {
+            let mut own = result
+                .candidates
+                .iter()
+                .filter(|p| window.is_none_or(|w| w == p.window));
+            match (own.next(), own.next()) {
+                (one, None) => one,
+                _ => {
+                    result.reason = "ambiguous".into();
+                    return result;
+                }
             }
-        },
+        }
     };
     if binding.is_some_and(|b| pick.is_none_or(|p| !p.matches(&b.target))) {
         result.reason = "target-changed".into();
@@ -203,7 +217,18 @@ pub(super) fn resolve(
     if matches!(mode, Mode::Patrol) && !apply && binding.is_none() {
         return Err("binding changed while reading board".into());
     }
-    let route = choose(candidates, &project, binding.as_ref());
+    // a binding nobody pinned, of a window that is not the row's, is as though not there
+    let binding = binding.filter(|b| {
+        b.explicit || matches!(mode, Mode::Pin(_)) || {
+            row.window.as_ref().is_none_or(|w| *w == b.target.window)
+        }
+    });
+    let route = choose(
+        candidates,
+        &project,
+        row.window.as_deref(),
+        binding.as_ref(),
+    );
     if apply {
         match mode {
             Mode::Clear => match fs::remove_file(file) {
@@ -330,9 +355,9 @@ mod tests {
             target: target.clone(),
         };
         let both = vec![other, target.clone()];
-        assert_eq!(choose(both.clone(), &dir, None).reason, "ambiguous");
+        assert_eq!(choose(both.clone(), &dir, None, None).reason, "ambiguous");
         assert_eq!(
-            choose(both, &dir, Some(&binding)).target,
+            choose(both, &dir, None, Some(&binding)).target,
             Some(target.clone())
         );
         let renamed = Target {
@@ -340,7 +365,7 @@ mod tests {
             ..target.clone()
         };
         assert_eq!(
-            choose(vec![renamed], &dir, Some(&binding)).reason,
+            choose(vec![renamed], &dir, None, Some(&binding)).reason,
             "explicit"
         );
         let moved = Target {
@@ -348,7 +373,7 @@ mod tests {
             ..target.clone()
         };
         assert_eq!(
-            choose(vec![moved.clone()], &dir, None).reason,
+            choose(vec![moved.clone()], &dir, None, None).reason,
             "project-mismatch"
         );
         for changed in [
@@ -367,7 +392,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                choose(vec![changed], &dir, Some(&binding)).reason,
+                choose(vec![changed], &dir, None, Some(&binding)).reason,
                 "target-changed"
             )
         }
