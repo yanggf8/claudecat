@@ -2143,10 +2143,11 @@ mod tests {
         );
         let bin = tempfile::tempdir().unwrap();
         crate::fleet_tmux::write_program(&bin.path().join("agy"), "#!/bin/sh\necho 9.9.9-path\n");
-        let path = std::env::join_paths(std::iter::once(bin.path().to_path_buf()).chain(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-        ))
-        .unwrap();
+        // the system directories alone after it: the host's real codex, turso and wrangler would
+        // be run too and share the four seconds with `agy`, which a loaded Mac used up before
+        // `agy`'s turn (2026-12-20/21, twice, each the first run after a build)
+        let path =
+            std::env::join_paths([bin.path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
         let exe = std::env::current_exe().expect("current_exe");
         let output = Command::new(exe)
             .args([

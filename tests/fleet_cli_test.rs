@@ -7,14 +7,33 @@ use claudecat::fleet::assemble;
 use claudecat::fleet_store::NO_CONFIG;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Stub {
     url: String,
     requests: Arc<Mutex<Vec<(String, Value)>>>, // (authorization header, body)
+    /// The server behind it, stopped with the stub; `None` for a URL nothing of ours serves.
+    _server: Option<StubServer>,
+}
+
+/// Ends a stub's server when the stub goes: its thread waits on `accept` for good otherwise,
+/// and every test's listener stayed open until the binary ended -- past 256 of them a Mac
+/// failed tests with "Too many open files" (2026-12-20/21; red's 1024 once too).
+struct StubServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for StubServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // the thread is in `accept`: one connection wakes it to see `stop`
+        let _ = TcpStream::connect_timeout(&self.addr, std::time::Duration::from_secs(1));
+    }
 }
 
 fn now() -> u64 {
@@ -104,7 +123,10 @@ fn tool_info(
 /// status line `status_code`); every (authorization header, body) is recorded.
 fn serve(status_code: u16, reply: impl Fn(&Value) -> Value + Send + 'static) -> Stub {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
+    let addr = listener.local_addr().unwrap();
+    let url = format!("http://{addr}");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
     // a 3xx answer carries a `Location` back at this stub, so a client that follows it
     // is seen asking twice (and again, until it gives up)
     let target = url.clone();
@@ -113,6 +135,9 @@ fn serve(status_code: u16, reply: impl Fn(&Value) -> Value + Send + 'static) -> 
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
+            if stopped.load(Ordering::SeqCst) {
+                break;
+            }
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             let (head_end, len) = loop {
@@ -163,7 +188,11 @@ fn serve(status_code: u16, reply: impl Fn(&Value) -> Value + Send + 'static) -> 
             );
         }
     });
-    Stub { url, requests }
+    Stub {
+        url,
+        requests,
+        _server: Some(StubServer { addr, stop }),
+    }
 }
 
 /// The fleet table's SELECT gets `rows`, every other statement an empty table (no host is
@@ -621,6 +650,7 @@ fn push_to_a_listener_that_never_answers_ends_at_its_deadline_saying_request() {
     let dead = Stub {
         url,
         requests: Default::default(),
+        _server: None,
     };
     let began = std::time::Instant::now();
     let o = run(&dead, &["fleet", "push", "--timeout-secs", "2"]);
@@ -642,6 +672,7 @@ fn push_to_an_unreachable_host_ends_at_its_deadline_saying_request() {
     let dead = Stub {
         url: "http://127.0.0.1:9".into(),
         requests: Default::default(),
+        _server: None,
     };
     let began = std::time::Instant::now();
     let o = run(&dead, &["fleet", "push", "--timeout-secs", "2"]);
@@ -6774,6 +6805,7 @@ fn an_unreachable_fleet_never_fails_or_delays_the_gate() {
     let dead = Stub {
         url: "http://127.0.0.1:9".into(),
         requests: Default::default(),
+        _server: None,
     };
     let data = tempfile::tempdir().unwrap();
     let (o, took) = run_live_timed(

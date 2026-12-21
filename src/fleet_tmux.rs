@@ -2145,7 +2145,12 @@ mod tests {
     /// terminal's foreground (`wait_idle`) and both tmux and /proc name it `PRIVATE_SHELL`.
     /// `wait_idle` alone is true from tmux's fork of the pane child, before it execs the
     /// shell, and then both name the forked tmux child -- so agreeing is not enough, the name
-    /// has to be the shell's (board #8570; Codex review). The name returned is the one checked.
+    /// has to be the shell's (board #8570; Codex review). Nor is the name: a login shell is in
+    /// front between the commands of its startup files too, and runs them as jobs of their own
+    /// -- Ubuntu's /etc/profile.d/update-motd.sh runs `find`, which tmux names in front for a few
+    /// milliseconds, and a guard read then refused the keys (2026-12-21, about half the runs of
+    /// a test alone). So it ends with the prompt, which the shell prints only when they are done.
+    /// The name returned is the one checked.
     fn settled_shell(tmux: &RealTmux<'_>, pane: &Pane) -> String {
         assert!(wait_idle(pane.pane_pid), "the pane's shell is not in front");
         let mut seen = None;
@@ -2168,6 +2173,7 @@ mod tests {
             }),
             "tmux and /proc never both named {PRIVATE_SHELL} in front: {seen:?}"
         );
+        wait_prompt(tmux, pane);
         PRIVATE_SHELL.to_owned()
     }
 
