@@ -298,6 +298,9 @@ pub struct Env<'a> {
     /// message for the row; what fails here is logged by the caller and never
     /// fails the wake.
     pub coordinator_board: &'a dyn Fn(&crate::fleet_coordinator::BoardSync) -> Result<(), String>,
+    /// Every host's rows for their squads (`Store::squad_rows`), one more attempt at each call:
+    /// read only when a notice of a row the board does not reach is due.
+    pub squads: &'a dyn Fn() -> Result<Vec<Listed>, String>,
     /// The supervisor's AFK state (`fleet_afk`), read once for the whole run in `ensure_cmd`:
     /// it shapes the wake texts and the notices, and is never re-read per row.
     pub supervisor: crate::fleet_afk::Supervisor,
@@ -464,6 +467,14 @@ pub struct StateFile {
     /// confirmed". A file from before it has none.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub boot_moved: BTreeSet<String>,
+    /// The sessions whose board messages do not reach their running agent, and who was told
+    /// (`fleet_wake::tell_unreached`), kept and dropped by name as `boards` is, and once they are
+    /// reached again. A file from before it has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unreached: BTreeMap<String, crate::fleet_wake::Unreached>,
+    /// What the attempt under way found of that, by session: never written.
+    #[serde(skip)]
+    pub reach: BTreeMap<String, crate::fleet_wake::Reach>,
 }
 
 impl StateFile {
@@ -493,15 +504,18 @@ impl StateFile {
         format!("{session}\u{1f}{}\u{1f}{updated_at}", window.unwrap_or(""))
     }
 
-    /// The board cursors of sessions that have no row with a `wake_on` among `listed` (this
-    /// host's rows as read): the row's `wake_on` was removed, or the row is gone. A listing that
-    /// could not be read whole (`row()` is `None`) cannot say, and its session keeps its cursor.
+    /// What is kept of the board (`boards`, `unreached`) of sessions that have no row with a
+    /// `wake_on` among `listed` (this host's rows as read): the row's `wake_on` was removed, or the
+    /// row is gone. A listing that could not be read whole (`row()` is `None`) cannot say, and its
+    /// session keeps its own.
     pub fn drop_orphan_boards(&mut self, listed: &[Listed]) {
-        self.boards.retain(|session, _| {
+        let kept = |session: &String| {
             listed
                 .iter()
                 .any(|l| &l.session == session && (l.row().is_none() || l.wake_on.is_some()))
-        });
+        };
+        self.boards.retain(|session, _| kept(session));
+        self.unreached.retain(|session, _| kept(session));
     }
 
     /// `--retry <session>`: its stops are lifted.
@@ -2559,6 +2573,10 @@ pub fn run(env: &Env) -> i32 {
             // rows that were not checked are neither failing nor over it: nothing is said
             crate::fleet_report::tell_ensure(env, listed, checks, &report);
         }
+        // once a run, by its last attempt, and only where that one got as far as the rows
+        if let (Some(listed), Some(_)) = (&ran.listed, &last.checks) {
+            crate::fleet_wake::tell_unreached(env, &mut state, listed);
+        }
     }
     // the restart this run carried, with the pid the ensure run left in the pane
     if let Some(done) = &restarted {
@@ -2625,6 +2643,27 @@ impl Attempt {
     }
 }
 
+/// The delivery binding of each row whose claude this attempt started, and the check after it still
+/// found, taken along to its new pane where the bound one is gone (`route::follow_start`); what
+/// came of it goes into the row's detail.
+fn follow_starts(env: &Env, listed: &[Listed], outcomes: &mut [RowOutcome]) {
+    for (l, outcome) in listed.iter().zip(outcomes) {
+        let (Some(row), Some(pid), false) = (l.row(), outcome.started, outcome.died_after_start)
+        else {
+            continue;
+        };
+        match crate::fleet_inbox::route::follow_start(env, &row, pid) {
+            Ok(None) => {}
+            Ok(Some(pane)) => outcome
+                .detail
+                .push_str(&format!("; board: delivery follows to {pane}")),
+            Err(e) => outcome.detail.push_str(&printable(&format!(
+                "; board: delivery could not follow: {e}"
+            ))),
+        }
+    }
+}
+
 /// One attempt, everything read anew: the rows, tmux, each row, the check after them, and what is
 /// written down of them.
 fn attempt(env: &Env, state: &mut StateFile, ran: &mut Ran) -> Attempt {
@@ -2656,6 +2695,7 @@ fn attempt(env: &Env, state: &mut StateFile, ran: &mut Ran) -> Attempt {
         }
     };
     // 5. each row
+    state.reach.clear();
     let mut outcomes = Vec::with_capacity(listed.len());
     for l in &listed {
         let mut outcome = ensure_row(env, state, l, prepared.tmux_up);
@@ -2691,6 +2731,7 @@ fn attempt(env: &Env, state: &mut StateFile, ran: &mut Ran) -> Attempt {
         for check in &checked {
             say(format!("  {}", check.line()));
         }
+        follow_starts(env, &listed, &mut outcomes);
         record(env, state, &listed, &outcomes, &ran.identity);
         if let Some(windows) = &windows {
             let file = env.paths.claude_panes();
@@ -3780,6 +3821,7 @@ fn with_environment(args: EnsureArgs, action: impl FnOnce(&Env) -> i32) -> i32 {
         board: &board,
         dispatch_delivery: &|d| crate::fleet_dispatch::record(&store()?, d),
         coordinator_board: &coordinator_board,
+        squads: &|| Ok(store()?.squad_rows()?.0),
         // read once per ensure run, not per row
         supervisor: crate::fleet_afk::read_at(clock.now()),
     };
@@ -3870,6 +3912,8 @@ mod tests {
     /// tmux and the processes as one world: what one does, the other shows.
     struct W {
         inbox: RefCell<Option<String>>,
+        /// The inbox inventory is of the panes and processes as they are, not `inbox`.
+        inbox_live: Cell<bool>,
         panes: RefCell<Vec<Pane>>,
         clients: RefCell<Vec<Client>>,
         procs: RefCell<ProcSnapshot>,
@@ -3959,6 +4003,7 @@ mod tests {
         fn new() -> W {
             W {
                 inbox: RefCell::new(None),
+                inbox_live: Cell::new(false),
                 panes: RefCell::new(Vec::new()),
                 clients: RefCell::new(Vec::new()),
                 procs: RefCell::new(ProcSnapshot::default()),
@@ -4152,6 +4197,31 @@ mod tests {
             }
         }
 
+        /// tmux's inbox inventory of `session` as its panes and processes are now.
+        fn inventory(&self, session: &str) -> String {
+            let procs = self.procs.borrow();
+            let lines: Vec<String> = self
+                .panes
+                .borrow()
+                .iter()
+                .filter(|p| p.session == session)
+                .filter_map(|p| {
+                    let pid = procs.foreground_pid(p.pane_pid)?;
+                    Some(format!(
+                        "4242|10|{session}|{}|{}|{}|{}|0|{}|{}|{}",
+                        p.session_id,
+                        p.window_id,
+                        p.pane_id,
+                        p.pane_pid,
+                        procs.comm(pid)?,
+                        procs.procs[&pid].cwd.as_deref()?,
+                        p.window
+                    ))
+                })
+                .collect();
+            lines.join("\n")
+        }
+
         /// A program in the foreground of `parent`'s terminal, below it.
         fn prog(&self, parent: u32, comm: &str, cwd: Option<&str>) -> u32 {
             let pid = 1000 + self.id();
@@ -4286,7 +4356,10 @@ mod tests {
     struct FakeTmux(Rc<W>);
 
     impl Tmux for FakeTmux {
-        fn inbox_inventory(&self, _session: &str) -> Result<Option<String>, String> {
+        fn inbox_inventory(&self, session: &str) -> Result<Option<String>, String> {
+            if self.0.inbox_live.get() {
+                return Ok(Some(self.0.inventory(session)));
+            }
             Ok(self.0.inbox.borrow().clone())
         }
 
@@ -4886,6 +4959,9 @@ mod tests {
         coordinator_syncs: RefCell<Vec<crate::fleet_coordinator::BoardSync>>,
         /// The coordinator mirror fails (Turso cannot be written).
         coordinator_fails: Cell<bool>,
+        /// Every host's rows as Turso sent them, and how often they were read.
+        squads: RefCell<Result<Vec<Vec<Value>>, String>>,
+        squad_reads: Cell<usize>,
     }
 
     struct FakeBoard<'a>(&'a H);
@@ -4997,6 +5073,8 @@ mod tests {
                 deliveries: RefCell::default(),
                 coordinator_syncs: RefCell::new(Vec::new()),
                 coordinator_fails: Cell::new(false),
+                squads: RefCell::new(Ok(Vec::new())),
+                squad_reads: Cell::new(0),
             }
         }
 
@@ -5164,6 +5242,12 @@ mod tests {
                     }
                     self.coordinator_syncs.borrow_mut().push(sync.clone());
                     Ok(())
+                },
+                squads: &|| {
+                    self.squad_reads.set(self.squad_reads.get() + 1);
+                    let cells = self.squads.borrow().clone()?;
+                    let cells: Vec<Value> = cells.into_iter().map(Value::Array).collect();
+                    Ok(read_cells(&cells, &allow, &home, Some("me")))
                 },
                 supervisor: self.supervisor.borrow().clone(),
             };
@@ -6304,26 +6388,7 @@ mod tests {
     /// tmux's inbox inventory of the session `bsr` as its panes and processes are now.
     #[cfg(target_os = "linux")]
     fn inventory_now(h: &H) {
-        let procs = h.w.procs.borrow();
-        let lines: Vec<String> =
-            h.w.panes
-                .borrow()
-                .iter()
-                .filter_map(|p| {
-                    let pid = procs.foreground_pid(p.pane_pid)?;
-                    Some(format!(
-                        "4242|10|bsr|{}|{}|{}|{}|0|{}|{}|{}",
-                        p.session_id,
-                        p.window_id,
-                        p.pane_id,
-                        p.pane_pid,
-                        procs.comm(pid)?,
-                        procs.procs[&pid].cwd.as_deref()?,
-                        p.window
-                    ))
-                })
-                .collect();
-        h.w.inbox.replace(Some(lines.join("\n")));
+        h.w.inbox.replace(Some(h.w.inventory("bsr")));
     }
 
     /// The `dev` window's claude of `their_dir` and, with `own`, the row's window with its own:
@@ -7730,6 +7795,8 @@ mod tests {
             boot_woken: BTreeSet::new(),
             boot_left: BTreeMap::new(),
             boot_moved: BTreeSet::new(),
+            unreached: BTreeMap::new(),
+            reach: BTreeMap::new(),
         };
         state.rows.insert(
             StateFile::key("gone", None, "2026-11-29T00:00:00Z"),
@@ -8470,6 +8537,8 @@ mod tests {
             boot_woken: Default::default(),
             boot_left: Default::default(),
             boot_moved: Default::default(),
+            unreached: Default::default(),
+            reach: Default::default(),
         };
         // the report does not call it ok
         assert_eq!(
@@ -11801,6 +11870,512 @@ mod tests {
         let (_, said) = wake_run(&h, row());
         assert!(said.join(" ").contains("target-changed"), "{said:?}");
         assert_eq!(h.w.sent().len(), 1);
+    }
+
+    /// The row `bsr` on its board, with a squad and a notify where given.
+    #[cfg(target_os = "linux")]
+    fn reach_row(squad: Option<&str>, notify: Option<&str>) -> Vec<Value> {
+        let mut row = board_cells("bsr", "aib:claude-code:catgpu");
+        row[12] = notify.map_or(json!({"type": "null"}), text);
+        row[13] = squad.map_or(json!({"type": "null"}), text);
+        row
+    }
+
+    /// Another row of squad `s`, as the store has it.
+    #[cfg(target_os = "linux")]
+    fn mate(host: &str, session: &str, flagship: bool, wake_on: Option<&str>) -> Vec<Value> {
+        let mut row = board_cells(session, "");
+        row[0] = text(host);
+        row[13] = text("s");
+        row[14] = json!({"type": "integer", "value": if flagship { "1" } else { "0" }});
+        row[15] = wake_on.map_or(json!({"type": "null"}), text);
+        row
+    }
+
+    #[cfg(target_os = "linux")]
+    fn binding_of(h: &H) -> Value {
+        let file = crate::fleet_inbox::route::path(&h.tmp.path().join("data"), "bsr");
+        serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn rebind(h: &H, change: impl FnOnce(&mut Value)) {
+        let mut binding = binding_of(h);
+        change(&mut binding["target"]);
+        let file = crate::fleet_inbox::route::path(&h.tmp.path().join("data"), "bsr");
+        fs::write(file, binding.to_string()).unwrap();
+    }
+
+    /// A server that shows its panes to the inbox, and the row's directory.
+    #[cfg(target_os = "linux")]
+    fn live(h: &H) {
+        fs::create_dir_all(format!("{}/bsr", h.home())).unwrap();
+        h.w.server.set(true);
+        h.w.inbox_live.set(true);
+    }
+
+    /// An idle claude whose row is bound to a pane that was made again since.
+    #[cfg(target_os = "linux")]
+    fn blocked() -> (H, u32) {
+        let h = H::new();
+        let (_, claude, id) = stuck_session(&h, "bsr", "idle", &[]);
+        live(&h);
+        bind(&h, &id, claude, true);
+        rebind(&h, |t| t["pane_pid"] = json!(1));
+        (h, claude)
+    }
+
+    /// An ensure round ten minutes after the last.
+    #[cfg(target_os = "linux")]
+    fn reach_round(h: &H, row: Vec<Value>) -> (i32, Vec<String>) {
+        h.now.set(h.now.get() + 600);
+        wake_run(h, row)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn unreached(h: &H) -> Option<crate::fleet_wake::Unreached> {
+        StateFile::read(&h.paths(&Opts::default()).state())
+            .and_then(|s| s.unreached.get("bsr").cloned())
+    }
+
+    /// (board, to, author) of each post.
+    #[cfg(target_os = "linux")]
+    fn told(h: &H) -> Vec<(String, String, String)> {
+        let posts = h.posts.borrow();
+        posts
+            .iter()
+            .map(|p| (p.0.clone(), p.1.clone(), p.2.clone()))
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn as_told(to: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+        to.iter()
+            .map(|(b, t, a)| (b.to_string(), t.to_string(), a.to_string()))
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_restarted_in_its_pane_gets_the_next_message_and_the_binding_its_pid() {
+        for explicit in [true, false] {
+            let h = H::new();
+            let (pane, old, id) = stuck_session(&h, "bsr", "idle", &[]);
+            live(&h);
+            bind(&h, &id, old, explicit);
+            board_reply(&h, vec![board_msg(100, "boss", "other")]);
+            wake_run(&h, reach_row(None, None));
+            let before = binding_of(&h);
+            h.w.kill(old);
+            let dir = format!("{}/bsr", h.home());
+            let new = h.w.prog(pane, "claude", Some(&dir));
+            claude_files(&h, new, "idle", &dir, &[]);
+            board_reply(&h, vec![board_msg(101, "boss", "catgpu")]);
+            let (code, said) = wake_run(&h, reach_row(None, None));
+            assert_eq!(code, 0, "{said:?}");
+            assert_eq!(h.w.sent(), [(id, board_nudge(101, "catgpu"))], "{said:?}");
+            let mut expected = before;
+            expected["target"]["pid"] = json!(new);
+            assert_eq!(binding_of(&h), expected, "only the pid is another");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restart_between_the_two_readings_of_a_round_is_not_typed_into() {
+        for program in ["claude", "codex"] {
+            let h = H::new();
+            let dir = format!("{}/bsr", h.home());
+            let id = if program == "codex" {
+                codex_on_board(&h)
+            } else {
+                idle_on_board(&h);
+                h.w.panes.borrow()[0].pane_id.clone()
+            };
+            let pane = h.w.pane_pid(&id);
+            h.w.enter_works_on_screen.set(true);
+            live(&h);
+            board_reply(&h, vec![board_msg(100, "boss", "other")]);
+            wake_run(&h, reach_row(None, None));
+            // the files of the one to come say idle: nothing but its identity is against it
+            let next = 1000 + h.w.next.get() + 1;
+            claude_files(&h, next, "idle", &dir, &[]);
+            *h.on_board_read.borrow_mut() = Some(Box::new(move |w: &W| {
+                let old = w.procs.borrow().foreground_pid(pane).unwrap();
+                w.kill(old);
+                assert_eq!(w.prog(pane, program, Some(&dir)), next);
+            }));
+            board_reply(&h, vec![board_msg(101, "boss", "catgpu")]);
+            let (_, said) = wake_run(&h, reach_row(None, None));
+            assert!(h.w.sent().is_empty(), "{program}: {said:?}");
+            assert!(
+                said.join(" ").contains("target-changed-or-held")
+                    || wake_actions(&h)
+                        .iter()
+                        .any(|a| a.contains("target-changed-or-held")),
+                "{program}: {said:?} {:?}",
+                wake_actions(&h)
+            );
+            // the round after reads the new one whole
+            *h.on_board_read.borrow_mut() = None;
+            board_reply(&h, vec![board_msg(101, "boss", "catgpu")]);
+            wake_run(&h, reach_row(None, None));
+            assert_eq!(h.w.sent(), [(id, board_nudge(101, "catgpu"))], "{program}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_binding_follows_the_claude_ensure_started_only_from_the_rows_own_lost_pane() {
+        type Before = fn(&H, &mut Value);
+        let cases: [(&str, bool, Before); 7] = [
+            ("pane gone", true, |_, _| {}),
+            ("another server, the id there again", true, |h, t| {
+                t["server"] = json!(1);
+                t["pane"] = json!(h.w.panes.borrow()[0].pane_id);
+            }),
+            ("another window", false, |_, t| t["window"] = json!("dev")),
+            ("another program", false, |_, t| {
+                t["program"] = json!("codex")
+            }),
+            ("another host", false, |_, t| t["host"] = json!("gpu")),
+            ("its id is there again with another shell", true, |h, t| {
+                t["pane"] = json!(h.w.panes.borrow()[0].pane_id)
+            }),
+            (
+                "the pane is still there, in another session",
+                false,
+                |h, t| {
+                    t["pane_pid"] = json!(h.w.pane("else", "claude", "zsh", None));
+                    t["pane"] = json!(h.w.panes.borrow().last().unwrap().pane_id);
+                },
+            ),
+        ];
+        for (case, follows, change) in cases {
+            for explicit in [true, false] {
+                let h = H::new();
+                live(&h);
+                let dir = format!("{}/bsr", h.home());
+                fs::create_dir_all(&dir).unwrap();
+                let pane = h.w.pane("bsr", "claude", "zsh", Some(&dir));
+                let id = h.w.panes.borrow()[0].pane_id.clone();
+                bind(&h, &id, pane, explicit);
+                rebind(&h, |t| {
+                    t["pane"] = json!("%98");
+                    t["pane_pid"] = json!(1);
+                    t["window"] = json!("claude");
+                    change(&h, t);
+                });
+                let before = binding_of(&h);
+                let row = || with(reach_row(None, None), 2, text("claude"));
+                let (code, said) = wake_run(&h, row());
+                assert_eq!((code, state(&said, "bsr/claude")), (0, "started"), "{case}");
+                let after = binding_of(&h);
+                assert_eq!(after["explicit"], explicit, "{case}");
+                if !follows {
+                    assert_eq!(after, before, "{case}");
+                    continue;
+                }
+                let claude = h.w.claude_pids()[0];
+                assert_eq!(after["target"]["pane"], json!(id), "{case}");
+                assert_eq!(after["target"]["pane_pid"], pane, "{case}");
+                assert_eq!(after["target"]["pid"], claude, "{case}");
+                assert_eq!(after["target"]["server"], 4242, "{case}");
+                // and the board goes there
+                claude_files(&h, claude, "idle", &dir, &[]);
+                h.w.input.borrow_mut().clear();
+                board_reply(&h, vec![board_msg(100, "boss", "other")]);
+                wake_run(&h, row());
+                board_reply(&h, vec![board_msg(101, "boss", "catgpu")]);
+                let (_, said) = wake_run(&h, row());
+                assert_eq!(
+                    h.w.sent().last().unwrap(),
+                    &(id, board_nudge(101, "catgpu")),
+                    "{case}: {said:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_start_that_died_takes_no_binding_along() {
+        let h = H::new();
+        live(&h);
+        let dir = format!("{}/bsr", h.home());
+        fs::create_dir_all(&dir).unwrap();
+        let pane = h.w.pane("bsr", "claude", "zsh", Some(&dir));
+        let id = h.w.panes.borrow()[0].pane_id.clone();
+        bind(&h, &id, pane, true);
+        rebind(&h, |t| t["pane"] = json!("%98"));
+        let before = binding_of(&h);
+        // gone between the confirming reading and the check: the third with it there is the check's
+        let seen = Cell::new(0);
+        h.w.at_snapshot.replace(Some(Box::new(move |w: &W| {
+            if let Some(pid) = w.claude_pids().first() {
+                seen.set(seen.get() + 1);
+                if seen.get() == 2 {
+                    w.kill(*pid);
+                }
+            }
+        })));
+        let (_, said) = wake_run(&h, reach_row(None, None));
+        assert!(
+            said.iter().any(|l| l.contains("died after it was started")),
+            "{said:?}"
+        );
+        assert_eq!(binding_of(&h), before);
+        let log = fs::read_to_string(h.paths(&Opts::default()).log()).unwrap();
+        assert!(!log.contains("delivery"), "not even tried: {log}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_row_the_board_does_not_reach_is_told_of_in_the_second_round_and_daily() {
+        let (h, _) = blocked();
+        let row = || reach_row(Some("s"), Some(NOTIFY));
+        let (code, said) = reach_round(&h, row());
+        assert_eq!((code, state(&said, "bsr")), (0, "ok"), "{said:?}");
+        assert!(h.posts.borrow().is_empty(), "a restart is not news");
+        let since = h.now.get();
+        let (code, said) = reach_round(&h, row());
+        assert_eq!((code, state(&said, "bsr")), (0, "ok"), "{said:?}");
+        let at = crate::fleet_report::local_time(since);
+        let body = |reason: &str| {
+            format!(
+                "me/bsr：從 {at} 起，板上給它的訊息送不到（{reason}）。請在 me 先預覽 \
+                 `claudecat fleet inbox target --session bsr`，確認是哪個 pane 後套用 \
+                 `claudecat fleet inbox target --session bsr --pane %ID --apply`。"
+            )
+        };
+        assert_eq!(
+            h.posts.borrow().as_slice(),
+            [(
+                "claude-code".to_owned(),
+                "NUC".to_owned(),
+                "claudecat@me".to_owned(),
+                body("target-changed")
+            )]
+        );
+        assert_eq!(h.squad_reads.get(), 0, "a notify needs no squad");
+        // another reason of the same row is not told of within the day
+        let file = crate::fleet_inbox::route::path(&h.tmp.path().join("data"), "bsr");
+        fs::remove_file(file).unwrap();
+        let dir = format!("{}/bsr", h.home());
+        let other = h.w.pane("bsr", "1", "zsh", Some(&dir));
+        h.w.prog(other, "claude", Some(&dir));
+        let (_, said) = reach_round(&h, row());
+        assert!(said.join(" ").contains("skip:ambiguous"), "{said:?}");
+        h.now.set(since + 600 + 24 * 3600 - 601);
+        reach_round(&h, row());
+        assert_eq!(h.posts.borrow().len(), 1);
+        *h.supervisor.borrow_mut() = crate::fleet_afk::Supervisor::Afk {
+            since: "2026-12-26T00:00:00Z".to_owned(),
+            until: None,
+            note: None,
+            maybe_back_at: None,
+        };
+        reach_round(&h, row());
+        assert_eq!(h.posts.borrow().len(), 2);
+        assert_eq!(
+            h.posts.borrow()[1].3,
+            body("ambiguous") + crate::fleet_afk::AFK_NOTICE_SUFFIX
+        );
+        assert!(h.w.sent().is_empty() && h.w.keys().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_kept_of_an_unreached_row_goes_when_it_is_reached_and_starts_anew() {
+        let (h, claude) = blocked();
+        let row = || reach_row(None, Some(NOTIFY));
+        reach_round(&h, row());
+        reach_round(&h, row());
+        assert_eq!(h.posts.borrow().len(), 1);
+        let pane = h.w.panes.borrow()[0].pane_pid;
+        // cannot be told: neither reached nor a round of its own
+        let kept = unreached(&h).unwrap();
+        h.w.inbox.replace(Some("no inventory".to_owned()));
+        h.w.inbox_live.set(false);
+        reach_round(&h, row());
+        assert_eq!(unreached(&h), Some(kept));
+        h.w.inbox_live.set(true);
+        rebind(&h, |t| t["pane_pid"] = json!(pane));
+        reach_round(&h, row());
+        assert_eq!(unreached(&h), None);
+        // told again within the day, for it was reached between, and in the second round again
+        // (another program's pane: ensure does not take that binding along to its start)
+        rebind(&h, |t| t["program"] = json!("codex"));
+        reach_round(&h, row());
+        assert_eq!(h.posts.borrow().len(), 1);
+        // its claude was not running in between: the rounds are not in a row
+        h.w.kill(claude);
+        h.w.never_spawns.set(false);
+        let (_, said) = reach_round(&h, row());
+        assert_eq!(state(&said, "bsr"), "started");
+        reach_round(&h, row());
+        assert_eq!(h.posts.borrow().len(), 1);
+        reach_round(&h, row());
+        assert_eq!(h.posts.borrow().len(), 2);
+        // a row without a wake_on has nothing to be told of
+        h.push(vec![with(row(), 15, json!({"type": "null"}))]);
+        h.run(&Opts::default());
+        assert_eq!(unreached(&h), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_a_notify_the_flagship_is_told_and_of_the_flagship_the_others() {
+        let me = |flagship| mate("me", "bsr", flagship, Some("aib:claude-code:catgpu"));
+        let off = |row| with(row, 8, json!({"type": "integer", "value": "0"}));
+        let other_squad = with(
+            mate("gpu", "x", true, Some("aib:claude-code:x")),
+            13,
+            text("t"),
+        );
+        let lead = |wake_on| mate("gpu", "lead", true, wake_on);
+        let wake = "fleet-dispatch";
+        type Case<'a> = (&'a str, Vec<Vec<Value>>, Vec<(&'a str, &'a str, &'a str)>);
+        let cases: Vec<Case> = vec![
+            (
+                "the first address of the flagship",
+                vec![
+                    me(false),
+                    lead(Some("aib:claude-code:boss,all-of-us")),
+                    mate("gpu", "third", false, Some("aib:claude-code:third")),
+                    other_squad.clone(),
+                ],
+                vec![("claude-code", "boss", wake)],
+            ),
+            (
+                "a flagship without a wake_on, as for an overdue dispatch",
+                vec![me(false), lead(None)],
+                vec![("claude-code", "lead", wake)],
+            ),
+            (
+                "the flagship itself",
+                vec![
+                    me(true),
+                    mate("gpu", "a", false, Some("aib:claude-code:a,g")),
+                    mate("red", "b", false, Some("aib:other:b")),
+                    mate("red", "c", false, Some("aib:other:b,c")),
+                    mate("red", "d", false, None),
+                    off(mate("red", "e", false, Some("aib:claude-code:e"))),
+                    other_squad.clone(),
+                ],
+                vec![("claude-code", "a", wake), ("other", "b", wake)],
+            ),
+            (
+                "a flagship that is off",
+                vec![me(false), off(lead(None))],
+                vec![],
+            ),
+            ("no flagship", vec![me(false)], vec![]),
+            ("a flagship alone", vec![me(true)], vec![]),
+        ];
+        for (case, rows, to) in cases {
+            let (h, _) = blocked();
+            *h.squads.borrow_mut() = Ok(rows);
+            reach_round(&h, reach_row(Some("s"), None));
+            assert_eq!(h.squad_reads.get(), 0, "{case}: read only when due");
+            let (code, _) = reach_round(&h, reach_row(Some("s"), None));
+            assert_eq!(code, 0, "{case}");
+            assert_eq!(told(&h), as_told(&to), "{case}");
+            let nobody = wake_actions(&h)
+                .iter()
+                .filter(|a| a.starts_with("unreached:target-changed: nobody to tell"))
+                .count();
+            assert_eq!(nobody, usize::from(to.is_empty()), "{case}");
+            // where somebody comes to be there, they are told at once
+            if to.is_empty() {
+                *h.squads.borrow_mut() = Ok(vec![me(false), lead(None)]);
+                reach_round(&h, reach_row(Some("s"), None));
+                assert_eq!(told(&h).len(), 1, "{case}");
+            }
+        }
+        // no squad: nobody, and nothing to read
+        let (h, _) = blocked();
+        reach_round(&h, reach_row(None, None));
+        reach_round(&h, reach_row(None, None));
+        assert_eq!((h.posts.borrow().len(), h.squad_reads.get()), (0, 0));
+        assert!(wake_actions(&h)
+            .iter()
+            .any(|a| a.contains("nobody to tell")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_notice_that_cannot_be_posted_or_addressed_is_tried_by_the_next_round() {
+        let row = || reach_row(Some("s"), None);
+        let failures = |h: &H| {
+            let actions = wake_actions(h);
+            actions
+                .iter()
+                .filter(|a| a.starts_with("notify-failed"))
+                .count()
+        };
+        let mates = vec![
+            mate("me", "bsr", true, Some("aib:claude-code:catgpu")),
+            mate("gpu", "a", false, Some("aib:claude-code:a")),
+            mate("gpu", "b", false, Some("aib:other:b")),
+        ];
+        let (h, _) = blocked();
+        reach_round(&h, row());
+        *h.squads.borrow_mut() = Err("cannot reach Turso".to_owned());
+        let (code, _) = reach_round(&h, row());
+        assert_eq!((code, told(&h).len(), failures(&h)), (0, 0, 1));
+        let leaving = mate("gpu", "leaving", false, Some("aib:claude-code:leaving"));
+        *h.squads.borrow_mut() = Ok([mates.clone(), vec![leaving]].concat());
+        h.post_fails.set(true);
+        let (code, _) = reach_round(&h, row());
+        assert_eq!((code, told(&h).len(), failures(&h)), (0, 0, 4));
+        h.post_fails.set(false);
+        // nobody was told yet: whom to tell is asked anew
+        *h.squads.borrow_mut() = Ok(mates);
+        // one of the two goes: only the other is tried again
+        *h.refused_board.borrow_mut() = "other".to_owned();
+        reach_round(&h, row());
+        reach_round(&h, row());
+        let a = ("claude-code", "a", "fleet-dispatch");
+        assert_eq!((told(&h), failures(&h)), (as_told(&[a]), 6));
+        h.refused_board.borrow_mut().clear();
+        // still as it was to be told, to wake them, though the row has a `notify` by now
+        reach_round(&h, reach_row(Some("s"), Some(NOTIFY)));
+        reach_round(&h, row());
+        let b = ("other", "b", "fleet-dispatch");
+        assert_eq!((told(&h), failures(&h)), (as_told(&[a, b]), 6));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dry_run_tells_of_no_unreached_row_and_a_boot_counts_as_one_round() {
+        let (h, _) = blocked();
+        reach_round(&h, reach_row(None, Some(NOTIFY)));
+        let file = h.paths(&Opts::default()).state();
+        let before = fs::read(&file).unwrap();
+        for _ in 0..2 {
+            h.push(vec![reach_row(None, Some(NOTIFY))]);
+            h.run(&Opts {
+                dry_run: true,
+                ..Default::default()
+            });
+        }
+        assert!(h.posts.borrow().is_empty());
+        assert_eq!(fs::read(&file).unwrap(), before);
+        // a boot tries three times where a row fails
+        let (h, _) = blocked();
+        for _ in 0..BOOT_ATTEMPTS {
+            h.push(vec![reach_row(None, None), cells("dead", "~/dead")]);
+        }
+        let (_, said) = h.run(&Opts {
+            boot: true,
+            ..Default::default()
+        });
+        assert!(
+            said.iter().any(|l| l.contains("attempt 2 of 3 failed")),
+            "{said:?}"
+        );
+        assert_eq!(unreached(&h).map(|u| u.rounds), Some(1));
     }
 
     #[cfg(target_os = "linux")]

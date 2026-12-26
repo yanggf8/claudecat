@@ -791,6 +791,167 @@ fn notify(
     }
 }
 
+/// What this run's latest attempt found of the way from the board to a row whose agent runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    Works,
+    /// Until somebody chooses a pane: the reason word (`route::needs_choice`).
+    Blocked(&'static str),
+    /// Cannot be told.
+    Unknown,
+}
+
+/// A row whose board messages do not reach its running agent, in the ensure state file until they
+/// do again (`tell_unreached`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unreached {
+    /// The first of the `rounds` ensure runs in a row that found it so.
+    pub since: u64,
+    pub rounds: u32,
+    /// When somebody was last told, whatever the reason was then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<u64>,
+    /// The (board, to, author) the notice of `told` could not be posted with, tried again each round
+    /// as they are: who is the author says whether it wakes them, whatever the row has now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<(String, String, String)>,
+}
+
+/// Runs in a row that find a row unreached before anybody is told: an agent that is being
+/// restarted is not news.
+const UNREACHED_ROUNDS: u32 = 2;
+/// How long nobody is told of the same row again.
+const UNREACHED_REPEAT_SECS: u64 = 24 * 60 * 60;
+
+/// Tell somebody of each row whose board messages wait for a pane to be chosen, by what `wake_row`
+/// found (`StateFile::reach`), once a run and never on a dry one: the row's `notify`, else those
+/// who can help (`fleet_dispatch::helpers`). The squad's rows are read only when a notice is due.
+/// What could not be read or posted is logged and tried by the next run.
+pub fn tell_unreached(env: &Env, state: &mut StateFile, listed: &[Listed]) {
+    let now = env.clock.now();
+    let before = state.unreached.clone();
+    let mut squads = None;
+    for row in listed.iter().filter_map(Listed::row) {
+        let reason = match state.reach.remove(&row.session) {
+            Some(Reach::Blocked(reason)) => reason,
+            Some(Reach::Works) => {
+                state.unreached.remove(&row.session);
+                continue;
+            }
+            Some(Reach::Unknown) => continue,
+            // its agent does not run: whatever comes after is not in a row with what was before
+            None => {
+                if let Some(u) = state.unreached.get_mut(&row.session) {
+                    u.rounds = 0;
+                }
+                continue;
+            }
+        };
+        let u = state.unreached.entry(row.session.clone()).or_default();
+        if u.rounds == 0 {
+            u.since = now;
+        }
+        u.rounds = u.rounds.saturating_add(1);
+        let quiet = u
+            .told
+            .is_some_and(|at| now.saturating_sub(at) < UNREACHED_REPEAT_SECS);
+        if u.rounds < UNREACHED_ROUNDS || (quiet && u.owed.is_empty()) {
+            continue;
+        }
+        let log = Log {
+            env,
+            session: &row.session,
+            health: "-",
+        };
+        let to = if quiet {
+            std::mem::take(&mut u.owed)
+        } else {
+            match unreached_recipients(env, &row, &mut squads) {
+                Ok(to) => to,
+                Err(e) => {
+                    log.line(None, &format!("notify-failed: {e}"));
+                    continue;
+                }
+            }
+        };
+        if to.is_empty() {
+            let why = format!(
+                "unreached:{reason}: nobody to tell: no notify, and no enabled flagship or other row of its squad to wake"
+            );
+            log.line(None, &why);
+            eprintln!("fleet ensure: {}: {why}", row.session);
+            continue;
+        }
+        let host = printable(env.self_host.as_deref().unwrap_or("?"));
+        let session = &row.session;
+        let body = format!(
+            "{host}/{session}：從 {} 起，板上給它的訊息送不到（{reason}）。\
+             請在 {host} 先預覽 `claudecat fleet inbox target --session {session}`，\
+             確認是哪個 pane 後套用 `claudecat fleet inbox target --session {session} --pane %ID --apply`。{}",
+            crate::fleet_report::local_time(u.since),
+            env.supervisor.notice_suffix()
+        );
+        let all = to.len();
+        let mut failed = Vec::new();
+        for (board, name, author) in to {
+            match env.board.post(&board, &name, &author, &body) {
+                Ok(()) => log.line(None, "notified"),
+                Err(e) => {
+                    log.line(None, &format!("notify-failed: {e}"));
+                    failed.push((board, name, author));
+                }
+            }
+        }
+        if quiet {
+            u.owed = failed;
+        } else if failed.len() < all {
+            u.told = Some(now);
+            u.owed = failed;
+        }
+        // a run killed at a later row must not tell of this one again
+        save_outcome(env, state, &log);
+    }
+    if state.unreached == before {
+        return;
+    }
+    if let Err(e) = state.save(&env.paths.state()) {
+        (env.say)(&format!(
+            "fleet ensure: the state file {} could not be written ({e}).",
+            env.paths.state().display()
+        ));
+    }
+}
+
+/// The (board, to, author) to tell that `row` is not reached. `claudecat@...` wakes nobody, as for
+/// every notice to a `notify`; those who are to help are to be woken. `squads` keeps the one reading
+/// of the squads' rows for the other rows of the run.
+fn unreached_recipients(
+    env: &Env,
+    row: &SessionRow,
+    squads: &mut Option<Result<Vec<Listed>, String>>,
+) -> Result<Vec<(String, String, String)>, String> {
+    if let Some(notify) = &row.notify {
+        let (board, to) = parse_notify(notify)?;
+        let host = printable(env.self_host.as_deref().unwrap_or("?"));
+        return Ok(vec![(board, to, format!("claudecat@{host}"))]);
+    }
+    let (Some(squad), Some(wake_on)) = (&row.squad, &row.wake_on) else {
+        return Ok(Vec::new());
+    };
+    let (board, _) = parse_wake_on(wake_on)?;
+    match squads.get_or_insert_with(|| (env.squads)()) {
+        Ok(rows) => {
+            Ok(
+                crate::fleet_dispatch::helpers(rows, &row.host, &row.session, squad, &board)
+                    .into_iter()
+                    .map(|(board, to)| (board, to, crate::fleet_dispatch::AUTHOR.to_owned()))
+                    .collect(),
+            )
+        }
+        Err(e) => Err(format!("the squad's rows cannot be read: {e}")),
+    }
+}
+
 /// The pane of `session` the claude `pid` runs below: exactly one, or `None`.
 fn pane_of<'p>(procs: &ProcSnapshot, panes: &[&'p Pane], pid: u32) -> Option<&'p Pane> {
     match panes
@@ -955,7 +1116,15 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
     let own = outermost(&procs, &claudes_below(&procs, &own_pids));
     let mut allow_board = row.wake_on.is_some();
     if allow_board {
-        match crate::fleet_inbox::route::patrol(env, row, &procs, true) {
+        let found = crate::fleet_inbox::route::patrol(env, row, &procs, true);
+        let reach = match &found {
+            Ok(_) => Reach::Works,
+            Err(why) => {
+                crate::fleet_inbox::route::needs_choice(why).map_or(Reach::Unknown, Reach::Blocked)
+            }
+        };
+        state.reach.insert(row.session.clone(), reach);
+        match found {
             Err(reason) => {
                 outcome
                     .detail
@@ -6017,6 +6186,7 @@ mod tests {
                 board: &self.board,
                 dispatch_delivery: &|_| Ok(()),
                 coordinator_board: &no_coordinator_board,
+                squads: &|| Ok(Vec::new()),
                 supervisor: Supervisor::Present,
             }
         }
@@ -6375,6 +6545,7 @@ mod tests {
                 board: &self.board,
                 dispatch_delivery: &|_| Ok(()),
                 coordinator_board: &no_coordinator_board,
+                squads: &|| Ok(Vec::new()),
                 supervisor: Supervisor::Present,
             }
         }

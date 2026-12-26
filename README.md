@@ -231,7 +231,13 @@ claudecat fleet inbox target --session ccgpu --pane %6
 
 `doctor` 唯讀查登記、巡檢角色、收件名、reader、板與回條狀態，並列出工作 pane。指定遠端主機時才透過 SSH 到該機執行。別名比對取自執行指令的環境，無法據此推斷另一個 pane 的環境。未設 `wake_on` 只會手動收件。未設 squad 仍可直接收件，但沒有小隊總管可供升級。請先查 `fleet sessions --json`，避免用不完整的 `sessions set` 覆寫整列。
 
-在目標 Linux 主機先預覽，確認主機、session、視窗、程式與工作目錄後，才在 `target --session ccgpu --pane %6` 後加 `--apply`。範例的 `%6` 要換成該機當下的 pane ID。設定僅存本機，不改 Claude 自啟視窗，也不會開啟 `wake_on`。用 `fleet inbox target --session ccgpu --clear --apply` 解除綁定。自動選擇只接受與登記目錄相同的唯一候選（列有 `--window` 時只在該視窗裡選；清單仍列出全部候選），首次巡檢會記住身分。重建 pane、重啟程式或切換專案後若出現 `target-changed`，請重新預覽與指定。巡檢仍會避開使用中的 session、草稿和對話框。
+在目標 Linux 主機先預覽，確認主機、session、視窗、程式與工作目錄後，才在 `target --session ccgpu --pane %6` 後加 `--apply`。範例的 `%6` 要換成該機當下的 pane ID。設定僅存本機，不改 Claude 自啟視窗，也不會開啟 `wake_on`。用 `fleet inbox target --session ccgpu --clear --apply` 解除綁定。自動選擇只接受與登記目錄相同的唯一候選（列有 `--window` 時只在該視窗裡選；清單仍列出全部候選），首次巡檢會記住身分。巡檢仍會避開使用中的 session、草稿和對話框。
+
+綁定認的是同一個位置，不是同一個程序：
+
+- **同一個 pane 裡重開的 Claude／Codex** 自動接上，指定的或自動記住的都一樣。條件是主機、session、tmux server、視窗與 pane 的 ID、pane 的 shell、程式種類和工作目錄都沒變。下一輪巡檢或監聽會把綁定更新成新的 pid。`doctor`、`status` 和 `target` 預覽只顯示可投遞，不寫檔。同一輪兩次讀取之間重開的，那一輪不打字，下一輪再送。
+- **`fleet ensure` 自己啟動的 Claude**，在補完後的檢查確認還在時，若原綁定的 pane 已不存在（或 tmux server 已換，例如重開機），綁定改到新的 pane，ensure log 該列的 detail 有 `board: delivery follows to %N`。只限原綁定屬於該列的視窗（列沒有 `--window` 時不限）且程式相同。指定到別的視窗或別種程式的，是人的選擇，不動。
+- **其他情況**（pane 重建、換程式、換目錄）仍是 `target-changed`，不會改送旁邊的 pane，請重新預覽與指定。這種狀態持續時會發通知，見「收不到板上訊息的通知」。
 
 #### 收板輪詢與艦隊總覽
 
@@ -802,6 +808,13 @@ llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<se
 ```
 
 句子只有主機、session、health、次數與分鐘；絕不含 transcript 或 pane 的內容。`llm4cc` 找不到、結束碼不是 0、或 30 秒沒結束：log `notify-failed`、下一輪再試，ensure 不因此失敗。systemd user unit 的 PATH 沒有 `~/.local/bin`，所以呼叫前先把 `~/.local/bin` 與 `~/.cargo/bin` 放到 PATH 前面。
+
+**收不到板上訊息的通知**：啟用且有 `wake_on` 的列，agent 在跑，投遞卻因 `target-changed`、`ambiguous` 或 `project-mismatch` 被跳過時，ensure 會告訴別人。連續兩次 ensure 都這樣才發（重開到一半不算；`--boot` 的多次嘗試算一次），之後只要還成立，至多每 24 小時一次，期間換了原因也不另發。恢復投遞就清掉紀錄（ensure 狀態檔的 `unreached`，同一次開機內有效）。
+
+- **發給誰**：列上有 `notify` 就發到那裡，作者 `claudecat@<host>`。沒有時發給小隊唯一且啟用的旗艦，地址的算法同「明確派工的逾時通知」。該列自己就是旗艦時，發給小隊裡其他啟用且有 `wake_on` 的列（不限主機），各用 `wake_on` 的第一個有效地址。後兩種的作者是 `fleet-dispatch`，因為 `claudecat@…` 的貼文不會叫醒任何 session。
+- **沒有人可通知**：每輪在 ensure log 與 stderr 各寫一行 `unreached:<原因>: nobody to tell: …`。
+- **內容**：主機與 session、從何時起、原因，以及預覽和套用的兩個指令。監督 AFK 時接上同樣那一句。
+- **失敗**：要發時才從 Turso 讀小隊的列。讀不到或發不出去都 log `notify-failed: …`，下一輪再試；多個收件人只補沒發成的。`--dry-run` 不發也不寫。結束碼和該列的狀態不變。
 
 **板子訊息的叫醒（wake-on）**：列上有 `--wake-on aib:BOARD:TO` 時，ensure 每輪用 `llm4cc board read <board> --since <cursor> --reader claudecat-ensure --json` 讀那個板，把 `To:` 標頭點到這列的新訊息叫醒閒置的 claude——claudecat 自己發的通知（作者 `claudecat@…`）永遠不算。訊息內容只用在這個比對：**絕不寫進 log、狀態檔、快照、板子或 pane**，到處都只有 id。`--wake-on` 的 TO 不可有空名字（`aib:b:catgpu,`、`aib:b:,x` 會被 `set` 拒絕）。每個 read 都帶 `--reader claudecat-ensure`：ensure 自己的 receipt、沒人用它，所以無論 ensure 環境裡或 `~/.secrets` 裡的預設名是什麼，ensure 的讀取都只會把板子標成 `claudecat-ensure` 已讀，絕不會標成任何真實名字已讀（只刪環境變數的 `AIB_NAME` 不夠，llm4cc 會退回 secrets 裡的名字）。
 

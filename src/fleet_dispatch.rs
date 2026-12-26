@@ -319,7 +319,7 @@ impl Watch {
             return;
         }
         self.cursor = m.id;
-        if m.author == "fleet-dispatch" || m.author.starts_with("claudecat@") {
+        if m.author == AUTHOR || m.author.starts_with("claudecat@") {
             return;
         }
         let (parent, line) = headers(&m.body);
@@ -381,6 +381,40 @@ impl Watch {
     }
 }
 
+/// The author of a notice that is to wake whoever it is for: a row is never woken for a post of
+/// `claudecat@...` (`fleet_wake::is_for_row`).
+pub(crate) const AUTHOR: &str = "fleet-dispatch";
+
+/// The board and the first usable name of the row's `wake_on`.
+fn address(r: &Listed) -> Option<(String, String)> {
+    let (board, to) = wake(r)?;
+    let name = to.split(',').find(|s| safe_name(s))?;
+    Some((board, name.into()))
+}
+/// Whom to tell that mail does not reach the row `host`/`session` of `squad`, woken on `board`:
+/// its squad's flagship, addressed as for an overdue dispatch, or, of the flagship itself, every
+/// other enabled row of the squad that can be woken, each address once.
+pub(crate) fn helpers(
+    rows: &[Listed],
+    host: &str,
+    session: &str,
+    squad: &str,
+    board: &str,
+) -> Vec<(String, String)> {
+    let itself = |r: &Listed| r.host == host && r.session == session;
+    let mates = || rows.iter().filter(|r| r.squad.as_deref() == Some(squad));
+    if !mates().any(|r| itself(r) && r.flagship) {
+        return route(rows, squad, board).into_iter().collect();
+    }
+    let mut found = vec![];
+    for r in mates().filter(|r| !itself(r) && r.enabled == Some(true)) {
+        if let Some(to) = address(r).filter(|to| !found.contains(to)) {
+            found.push(to);
+        }
+    }
+    found
+}
+
 fn route(rows: &[Listed], squad: &str, board: &str) -> Option<(String, String)> {
     let mut leads = rows
         .iter()
@@ -389,12 +423,7 @@ fn route(rows: &[Listed], squad: &str, board: &str) -> Option<(String, String)> 
     if leads.next().is_some() || lead.enabled != Some(true) || !safe_name(&lead.session) {
         return None;
     }
-    if let Some((dest, to)) = wake(lead) {
-        if let Some(name) = to.split(',').find(|s| safe_name(s)) {
-            return Some((dest, name.into()));
-        }
-    }
-    Some((board.into(), lead.session.clone()))
+    Some(address(lead).unwrap_or_else(|| (board.into(), lead.session.clone())))
 }
 fn save<H: Http>(
     store: &Store<'_, H>,
@@ -567,7 +596,7 @@ fn check<H: Http>(
         );
         // An escalation should wake the flagship. Ordinary claudecat@...
         // fallback posts are intentionally ignored by the wake reader.
-        if aib.post(&dest, &to, "fleet-dispatch", &body).is_err() {
+        if aib.post(&dest, &to, AUTHOR, &body).is_err() {
             eprintln!(
                 "fleet patrol: dispatch notice unconfirmed {board} #{} to {to}",
                 job.id

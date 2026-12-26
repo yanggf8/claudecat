@@ -29,11 +29,31 @@ pub(crate) struct Target {
     pub window: String,
 }
 impl Target {
+    /// The same seat: the program in the pane it was chosen in. A claude restarted there is another
+    /// process (`pid`) and still the one that was chosen; the pane made again is not.
     fn matches(&self, other: &Self) -> bool {
         // Window names can change on focus. Only the tmux IDs are identities.
         let mut copy = self.clone();
         copy.window.clone_from(&other.window);
+        copy.pid = other.pid;
         copy == *other
+    }
+
+    /// Whether the pane, the shell in it with it, is not among `panes` (id, `pane_pid`), all those of
+    /// the server `server`. After a reboot the server's pid and the ids are often those of before.
+    fn gone(&self, server: u32, panes: &[(&str, u32)]) -> bool {
+        self.server != server || !panes.contains(&(self.pane.as_str(), self.pane_pid))
+    }
+
+    /// Whether a binding of this target gives way to `new`, the row's claude as ensure has just
+    /// started it: only where its pane is gone, and it was of the row's own window and of the
+    /// program ensure starts. Any other is a person's choice, and is left.
+    fn replaced_by(&self, new: &Self, row: &SessionRow, panes: &[(&str, u32)]) -> bool {
+        self.host == new.host
+            && self.session == new.session
+            && self.program == new.program
+            && row.window.as_ref().is_none_or(|w| *w == self.window)
+            && self.gone(new.server, panes)
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -116,7 +136,8 @@ pub(super) fn bound_label(dir: &Path, row: &SessionRow) -> Option<String> {
 /// The one delivery target of `candidates`. An explicit binding may be of any window. Without
 /// one, a row that names a `window` chooses among that window's candidates alone, so that a
 /// claude somebody started in another window neither takes the delivery nor makes it
-/// `ambiguous`; `candidates` still lists them all.
+/// `ambiguous`; `candidates` still lists them all. The target is the process there now: whoever
+/// read the pane before compares its `pid` before typing.
 fn choose(
     candidates: Vec<Target>,
     project: &Path,
@@ -168,6 +189,29 @@ pub(super) enum Mode<'a> {
     Patrol,
 }
 
+/// The lock every change of the binding `file` is made under.
+fn lock(dir: &Path, file: &Path) -> Result<crate::fleet_ensure::Lock, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    crate::fleet_ensure::take_lock(&file.with_extension("lock"))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "target busy".into())
+}
+fn stored(file: &Path) -> Result<Option<Binding>, String> {
+    match fs::read(file) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| "invalid binding, use target --clear --apply".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+fn store(file: &Path, b: &Binding) -> Result<(), String> {
+    data_dir::write_atomic(file, &serde_json::to_string(b).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())
+}
+
+/// `apply` is what may write: a pin, a clearing, the first target a patrol sees, and the new
+/// `pid` of a bound target that was restarted in its pane.
 pub(super) fn resolve(
     row: &SessionRow,
     home: &str,
@@ -180,16 +224,7 @@ pub(super) fn resolve(
         return Err("invalid session".into());
     }
     let file = path(dir, &row.session);
-    let _lock = if apply {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        Some(
-            crate::fleet_ensure::take_lock(&file.with_extension("lock"))
-                .map_err(|e| e.to_string())?
-                .ok_or("target busy")?,
-        )
-    } else {
-        None
-    };
+    let _lock = if apply { Some(lock(dir, &file)?) } else { None };
     let project = match PathBuf::from(expand(&row.dir, home)).canonicalize() {
         Ok(dir) => dir,
         Err(_) if matches!(mode, Mode::Clear) => PathBuf::new(),
@@ -205,14 +240,7 @@ pub(super) fn resolve(
                 .clone(),
         }),
         Mode::Clear => None,
-        _ => match fs::read(&file) {
-            Ok(bytes) => Some(
-                serde_json::from_slice(&bytes)
-                    .map_err(|_| "invalid binding, use target --clear --apply")?,
-            ),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.to_string()),
-        },
+        _ => stored(&file)?,
     };
     if matches!(mode, Mode::Patrol) && !apply && binding.is_none() {
         return Err("binding changed while reading board".into());
@@ -236,18 +264,21 @@ pub(super) fn resolve(
                 _ => {}
             },
             Mode::Inspect => {}
-            Mode::Patrol if binding.is_some() => {}
+            Mode::Patrol if binding.is_some() => {
+                if let (Some(mut b), Some(now)) = (binding, &route.target) {
+                    if b.target.pid != now.pid {
+                        b.target.pid = now.pid;
+                        store(&file, &b)?;
+                    }
+                }
+            }
             _ => {
                 if let Some(target) = route.target.clone() {
                     let b = Binding {
                         explicit: matches!(mode, Mode::Pin(_)),
                         target,
                     };
-                    data_dir::write_atomic(
-                        &file,
-                        &serde_json::to_string(&b).map_err(|e| e.to_string())?,
-                    )
-                    .map_err(|e| e.to_string())?;
+                    store(&file, &b)?;
                 } else if matches!(mode, Mode::Pin(_)) {
                     return Err(route.reason);
                 }
@@ -323,6 +354,76 @@ pub(crate) fn patrol(
     })
 }
 
+/// Why a patrol skipped the row, where it is one that lasts until somebody chooses a pane
+/// (`patrol`'s `Err`); `None` for any other, which says nothing of the target.
+pub(crate) fn needs_choice(why: &str) -> Option<&'static str> {
+    ["target-changed", "ambiguous", "project-mismatch"]
+        .into_iter()
+        .find(|reason| why.split(';').next() == Some(reason))
+}
+
+/// The binding of `row` moved to the pane ensure has just started the claude `pid` in, where the
+/// one stored is stale (`Target::replaced_by`), `explicit` kept: the pane, or `None` where there
+/// was nothing to move. A binding of a pane that is still there is never looked at further.
+pub(crate) fn follow_start(
+    env: &crate::fleet_ensure::Env,
+    row: &SessionRow,
+    pid: u32,
+) -> Result<Option<String>, String> {
+    if !super::safe_name(&row.session) {
+        return Err("invalid session".into());
+    }
+    let dir = &env.paths.data_dir;
+    let file = path(dir, &row.session);
+    if stored(&file)?.is_none() {
+        return Ok(None);
+    }
+    // everything is read under the lock: a pin made meanwhile is of a pane these readings may lack
+    let _lock = lock(dir, &file)?;
+    let Some(old) = stored(&file)? else {
+        return Ok(None);
+    };
+    let server = env.tmux.server_pid()?.ok_or("tmux gives no answer")?;
+    let panes = env.tmux.panes()?;
+    let panes: Vec<(&str, u32)> = panes
+        .iter()
+        .map(|p| (p.pane_id.as_str(), p.pane_pid))
+        .collect();
+    if !old.target.gone(server, &panes) {
+        return Ok(None);
+    }
+    let Some(raw) = env.tmux.inbox_inventory(&row.session)? else {
+        return Ok(None);
+    };
+    let procs = env.procs.snapshot();
+    let mut own = inventory(&raw, row, env.procs, &procs)?
+        .into_iter()
+        .filter(|t| procs.is_below(pid, t.pane_pid));
+    let (Some(new), None) = (own.next(), own.next()) else {
+        return Err("the started pane cannot be told".into());
+    };
+    // a reading of the panes that lacks the new one cannot say that the old one is gone
+    if new.gone(server, &panes) {
+        return Err("tmux panes changed".into());
+    }
+    if !old.target.replaced_by(&new, row, &panes) {
+        return Ok(None);
+    }
+    let project = PathBuf::from(expand(&row.dir, &env.home));
+    if new.cwd.canonicalize().ok() != Some(project.canonicalize().map_err(|e| e.to_string())?) {
+        return Err("project-mismatch".into());
+    }
+    let pane = new.pane.clone();
+    store(
+        &file,
+        &Binding {
+            explicit: old.explicit,
+            target: new,
+        },
+    )?;
+    Ok(Some(pane))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,14 +451,14 @@ mod tests {
             program: "claude".into(),
             ..target.clone()
         };
-        let binding = Binding {
+        let pinned = Binding {
             explicit: true,
             target: target.clone(),
         };
         let both = vec![other, target.clone()];
         assert_eq!(choose(both.clone(), &dir, None, None).reason, "ambiguous");
         assert_eq!(
-            choose(both, &dir, None, Some(&binding)).target,
+            choose(both, &dir, None, Some(&pinned)).target,
             Some(target.clone())
         );
         let renamed = Target {
@@ -365,7 +466,7 @@ mod tests {
             ..target.clone()
         };
         assert_eq!(
-            choose(vec![renamed], &dir, None, Some(&binding)).reason,
+            choose(vec![renamed], &dir, None, Some(&pinned)).reason,
             "explicit"
         );
         let moved = Target {
@@ -376,25 +477,176 @@ mod tests {
             choose(vec![moved.clone()], &dir, None, None).reason,
             "project-mismatch"
         );
-        for changed in [
-            moved,
-            Target {
+        let binding = |explicit| Binding {
+            explicit,
+            target: target.clone(),
+        };
+        // the same seat with another process: restarted, chosen or only remembered
+        for (explicit, reason) in [(true, "explicit"), (false, "unique")] {
+            let restarted = Target {
                 pid: 99,
                 ..target.clone()
-            },
-            Target {
-                server: 99,
-                ..target.clone()
-            },
-            Target {
-                pane_pid: 99,
-                ..target
-            },
+            };
+            let r = choose(
+                vec![restarted.clone()],
+                &dir,
+                None,
+                Some(&binding(explicit)),
+            );
+            assert_eq!((r.target, r.reason.as_str()), (Some(restarted), reason));
+        }
+        let t = || target.clone();
+        #[rustfmt::skip]
+        let others = [
+            ("cwd", moved),
+            ("host", Target { host: "red".into(), ..t() }),
+            ("session", Target { session: "other".into(), ..t() }),
+            ("server", Target { server: 99, ..t() }),
+            ("created", Target { created: 99, ..t() }),
+            ("session_id", Target { session_id: "$9".into(), ..t() }),
+            ("window_id", Target { window_id: "@9".into(), ..t() }),
+            ("pane", Target { pane: "%9".into(), ..t() }),
+            ("pane_pid", Target { pane_pid: 99, ..t() }),
+            ("program", Target { program: "claude".into(), ..t() }),
+        ];
+        for (field, changed) in others {
+            for explicit in [true, false] {
+                let r = choose(vec![changed.clone()], &dir, None, Some(&binding(explicit)));
+                assert_eq!(
+                    (r.reason.as_str(), r.target),
+                    ("target-changed", None),
+                    "{field}"
+                );
+            }
+        }
+    }
+
+    fn row(dir: &Path, window: Option<&str>) -> SessionRow {
+        SessionRow {
+            host: "gpu".into(),
+            session: "ccgpu".into(),
+            window: window.map(str::to_owned),
+            dir: dir.to_str().unwrap().into(),
+            name: "n".into(),
+            start: crate::fleet_sessions::Start::Continue,
+            launcher: "claude".into(),
+            args: vec![],
+            env: Default::default(),
+            nudge: None,
+            notify: None,
+            wake_on: None,
+            group: None,
+            aib_aliases: vec![],
+            enabled: true,
+            updated_at: "2026-11-29T00:00:00Z".into(),
+            squad: None,
+        }
+    }
+    fn target(dir: &Path) -> Target {
+        Target {
+            host: "gpu".into(),
+            session: "ccgpu".into(),
+            server: 1,
+            created: 2,
+            session_id: "$1".into(),
+            window_id: "@2".into(),
+            pane: "%6".into(),
+            pane_pid: 3,
+            program: "claude".into(),
+            pid: 4,
+            cwd: dir.into(),
+            window: "claude".into(),
+        }
+    }
+
+    #[test]
+    fn only_a_patrol_that_may_write_stores_the_pid_of_a_restarted_target() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().canonicalize().unwrap();
+        for explicit in [true, false] {
+            let file = path(&dir, "ccgpu");
+            let bound = Binding {
+                explicit,
+                target: target(&dir),
+            };
+            store(&file, &bound).unwrap();
+            let before = fs::read(&file).unwrap();
+            let now = Target {
+                pid: 99,
+                window: "zsh".into(),
+                ..target(&dir)
+            };
+            let ask = |mode, apply| {
+                let r = resolve(&row(&dir, None), "/", &dir, vec![now.clone()], mode, apply);
+                assert_eq!(r.unwrap().target, Some(now.clone()));
+            };
+            ask(Mode::Inspect, false);
+            ask(Mode::Patrol, false);
+            assert_eq!(fs::read(&file).unwrap(), before);
+            ask(Mode::Patrol, true);
+            let after = stored(&file).unwrap().unwrap();
+            assert_eq!(after.explicit, explicit);
+            let expected = Target {
+                pid: 99,
+                ..target(&dir)
+            };
+            assert_eq!(after.target, expected, "nothing but the pid");
+        }
+    }
+
+    #[test]
+    fn a_binding_gives_way_to_a_start_only_from_a_lost_pane_of_the_rows_window_and_program() {
+        let dir = Path::new("/work");
+        let new = Target {
+            pane: "%9".into(),
+            window_id: "@9".into(),
+            pane_pid: 30,
+            pid: 40,
+            ..target(dir)
+        };
+        let own = row(dir, Some("claude"));
+        let old = target(dir);
+        assert!(old.replaced_by(&new, &own, &[("%9", 30)]));
+        assert!(
+            !old.replaced_by(&new, &own, &[("%6", 3), ("%9", 30)]),
+            "still there"
+        );
+        // a reboot that gave the server and the pane the numbers of before, with another shell
+        assert!(old.replaced_by(&new, &own, &[("%6", 5), ("%9", 30)]));
+        let rebooted = Target {
+            server: 7,
+            ..new.clone()
+        };
+        assert!(old.replaced_by(&rebooted, &own, &[("%6", 3), ("%9", 30)]));
+        let dev = Target {
+            window: "dev".into(),
+            ..target(dir)
+        };
+        assert!(!dev.replaced_by(&new, &own, &[("%9", 30)]));
+        assert!(dev.replaced_by(&new, &row(dir, None), &[("%9", 30)]));
+        let t = || target(dir);
+        #[rustfmt::skip]
+        let others = [
+            Target { program: "codex".into(), ..t() },
+            Target { host: "red".into(), ..t() },
+            Target { session: "other".into(), ..t() },
+        ];
+        for other in others {
+            assert!(!other.replaced_by(&new, &own, &[("%9", 30)]), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_reason_that_waits_for_a_choice_is_told_of() {
+        for (why, found) in [
+            ("target-changed; use x", Some("target-changed")),
+            ("ambiguous; use x", Some("ambiguous")),
+            ("project-mismatch; use x", Some("project-mismatch")),
+            ("no-candidate; use x", None),
+            ("foreground changed", None),
+            ("target busy", None),
         ] {
-            assert_eq!(
-                choose(vec![changed], &dir, None, Some(&binding)).reason,
-                "target-changed"
-            )
+            assert_eq!(needs_choice(why), found);
         }
     }
 }

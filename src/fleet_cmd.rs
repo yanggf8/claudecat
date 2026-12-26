@@ -2803,6 +2803,7 @@ fn make_return_typer(
             board: &board,
             dispatch_delivery: &|_| Ok(()),
             coordinator_board: &no_board_sync,
+            squads: &|| Err("not read here".to_owned()),
             supervisor: crate::fleet_afk::Supervisor::Present,
         };
         crate::fleet_wake::deliver_return_text(&env, &row, text)

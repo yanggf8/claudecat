@@ -20503,11 +20503,12 @@ fn acceptance_31_an_overdue_dispatch_wakes_the_flagship_of_the_day_once() {
     );
 }
 
-/// Scenario 7: the agent restarted in its pane, and the pane closed and made again, are another
-/// target: nobody is typed into, the neighbour least of all, until the pane is chosen again.
+/// Scenario 7: the agent restarted in its pane is still the target, remembered or chosen, and gets
+/// its mail once. The pane closed and made again is another target: nobody is typed into, the
+/// neighbour least of all, until the pane is chosen again.
 #[cfg(target_os = "linux")]
 #[test]
-fn acceptance_31_a_rebuilt_pane_is_target_changed_until_it_is_chosen_again() {
+fn acceptance_31_a_restarted_agent_stays_the_target_and_a_rebuilt_pane_waits_to_be_chosen() {
     let desk = Desk::new();
     desk.register("alpha", "same", &["--wake-on", "aib:work:alpha"]);
     let a = desk.agent("alpha", "same", "a", "claude");
@@ -20533,13 +20534,15 @@ fn acceptance_31_a_rebuilt_pane_is_target_changed_until_it_is_chosen_again() {
         let after: Vec<_> = labels.iter().map(|l| desk.keys(l)).collect();
         assert_eq!(before, after);
     };
+    let before = desk.keys("a");
     restart(&a, "a2");
     desk.say(2, "To: alpha\ntwo");
-    refused(&["a", "a2"]);
-    desk.pin("alpha", &a);
+    assert_eq!(desk.reason("alpha"), "unique");
     desk.deliver("alpha");
-    assert_eq!(desk.lines("a2").len(), 1);
+    desk.ensure();
+    assert_eq!((desk.lines("a2").len(), desk.keys("a")), (1, before));
     desk.reads("alpha");
+    desk.pin("alpha", &a);
 
     let _b = desk.agent("alpha", "same", "b", "claude");
     desk.tmux(&["kill-pane", "-t", &a]);
@@ -20551,6 +20554,68 @@ fn acceptance_31_a_rebuilt_pane_is_target_changed_until_it_is_chosen_again() {
     desk.pin("alpha", &c);
     desk.deliver("alpha");
     assert_eq!((desk.lines("c").len(), desk.lines("b").len()), (1, 0));
+    desk.reads("alpha");
+
+    // chosen, and restarted beside the neighbour: the neighbour gets nothing
+    restart(&c, "c2");
+    desk.say(4, "To: alpha\nfour");
+    assert_eq!(desk.reason("alpha"), "explicit");
+    desk.deliver("alpha");
+    desk.ensure();
+    assert_eq!((desk.lines("c2").len(), desk.lines("c").len()), (1, 1));
+    assert_eq!(desk.keys("b"), b"");
+}
+
+/// A session its mail does not reach is told of in the second round of ensure: the notice wakes
+/// the squad's flagship, and where there is nobody to tell, stderr says so.
+#[cfg(target_os = "linux")]
+#[test]
+fn acceptance_31_a_session_its_mail_does_not_reach_is_told_to_the_flagship_once() {
+    for squad in [true, false] {
+        let desk = Desk::new();
+        let of = |extra: &[&'static str]| {
+            let squad: &[&str] = if squad { &["--squad", "bsr"] } else { &[] };
+            [squad, extra].concat()
+        };
+        desk.register("alpha", "alpha", &of(&["--wake-on", "aib:work:alpha"]));
+        let mut lead = of(&["--wake-on", "aib:work:lead"]);
+        if squad {
+            lead.push("--flagship");
+        }
+        desk.register("lead", "lead", &lead);
+        desk.agent("lead", "lead", "lead", "claude");
+        let a = desk.agent("alpha", "alpha", "a", "claude");
+        desk.pin("alpha", &a);
+        desk.ensure();
+        desk.agent("alpha", "alpha", "b", "claude");
+        desk.tmux(&["kill-pane", "-t", &a]);
+        let posts = || {
+            std::fs::read_to_string(desk.rig.path_of("posts"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let nobody = "fleet ensure: alpha: unreached:target-changed: nobody to tell";
+        let said = desk.ensure();
+        assert!(posts().is_empty() && !said.contains(nobody), "{said}");
+        let o = desk.run(&["fleet", "ensure"]);
+        let err = text(&o.stderr);
+        assert_eq!(code(&o), 0, "{err}");
+        assert_eq!(posts().len(), usize::from(squad), "{:?}", posts());
+        assert_eq!(err.contains(nobody), !squad, "{err}");
+        if squad {
+            let post = &posts()[0];
+            assert!(post.contains("board post work --to lead "), "{post}");
+            assert!(post.contains("/alpha：從 "), "{post}");
+            for _ in 0..2 {
+                desk.ensure();
+            }
+            assert_eq!(posts().len(), 1);
+            assert_eq!(desk.lines("lead").len(), 1, "the notice wakes the flagship");
+        }
+        assert!(desk.keys("b").is_empty(), "nobody chose that pane");
+    }
 }
 
 /// `ids` on the board, the last of them for alpha and the others for somebody else.

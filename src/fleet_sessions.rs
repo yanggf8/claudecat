@@ -197,9 +197,10 @@ pub struct SessionRow {
     pub enabled: bool,
     pub updated_at: String,
     /// The squad the row belongs to; `None` is no squad. `fleet ensure` reads
-    /// it for one thing only: mirroring a board wake's read into that squad's
-    /// coordinator sources and items (a row with no squad mirrors nothing).
-    /// It decides nothing else there.
+    /// it for two things only: mirroring a board wake's read into that squad's
+    /// coordinator sources and items (a row with no squad mirrors nothing), and
+    /// whom to tell that the board does not reach the row. It decides nothing
+    /// else there.
     pub squad: Option<String>,
 }
 
@@ -247,7 +248,8 @@ pub struct Listed {
     pub updated_at: Option<String>,
     /// The squad, `None` for none: always in the JSON, as `null` there. Only who sails with
     /// whom: it never makes a row invalid. `fleet ensure` reads it only to mirror a board
-    /// wake's read into that squad's coordinator tables; it decides nothing else there.
+    /// wake's read into that squad's coordinator tables and to find whom to tell that the board
+    /// does not reach the row; it decides nothing else there.
     pub squad: Option<String>,
     /// Whether the row is its squad's flagship.
     pub flagship: bool,
