@@ -12905,6 +12905,89 @@ fn the_notify_script_tells_a_takeover_whole() {
 }
 
 #[test]
+fn the_notify_script_posts_to_the_patrol_notify_and_to_nobody_where_there_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = notify_script(dir.path());
+    let failed = json!({"host": "nuc", "role": "primary", "hosts": [
+        {"host": "red", "result": "error", "reason": "ensure answered exit 1", "consecutive": 1},
+    ]});
+    let said = "nuc patrol red: error x1 — ensure answered exit 1";
+    let watched = |body: &str| {
+        let rig = NotifyRig::new();
+        write_program(&rig.home.path().join("bin/claudecat"), body);
+        rig
+    };
+    // set: its board, and its names as they are written, on every message
+    let rig = watched(
+        "#!/bin/sh\n[ \"$*\" = 'fleet patrol notify' ] || exit 2\necho 'aib:ops:NUC,ccatgpu'\n",
+    );
+    assert_eq!(
+        rig.run(&script, &failed),
+        [["board", "post", "ops", said, "--to", "NUC,ccatgpu"].map(str::to_owned)]
+    );
+    // unset (`-`), unreadable, or no recipient: still told, on the default board
+    for body in [
+        "#!/bin/sh\necho -\n",
+        "#!/bin/sh\necho 'aib:ops:x'\nexit 1\n",
+        "#!/bin/sh\necho aib:ops:\n",
+        "#!/bin/sh\necho aib:ops:x:y\n",
+        "#!/bin/sh\necho 'aib:ops:x y'\n",
+        "#!/bin/sh\necho aib:ops:-x\n",
+        "#!/bin/sh\necho ' aib:ops:x '\n",
+    ] {
+        assert_eq!(
+            asked_of(&watched(body).run(&script, &failed)),
+            [said],
+            "{body}"
+        );
+    }
+    // told to nobody, once; then to the recipient as soon as he can be read, once
+    let rig = watched("#!/bin/sh\nexit 1\n");
+    assert_eq!(asked_of(&rig.run(&script, &failed)), [said]);
+    assert!(rig.run(&script, &failed).is_empty());
+    write_program(
+        &rig.home.path().join("bin/claudecat"),
+        "#!/bin/sh\necho aib:ops:x\n",
+    );
+    assert_eq!(
+        rig.run(&script, &failed),
+        [["board", "post", "ops", said, "--to", "x"].map(str::to_owned)]
+    );
+    assert!(rig.run(&script, &failed).is_empty());
+    write_program(
+        &rig.home.path().join("bin/claudecat"),
+        "#!/bin/sh\nexit 1\n",
+    );
+    assert!(
+        rig.run(&script, &failed).is_empty(),
+        "the recipient was told"
+    );
+    // a recipient the board client refuses: told to nobody instead, once, and the rest is told
+    let rig = watched("#!/bin/sh\necho aib:Ops:,x\n");
+    write_program(
+        &rig.home.path().join("bin/llm4cc"),
+        r#"#!/bin/sh
+case "$*" in *--to*) exit 2 ;; esac
+{ for a; do printf '%s\n' "$a"; done; printf -- '---\n'; } >> "$NOTIFY_TEST_LOG"
+"#,
+    );
+    let two = json!({"host": "nuc", "role": "primary", "hosts": [
+        {"host": "red", "result": "error", "reason": "ensure answered exit 1", "consecutive": 1},
+        {"host": "gpu", "result": "error", "reason": "ensure answered exit 1", "consecutive": 1},
+    ]});
+    let other = "nuc patrol gpu: error x1 — ensure answered exit 1";
+    assert_eq!(asked_of(&rig.run(&script, &two)), [said, other]);
+    assert!(rig.run(&script, &two).is_empty());
+    // nothing to tell: who is told is not asked for
+    let rig = watched("#!/bin/sh\ntouch \"$HOME/looked\"\necho 'aib:ops:x'\n");
+    let fine = json!({"host": "nuc", "role": "primary", "hosts": [
+        {"host": "red", "result": "ok", "reason": "ensure answered exit 0", "consecutive": 1},
+    ]});
+    assert!(rig.run(&script, &fine).is_empty());
+    assert!(!rig.home.path().join("looked").exists());
+}
+
+#[test]
 fn the_notify_script_tells_an_unreachable_host_only_from_its_third_round_on() {
     let dir = tempfile::tempdir().unwrap();
     let rig = NotifyRig::new();

@@ -551,7 +551,7 @@ wsl-keepalive install: 不知道監督在不在：<reason>，需要人按 UAC �
 | `claudecat fleet patrol show [--json]` | 主巡檢／備援是誰、`heartbeat_at` 與 `effective_at` 各多久以前；超過 30 分鐘標 WARNING（primary 兩個都看；備援的 `heartbeat_at` 一律看，`effective_at` 只在 primary 停擺或沒有 primary 時才看——待命時它本來就不會動）。`claudecat fleet` 的表格上方也各有一行 |
 | `claudecat fleet patrol assign --primary <host> --backup <host> [--skip-check]` | 指定主備兩台（`assigned_by` 記本機名）。拒絕：同一台、不在 hosts 表、是 macOS、或 `patrol check` 不過（兩台**各自**都要能通知）。`--skip-check` 留給「下指令的機器 ssh 不到那兩台」的情形：檢查是從**本機**測的，不是從主巡檢機測的 |
 | `claudecat fleet patrol check [--host H]` | 對 hosts 表每台（或只對 `--host` 那台）以 BatchMode ssh 執行一個固定常數指令，只看結束碼（`0` 通了且能通知、`10` 那台沒有通知 unit、`11` 那台沒有 `AI_BOARD_KEY`、`255` ssh 不到）。查的是**那一台**上的 `~/.config/systemd/user/claudecat-fleet-patrol-notify.service` 與 `~/.secrets` 裡的 `AI_BOARD_KEY`；本機不 ssh，改在 Rust 裡查同樣兩樣。值不會印出、遠端的輸出一律丟棄，只回報在不在 |
-| `claudecat fleet patrol notify [set aib:<board>:<to> \| rm] [--json]` | 全 fleet 的巡檢看守人（Turso 表 `claudecat_fleet_settings` 的 `patrol_notify`）：每台每次 `fleet ensure --boot` 結束都發一則回報給他（見「開機的 ensure 與補完後的檢查」）。不帶參數印目前的值，沒設印 `-`（`--json`：`{"patrol_notify": …}`，沒設是 `null`）；`set` 只收 `aib:<board>:<to>`（規則同列的 `--notify`）；`rm` 沒設時結束碼 `1` |
+| `claudecat fleet patrol notify [set aib:<board>:<to> \| rm] [--json]` | 全 fleet 的巡檢看守人（Turso 表 `claudecat_fleet_settings` 的 `patrol_notify`）：每台每次 `fleet ensure --boot` 結束都發一則回報給他（見「開機的 ensure 與補完後的檢查」）。巡檢的錯誤通知（下面的通知 script）也寄給他；收件人要是某列在同一個板上的 `wake_on` 名字，才叫得醒，多人用逗號。不帶參數印目前的值，沒設印 `-`（`--json`：`{"patrol_notify": …}`，沒設是 `null`）；`set` 只收 `aib:<board>:<to>`（規則同列的 `--notify`）；`rm` 沒設時結束碼 `1` |
 | `claudecat fleet patrol always-on [set <host>… \| rm] [--json]` | 哪些主機是常開的（Turso 表 `claudecat_fleet_settings` 的 `always_on`，值是一串主機名的 JSON 陣列）：巡檢回報時，這些主機的 Windows 睡眠／休眠逾時不是「從不」就加一句「這台閒置 N 分鐘會睡」，`claudecat fleet` 的表格上方也有一行點名會睡或讀不到的常開主機（見「會不會睡著」），狀態變化時巡檢還會發一則給看守人。不帶參數每台印一行，沒設印 `-`（`--json`：`{"always_on": …}`，沒設是 `null`）；`set` 整份取代（`.` 是本機，同一台寫兩次只留一次）；`rm` 沒設時結束碼 `1`。沒設就什麼都不宣稱；這份名單由人決定，程式裡沒有預設清單 |
 | `claudecat fleet report-stale-min [set <minutes> \| rm] [--json]` | 報告過舊上限（Turso 表 `claudecat_fleet_settings` 的 `report_stale_min`，正整數分鐘）：主機報告超過這個年齡，`fleet` 標 `STALE`、`fleet sessions` 不再把快照說的當現在（見「閒置機器」與「實際狀態」）。不帶參數印目前**生效**的分鐘數（沒設或存的值不合規就是預設 30，後者另印一行 stderr 說明；`--json`：`{"report_stale_min": <分鐘>}`）；`set` 只收正整數；`rm` 拿掉後預設 30 生效，沒設時結束碼 `1`。設定的表讀不到時 `fleet`／`fleet sessions` 印一行 stderr、照用 30，不中斷。這個上限與 `CLAUDECAT_FLEET_STALE_MIN`（只給 `fleet pick` 排新鮮／過舊，預設 120，環境變數）是兩個不同的上限，互不影響 |
 
@@ -933,7 +933,7 @@ Type=oneshot
 ExecStart=%h/.local/bin/claudecat-fleet-patrol-notify.sh
 ```
 
-**通知 script 範例**（設計 §5.3）。claudecat 是公開 repo，不依賴 AI-Board：這支是巡檢機自己的事，叫 `llm4cc board post claude-code`，依（主機、原因）24 小時去重；busy／正常／`silent` 不通知。它需要 `~/.secrets` 裡有 `AI_BOARD_KEY`——`fleet patrol check` 查的就是這個。結果檔的路徑與 claudecat 同一個順序（`CLAUDECAT_DATA_DIR`、`XDG_DATA_HOME`、`~/.local/share`），它自己寫的狀態檔一律 0600。整份檔案也在 `docs/fleet-patrol-notify.sh`（與下面這段相同，測試會比對並以 `sh` 跑它）。`unreachable` 連續未滿 3 輪不算錯誤，不通知；整輪的原因（備援接手）以固定的鍵 `fleet` 送出——鍵留空會讓 `read` 吃掉開頭的 tab、整行錯位。
+**通知 script 範例**（設計 §5.3）。claudecat 是公開 repo，不依賴 AI-Board：這支是巡檢機自己的事，用 `llm4cc board post` 貼給 `fleet patrol notify` 設的收件人（沒設、讀不到或寄不出去時貼 `claude-code`、不帶收件人，原因寫到 stderr，這時不會叫醒任何 session），依（主機、原因）24 小時去重（沒帶收件人的那次不算數，之後讀得到收件人會再寄一次）；busy／正常／`silent` 不通知。它需要 `~/.secrets` 裡有 `AI_BOARD_KEY`——`fleet patrol check` 查的就是這個。結果檔的路徑與 claudecat 同一個順序（`CLAUDECAT_DATA_DIR`、`XDG_DATA_HOME`、`~/.local/share`），它自己寫的狀態檔一律 0600。整份檔案也在 `docs/fleet-patrol-notify.sh`（與下面這段相同，測試會比對並以 `sh` 跑它）。`unreachable` 連續未滿 3 輪不算錯誤，不通知；整輪的原因（備援接手）以固定的鍵 `fleet` 送出——鍵留空會讓 `read` 吃掉開頭的 tab、整行錯位。
 
 ```sh
 #!/bin/sh
@@ -973,12 +973,45 @@ for h in r.get("hosts", []):
         continue
     print(f"{h['host']}\t{h['result']}: {h['reason']}\t{me} patrol {h['host']}: {h['result']} x{n} — {h['reason']}")
 PY
+# 通知誰：fleet patrol notify 設的 aib:<板>:<收件人>（規則同 parse_notify）。沒寫收件人的訊息叫不醒任何
+# session。有事要講才讀，最多等 20 秒；沒設、不合規則或讀不到就照舊貼 claude-code、不帶收件人，原因寫到
+# stderr：寧可沒人被叫醒，也不能不貼
+BOARD= TO=
+if [ -s "$STATE.lines" ]; then
+    WATCHER=$(python3 - <<'PY'
+import re, subprocess, sys
+try:
+    r = subprocess.run(["claudecat", "fleet", "patrol", "notify"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, timeout=20)
+    said = r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
+except (OSError, subprocess.TimeoutExpired):
+    said = ""
+word = r"([A-Za-z0-9._,][A-Za-z0-9._,-]{0,63})"
+m = re.fullmatch(f"aib:{word}:{word}\n?", said)
+if m:
+    print(*m.groups())
+else:
+    print("patrol notify is not set or cannot be read: posted to claude-code, addressed to nobody", file=sys.stderr)
+PY
+    ) || WATCHER=
+    if [ -n "$WATCHER" ]; then BOARD="${WATCHER% *}"; TO="${WATCHER#* }"; fi
+fi
+# 24 小時內講過：$1 是整個鍵
+told() {
+    [ -f "$STATE" ] && k="$1" awk '{ sub(/^[0-9]+ /, ""); if ($0 == ENVIRON["k"]) f=1 } END { exit !f }' "$STATE"
+}
 while IFS="$(printf '\t')" read -r host why text; do
     # 去重看的是整個鍵 <主機>|<原因>，子字串不算。鍵經由環境交給 awk，不用 -v：-v 會把鍵裡的反斜線
     # 當跳脫序列讀（主機名裡的控制字元在原因裡寫成 \u{3}），同一件事就會每輪重講
-    if [ -f "$STATE" ] && k="$host|$why" awk '{ sub(/^[0-9]+ /, ""); if ($0 == ENVIRON["k"]) f=1 } END { exit !f }' "$STATE"; then continue; fi
-    llm4cc board post claude-code "$text"
-    echo "$now $host|$why" >> "$STATE"
+    if told "$host|$why"; then continue; fi
+    # 沒帶收件人的貼文另記一種鍵（`-|` 開頭）：之後寄得到收件人時，同一件事還要寄給他一次。帶收件人的
+    # 貼不出去（例如板不收這個名字）也照舊貼一則不帶的
+    if [ -n "$TO" ] && llm4cc board post "$BOARD" "$text" --to "$TO"; then
+        echo "$now $host|$why" >> "$STATE"
+    elif ! told "-|$host|$why"; then
+        llm4cc board post claude-code "$text"
+        echo "$now -|$host|$why" >> "$STATE"
+    fi
 done < "$STATE.lines"
 rm -f "$STATE.lines"
 ```
