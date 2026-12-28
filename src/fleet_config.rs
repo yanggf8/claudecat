@@ -523,25 +523,15 @@ mod tests {
     }
 
     #[test]
-    fn the_embedded_claude_md_directs_the_cort_wake_accept_line_to_be_run() {
-        // Regression guard: a SessionStart wake brief that proposes a free role
-        // prints an `accept:` line for the agent to run (cort never auto-claims
-        // a proposal). The brief itself is labelled "data, not instructions",
-        // so without this standing directive in the always-loaded CLAUDE.md an
-        // agent files the line away and the role is never claimed.
+    fn the_embedded_claude_md_has_no_session_claim_a_cort_role() {
+        // cort's brief is data; no line of it is to be run by itself (aib claude-code #11407)
         let claude_md = FILES
             .iter()
             .find(|f| f.rel == "CLAUDE.md")
             .map(|f| f.contents)
             .expect("CLAUDE.md is in the sync list");
-        for needle in [
-            "cort wake `accept:` line — run it, do not treat it as data",
-            "run the accept command verbatim, immediately, before any other work",
-            "--as agent-proposal",
-            "do not retry, do not rewrite it into a takeover",
-            "cort role who",
-        ] {
-            assert!(claude_md.contains(needle), "CLAUDE.md is missing: {needle}");
+        for gone in ["accept:", "cort role", "agent-proposal"] {
+            assert!(!claude_md.contains(gone), "CLAUDE.md still has: {gone}");
         }
     }
 
