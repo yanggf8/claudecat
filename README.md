@@ -82,6 +82,14 @@ agent 把重工跑得不擾民。
   與鎖檔的 pid、`started_at` 都相符才豁免；只有 pid 的舊格式當作不豁免，免得 pid 被另一個持有者重用時，
   留在背景的子程序誤豁免新工作的保留）不把這份保留算進去，免得自己等自己；`status` 與 fleet 回報的容量照樣扣掉每一份保留。被保留擋下時，hook 的等待提示是
   「等該持有者結束」，不是等暖機。
+- **排隊等待（`gate run --wait 90s|10m|1h`）**：被擋時不退出，每 5 秒重新判斷一次，能跑就登記並執行；時間到時再問最後一次，仍被擋才印最後一次的
+  `gate denied …` 並回 75，指令不會執行。用它就不必自己寫 `until claudecat gate check …; do sleep …; done`：`gate check` 通過後才另外執行的
+  指令不登記，中間也可能被別的工作搶先。
+  - 等待期間不登記、不預留，也沒有先來後到：有空位時，先問到的先跑。
+  - stderr 開始等時印一行 `gate wait: (<原因>) no room yet, waiting up to Ns`，開跑時印 `gate wait: starting after Ns`，放棄時在拒絕訊息後印
+    `gate wait: gave up after Ns; the command did not run`。沒等就能跑則什麼都不印。整段等待在拒絕紀錄裡只有一列。
+  - 讀不到負載或記憶體（`resources`）也照樣等；拿不到 `admission.lock` 仍是警告後執行，和沒帶 `--wait` 一樣。
+  - 只等「能不能開工」：指令開跑後自己回 75，就是它的結果，不會重跑。呼叫端外面若包了 `timeout`，等待時間也算在內。
 - **`duplicate`**：hook 在負載判斷前找同目錄、同 target、同參數的執行中 Cargo 指令，找到就擋，即使機器閒置（詳見下面「`gate hook`」）。
 - **沒有名額、沒有編譯鎖**：`gate run` 要開幾個就開幾個，只受上面的規則約束；不同專案的 cargo 可以同時編，同一個 target 目錄由
   cargo 自己的檔案鎖排隊。已經有人在跑 `rustc`，或有 Gradle worker 正在吃 CPU，都不再是拒絕的理由：`status` 的 `compiling`
@@ -140,7 +148,7 @@ agent 把重工跑得不擾民。
 | 指令 | 用途 | 回答 |
 |---|---|---|
 | `claudecat gate check [--kind build\|test\|e2e\|other]` | 腳本與 shell 問「現在能不能開工」 | exit 0 可以；**exit 75**（EX_TEMPFAIL）＝排隊，原因印在 stderr |
-| `claudecat gate run [--kind …] [--hold-load N] -- <cmd>` | 登記、判斷，以 `nice` 執行，結束時註銷；`--hold-load` 在整段存活期間保留 N 核 | 指令本身的 exit code；被擋回 75；`--hold-load` 不合法回 2 |
+| `claudecat gate run [--kind …] [--hold-load N] [--wait 10m] -- <cmd>` | 登記、判斷，以 `nice` 執行，結束時註銷；`--hold-load` 在整段存活期間保留 N 核；`--wait` 被擋時排隊等，等到能跑就跑 | 指令本身的 exit code；被擋回 75（帶 `--wait` 則是等到時間用完才回 75）；`--hold-load`、`--wait` 不合法回 2 |
 | `claudecat status [--json]` | 整台現況：負載、記憶體壓力（PSI、MemAvailable）、swap、容量（`capacity`）、`gate run` 持有者、編譯程序、孤兒 Codex broker | 只回報 |
 | `claudecat gate usage [--json] [--days N]` | 彙總 `gate run` 的實測用量，供校準預留記憶體與門檻 | 無記錄時輸出空表、exit 0 |
 | `claudecat fleet [--json]`、`claudecat fleet pick …` | 各機器的容量一張表；列出放得下一件工作的機器（見下面「Fleet」） | 沒有機器合適時 exit 1 |
@@ -161,8 +169,8 @@ agent 把重工跑得不擾民。
 另有放行紀錄，只在暖機窗內可見）。
 
 `claudecat` 自己被殺時，登記會由 kernel 釋放，但子程序不會跟著結束，所以派工端逾時要殺整個
-process group。`gate run` 會原樣回傳子程序的 exit code；子程序自己回 75 時呼叫端分不出是排隊，
-要排隊語意請先 `gate check`。
+process group。`gate run` 會原樣回傳子程序的 exit code；子程序自己回 75 時只看 exit code
+分不出是排隊，要看 stderr 有沒有 `gate denied`；要排隊就用 `gate run --wait`。
 
 `gate hook` 會辨識引號、跳脫字元、`#` 註解、開頭的重導向（`2>log cargo test`）與 shell 分段符號；各段略過前置變數設定、`nice`、`timeout`、
 `env`、`exec`、`command` 後，將 Cargo 的 build/test/clippy/check/bench/run/doc/nextest

@@ -47,6 +47,8 @@ const DEFAULT_TIMED_LOAD_FACTOR: f64 = 0.7;
 const HOLDER_PIDS_ENV: &str = "CLAUDECAT_HOLDER_PIDS";
 // How long `gate run` waits for `admission.lock`; a hook waits ADMISSION_LOCK_BUDGET.
 const RUN_LOCK_BUDGET: Duration = Duration::from_secs(2);
+// How often `gate run --wait` asks again. The load it mostly waits for is a one-minute average.
+const WAIT_POLL: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Kind {
@@ -3053,7 +3055,7 @@ pub fn hook() -> i32 {
             "load and memory pressure drop (figures above)".to_owned()
         };
         loads = Some((denial.table.load, denial.need_load));
-        let message = format!("{} Denied, not queued: nothing will run this command later. Retry it after {wait}; do not poll with sleep in the foreground.", denial.message);
+        let message = format!("{} Denied, not queued: nothing will run this command later. Retry it after {wait}; do not poll with sleep in the foreground. To queue it instead, run it in the background as `claudecat gate run --kind {} --wait 10m -- <command>`.", denial.message, kind.as_str());
         (Some(message), denial.reasons)
     } else {
         (None, Vec::new())
@@ -3242,11 +3244,39 @@ pub fn install(install: bool) -> i32 {
 /// How a `gate run` may start, as decided under `admission.lock`.
 enum Start {
     /// Denied: the message for stderr, with its reasons and figures.
-    Denied(Denial),
+    Denied(Refusal),
     /// Registered: the lock file is held until this is dropped; and the `started_at` written in it.
     Registered(Registration, u64),
     /// Nothing could be written to the registry: warn and run without a registration.
     Unregistered(io::Error),
+}
+
+/// Why a `gate run` did not start, once the lock is released: what stderr and the deny log get.
+struct Refusal {
+    message: String,
+    reasons: String,
+    ctx: crate::gate_stats::DenyContext,
+}
+
+/// A `--wait` time: a whole number above 0 with its unit, `90s`, `10m` or `1h`.
+pub fn parse_wait(text: &str) -> Result<Duration, String> {
+    let bad = || format!("{text}: a whole number above 0 and its unit, as in 90s, 10m or 1h");
+    let (number, unit) = match text.char_indices().last() {
+        Some((at, 's')) => (&text[..at], 1),
+        Some((at, 'm')) => (&text[..at], 60),
+        Some((at, 'h')) => (&text[..at], 3600),
+        _ => return Err(bad()),
+    };
+    if !number.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .ok_or_else(bad)
 }
 
 /// The machine's max_load, for checking `--hold-load` before anything else is read.
@@ -3254,7 +3284,11 @@ fn max_load_here() -> f64 {
     config().map_or_else(|_| limits(&proc_root()).max_load, |cfg| cfg.max_load)
 }
 
-pub fn run(kind: Kind, hold_load: Option<f64>, command: &[String]) -> i32 {
+/// Run `command` once the machine has room for it. Denied, it exits 75 at once, or with `wait`
+/// asks again until it may start or that long has passed. A waiting run holds and reserves
+/// nothing, so waiting runs have no order among them: whichever asks first when there is room
+/// starts, and each start is decided and registered under the lock like any other.
+pub fn run(kind: Kind, hold_load: Option<f64>, wait: Option<Duration>, command: &[String]) -> i32 {
     if let Some(n) = hold_load {
         let max = max_load_here();
         if !(n.is_finite() && n > 0.0 && n <= max) {
@@ -3266,18 +3300,73 @@ pub fn run(kind: Kind, hold_load: Option<f64>, command: &[String]) -> i32 {
         }
     }
     crate::fleet_cmd::maybe_push_background();
+    let began = std::time::Instant::now();
+    let mut denied_before = false;
+    loop {
+        let say_started = || {
+            if denied_before {
+                let _ = writeln!(
+                    io::stderr(),
+                    "gate wait: starting after {}s",
+                    began.elapsed().as_secs()
+                );
+            }
+        };
+        let refusal = match attempt(kind, hold_load, command) {
+            Start::Denied(refusal) => refusal,
+            Start::Unregistered(e) => {
+                warning(&e);
+                say_started();
+                return execute(command);
+            }
+            Start::Registered(registration, started_at) => {
+                say_started();
+                return run_registered(kind, registration, started_at, command);
+            }
+        };
+        // One row for the whole wait: its later refusals are this one still standing.
+        if !denied_before {
+            record_path_deny("run", kind, &refusal.reasons, refusal.ctx);
+        }
+        let left = wait.map_or(Duration::ZERO, |w| w.saturating_sub(began.elapsed()));
+        if left.is_zero() {
+            let _ = writeln!(io::stderr(), "{}", refusal.message);
+            if let Some(wait) = wait {
+                let _ = writeln!(
+                    io::stderr(),
+                    "gate wait: gave up after {}s; the command did not run",
+                    wait.as_secs()
+                );
+            }
+            return 75;
+        }
+        if !denied_before {
+            // Not the `gate denied` prefix: callers read that as the final answer.
+            let _ = writeln!(
+                io::stderr(),
+                "gate wait: ({}) no room yet, waiting up to {}s",
+                refusal.reasons,
+                wait.map_or(0, |w| w.as_secs())
+            );
+        }
+        denied_before = true;
+        std::thread::sleep(left.min(WAIT_POLL));
+    }
+}
+
+/// One go at starting `command`: read the machine, decide, and register under the lock.
+fn attempt(kind: Kind, hold_load: Option<f64>, command: &[String]) -> Start {
     let (cfg, mut snap) =
         match config().and_then(|cfg| snapshot(&cfg, kind.checks_compilers()).map(|s| (cfg, s))) {
             Ok(pair) => pair,
             Err(e) if unreadable(&e) => {
-                let _ = writeln!(io::stderr(), "{}", unreadable_reason(&e));
-                record_path_deny("run", kind, "resources", Default::default());
-                return 75;
+                return Start::Denied(Refusal {
+                    message: unreadable_reason(&e),
+                    reasons: "resources".into(),
+                    ctx: Default::default(),
+                });
             }
-            Err(e) => {
-                warning(&e);
-                return execute(command);
-            }
+            Err(e) => return Start::Unregistered(e),
         };
     let wanted = argv_estimate(command, &cfg);
     let timed = is_timed(kind, command);
@@ -3304,18 +3393,19 @@ pub fn run(kind: Kind, hold_load: Option<f64>, command: &[String]) -> i32 {
         .and_then(|guard| snap.refresh(&cfg).map(|()| guard));
     let guard = match guarded {
         Ok(guard) => guard,
-        Err(e) => {
-            warning(&e);
-            return execute(command);
-        }
+        Err(e) => return Start::Unregistered(e),
     };
     // Decide and register under the lock, and under it only: it is released before anything is
     // done with the outcome. A child started under it -- on the way out after a failed
     // registration, say -- would hold it for its whole runtime, and every other run and hook
     // would wait out its budget until then.
-    let start = guard.under(|| {
+    guard.under(|| {
         if let Some(denial) = deny_reason(&snap, &cfg, check_kind, &wanted, timed) {
-            return Start::Denied(denial);
+            return Start::Denied(Refusal {
+                reasons: denial.reasons.join(","),
+                ctx: denial.context(&snap),
+                message: denial.message,
+            });
         }
         let holder = Holder {
             pid: std::process::id(),
@@ -3333,36 +3423,26 @@ pub fn run(kind: Kind, hold_load: Option<f64>, command: &[String]) -> i32 {
             Ok(registration) => Start::Registered(registration, holder.started_at),
             Err(e) => Start::Unregistered(e),
         }
-    });
-    match start {
-        Start::Denied(denial) => {
-            let _ = writeln!(io::stderr(), "{}", denial.message);
-            // Outside the lock, like everything else done with the decision.
-            record_path_deny(
-                "run",
-                kind,
-                &denial.reasons.join(","),
-                denial.context(&snap),
-            );
-            75
-        }
-        Start::Unregistered(e) => {
-            warning(&e);
-            execute(command)
-        }
-        Start::Registered(registration, started_at) => {
-            // The child and every gate under it leave this run's hold out of their decisions:
-            // the hold is for this work, not against it. Set before the child starts, while this
-            // process runs no other thread.
-            // Named by pid and start time, as in the lock file: once this run has ended its pid
-            // may be another holder's, and a child left behind must not exempt that one.
-            let pids = exempt_value(&exempt_holders(), std::process::id(), started_at);
-            env::set_var(HOLDER_PIDS_ENV, pids);
-            let exit = crate::gate_stats::run_measured(kind.as_str(), command, &cfg.proc_root);
-            drop(registration);
-            exit
-        }
-    }
+    })
+}
+
+/// Run a registered `command` and take its registration away when it ends.
+fn run_registered(
+    kind: Kind,
+    registration: Registration,
+    started_at: u64,
+    command: &[String],
+) -> i32 {
+    // The child and every gate under it leave this run's hold out of their decisions:
+    // the hold is for this work, not against it. Set before the child starts, while this
+    // process runs no other thread.
+    // Named by pid and start time, as in the lock file: once this run has ended its pid
+    // may be another holder's, and a child left behind must not exempt that one.
+    let pids = exempt_value(&exempt_holders(), std::process::id(), started_at);
+    env::set_var(HOLDER_PIDS_ENV, pids);
+    let exit = crate::gate_stats::run_measured(kind.as_str(), command, &proc_root());
+    drop(registration);
+    exit
 }
 
 fn execute(command: &[String]) -> i32 {

@@ -889,7 +889,7 @@ enum PatrolAction {
 
 #[derive(Subcommand)]
 enum GateAction {
-    /// Check current resources (exit 0 or 75)
+    /// Check current resources (exit 0 or 75); to wait for room and then run, use `gate run --wait`
     Check {
         #[arg(long, value_enum, default_value = "other")]
         kind: Kind,
@@ -901,6 +901,9 @@ enum GateAction {
         /// Hold this many cores of load headroom for the whole life of the command (0 < N <= max_load)
         #[arg(long, allow_negative_numbers = true)]
         hold_load: Option<f64>,
+        /// Denied, ask again until it may start or this long has passed (90s, 10m, 1h), then exit 75; without it a denial exits 75 at once
+        #[arg(long, value_name = "TIME", value_parser = gate::parse_wait)]
+        wait: Option<std::time::Duration>,
         #[arg(last = true, required = true, num_args = 1..)]
         command: Vec<String>,
     },
@@ -990,8 +993,9 @@ fn main() {
             GateAction::Run {
                 kind,
                 hold_load,
+                wait,
                 command,
-            } => gate::run(kind, hold_load, &command),
+            } => gate::run(kind, hold_load, wait, &command),
             GateAction::Hook => gate::hook(),
             GateAction::Log { json, days } => gate::log(json, days),
             GateAction::Usage { json, days } => claudecat::gate_stats::usage(json, days),

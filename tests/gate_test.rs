@@ -398,7 +398,7 @@ fn hook_allows_and_denies_with_one_stdout_line() {
     assert_eq!(code(&denied), 75);
     let line = String::from_utf8(denied.stdout).unwrap();
     assert!(line.starts_with("gate denied"));
-    assert!(line.ends_with("Denied, not queued: nothing will run this command later. Retry it after load and memory pressure drop (figures above); do not poll with sleep in the foreground.\n"));
+    assert!(line.ends_with("Denied, not queued: nothing will run this command later. Retry it after load and memory pressure drop (figures above); do not poll with sleep in the foreground. To queue it instead, run it in the background as `claudecat gate run --kind test --wait 10m -- <command>`.\n"));
     assert_eq!(line.lines().count(), 1);
     assert!(denied.stderr.is_empty());
     busy.process(123, "rustc", &["rustc", "main.rs"], 99);
@@ -407,7 +407,7 @@ fn hook_allows_and_denies_with_one_stdout_line() {
     let line = String::from_utf8(compiling.stdout).unwrap();
     assert!(line.starts_with("gate denied (load) "), "{line}");
     // A running rustc is no longer a reason to wait for holders: the load alone denies.
-    assert!(line.ends_with("Denied, not queued: nothing will run this command later. Retry it after load and memory pressure drop (figures above); do not poll with sleep in the foreground.\n"), "{line}");
+    assert!(line.ends_with("Denied, not queued: nothing will run this command later. Retry it after load and memory pressure drop (figures above); do not poll with sleep in the foreground. To queue it instead, run it in the background as `claudecat gate run --kind test --wait 10m -- <command>`.\n"), "{line}");
     let light = hook(&busy, r#"{"tool_input":{"command":"cargo fmt --all"}}"#);
     assert_eq!(code(&light), 0);
     assert!(light.stdout.is_empty());
@@ -602,7 +602,7 @@ fn hook_memory_only_deny_does_not_wait_for_holders() {
     // 512MB is also below cargo's reservation estimate, so `reserved` fires beside `memory`.
     assert!(line.starts_with("gate denied (memory,reserved) "), "{line}");
     assert!(line.contains("holders=[]"), "{line}");
-    assert!(line.ends_with("Denied, not queued: nothing will run this command later. Retry it after load and memory pressure drop (figures above); do not poll with sleep in the foreground.\n"), "{line}");
+    assert!(line.ends_with("Denied, not queued: nothing will run this command later. Retry it after load and memory pressure drop (figures above); do not poll with sleep in the foreground. To queue it instead, run it in the background as `claudecat gate run --kind test --wait 10m -- <command>`.\n"), "{line}");
     assert!(!line.contains("holders above"), "{line}");
     assert_eq!(line.lines().count(), 1);
 }
@@ -3124,7 +3124,7 @@ fn hook_wait_hint_names_the_warmup_when_a_reservation_denies() {
     // Load: 0.5 + 2.0 + 2.0.
     let line = deny_line(&hook_at(&f, Some("sess-b"), "cargo test", "4.4"));
     assert!(
-        line.ends_with("; do not poll with sleep in the foreground.\n"),
+        line.ends_with("; do not poll with sleep in the foreground. To queue it instead, run it in the background as `claudecat gate run --kind test --wait 10m -- <command>`.\n"),
         "{line}"
     );
     assert!((59..=60).contains(&warmup_hint(&line)), "{line}");
@@ -3140,7 +3140,7 @@ fn hook_wait_hint_names_the_warmup_when_a_reservation_denies() {
     let busy = Fixture::new("7", 0);
     let line = deny_line(&logged_hook(&busy, Some("sess-a"), "cargo test"));
     assert!(
-        line.ends_with("Retry it after load and memory pressure drop (figures above); do not poll with sleep in the foreground.\n"),
+        line.ends_with("Retry it after load and memory pressure drop (figures above); do not poll with sleep in the foreground. To queue it instead, run it in the background as `claudecat gate run --kind test --wait 10m -- <command>`.\n"),
         "{line}"
     );
 }
@@ -4380,4 +4380,179 @@ fn the_hook_judges_a_mixed_command_on_the_timed_limit() {
         );
     }
     assert_eq!(code(&hook16("cargo test")), 0);
+}
+
+/// A `gate run --wait` in the background, its stderr kept in a file so that it can be read while
+/// the run still waits. Killed and reaped when dropped, whatever the test came to.
+struct WaitingRun {
+    child: std::process::Child,
+    stderr: std::path::PathBuf,
+}
+
+impl WaitingRun {
+    fn start(f: &Fixture, name: &str, args: &[&str]) -> Self {
+        let stderr = f.temp.path().join(name);
+        let mut all = vec!["gate", "run"];
+        all.extend(args);
+        let child = f
+            .cmd(&all)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(File::create(&stderr).expect("stderr file"))
+            .spawn()
+            .expect("gate run --wait");
+        Self { child, stderr }
+    }
+
+    fn said(&self) -> String {
+        fs::read_to_string(&self.stderr).expect("stderr file")
+    }
+
+    /// Once it has said that it waits.
+    fn waiting(&self) {
+        wait_for_file(&self.stderr);
+        assert!(self.said().starts_with("gate wait: ("), "{}", self.said());
+    }
+
+    fn exit(&mut self) -> Option<i32> {
+        let start = Instant::now();
+        while start.elapsed().as_secs() < 30 {
+            if let Some(status) = self.child.try_wait().expect("wait") {
+                return status.code();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("still running after 30s: {}", self.said());
+    }
+}
+
+impl Drop for WaitingRun {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `--wait`: a denied run stays, runs its command once there is room and answers with the
+/// command's own exit code. While it waits it is no holder, the final answer (`gate denied`) is
+/// not on stderr, and however often it asked the deny log has one row for it.
+#[test]
+fn a_waiting_run_starts_once_there_is_room() {
+    let f = Fixture::new("99", 0);
+    let marker = f.temp.path().join("ran");
+    let script = format!("echo ran >> {}; exit 7", marker.display());
+    let mut run = WaitingRun::start(
+        &f,
+        "stderr",
+        &["--kind", "test", "--wait", "1m", "--", "sh", "-c", &script],
+    );
+    run.waiting();
+    // Past one more refusal.
+    std::thread::sleep(std::time::Duration::from_millis(5500));
+    assert!(run.child.try_wait().expect("wait").is_none());
+    assert!(!marker.exists(), "it ran with no room");
+    assert!(run_files(&f).is_empty(), "{:?}", run_files(&f));
+    fs::write(f.proc().join("loadavg"), "0.5 0 0 1/1 1\n").expect("loadavg");
+    assert_eq!(run.exit(), Some(7), "{}", run.said());
+    assert_eq!(fs::read_to_string(&marker).expect("marker"), "ran\n");
+    let said = run.said();
+    assert!(said.contains("gate wait: starting after "), "{said}");
+    assert!(!said.contains("gate denied"), "{said}");
+    let rows = deny_rows(&f);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["sub"], "run:test");
+    assert!(run_files(&f).is_empty(), "{:?}", run_files(&f));
+}
+
+/// `--wait` over: exit 75 with the denial of the last look and no command run. Resources that
+/// cannot be read are waited out like any other denial.
+#[test]
+fn a_waiting_run_gives_up_when_its_time_is_over() {
+    let marker_of = |f: &Fixture| f.temp.path().join("ran").display().to_string();
+    let f = Fixture::new("99", 0);
+    let began = Instant::now();
+    let o = f.run(&["gate", "run", "--wait", "1s", "--", "touch", &marker_of(&f)]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(code(&o), 75, "{stderr}");
+    assert!(began.elapsed().as_millis() >= 1000, "it did not wait");
+    assert!(stderr.contains("\ngate denied (load) "), "{stderr}");
+    assert!(
+        stderr.ends_with("gate wait: gave up after 1s; the command did not run\n"),
+        "{stderr}"
+    );
+    assert!(!std::path::Path::new(&marker_of(&f)).exists());
+    assert_eq!(deny_rows(&f).len(), 1);
+
+    let g = Fixture::new("0.5", 0);
+    fs::remove_file(g.proc().join("loadavg")).unwrap();
+    let mut run = WaitingRun::start(
+        &g,
+        "stderr",
+        &["--wait", "1m", "--", "touch", &marker_of(&g)],
+    );
+    run.waiting();
+    fs::write(g.proc().join("loadavg"), "0.5 0 0 1/1 1\n").expect("loadavg");
+    assert_eq!(run.exit(), Some(0), "{}", run.said());
+    assert!(std::path::Path::new(&marker_of(&g)).exists());
+}
+
+/// A gate failure met while waiting starts the command, as it does without `--wait`, and the start
+/// is said here too: whoever read that it waits must learn that it no longer does.
+#[test]
+fn a_waiting_run_says_so_when_a_gate_failure_starts_it() {
+    let f = Fixture::new("99", 0);
+    let marker = f.temp.path().join("ran");
+    let mut run = WaitingRun::start(
+        &f,
+        "stderr",
+        &["--wait", "1m", "--", "touch", marker.to_str().unwrap()],
+    );
+    run.waiting();
+    let _busy = hold(&f, "admission.lock");
+    assert_eq!(run.exit(), Some(0), "{}", run.said());
+    assert!(marker.exists());
+    let said = run.said();
+    assert!(said.contains("gate warning: "), "{said}");
+    assert!(said.contains("gate wait: starting after "), "{said}");
+}
+
+/// A run with room says nothing of waiting, and a command that itself exits 75 is run once: that
+/// is its own answer, not a denial.
+#[test]
+fn a_command_that_exits_75_is_not_waited_for() {
+    let f = Fixture::new("0.5", 0);
+    let marker = f.temp.path().join("ran");
+    let script = format!("echo ran >> {}; exit 75", marker.display());
+    let o = f.run(&["gate", "run", "--wait", "1m", "--", "sh", "-c", &script]);
+    assert_eq!(code(&o), 75);
+    assert_eq!(fs::read_to_string(&marker).expect("marker"), "ran\n");
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "");
+}
+
+/// A wait is a whole number above 0 with its unit; anything else is a usage error and nothing runs.
+#[test]
+fn a_wait_needs_a_number_and_a_unit() {
+    use claudecat::gate::parse_wait;
+    for (text, secs) in [("90s", 90), ("10m", 600), ("1h", 3600)] {
+        assert_eq!(parse_wait(text).map(|d| d.as_secs()), Ok(secs), "{text}");
+    }
+    let too_long = format!("{}h", u64::MAX);
+    for bad in [
+        "", "s", "10", "0m", "-1m", "+1m", "1.5h", "10分", "1d", &too_long,
+    ] {
+        assert!(parse_wait(bad).is_err(), "{bad}");
+    }
+    let f = Fixture::new("0.5", 0);
+    let marker = f.temp.path().join("ran");
+    let o = f.run(&[
+        "gate",
+        "run",
+        "--wait",
+        "10",
+        "--",
+        "touch",
+        marker.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&o), 2);
+    assert!(!marker.exists());
 }
