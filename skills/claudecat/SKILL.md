@@ -36,6 +36,8 @@ claudecat fleet tools [--host H] [--json]            # every machine: codex, tur
 ```sh
 claudecat fleet sessions [--host H] [--squad Q] [--json]  # which tmux sessions each host should keep, squads first; `sessions set H S --dir D --name N [--squad Q [--flagship]]` writes one (`.` is this machine; one flagship per squad; squads are grouping only, ensure ignores them)
 claudecat fleet sessions edit H S …                   # change some fields of a row and keep the rest; shows the change, --apply writes it (`set` replaces every field)
+claudecat fleet sessions edit H S --on-demand --apply  # keep this one closed while there is nothing for it (`--always-on` undoes it)
+claudecat fleet sessions done                         # run INSIDE an on-demand session once all its work is done: the patrol then closes it; new input takes this back
 claudecat fleet hosts [--json]                        # how each host is reached, `user@addr[:port]`; `hosts set H user@addr[:port]` (`local` is not accepted)
 claudecat fleet ensure [--dry-run]                    # on THIS machine: start the sessions it is missing; exits 0, 3 (a person is needed: busy, attended) or 1 (an error)
 claudecat fleet patrol show [--json]                  # primary and backup, and how long ago each last patrolled; WARNING past 30 minutes
@@ -46,7 +48,7 @@ claudecat fleet patrol                                # one round; exits 1 on an
 
 - `fleet patrol` does nothing (exit 0) on a machine that is neither the primary nor the backup, and on the backup while the primary's last effective round is under 30 minutes old. It reads the roles from Turso; when they cannot be read it patrols nothing and exits 1.
 - A round runs `fleet ensure` on every host with an enabled session row: directly on this machine, elsewhere over `ssh -o BatchMode=yes … -- user@host '<fixed command>'`. Exit 3 is attention and never an error; exit 255 is unreachable and is an error only on the third round in a row. A round has two hours: once they are spent no host is started any more, and the rest are reported `skipped` (an error, told of).
-- `fleet ensure` and `fleet patrol` start what is missing and never stop, restart or type into anything that runs. To find out what a round came to read `~/.local/share/claudecat/fleet-patrol-result.json` or `claudecat fleet patrol show`; `claudecat fleet` prints one line per role above its table.
+- `fleet ensure` and `fleet patrol` start what is missing, and type into a running session only to wake it or to close (`/exit`) an on-demand one that said `fleet sessions done`; they never stop or restart anything else. To find out what a round came to read `~/.local/share/claudecat/fleet-patrol-result.json` or `claudecat fleet patrol show`; `claudecat fleet` prints one line per role above its table.
 - `claudecat fleet` (which machine has room) stays the query for dispatch; nothing here assigns work.
 
 ## At session start

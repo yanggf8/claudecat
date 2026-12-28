@@ -518,6 +518,7 @@ mod tests {
             wake_on: None,
             group: None,
             aib_aliases: None,
+            on_demand: false,
             enabled: Some(true),
             updated_at: None,
             squad: squad.map(str::to_owned),

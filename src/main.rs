@@ -303,6 +303,9 @@ enum SessionsAction {
         /// A further aib name of the session (1-32 of A-Z a-z 0-9 -, not starting with -); repeat for each, the order is kept; without it the row has none
         #[arg(long = "aib-alias", value_name = "NAME")]
         aib_aliases: Vec<String>,
+        /// Start the session only when there is something for it (a due reminder that names it, an unread dispatch on its --wake-on board, a claude that did not end properly), and close it once it said `fleet sessions done`
+        #[arg(long)]
+        on_demand: bool,
         /// Keep the row but do not start the session
         #[arg(long)]
         disable: bool,
@@ -333,6 +336,19 @@ enum SessionsAction {
     Restart {
         /// Host the session runs on (`.` is this machine; another host is refused)
         host: String,
+        session: String,
+    },
+    /// Say, from inside an on-demand session, that its work is done: the patrol closes it once
+    /// it is idle, nobody uses it and nothing waits for it. Any new input takes this back
+    Done {
+        /// Take it back
+        #[arg(long)]
+        cancel: bool,
+    },
+    /// Run by the hooks of an on-demand session's claude; not to be typed
+    #[command(hide = true)]
+    Hook {
+        dir: std::path::PathBuf,
         session: String,
     },
 }
@@ -1064,6 +1080,7 @@ fn main() {
                     wake_on,
                     group,
                     aib_aliases,
+                    on_demand,
                     disable,
                     squad,
                     flagship,
@@ -1084,6 +1101,7 @@ fn main() {
                     wake_on,
                     group,
                     aib_aliases,
+                    on_demand,
                     disable,
                     squad,
                     flagship,
@@ -1117,6 +1135,12 @@ fn main() {
                     &target,
                     &session,
                 ),
+                Some(SessionsAction::Done { cancel }) => {
+                    claudecat::fleet_wake::on_demand::done_cmd(cancel)
+                }
+                Some(SessionsAction::Hook { dir, session }) => {
+                    claudecat::fleet_wake::on_demand::hook(&dir, &session)
+                }
             },
             Some(FleetAction::Ensure {
                 boot,

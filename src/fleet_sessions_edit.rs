@@ -74,6 +74,12 @@ pub struct Changes {
     /// The further aib names, in place of all the row has; repeat for each
     #[arg(long = "aib-alias", value_name = "NAME")]
     pub aib_aliases: Vec<String>,
+    /// Start the session only when there is something for it, and let it be closed once it is done
+    #[arg(long, conflicts_with = "always_on")]
+    pub on_demand: bool,
+    /// Keep the session running, as a row without --on-demand is
+    #[arg(long)]
+    pub always_on: bool,
     /// Start the session again from now on
     #[arg(long, conflicts_with = "disable")]
     pub enable: bool,
@@ -152,6 +158,9 @@ fn edited(row: &SessionRow, flagship: bool, edit: &Changes) -> Result<(SessionRo
         (false, false) => to.aib_aliases.clone_from(&edit.aib_aliases),
         (true, true) => to.aib_aliases.clear(),
         (true, false) => {}
+    }
+    if edit.on_demand || edit.always_on {
+        to.on_demand = edit.on_demand;
     }
     if edit.enable || edit.disable {
         to.enabled = edit.enable;
@@ -236,6 +245,7 @@ fn changes(
             ("wake_on", optional(&r.wake_on)),
             ("group", optional(&r.group)),
             ("aib_aliases", list(&r.aib_aliases)),
+            ("on_demand", u8::from(r.on_demand).to_string()),
             ("enabled", u8::from(r.enabled).to_string()),
             ("squad", optional(&r.squad)),
             ("flagship", u8::from(flagship).to_string()),
@@ -279,6 +289,7 @@ fn starts_otherwise(from: &SessionRow, to: &SessionRow) -> bool {
         &from.env,
         &from.group,
         &from.aib_aliases,
+        from.on_demand,
     ) != (
         &to.dir,
         &to.name,
@@ -288,6 +299,7 @@ fn starts_otherwise(from: &SessionRow, to: &SessionRow) -> bool {
         &to.env,
         &to.group,
         &to.aib_aliases,
+        to.on_demand,
     )
 }
 

@@ -25,10 +25,10 @@ pub const OLD_SESSIONS_TABLE: &str = "claudecat_fleet_sessions";
 /// `squad`, `flagship`, `env`, `nudge`, `notify`, `wake_on`, `group_name` and `aib_aliases` came
 /// later: a table made before
 /// them gets them from `Store::sessions_ready`, which adds each one only where it is missing.
-pub const CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, squad TEXT, flagship INTEGER NOT NULL DEFAULT 0, env TEXT NOT NULL DEFAULT '{}', nudge TEXT, notify TEXT, wake_on TEXT, group_name TEXT, aib_aliases TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(host, session))";
+pub const CREATE_SESSIONS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_sessions_v2 (host TEXT NOT NULL, session TEXT NOT NULL, window TEXT, dir TEXT NOT NULL, name TEXT NOT NULL, start TEXT NOT NULL DEFAULT 'continue', launcher TEXT NOT NULL DEFAULT 'claude', args TEXT NOT NULL DEFAULT '[]', enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, squad TEXT, flagship INTEGER NOT NULL DEFAULT 0, env TEXT NOT NULL DEFAULT '{}', nudge TEXT, notify TEXT, wake_on TEXT, group_name TEXT, aib_aliases TEXT NOT NULL DEFAULT '[]', on_demand INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(host, session))";
 /// The columns added after the table was first made, each with what `ADD COLUMN` adds: in the
 /// order `CREATE_SESSIONS_SQL` has them, so a table migrated and a table made new are alike.
-const ADDED_COLUMNS: [(&str, &str); 8] = [
+const ADDED_COLUMNS: [(&str, &str); 9] = [
     ("squad", "squad TEXT"),
     ("flagship", "flagship INTEGER NOT NULL DEFAULT 0"),
     ("env", ENV_COLUMN_DEFINITION),
@@ -37,6 +37,7 @@ const ADDED_COLUMNS: [(&str, &str); 8] = [
     ("wake_on", WAKE_ON_COLUMN_DEFINITION),
     ("group_name", GROUP_COLUMN_DEFINITION),
     ("aib_aliases", AIB_ALIASES_COLUMN_DEFINITION),
+    ("on_demand", ON_DEMAND_COLUMN_DEFINITION),
 ];
 /// The squad, env, nudge, notify, wake_on, group_name and aib_aliases columns on their own: the added
 /// columns `fleet ensure` reads (the line it types carries the env and the aib names; the wake
@@ -53,6 +54,8 @@ const WAKE_ON_COLUMN_DEFINITION: &str = "wake_on TEXT";
 /// order given: with the session they are the `AIB_NAME` the row's claude is started with.
 const GROUP_COLUMN_DEFINITION: &str = "group_name TEXT";
 const AIB_ALIASES_COLUMN_DEFINITION: &str = "aib_aliases TEXT NOT NULL DEFAULT '[]'";
+/// 1: the session may stay closed while there is nothing for it to do (`fleet_wake::on_demand`).
+const ON_DEMAND_COLUMN_DEFINITION: &str = "on_demand INTEGER NOT NULL DEFAULT 0";
 /// The columns the sessions table has, by name: what `sessions_ready` adds to.
 pub const SESSION_COLUMNS_SQL: &str =
     "SELECT name FROM pragma_table_info('claudecat_fleet_sessions_v2')";
@@ -70,17 +73,17 @@ pub const DOUBLE_FLAGSHIPS_SQL: &str = "SELECT squad, host, session FROM claudec
 /// on a conflict, so its `set` of a row leaves the squad the row has (the same holds for a
 /// binary from before env, and the row's env; for one from before wake_on, and the row's
 /// wake_on; for one from before the group and the aliases, and the row's own).
-pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship, env, nudge, notify, wake_on, group_name, aib_aliases) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship, env = excluded.env, nudge = excluded.nudge, notify = excluded.notify, wake_on = excluded.wake_on, group_name = excluded.group_name, aib_aliases = excluded.aib_aliases";
+pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship, env, nudge, notify, wake_on, group_name, aib_aliases, on_demand) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship, env = excluded.env, nudge = excluded.nudge, notify = excluded.notify, wake_on = excluded.wake_on, group_name = excluded.group_name, aib_aliases = excluded.aib_aliases, on_demand = excluded.on_demand";
 /// One existing row rewritten, only while it still is what was read: `updated_at` last. A row that
 /// was changed or removed since is not touched, and none is made.
-pub const UPDATE_SESSION_SQL: &str = "UPDATE claudecat_fleet_sessions_v2 SET window = ?3, dir = ?4, name = ?5, start = ?6, launcher = ?7, args = ?8, enabled = ?9, updated_at = ?10, squad = ?11, flagship = ?12, env = ?13, nudge = ?14, notify = ?15, wake_on = ?16, group_name = ?17, aib_aliases = ?18 WHERE host = ?1 AND session = ?2 AND updated_at = ?19";
+pub const UPDATE_SESSION_SQL: &str = "UPDATE claudecat_fleet_sessions_v2 SET window = ?3, dir = ?4, name = ?5, start = ?6, launcher = ?7, args = ?8, enabled = ?9, updated_at = ?10, squad = ?11, flagship = ?12, env = ?13, nudge = ?14, notify = ?15, wake_on = ?16, group_name = ?17, aib_aliases = ?18, on_demand = ?19 WHERE host = ?1 AND session = ?2 AND updated_at = ?20";
 /// What `fleet sessions` and `fleet` read: the rows with their env, nudge, notify, wake_on and
 /// squad, and their aib group and aliases. `fleet ensure` keeps reading `SESSION_CELLS_OF_HOST_SQL`, with the squad but without the flagship: a squad
 /// decides nothing there beyond naming whose coordinator a board read is mirrored into. The env, nudge and notify sit at the cells after `updated_at`, where
 /// that reading has them too; the squad, the flagship, the wake_on, the group and the aliases
 /// follow, so no cell that was has moved.
-pub const LIST_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, flagship, wake_on, group_name, aib_aliases FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
-pub const LIST_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, flagship, wake_on, group_name, aib_aliases FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
+pub const LIST_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, flagship, wake_on, group_name, aib_aliases, on_demand FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
+pub const LIST_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, flagship, wake_on, group_name, aib_aliases, on_demand FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 /// The flagship of a squad other than the row (host, session) itself.
 pub const FLAGSHIP_OF_SQUAD_SQL: &str = "SELECT host, session FROM claudecat_fleet_sessions_v2 WHERE squad = ? AND flagship = 1 AND NOT (host = ? AND session = ?) ORDER BY host, session LIMIT 1";
 pub const SELECT_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
@@ -92,7 +95,7 @@ pub const SELECT_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir
 /// reads it) so a board wake can mirror its read into that squad's coordinator tables; the
 /// flagship's cell is there as a NULL all the same, so every
 /// cell sits at the index the listing reads it at and none had to move.
-pub const SESSION_CELLS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, NULL AS flagship, wake_on, group_name, aib_aliases FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
+pub const SESSION_CELLS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, NULL AS flagship, wake_on, group_name, aib_aliases, on_demand FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
 pub const DELETE_SESSION_SQL: &str =
     "DELETE FROM claudecat_fleet_sessions_v2 WHERE host = ? AND session = ?";
 /// Whether the retired table is still there. Its rows are not touched.
@@ -197,6 +200,9 @@ pub struct SessionRow {
     pub group: Option<String>,
     /// Further aib names of the session (the machine, a role), in the order given.
     pub aib_aliases: Vec<String>,
+    /// The session is started only when there is something for it, and may be closed once it is
+    /// done (`fleet_wake::on_demand`); `false`: it is kept running.
+    pub on_demand: bool,
     pub enabled: bool,
     pub updated_at: String,
     /// The squad the row belongs to; `None` is no squad. `fleet ensure` reads
@@ -246,6 +252,8 @@ pub struct Listed {
     /// The aliases as read back; `None` when their cell could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aib_aliases: Option<Vec<String>>,
+    /// Started only when there is something for it (always in the JSON).
+    pub on_demand: bool,
     pub enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
@@ -284,6 +292,7 @@ impl Listed {
             wake_on: row.wake_on.clone(),
             group: row.group.clone(),
             aib_aliases: Some(row.aib_aliases.clone()),
+            on_demand: row.on_demand,
             enabled: Some(row.enabled),
             updated_at: Some(row.updated_at.clone()),
             squad: row.squad.clone(),
@@ -321,6 +330,7 @@ impl Listed {
             wake_on: self.wake_on.clone(),
             group: self.group.clone(),
             aib_aliases: self.aib_aliases.clone()?,
+            on_demand: self.on_demand,
             enabled: self.enabled?,
             updated_at: self.updated_at.clone()?,
             squad: self.squad.clone(),
@@ -599,6 +609,7 @@ fn session_args(row: &SessionRow, membership: &Membership) -> Vec<Value> {
             .map(text_arg)
             .unwrap_or_else(|| json!({"type": "null"})),
         text_arg(&serde_json::to_string(&row.aib_aliases).unwrap_or_else(|_| "[]".into())),
+        int_arg(i64::from(u8::from(row.on_demand))),
     ]
 }
 
@@ -728,7 +739,7 @@ fn read_session_row(row: &Value) -> Listed {
         (7, "args", false),
         (9, "updated_at", false),
     ];
-    let cells: Vec<Cell> = (0..18).map(|i| cell(row, i)).collect();
+    let cells: Vec<Cell> = (0..19).map(|i| cell(row, i)).collect();
     let text = |i: usize| cells[i].text().map(str::to_owned);
     let start = text(5).and_then(|s| Start::parse(&s));
     let args = text(7).and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok());
@@ -783,6 +794,10 @@ fn read_session_row(row: &Value) -> Listed {
             other.kind().unwrap()
         )),
     }
+    match &cells[18] {
+        Cell::Integer(0 | 1) | Cell::Missing => {}
+        _ => clauses.push("on_demand is not 0 or 1".to_owned()),
+    }
     for (i, name) in [
         (11, "nudge"),
         (12, "notify"),
@@ -809,6 +824,7 @@ fn read_session_row(row: &Value) -> Listed {
         wake_on: text(15),
         group: text(16),
         aib_aliases,
+        on_demand: cells[18] == Cell::Integer(1),
         enabled,
         updated_at: text(9),
         squad: text(13),
@@ -1087,6 +1103,7 @@ impl<H: Http> Store<'_, H> {
                 ("wake_on", WAKE_ON_COLUMN_DEFINITION),
                 ("group_name", GROUP_COLUMN_DEFINITION),
                 ("aib_aliases", AIB_ALIASES_COLUMN_DEFINITION),
+                ("on_demand", ON_DEMAND_COLUMN_DEFINITION),
             ],
             &present,
         )?;
@@ -1400,6 +1417,9 @@ pub fn check_row(row: &SessionRow) -> Result<(), String> {
     }
     for alias in &row.aib_aliases {
         rule("aib-alias", is_aib_alias(alias), AIB_ALIAS_RULE)?;
+    }
+    if row.on_demand {
+        crate::fleet_wake::on_demand::check(row)?;
     }
     rule(
         "updated_at",
@@ -1900,7 +1920,14 @@ pub fn pane_command(shell: Shell, row: &SessionRow, home: &str) -> Result<String
     };
     let line = match row.start {
         // Nothing to continue: `claude --continue` exits 1 and opens nothing, so the same
-        // pane then starts a new conversation (4.4).
+        // pane then starts a new conversation (4.4). An on-demand claude that was killed (128
+        // and more) starts no new one there: ensure starts it again in its conversation.
+        Start::Continue if row.on_demand => format!(
+            "cd -- {dir} && {{ {program} {} {} || {{ [ $? -eq 1 ] && {program} {}; }}; }}",
+            quote("--continue"),
+            call(Vec::new()),
+            call(Vec::new())
+        ),
         Start::Continue => format!(
             "cd -- {dir} && {{ {program} {} {} || {program} {}; }}",
             quote("--continue"),
@@ -2575,7 +2602,7 @@ fn problems(line: &SessionsLine) -> Vec<String> {
     }
     out.extend(shown_flags(line).into_iter().filter(|f| {
         let beyond = line.row.is_none() && f == crate::fleet_ensure::RUNNING_NOT_DESIRED;
-        !beyond && f != "disabled"
+        !beyond && f != "disabled" && f != crate::fleet_ensure::CLOSED
     }));
     out
 }
@@ -2686,6 +2713,12 @@ fn sessions_cells(lines: &[SessionsLine], now: u64) -> Vec<Vec<String>> {
                 .unwrap_or_default(),
             match line.run_state {
                 RunState::Running => "yes".to_owned(),
+                RunState::NotRunning
+                    if actual.and_then(|a| a.flag.as_deref())
+                        == Some(crate::fleet_ensure::CLOSED) =>
+                {
+                    crate::fleet_ensure::CLOSED.to_owned()
+                }
                 RunState::NotRunning => "no".to_owned(),
                 RunState::PlatformNotReported => "n/a".to_owned(),
                 RunState::NotTold => dash(),
@@ -2958,6 +2991,7 @@ mod tests {
             wake_on: None,
             group: None,
             aib_aliases: Vec::new(),
+            on_demand: false,
             enabled: true,
             updated_at: "2026-11-20T00:00:00Z".into(),
             squad: None,
@@ -3378,6 +3412,7 @@ mod tests {
             "wake_on",
             "group_name",
             "aib_aliases",
+            "on_demand",
         ]
         .into_iter()
         .map(|c| json!([text(c)]))
@@ -3467,6 +3502,7 @@ mod tests {
             "wake_on",
             "group_name",
             "aib_aliases",
+            "on_demand",
         ]
         .into_iter()
         .map(|c| json!([text(c)]))
@@ -3595,12 +3631,12 @@ mod tests {
             text("2026-11-28T00:00:00Z"),
             text("{\"CLAUDE_CONFIG_DIR\":\"~/.claude-work\"}"),
         ];
-        let (sent, cells) = cells_of(&old, row.clone(), 6);
+        let (sent, cells) = cells_of(&old, row.clone(), 7);
         // the columns are added before the read, each in a call of its own: these are the added
         // columns `fleet ensure` reads (the squad, the env, the nudge, the notify, the wake_on,
         // the group and the aliases), and an
         // ensure must not fail because no `fleet sessions` has migrated the table yet
-        assert_eq!(sent.len(), 8, "{sent:?}");
+        assert_eq!(sent.len(), 9, "{sent:?}");
         for (i, column) in [
             "env TEXT NOT NULL DEFAULT",
             "nudge TEXT",
@@ -3608,6 +3644,7 @@ mod tests {
             "wake_on TEXT",
             "group_name TEXT",
             "aib_aliases TEXT NOT NULL DEFAULT",
+            "on_demand INTEGER NOT NULL DEFAULT 0",
         ]
         .iter()
         .enumerate()
@@ -3621,9 +3658,9 @@ mod tests {
             );
         }
         assert!(
-            sent[7].contains("SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, NULL AS flagship, wake_on, group_name, aib_aliases FROM"),
+            sent[8].contains("SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, NULL AS flagship, wake_on, group_name, aib_aliases, on_demand FROM"),
             "{}",
-            sent[7]
+            sent[8]
         );
         assert_eq!(cells, vec![row.clone()]);
         // read back, the row carries its env
@@ -3660,6 +3697,7 @@ mod tests {
             "wake_on",
             "group_name",
             "aib_aliases",
+            "on_demand",
         ];
         let (sent, _) = cells_of(&fresh, row.clone(), 0);
         assert_eq!(sent.len(), 2, "{sent:?}");
@@ -3672,12 +3710,12 @@ mod tests {
             .filter(|c| {
                 !matches!(
                     *c,
-                    "nudge" | "notify" | "wake_on" | "group_name" | "aib_aliases"
+                    "nudge" | "notify" | "wake_on" | "group_name" | "aib_aliases" | "on_demand"
                 )
             })
             .collect();
-        let (sent, _) = cells_of(&env_only, row, 5);
-        assert_eq!(sent.len(), 7, "{sent:?}");
+        let (sent, _) = cells_of(&env_only, row, 6);
+        assert_eq!(sent.len(), 8, "{sent:?}");
         assert!(sent[1].contains("ADD COLUMN nudge TEXT"), "{}", sent[1]);
         assert!(sent[2].contains("ADD COLUMN notify TEXT"), "{}", sent[2]);
         assert!(sent[3].contains("ADD COLUMN wake_on TEXT"), "{}", sent[3]);
@@ -4341,6 +4379,7 @@ mod tests {
             wake_on: None,
             group: None,
             aib_aliases: Some(vec![]),
+            on_demand: false,
             enabled: Some(false),
             updated_at: Some("2026-11-28T00:00:00Z".into()),
             squad: None,
@@ -4364,6 +4403,7 @@ mod tests {
             wake_on: None,
             group: None,
             aib_aliases: None,
+            on_demand: false,
             enabled: None,
             updated_at: None,
             squad: None,
@@ -4433,7 +4473,7 @@ mod tests {
                 "host": "nuc", "session": "bsrnuc",
                 "dir": "~/c/agent-portal-tpm", "name": "Bsr nuc", "start": "continue",
                 "launcher": "claude", "args": ["--remote-control", "finance-engineering"],
-                "env": {}, "nudge": null, "notify": null, "wake_on": null,
+                "env": {}, "nudge": null, "notify": null, "wake_on": null, "on_demand": false,
                 "group": null, "aib_aliases": [],
                 "squad": null, "flagship": false,
                 "enabled": true, "updated_at": "2026-11-20T00:00:00Z", "state": "invalid",
@@ -6837,7 +6877,8 @@ mod tests {
                 .clone()
         };
         let plain = args(&base());
-        assert_eq!(plain.len(), 18);
+        assert_eq!(plain.len(), 19);
+        assert_eq!(plain[18], json!({"type":"integer","value":"0"}));
         assert_eq!(
             (&plain[13], &plain[14], &plain[15]),
             (
@@ -6869,11 +6910,13 @@ mod tests {
                 "notify",
                 "wake_on",
                 "group_name",
-                "aib_aliases"
+                "aib_aliases",
+                "on_demand"
             ]
         );
-        assert!(UPSERT_SESSION_SQL
-            .contains("flagship, env, nudge, notify, wake_on, group_name, aib_aliases) VALUES"));
+        assert!(UPSERT_SESSION_SQL.contains(
+            "flagship, env, nudge, notify, wake_on, group_name, aib_aliases, on_demand) VALUES"
+        ));
         assert!(UPSERT_SESSION_SQL.contains(
             "nudge = excluded.nudge, notify = excluded.notify, wake_on = excluded.wake_on"
         ));
@@ -6956,6 +6999,7 @@ mod tests {
             start: Start::New,
             group: group.map(str::to_owned),
             aib_aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+            on_demand: false,
             ..base()
         }
     }

@@ -71,6 +71,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub mod on_demand;
 pub mod remind;
 
 /// At most this many wakes of one episode.
@@ -482,6 +483,27 @@ pub trait Board {
     /// whether the reader is behind is told by a `read` from the receipt (`board_round`).
     /// `Err` says why it cannot be told, in the words `read` uses. Asking marks nothing read.
     fn pending(&self, board: &str, reader: &str) -> Result<Option<u64>, String>;
+    /// `llm4cc board dispatch list <board> --to <to> [--reader <reader>] --json`: the marked
+    /// dispatches for these names that nobody has taken. Asking marks nothing read.
+    fn dispatches(
+        &self,
+        board: &str,
+        to: &str,
+        reader: Option<&str>,
+    ) -> Result<Vec<MarkedDispatch>, String> {
+        let _ = (board, to, reader);
+        Err("this board lists no dispatches".to_owned())
+    }
+}
+
+/// An open marked dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkedDispatch {
+    pub id: u64,
+    /// When it was marked, in seconds.
+    pub marked_at: u64,
+    /// The reader asked for has read it.
+    pub read: bool,
 }
 
 /// One message of a board as `Board::read` gives it: (id, author, body). The author and the
@@ -721,6 +743,39 @@ impl Board for Llm4cc {
             Some(receipt) => receipt.as_u64().ok_or_else(wrong).map(Some),
             None => Err(wrong()),
         }
+    }
+
+    fn dispatches(
+        &self,
+        board: &str,
+        to: &str,
+        reader: Option<&str>,
+    ) -> Result<Vec<MarkedDispatch>, String> {
+        let mut args = vec!["board", "dispatch", "list", board, "--to", to];
+        args.extend(reader.into_iter().flat_map(|r| ["--reader", r]));
+        args.push("--json");
+        let mut command = self.command(&args);
+        command.stdout(Stdio::piped());
+        let said = run(command)?;
+        let wrong = || "llm4cc did not answer its dispatches".to_owned();
+        let reply: serde_json::Value = serde_json::from_slice(&said).map_err(|_| wrong())?;
+        if reply["truncated"].as_bool() == Some(true) {
+            return Err("llm4cc did not answer all the dispatches".to_owned());
+        }
+        reply["dispatches"]
+            .as_array()
+            .ok_or_else(wrong)?
+            .iter()
+            .filter(|d| d["state"].as_str() == Some("open"))
+            .map(|d| {
+                Some(MarkedDispatch {
+                    id: d["id"].as_u64()?,
+                    marked_at: d["marked_at"].as_u64()? / 1000,
+                    read: d["read"].as_bool()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(wrong)
     }
 }
 
@@ -1231,6 +1286,7 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
     let mut said: Option<String> = None;
     let mut board_said: Option<String> = None;
     let mut remind_said: Option<String> = None;
+    let mut resume_said: Option<String> = None;
     match health.as_deref() {
         Some(h @ (COMPACT_STUCK | API_ERROR)) => {
             let action = stuck(
@@ -1297,6 +1353,9 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             if board_said.is_none() {
                 remind_said = remind::round(env, state, row, &claude, &log);
             }
+            if row.on_demand && board_said.is_none() && remind_said.is_none() {
+                resume_said = on_demand::resume(env, state, row, &claude, &log);
+            }
         }
         // a claude at work: any dialog is gone; the episode stays, for it may stop again at the
         // same line
@@ -1328,6 +1387,11 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
         outcome
             .detail
             .push_str(&printable(&format!("; remind: {action}")));
+    }
+    if let Some(action) = resume_said {
+        outcome
+            .detail
+            .push_str(&printable(&format!("; resume: {action}")));
     }
 }
 
@@ -6737,6 +6801,7 @@ mod tests {
             wake_on: None,
             group: None,
             aib_aliases: Vec::new(),
+            on_demand: false,
             enabled: true,
             updated_at: "2026-12-14T00:00:00Z".to_owned(),
             squad: Some("bsr".to_owned()),
@@ -6805,6 +6870,7 @@ mod tests {
             wake_on: None,
             group: None,
             aib_aliases: Vec::new(),
+            on_demand: false,
             enabled: true,
             updated_at: "2026-12-14T00:00:00Z".to_owned(),
             squad: Some("bsr".to_owned()),

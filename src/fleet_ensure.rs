@@ -14,6 +14,7 @@ use crate::fleet_tmux::{
     within_deadline, ChildWatch, Client, DirectScope, Guard, Keys, Pane, RealTmux, ScopeRunner,
     Sent, Systemd, SystemdHost, SystemdScope, Tmux,
 };
+use crate::fleet_wake::on_demand;
 use crate::fleet_wake::{codex_pids, in_row_window};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -336,6 +337,8 @@ pub const ELSEWHERE: &str = "running-elsewhere";
 pub const INDETERMINATE: &str = "indeterminate";
 pub const UNTRUSTED: &str = "untrusted";
 pub const DISABLED: &str = "disabled";
+/// An on-demand row without its Claude, and nothing for it to do (`fleet_wake::on_demand`).
+pub const CLOSED: &str = "closed";
 /// The actual-state flag of a row whose Claude does not run there, though the row is enabled
 /// and valid: what the row asks for is not running.
 pub const DESIRED_NOT_RUNNING: &str = "desired-not-running";
@@ -1695,6 +1698,7 @@ fn post_check(
                 _ if matches!(
                     outcome.state,
                     DISABLED
+                        | CLOSED
                         | HELD
                         | ATTENDED
                         | BUSY
@@ -1770,7 +1774,7 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
             saved.failures = saved.failures.max(1);
         }
     }
-    let entry = state.rows.get(&key).cloned().unwrap_or_default();
+    let mut entry = state.rows.get(&key).cloned().unwrap_or_default();
     outcome.long_missing = entry
         .missing_since
         .is_some_and(|since| now.saturating_sub(since) >= timing.missing_error_after);
@@ -1784,6 +1788,23 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
             return outcome;
         }
     };
+    // before whatever else stands in the pane is looked at: a closed row is nobody's trouble
+    if row.on_demand && !matches!(judged, Judged::ClaudeHere | Judged::CodexHere) {
+        match on_demand::stays_closed(env, state, &row) {
+            Ok(None) => entry = state.rows.get(&key).cloned().unwrap_or_default(),
+            Ok(Some(why)) => {
+                outcome.state = CLOSED;
+                outcome.detail = printable(&why);
+                outcome.long_missing = false;
+                return outcome;
+            }
+            Err(why) => {
+                outcome.state = FAILED;
+                outcome.detail = printable(&format!("on demand: {why}; it is not started"));
+                return outcome;
+            }
+        }
+    }
     if settled(&mut outcome, &judged) {
         if outcome.state == OK {
             remote_control_now(env, &row, &mut outcome);
@@ -1792,6 +1813,10 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         // board wake alone (`fleet_wake::wake_row` branches); a dry run types nothing
         if matches!(judged, Judged::ClaudeHere | Judged::CodexHere) && row.enabled && !env.dry_run {
             crate::fleet_wake::wake_row(env, state, &row, &mut outcome);
+            if row.on_demand && matches!(judged, Judged::ClaudeHere) {
+                on_demand::runs(env, state, &row);
+                on_demand::close(env, &row, &mut outcome);
+            }
         }
         return outcome;
     }
@@ -1840,6 +1865,18 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
         ));
         return outcome;
     }
+    let row = if row.on_demand {
+        match on_demand::launch(env, &row) {
+            Ok(row) => row,
+            Err(why) => {
+                outcome.state = FAILED;
+                outcome.detail = printable(&format!("on demand: {why}; it is not started"));
+                return outcome;
+            }
+        }
+    } else {
+        row
+    };
     let command = pane_command(Shell::Bash, &row, &env.home).unwrap_or_default();
     if env.dry_run {
         // 4.1 step 6: say, and nothing else
@@ -1993,6 +2030,9 @@ fn ensure_row(env: &Env, state: &mut StateFile, listed: &Listed, tmux_up: bool) 
                 "typed into {}; claude is pid {pid}{noted}",
                 target.pane_id
             ));
+            if row.on_demand {
+                on_demand::runs(env, state, &row);
+            }
             return outcome;
         }
         if env.clock.now() >= deadline {
@@ -2784,7 +2824,7 @@ pub const RESTART_EXIT_WAIT_SECS: u64 = 20;
 
 /// What a restart does before the ordinary ensure run: start it (no claude there), or
 /// exit the idle one (`/exit` typed) so the ensure run starts it under the row again.
-enum RestartPlan {
+pub(crate) enum RestartPlan {
     EnsureOnly { pane_pid: Option<u32> },
     Exit { pid: u32, pane: Pane, comm: String },
 }
@@ -2808,7 +2848,7 @@ struct Restarted {
 /// background shells a restart would kill, a claude that cannot be told idle, several
 /// claudes, a held or busy pane. No claude below the pane is `EnsureOnly`: the ensure run
 /// starts it.
-fn restart_plan(env: &Env, row: &SessionRow) -> Result<RestartPlan, String> {
+pub(crate) fn restart_plan(env: &Env, row: &SessionRow) -> Result<RestartPlan, String> {
     use crate::fleet_actual::{
         claude_files, claudes_below, outermost, API_ERROR, BUSY as HEALTH_BUSY, COMPACT_STUCK,
         DIALOG, IDLE, IDLE_SHELLS, STATUS_IDLE, STATUS_SHELL,
@@ -2984,6 +3024,68 @@ fn restart_plan(env: &Env, row: &SessionRow) -> Result<RestartPlan, String> {
     }
 }
 
+/// Why an idle claude was not exited.
+pub(crate) enum NotExited {
+    Refused,
+    /// `still` said no: the word was taken out again.
+    NotWanted,
+    Unsent(String),
+    StillThere,
+}
+
+impl NotExited {
+    pub(crate) fn said(&self, pane_id: &str, pid: u32) -> String {
+        match self {
+            NotExited::Refused => format!(
+                "tmux's guard refused the keys into {pane_id} (the pane changed since it was read); nothing more is typed"
+            ),
+            NotExited::NotWanted => "it got something new to do".to_owned(),
+            NotExited::Unsent(e) => format!("the keys could not be sent into {pane_id}: {e}"),
+            NotExited::StillThere => format!(
+                "claude pid {pid} did not exit within {RESTART_EXIT_WAIT_SECS} s after `/exit` (it is still there)"
+            ),
+        }
+    }
+}
+
+/// `/exit` typed into the pane of the idle claude `pid` (`restart_plan`) and waited for, at most
+/// `RESTART_EXIT_WAIT_SECS`. `typed`: the word is in its box already. `still` is asked
+/// right before the Enter: `false` takes the word out again.
+pub(crate) fn exit_idle_claude(
+    env: &Env,
+    pane: &Pane,
+    pid: u32,
+    comm: String,
+    typed: bool,
+    still: &dyn Fn() -> bool,
+) -> Result<(), NotExited> {
+    let guard = Guard {
+        pane_pid: pane.pane_pid,
+        idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
+        comm,
+    };
+    let word = (!typed).then_some(Keys::Literal("/exit"));
+    for keys in word.into_iter().chain([Keys::Enter]) {
+        if keys == Keys::Enter && !still() {
+            let _ = env.tmux.send_keys(&pane.pane_id, Keys::ClearLine, &guard);
+            return Err(NotExited::NotWanted);
+        }
+        match env.tmux.send_keys(&pane.pane_id, keys, &guard) {
+            Ok(Sent::Typed) => {}
+            Ok(Sent::Refused) => return Err(NotExited::Refused),
+            Err(e) => return Err(NotExited::Unsent(e.to_string())),
+        }
+    }
+    let deadline = env.clock.now() + RESTART_EXIT_WAIT_SECS;
+    while env.procs.snapshot().procs.contains_key(&pid) {
+        if env.clock.now() >= deadline {
+            return Err(NotExited::StillThere);
+        }
+        env.clock.sleep(env.timing.poll_every);
+    }
+    Ok(())
+}
+
 /// One restart, under the ensure lock and before its ordinary run: this machine only, the
 /// row there, an idle claude exited with `/exit` and waited for (at most
 /// `RESTART_EXIT_WAIT_SECS`), or nothing typed and the refusal as `Err` (said by the
@@ -3040,40 +3142,12 @@ fn restart_before_ensure(env: &Env, host: &str, session: &str) -> Result<Restart
             (env.say)(&format!(
                 "fleet sessions restart: {who}: exiting idle claude pid {pid} (`/exit`); ensure will start it again under the row"
             ));
-            let guard = Guard {
-                pane_pid: pane.pane_pid,
-                idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
-                comm,
-            };
-            for keys in [Keys::Literal("/exit"), Keys::Enter] {
-                match env.tmux.send_keys(&pane.pane_id, keys, &guard) {
-                    Ok(Sent::Typed) => {}
-                    Ok(Sent::Refused) => {
-                        return Err(format!(
-                            "fleet sessions restart: {who}: tmux's guard refused the keys into {} (the pane changed since it was read); nothing more is typed and ensure is not run",
-                            pane.pane_id
-                        ))
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "fleet sessions restart: {who}: the keys could not be sent into {}: {e}",
-                            pane.pane_id
-                        ))
-                    }
-                }
-            }
-            let deadline = env.clock.now() + RESTART_EXIT_WAIT_SECS;
-            loop {
-                if !env.procs.snapshot().procs.contains_key(&pid) {
-                    break;
-                }
-                if env.clock.now() >= deadline {
-                    return Err(format!(
-                        "fleet sessions restart: {who}: claude pid {pid} did not exit within {RESTART_EXIT_WAIT_SECS} s after `/exit`; ensure is not run (it is still there)"
-                    ));
-                }
-                env.clock.sleep(env.timing.poll_every);
-            }
+            exit_idle_claude(env, &pane, pid, comm, false, &|| true).map_err(|e| {
+                format!(
+                    "fleet sessions restart: {who}: {}; ensure is not run",
+                    e.said(&pane.pane_id, pid)
+                )
+            })?;
             Ok(Restarted {
                 host: host.to_owned(),
                 session: session.to_owned(),
@@ -3189,7 +3263,7 @@ fn record(
             }
             // a typed start not confirmed was counted before the keys went
             FAILED => {}
-            OK | NO_RC | HELD | INVALID => entry.missing_since = None,
+            OK | NO_RC | HELD | INVALID | CLOSED => entry.missing_since = None,
             _ => {}
         }
     }
@@ -3265,6 +3339,7 @@ pub fn desired_sessions(
     now: u64,
     stuck_secs: u64,
 ) -> Result<(Vec<DesiredSession>, Vec<UndesiredSession>), String> {
+    let data_dir = cache.parent().unwrap_or(Path::new(""));
     let cache = read_cache(cache).ok_or_else(|| {
         format!(
             "no local copy of the desired sessions at {} (`claudecat fleet ensure` writes one)",
@@ -3293,7 +3368,7 @@ pub fn desired_sessions(
     let rows = mine
         .iter()
         .map(|l| {
-            let name = state_name(procs, &view, &state, l, sessions);
+            let name = state_name(procs, &view, &state, l, sessions, data_dir);
             let row = l.row();
             // what actually runs below the row's own panes (`in_row_window`: those of the
             // window it names, else the session's), the same processes `judge` calls the
@@ -3341,6 +3416,7 @@ pub fn desired_sessions(
                     told.health,
                     told.health_unknown,
                     match (&row, told.running) {
+                        (Some(_), false) if name == CLOSED => Some(CLOSED),
                         (Some(row), false) if row.enabled => Some(DESIRED_NOT_RUNNING),
                         (Some(row), true) if !row.enabled => Some(RUNNING_NOT_DESIRED),
                         _ => None,
@@ -3405,6 +3481,7 @@ fn state_name(
     state: &StateFile,
     l: &Listed,
     sessions: &Path,
+    data_dir: &Path,
 ) -> &'static str {
     let Some(row) = l.row() else {
         return INVALID;
@@ -3413,9 +3490,15 @@ fn state_name(
         return DISABLED;
     }
     let judged = view.judge(&row);
+    let key = StateFile::key(&row.session, row.window.as_deref(), &row.updated_at);
+    let last = state.rows.get(&key).and_then(|e| e.last_result.as_deref());
+    if !matches!(judged, Judged::ClaudeHere | Judged::CodexHere)
+        && on_demand::rests(data_dir, &row, last)
+    {
+        return CLOSED;
+    }
     match judged {
         Judged::Start(_) => {
-            let key = StateFile::key(&row.session, row.window.as_deref(), &row.updated_at);
             let failed = state.rows.get(&key).is_some_and(|e| {
                 matches!(e.last_result.as_deref(), Some(FAILED | FLAPPING))
                     || e.attempting.is_some()
@@ -3724,7 +3807,7 @@ pub(crate) fn kept_board(
     Ok((state.boot == boot).then(|| state.boards.remove(session)))
 }
 
-fn with_environment(args: EnsureArgs, action: impl FnOnce(&Env) -> i32) -> i32 {
+pub(crate) fn with_environment(args: EnsureArgs, action: impl FnOnce(&Env) -> i32) -> i32 {
     let fail = |line: String| {
         eprintln!("{line}");
         1
@@ -4981,6 +5064,8 @@ mod tests {
         /// What cort answers of the open reminders, and the directories it was asked of.
         reminders: RefCell<Result<String, String>>,
         reminder_reads: RefCell<Vec<String>>,
+        /// The open marked dispatches the board answers.
+        marked: RefCell<Result<Vec<crate::fleet_wake::MarkedDispatch>, String>>,
     }
 
     struct FakeBoard<'a>(&'a H);
@@ -5034,6 +5119,15 @@ mod tests {
                 .borrow_mut()
                 .pop_front()
                 .unwrap_or(Ok(None))
+        }
+
+        fn dispatches(
+            &self,
+            _board: &str,
+            _to: &str,
+            _reader: Option<&str>,
+        ) -> Result<Vec<crate::fleet_wake::MarkedDispatch>, String> {
+            self.0.marked.borrow().clone()
         }
     }
 
@@ -5096,6 +5190,7 @@ mod tests {
                 squad_reads: Cell::new(0),
                 reminders: RefCell::new(Ok(r#"{"reminders":[]}"#.to_owned())),
                 reminder_reads: RefCell::new(Vec::new()),
+                marked: RefCell::new(Ok(Vec::new())),
             }
         }
 
@@ -11510,6 +11605,429 @@ mod tests {
                 notify_at: None,
                 first_sight: Some(7),
             })
+        );
+    }
+
+    // ---- a row that is started on demand (`fleet_wake::on_demand`) ------------------------
+
+    /// The row `bsr` started on demand, woken for `cat` on a board where `board`.
+    #[cfg(target_os = "linux")]
+    fn od_row(board: bool) -> Vec<Value> {
+        let mut c = board_cells_with_to_in_aib_name("bsr", "aib:claude-code:cat");
+        if !board {
+            c[15] = json!({"type": "null"});
+        }
+        c.push(json!({"type": "integer", "value": "1"}));
+        c
+    }
+
+    #[cfg(target_os = "linux")]
+    fn od_event(h: &H, event: Value) {
+        let data = h.paths(&Opts::default()).data_dir;
+        let pid = h.w.procs.borrow().claudes().first().map(|c| c.0);
+        on_demand::event_for_test(&data, "bsr", &event, h.now.get(), pid);
+    }
+
+    /// `/exit` in the claude `pid`: its hook runs, then it is gone.
+    #[cfg(target_os = "linux")]
+    fn od_exit(h: &H, pid: u32) {
+        od_event(
+            h,
+            json!({"hook_event_name": "SessionEnd", "reason": "prompt_input_exit"}),
+        );
+        h.w.kill(pid);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn od_done(h: &H, pid: u32) -> PathBuf {
+        let start = h.w.procs.borrow().procs[&pid].start;
+        let file = h
+            .paths(&Opts::default())
+            .data_dir
+            .join("on-demand/bsr.done");
+        write_private(
+            &file,
+            json!({"pid": pid, "start": start}).to_string().as_bytes(),
+        )
+        .unwrap();
+        file
+    }
+
+    /// The claude that runs now, idle, as ensure made it.
+    #[cfg(target_os = "linux")]
+    fn od_idle(h: &H) -> u32 {
+        let pid = h.w.procs.borrow().claudes()[0].0;
+        // the start line, which the fake leaves in the box
+        h.w.input.borrow_mut().clear();
+        claude_files(h, pid, "idle", &format!("{}/bsr", h.home()), &[]);
+        h.w.never_spawns.set(true);
+        pid
+    }
+
+    /// One round a minute later: what the row came to, and what was typed in it.
+    #[cfg(target_os = "linux")]
+    fn od_round(h: &H, board: bool) -> (i32, String, Vec<String>) {
+        h.later();
+        let before = h.w.sent().len();
+        let (code, said) = wake_run(h, od_row(board));
+        let typed = h.w.sent()[before..].iter().map(|s| s.1.clone()).collect();
+        (code, said.join("\n"), typed)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_on_demand_row_left_with_exit_stays_closed_and_is_no_trouble() {
+        let h = H::new();
+        let (claude, _, _) = restart_claude(&h, "bsr", "idle");
+        assert_eq!(od_round(&h, false).0, 0);
+        od_exit(&h, claude);
+        // before the next round the report says so already
+        assert_eq!(
+            (reported(&h).state.as_str(), reported(&h).flag.as_deref()),
+            (CLOSED, Some(CLOSED))
+        );
+        for _ in 0..3 {
+            h.now.set(h.now.get() + 3600);
+            let (code, said, typed) = od_round(&h, false);
+            assert_eq!((code, typed.len()), (0, 0), "{said}");
+            assert!(said.contains("bsr: closed"), "{said}");
+        }
+        assert!(h.posts.borrow().is_empty());
+        // somebody at the shell that is left there is no trouble either
+        h.w.client("bsr", h.now.get());
+        let (code, said, _) = od_round(&h, false);
+        assert_eq!(code, 0, "{said}");
+        // and a person can start it by name
+        h.w.clients.borrow_mut().clear();
+        h.push(vec![od_row(false)]);
+        h.push(vec![od_row(false)]);
+        let (code, said) = h.run(&restart_opts("me", "bsr"));
+        assert_eq!((code, h.w.sent().len()), (0, 1), "{said:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_on_demand_row_never_seen_running_is_not_started_and_a_plain_one_is() {
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        let (code, said, typed) = od_round(&h, false);
+        assert_eq!((code, typed.len()), (0, 0), "{said}");
+        let mut plain = od_row(false);
+        plain[18] = json!({"type": "integer", "value": "0"});
+        let (code, said) = wake_run(&h, plain);
+        assert_eq!((code, h.w.sent().len()), (0, 1), "{said:?}");
+        assert!(!h.w.sent()[0].1.contains("--settings"));
+        assert!(!h.w.sent()[0].1.contains("$?"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_on_demand_claude_that_did_not_end_properly_is_started_again_and_told_once() {
+        let h = H::new();
+        let (claude, _, _) = restart_claude(&h, "bsr", "idle");
+        od_round(&h, false);
+        // a signal or a closed terminal is not `/exit`, nor is `/clear`
+        for reason in ["other", "clear", "resume"] {
+            od_event(
+                &h,
+                json!({"hook_event_name": "SessionEnd", "reason": reason}),
+            );
+        }
+        h.w.kill(claude);
+        let (code, said, typed) = od_round(&h, false);
+        assert_eq!((code, typed.len()), (0, 1), "{said}");
+        let settings = h
+            .paths(&Opts::default())
+            .data_dir
+            .join("on-demand/bsr.settings.json");
+        let flag = format!("'--settings' '{}'", settings.display());
+        assert_eq!(typed[0].matches(&flag).count(), 2, "{}", typed[0]);
+        assert!(typed[0].contains("|| { [ $? -eq 1 ] && "), "{}", typed[0]);
+        let hooks: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        for event in ["SessionEnd", "UserPromptSubmit"] {
+            let command = hooks["hooks"][event][0]["hooks"][0]["command"].as_str();
+            let end = format!(
+                " fleet sessions hook '{}' 'bsr'",
+                settings.parent().unwrap().display()
+            );
+            assert!(command.unwrap().ends_with(&end), "{command:?}");
+        }
+        let again = od_idle(&h);
+        let (code, said, typed) = od_round(&h, false);
+        assert_eq!(code, 0, "{said}");
+        assert_eq!(typed.len(), 1, "{said}");
+        assert!(typed[0].starts_with("[claudecat wake] 上次沒有正常結束就停了"));
+        let (_, said, typed) = od_round(&h, false);
+        assert!(typed.is_empty(), "told once: {said}");
+        // left properly this time
+        od_exit(&h, again);
+        assert!(od_round(&h, false).2.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_due_reminder_starts_a_closed_row_and_one_it_was_woken_for_does_not() {
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        reminders(&h, &[(REMIND_A, 90, Some("me/bsr")), (REMIND_B, -9, None)]);
+        assert!(od_round(&h, false).2.is_empty(), "not due yet");
+        let (code, said, typed) = od_round(&h, false);
+        assert_eq!((code, typed.len()), (0, 1), "{said}");
+        let claude = od_idle(&h);
+        let (_, said, typed) = od_round(&h, false);
+        assert_eq!(typed, [remind_nudge(REMIND_A)], "{said}");
+        od_exit(&h, claude);
+        assert!(od_round(&h, false).2.is_empty(), "it was woken for it");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dispatch_starts_a_closed_row_and_a_copy_does_not() {
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        let job = |id, to: &str, line: &str| (id, "ann".to_owned(), format!("To: {to}\n{line}"));
+        // what it has read is nothing to be started for
+        server_board(&h, 5, vec![job(5, "cat", "[派工] read")]);
+        assert!(od_round(&h, true).2.is_empty());
+        let add = |m| {
+            h.board_server
+                .borrow_mut()
+                .as_mut()
+                .unwrap()
+                .messages
+                .push(m)
+        };
+        add(job(6, "cat", "副本：僅供參考"));
+        add(job(7, "dog", "[派工] another's"));
+        add(job(8, "all", "[派工] everybody"));
+        let (code, said, typed) = od_round(&h, true);
+        assert_eq!((code, typed.len()), (0, 0), "{said}");
+        add(job(9, "cat", "[派工] do it"));
+        add(job(10, "cat", "thanks"));
+        let (code, said, typed) = od_round(&h, true);
+        assert_eq!((code, typed.len()), (0, 1), "{said}");
+        let claude = od_idle(&h);
+        let (_, said, typed) = od_round(&h, true);
+        // the copy #6 is unread below the cursor: the plain words
+        assert_eq!(typed, [board_nudge(9, "cat")], "{said}");
+        // it did not read it, and was left: it was woken for it, so it stays closed
+        od_exit(&h, claude);
+        assert!(od_round(&h, true).2.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_marked_dispatch_starts_a_closed_row_unless_it_was_read_or_the_board_fails() {
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        server_board(&h, 0, vec![board_msg(5, "ann", "cat")]);
+        let mark = |id, at, read| crate::fleet_wake::MarkedDispatch {
+            id,
+            marked_at: at,
+            read,
+        };
+        assert!(od_round(&h, true).2.is_empty());
+        *h.marked.borrow_mut() = Ok(vec![mark(5, h.now.get(), true)]);
+        assert!(od_round(&h, true).2.is_empty(), "read");
+        *h.marked.borrow_mut() = Err("llm4cc exited 3".to_owned());
+        let (code, said, typed) = od_round(&h, true);
+        assert_eq!((code, typed.len()), (0, 0), "{said}");
+        assert!(said.contains("its board could not be read"), "{said}");
+        // marked long after it was posted
+        *h.marked.borrow_mut() = Ok(vec![mark(5, h.now.get(), false)]);
+        let (code, said, typed) = od_round(&h, true);
+        assert_eq!((code, typed.len()), (0, 1), "{said}");
+        od_idle(&h);
+        assert_eq!(
+            od_round(&h, true).2,
+            [board_nudge_receipt(5, "cat", 0)],
+            "woken for that very message"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_claude_that_said_it_is_done_is_closed_and_stays_so() {
+        let h = H::new();
+        let (claude, _, _) = restart_claude(&h, "bsr", "idle");
+        assert!(od_round(&h, false).2.is_empty(), "never said so");
+        let done = od_done(&h, claude);
+        after_press(&h, 1, move |w| w.kill(claude));
+        let (code, said, typed) = od_round(&h, false);
+        assert_eq!(
+            (code, typed.as_slice()),
+            (0, ["/exit".to_owned()].as_slice()),
+            "{said}"
+        );
+        assert!(said.contains("bsr: closed"), "{said}");
+        assert_eq!(reported(&h).state, CLOSED);
+        assert!(!done.exists());
+        assert!(od_round(&h, false).2.is_empty(), "not started again");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_done_claude_is_left_alone_where_anything_is_in_the_way() {
+        type Way = (&'static str, fn(&H, u32));
+        let ways: [Way; 8] = [
+            ("somebody", |h, _| h.w.client("bsr", h.now.get() + 60)),
+            ("draft", |h, _| {
+                h.w.input.borrow_mut().push("half a thought".to_owned())
+            }),
+            ("background", |h, pid| {
+                claude_files(h, pid, "shell", &format!("{}/bsr", h.home()), &[])
+            }),
+            ("busy", |h, pid| {
+                claude_files(h, pid, "busy", &format!("{}/bsr", h.home()), &[])
+            }),
+            ("dialog", |h, pid| {
+                claude_files(h, pid, "waiting", &format!("{}/bsr", h.home()), &[])
+            }),
+            ("held", |h, _| h.w.flag("bsr", |p| p.held = true)),
+            ("cort", |h, _| {
+                *h.reminders.borrow_mut() = Err("cort exited 1".to_owned())
+            }),
+            ("llm4cc", |h, _| {
+                *h.marked.borrow_mut() = Err("llm4cc exited 3".to_owned())
+            }),
+        ];
+        for (word, stand) in ways {
+            let h = H::new();
+            let (claude, _, _) = restart_claude(&h, "bsr", "idle");
+            od_round(&h, true);
+            let done = od_done(&h, claude);
+            stand(&h, claude);
+            let (_, said, typed) = od_round(&h, true);
+            assert!(typed.is_empty(), "{word}: {said}");
+            assert!(said.contains("done, not closed: "), "{word}: {said}");
+            assert!(said.contains(word), "{word}: {said}");
+            assert!(done.exists(), "{word}: asked again in the next round");
+            assert!(h.w.procs.borrow().procs.contains_key(&claude));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_input_takes_done_back_and_a_kill_after_it_is_no_crash() {
+        let h = H::new();
+        let (claude, _, _) = restart_claude(&h, "bsr", "idle");
+        od_round(&h, false);
+        let done = od_done(&h, claude);
+        od_event(&h, json!({"hook_event_name": "UserPromptSubmit"}));
+        assert!(!done.exists());
+        assert!(od_round(&h, false).2.is_empty());
+        od_done(&h, claude);
+        h.w.kill(claude);
+        let (code, said, typed) = od_round(&h, false);
+        assert_eq!((code, typed.len()), (0, 0), "{said}");
+        // said by a claude before this one
+        let h = H::new();
+        let (claude, _, _) = restart_claude(&h, "bsr", "idle");
+        od_round(&h, false);
+        let done = od_done(&h, claude);
+        write_private(&done, br#"{"pid": 7}"#).unwrap();
+        let (_, said, typed) = od_round(&h, false);
+        assert!(
+            typed.is_empty() && said.contains("another claude"),
+            "{said}"
+        );
+        assert!(!done.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn input_that_comes_as_the_exit_is_typed_takes_the_word_out_again() {
+        let h = H::new();
+        let (claude, _, _) = restart_claude(&h, "bsr", "idle");
+        od_round(&h, false);
+        let done = od_done(&h, claude);
+        let first = h.w.keys().len();
+        after_press(&h, first, move |_| fs::remove_file(&done).unwrap());
+        let (_, said, typed) = od_round(&h, false);
+        assert_eq!(typed, ["/exit"], "{said}");
+        assert_eq!(h.w.keys().len(), first + 2, "the word and what clears it");
+        assert!(said.contains("it got something new to do"), "{said}");
+        assert!(h.w.procs.borrow().procs.contains_key(&claude));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_exit_of_one_claude_does_not_cover_the_kill_of_the_next() {
+        let h = H::new();
+        let (claude, _, _) = restart_claude(&h, "bsr", "idle");
+        od_round(&h, false);
+        od_exit(&h, claude);
+        // a person starts one by hand right after, and it is killed
+        let (next, _, _) = restart_claude(&h, "bsr", "idle");
+        assert!(od_round(&h, false).2.is_empty());
+        h.w.kill(next);
+        let (_, said, typed) = od_round(&h, false);
+        assert_eq!(typed.len(), 1, "{said}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_dispatch_unread_before_the_first_look_starts_the_row() {
+        let h = H::new();
+        h.w.pane("bsr", "0", "zsh", None);
+        let job = |id| (id, "ann".to_owned(), "To: cat\n[派工] do it".to_owned());
+        server_board(&h, 4, vec![job(4), job(5)]);
+        let (_, said, typed) = od_round(&h, true);
+        assert_eq!(typed.len(), 1, "{said}");
+        // written down before the start: a crash after it loses nothing
+        let state = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        assert_eq!(state.boards["bsr"].cursor, 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn starts_that_ended_with_exit_are_no_flapping_and_kills_are() {
+        for (killed, starts) in [(false, 5), (true, 3)] {
+            let h = H::new();
+            h.w.pane("bsr", "0", "zsh", None);
+            server_board(&h, 0, vec![]);
+            for n in 1..=5 {
+                h.board_server
+                    .borrow_mut()
+                    .as_mut()
+                    .unwrap()
+                    .messages
+                    .push((n, "ann".to_owned(), "To: cat\n[派工] do it".to_owned()));
+                od_round(&h, true);
+                let claude = h.w.procs.borrow().claudes().first().map(|c| c.0);
+                let Some(claude) = claude else { break };
+                od_idle(&h);
+                od_round(&h, true);
+                match killed {
+                    true => h.w.kill(claude),
+                    false => od_exit(&h, claude),
+                }
+                h.w.never_spawns.set(false);
+                h.w.input.borrow_mut().clear();
+            }
+            let sent = h.w.sent();
+            let started = sent.iter().filter(|s| s.1.contains("--settings")).count();
+            assert_eq!(started, starts, "killed: {killed}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crash_after_the_boot_wake_is_told_of() {
+        let h = H::new();
+        let (claude, _, _) = restart_claude(&h, "bsr", "idle");
+        od_round(&h, false);
+        let path = h.paths(&Opts::default()).state();
+        let mut state = StateFile::read(&path).unwrap();
+        state.boot_woken.insert("bsr".to_owned());
+        state.save(&path).unwrap();
+        h.w.kill(claude);
+        assert_eq!(od_round(&h, false).2.len(), 1);
+        od_idle(&h);
+        let (_, said, typed) = od_round(&h, false);
+        assert!(
+            typed.len() == 1 && typed[0].contains("上次沒有正常結束"),
+            "{said}"
         );
     }
 

@@ -339,6 +339,26 @@ pub(super) fn round(
     Some(action)
 }
 
+/// A reminder of the row that is due and that nobody was woken for yet, by its short id: what a
+/// session that is started on demand is started for. One it was woken for and left open is not.
+pub(super) fn unheard(env: &Env, row: &SessionRow) -> Result<Option<String>, String> {
+    let me = format!("{}/{}", row.host, row.session);
+    let answer = (env.reminders)(&expand(&row.dir, &env.home))?;
+    let (marked, _) = marked_for(&answer, &me)?;
+    let memory = Memory::load(&env.paths.reminders())?;
+    let told = memory.sessions.get(&row.session);
+    let now = i128::from(env.clock.now()) * 1_000_000_000;
+    let heard = |r: &Marked| {
+        told.into_iter()
+            .flatten()
+            .any(|t| t.is_of(r) && (t.over || t.woken > 0))
+    };
+    Ok(marked
+        .iter()
+        .find(|r| r.due_at <= now && !heard(r))
+        .map(|r| shown(&r.id).to_owned()))
+}
+
 fn shown(id: &str) -> &str {
     id.get(..ID_SHOWN).unwrap_or(id)
 }

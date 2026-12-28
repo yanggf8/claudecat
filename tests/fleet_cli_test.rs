@@ -4029,7 +4029,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
             "env": {},
             "nudge": null,
             "notify": null,
-            "wake_on": null, "group": null, "aib_aliases": [], "aib_name": null, "restart_to_apply": null,
+            "wake_on": null, "group": null, "aib_aliases": [], "on_demand": false, "aib_name": null, "restart_to_apply": null,
             "variant": null, "model": null,
             "enabled": false, "squad": null, "flagship": false, "state": "invalid",
             "reason": "launcher `zcode` is not in this machine's allowlist",
@@ -4065,7 +4065,7 @@ fn sessions_set_writes_the_whole_row_and_sessions_reads_it_back() {
             "env": {},
             "nudge": null,
             "notify": null,
-            "wake_on": null, "group": null, "aib_aliases": [], "aib_name": "bsrnuc", "restart_to_apply": null, "variant": null, "model": null,
+            "wake_on": null, "group": null, "aib_aliases": [], "on_demand": false, "aib_name": "bsrnuc", "restart_to_apply": null, "variant": null, "model": null,
             "enabled": true, "squad": null, "flagship": false, "state": "ok",
             "actual": null, "run_state": "not_told", "run_reason": "no snapshot for this host", "snapshot_at": null, "last_seen": null,
         })
@@ -4431,7 +4431,7 @@ fn sessions_set_env_round_trips_and_a_repeated_key_is_refused() {
             "host": "gpu", "session": "bsrgpu", "dir": "~/b/x", "name": "Bsr gpu",
             "start": "continue", "launcher": "claude", "args": [],
             "env": {"CLAUDE_CONFIG_DIR": "~/.claude-work", "NO_COLOR": "1"},
-            "nudge": null, "notify": null, "wake_on": null, "group": null, "aib_aliases": [], "aib_name": null, "restart_to_apply": null,
+            "nudge": null, "notify": null, "wake_on": null, "group": null, "aib_aliases": [], "on_demand": false, "aib_name": null, "restart_to_apply": null,
             "variant": null, "model": null,
             "enabled": true, "squad": null, "flagship": false, "state": "invalid",
             "reason": "env key `CLAUDE_CONFIG_DIR` is not in this machine's allowlist",
@@ -4766,7 +4766,7 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
         v[0],
         json!({
             "host": "gpu", "session": "attach", "dir": "~/c/u", "name": "n", "launcher": "claude",
-            "args": [], "env": {}, "nudge": null, "notify": null, "wake_on": null, "group": null, "aib_aliases": [], "aib_name": null, "restart_to_apply": null, "variant": null, "model": null, "enabled": true, "squad": null, "flagship": false, "state": "invalid",
+            "args": [], "env": {}, "nudge": null, "notify": null, "wake_on": null, "group": null, "aib_aliases": [], "on_demand": false, "aib_name": null, "restart_to_apply": null, "variant": null, "model": null, "enabled": true, "squad": null, "flagship": false, "state": "invalid",
             "reason": "cannot be read: start `attach` is unknown",
             "actual": null, "run_state": "not_told", "run_reason": "no snapshot for this host", "snapshot_at": null, "last_seen": null,
         })
@@ -13730,7 +13730,7 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let columns = session_columns(&db);
     assert_eq!(
-        &columns[columns.len() - 8..],
+        &columns[columns.len() - 9..],
         [
             "squad",
             "flagship",
@@ -13739,7 +13739,8 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
             "notify",
             "wake_on",
             "group_name",
-            "aib_aliases"
+            "aib_aliases",
+            "on_demand"
         ]
     );
     let sqls = |call: usize| -> Vec<String> {
@@ -13749,8 +13750,8 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
             .collect()
     };
     let calls = db.stub.requests.lock().unwrap().len() - first;
-    // eleven for the migration and the reads, one more for the report stale limit
-    assert_eq!(calls, 13);
+    // twelve for the migration and the reads, one more for the report stale limit
+    assert_eq!(calls, 14);
     assert_eq!(
         sqls(first),
         [
@@ -13791,15 +13792,19 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
         sqls(first + 8),
         ["ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN aib_aliases TEXT NOT NULL DEFAULT '[]'"]
     );
-    // the index alone, before the read
     assert_eq!(
         sqls(first + 9),
+        ["ALTER TABLE claudecat_fleet_sessions_v2 ADD COLUMN on_demand INTEGER NOT NULL DEFAULT 0"]
+    );
+    // the index alone, before the read
+    assert_eq!(
+        sqls(first + 10),
         ["CREATE UNIQUE INDEX IF NOT EXISTS claudecat_fleet_sessions_v2_one_flagship ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1"]
     );
     // the row's own read, then the snapshots -- the same read `fleet` uses -- for the actual
     // columns
     assert_eq!(
-        sqls(first + 11),
+        sqls(first + 12),
         [
             claudecat::fleet_store::CREATE_SQL,
             "SELECT host, updated_at, payload FROM claudecat_fleet ORDER BY host"
@@ -13807,7 +13812,7 @@ fn the_columns_are_added_to_a_table_of_the_old_version_once_and_its_rows_kept() 
     );
     // then the report stale limit, read for the stale/not_told call on each line
     assert_eq!(
-        sqls(first + 12),
+        sqls(first + 13),
         [
             claudecat::fleet_settings::CREATE_SETTINGS_SQL,
             "SELECT value FROM claudecat_fleet_settings WHERE key = ?"
@@ -14301,7 +14306,7 @@ fn a_column_another_machine_added_meanwhile_is_no_error() {
     assert_eq!(code, 0, "{err}");
     let columns = session_columns(&db);
     assert_eq!(
-        &columns[columns.len() - 8..],
+        &columns[columns.len() - 9..],
         [
             "squad",
             "flagship",
@@ -14310,7 +14315,8 @@ fn a_column_another_machine_added_meanwhile_is_no_error() {
             "notify",
             "wake_on",
             "group_name",
-            "aib_aliases"
+            "aib_aliases",
+            "on_demand"
         ]
     );
     assert_eq!(
@@ -15513,11 +15519,15 @@ fn a_table_of_sixteen_columns_gains_the_aib_columns_and_keeps_its_rows() {
     assert_eq!(before.len(), 16, "{before:?}");
     assert!(!before.contains(&"group_name".to_owned()));
     assert!(!before.contains(&"aib_aliases".to_owned()));
-    // reading the list adds both columns, and the old row reads back as no group, no aliases
+    // reading the list adds the three columns, and the old row reads back as no group, no aliases
     let v = listed(&db.stub, &["fleet", "sessions", "--json"]);
     let columns = session_columns(&db);
-    assert_eq!(columns.len(), 18, "{columns:?}");
-    assert_eq!(&columns[16..], ["group_name", "aib_aliases"], "{columns:?}");
+    assert_eq!(columns.len(), 19, "{columns:?}");
+    assert_eq!(
+        &columns[16..],
+        ["group_name", "aib_aliases", "on_demand"],
+        "{columns:?}"
+    );
     assert_eq!(v.len(), 1, "{v:?}");
     assert_eq!(v[0]["session"], "bsrnuc");
     assert_eq!(v[0]["group"], Value::Null);

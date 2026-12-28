@@ -1652,6 +1652,8 @@ pub struct SessionSet {
     pub group: Option<String>,
     /// The further aib names, in the order given.
     pub aib_aliases: Vec<String>,
+    /// Started only when there is something for it.
+    pub on_demand: bool,
     pub disable: bool,
     /// The squad, already held to its rule; `None` puts the row in none.
     pub squad: Option<String>,
@@ -1698,6 +1700,7 @@ pub fn sessions_set(given: SessionSet) -> i32 {
             wake_on: given.wake_on,
             group: given.group,
             aib_aliases: given.aib_aliases,
+            on_demand: given.on_demand,
             enabled: !given.disable,
             updated_at: now(),
             squad: given.squad,
@@ -1788,7 +1791,7 @@ pub fn sessions_set(given: SessionSet) -> i32 {
     // only what was given: a row with the default nudge, no notify, no wake_on, no group and no
     // alias is told as it always was
     let wake = format!(
-        "{}{}{}{}{}",
+        "{}{}{}{}{}{}",
         row.nudge
             .as_deref()
             .map(|n| format!(" nudge='{}'", printable(n)))
@@ -1809,7 +1812,8 @@ pub fn sessions_set(given: SessionSet) -> i32 {
             String::new()
         } else {
             format!(" aib_aliases={}", row.aib_aliases.join(","))
-        }
+        },
+        if row.on_demand { " on_demand=1" } else { "" }
     );
     println!(
         "saved: {} {}{window} start={} dir='{}' name='{}' launcher={} args={} env={} enabled={}{wake}{squad}",
