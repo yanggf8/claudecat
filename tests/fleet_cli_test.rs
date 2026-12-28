@@ -17238,6 +17238,50 @@ fn ops_rollout_requires_explicit_scope_and_full_sha_and_preview_makes_no_calls()
     assert!(rig.ssh_calls().is_empty());
 }
 
+/// The hosts are deployed side by side: each fake one ends only once the other has begun. One that
+/// fails says its step and the build's last words, and does not stop the other.
+#[test]
+fn ops_rollout_deploys_the_hosts_side_by_side_and_says_why_one_failed() {
+    let rig = PatrolRig::new();
+    rig.host("jade", "u@jade");
+    rig.host("onyx", "u@onyx");
+    let sha = "a".repeat(40);
+    write_program(
+        &rig.path_of("bin/git"),
+        &format!("#!/bin/sh\n[ \"$1\" = status ] || echo {sha}\n"),
+    );
+    write_program(
+        &rig.path_of("bin/ssh"),
+        &format!(
+            r#"#!/bin/sh
+case "$*" in *u@jade*) me=jade other=onyx;; *) me=onyx other=jade;; esac
+: > "$HOME/began-$me"
+n=0
+until [ -e "$HOME/began-$other" ]; do
+    n=$((n + 1)); [ $n -lt 200 ] || {{ echo STEP alone; exit 1; }}
+    sleep 0.1
+done
+[ $me = jade ] || {{ echo VERIFIED {sha}; exit 0; }}
+echo STEP gated-build
+echo "SAID error: no space"
+exit 101
+"#
+        ),
+    );
+    let out = rig.run(&["fleet", "rollout", "--all", "--sha", &sha, "--apply"]);
+    assert_eq!(code(&out), 1, "{out:?}");
+    let said = text(&out.stdout);
+    let mut lines: Vec<&str> = said.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            format!("jade native {sha} failed: gated-build (exit status: 101): error: no space"),
+            format!("onyx native {sha} failed: installed, snapshot not verified"),
+        ]
+    );
+}
+
 #[test]
 fn ops_sudo_fixture_receives_exit_without_a_real_password_or_pane() {
     let rig = PatrolRig::new();

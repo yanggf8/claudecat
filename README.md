@@ -363,7 +363,7 @@ claudecat fleet rollout --all --sha "$sha" --apply
 - `wait-or-check-compatible-binary` 會附上原因，例如兩段取樣都發生換頁、PSI 過高、可用記憶體不足，或餘裕不足以預留一次 Cargo 編譯。可等候再查，或評估平台相容的預編譯檔。
 - `unknown` 表示資料不足以判斷。可先在目標機執行 `claudecat fleet push` 再查。預覽不保證此刻能編譯，實際安裝仍由 gate 依當下資源判定。
 
-安裝要求本機乾淨且 HEAD、origin/main 和指定 SHA 相同。每台依序檢查主機名、`~/a/claudecat` 的 main 和乾淨狀態，只做 fast-forward。用 gate 編譯 release，核對暫存程式的版本後原子替換 `~/.cargo/bin/claudecat`，執行 `fleet push` 並讀回完整 SHA。已同版會略過編譯。個別失敗會繼續處理其他主機，最後回非零。編譯失敗時 checkout 可能已前進，原執行檔仍在。安裝後回報失敗不會回滾，修正後可重跑。
+安裝要求本機乾淨且 HEAD、origin/main 和指定 SHA 相同。每台依序檢查主機名、`~/a/claudecat` 的 main 和乾淨狀態，只做 fast-forward。用 gate 編譯 release，核對暫存程式的版本後原子替換 `~/.cargo/bin/claudecat`，執行 `fleet push` 並讀回完整 SHA。已同版會略過編譯。各台同時進行，哪台做完就先印哪台；忙碌的機器最多排隊 10 分鐘等 gate（目標機的舊版還沒有 `gate run --wait` 時不等，直接失敗），單台的部署步驟限時 30 分鐘（不含事後讀回快照核對）。失敗會說停在哪一步，編譯失敗另附紀錄的最後 5 行，每行至多 300 字；逾時只知道逾時，看不出停在哪一步。個別失敗不影響其他主機，最後回非零。編譯失敗時 checkout 可能已前進，原執行檔仍在。安裝後回報失敗不會回滾，修正後可重跑。
 
 - 目標機連不上 GitHub 時加 `--bundle`，傳送本機 main 的 Git bundle。
 - 目標機記憶體不足時，單機可加 `--binary /absolute/path/to/claudecat`。只指定自己信任、平台相容的產物。仍需同步 checkout，傳輸後會比對 SHA256，再執行版本檢查。兩個選項互斥。

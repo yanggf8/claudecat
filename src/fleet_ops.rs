@@ -63,12 +63,17 @@ fn execute(argv: &[String], input: Option<&Path>, secs: u64) -> Result<String, S
     match run_bounded("/bin/sh", &args, Duration::from_secs(secs)) {
         BoundedOutcome::Ran(s, out) if s.success() => Ok(out),
         BoundedOutcome::Ran(s, out) => {
-            let step = out
-                .lines()
-                .filter_map(|s| s.strip_prefix("STEP "))
-                .next_back()
-                .unwrap_or("connect");
-            Err(format!("{} ({s})", crate::fleet_sessions::printable(step)))
+            let last = |mark: &str| {
+                out.lines()
+                    .filter_map(|s| s.strip_prefix(mark))
+                    .map(crate::fleet_sessions::printable)
+                    .collect::<Vec<_>>()
+            };
+            let step = last("STEP ").pop().unwrap_or("connect".into());
+            // The step stays the first word: the diagnosis reads it there.
+            let said = last("SAID ").join(" | ");
+            let colon = if said.is_empty() { "" } else { ": " };
+            Err(format!("{step} ({s}){colon}{said}"))
         }
         _ => Err("timeout or unavailable command; outcome unknown".into()),
     }
@@ -410,7 +415,14 @@ if ! verify "$dst"; then
         chmod 755 "$tmp"
     else
         echo STEP gated-build
-        "$dst" gate run --kind build -- cargo build --release --locked -j 2 >"$lock/build.log" 2>&1 || exit $?
+        # The installed build may be from before --wait.
+        wait=
+        case $("$dst" gate run --help 2>/dev/null) in *--wait*) wait="--wait 10m";; esac
+        "$dst" gate run --kind build $wait -- cargo build --release --locked -j 2 >"$lock/build.log" 2>&1 || {
+            rc=$?
+            tail -n 5 "$lock/build.log" | cut -c 1-300 | sed 's/^/SAID /'
+            exit "$rc"
+        }
         install -m755 target/release/claudecat "$tmp"
         cmp target/release/claudecat "$tmp"
     fi
@@ -428,6 +440,16 @@ echo STEP installed-push
 "$dst" fleet push
 echo "VERIFIED $sha"
 "#;
+
+/// The most one host may take, up to 10 minutes of it waiting for room to build.
+const DEPLOY_SECS: u64 = 1800;
+
+fn shown(result: &Result<String, String>) -> String {
+    match result {
+        Ok(status) => status.clone(),
+        Err(e) => format!("failed: {e}"),
+    }
+}
 
 impl Rollout {
     pub fn run(self) -> i32 {
@@ -501,39 +523,68 @@ impl Rollout {
                 Default::default()
             })
         });
+        let deploy = |row: &HostRow| -> Result<String, String> {
+            if !self.apply {
+                return Ok("preview".into());
+            }
+            let script = format!("sha={sha}\nmethod={method}\ndigest={digest}\n{DEPLOY}");
+            let out = execute(
+                &command(row, row.host == me, &script)?,
+                source.as_deref(),
+                DEPLOY_SECS,
+            )?;
+            if !out.lines().any(|l| l == format!("VERIFIED {sha}")) {
+                return Err("no receipt".into());
+            }
+            let summaries = cmd::summaries(cmd::report_stale_limit_secs)?;
+            if !summaries
+                .iter()
+                .any(|s| s.host == row.host && s.build.as_deref() == Some(&sha))
+            {
+                return Err("installed, snapshot not verified".into());
+            }
+            Ok("verified".into())
+        };
+        if self.apply && !self.json {
+            eprintln!(
+                "rollout: {} at once, each is told when it is done",
+                rows.len()
+            );
+        }
+        // Every host builds for itself, so they go side by side. Each is told as it ends, the
+        // JSON and the findings are in the order of the inventory.
+        let results: Vec<Result<String, String>> = std::thread::scope(|scope| {
+            let running: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let (deploy, sha) = (&deploy, &sha);
+                    scope.spawn(move || {
+                        let result = deploy(row);
+                        if self.apply && !self.json {
+                            println!("{} {method} {sha} {}", row.host, shown(&result));
+                        }
+                        result
+                    })
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|t| {
+                    t.join()
+                        .unwrap_or_else(|_| Err("stopped unexpectedly".into()))
+                })
+                .collect()
+        });
         let mut reports = Vec::new();
         let mut findings = crate::fleet_ilogpipe::Findings::default();
         let mut failed = false;
-        for row in rows {
-            let deploy = || -> Result<String, String> {
-                if !self.apply {
-                    return Ok("preview".into());
-                }
-                let script = format!("sha={sha}\nmethod={method}\ndigest={digest}\n{DEPLOY}");
-                let out = execute(
-                    &command(&row, row.host == me, &script)?,
-                    source.as_deref(),
-                    1200,
-                )?;
-                if !out.lines().any(|l| l == format!("VERIFIED {sha}")) {
-                    return Err("no receipt".into());
-                }
-                let summaries = cmd::summaries(cmd::report_stale_limit_secs)?;
-                if !summaries
-                    .iter()
-                    .any(|s| s.host == row.host && s.build.as_deref() == Some(&sha))
-                {
-                    return Err("installed, snapshot not verified".into());
-                }
-                Ok("verified".into())
-            };
-            let result = deploy();
+        for (row, result) in rows.iter().zip(results) {
             if self.apply {
                 findings.rollout(&row.host, result.as_ref().err().map(String::as_str));
             }
             failed |= result.is_err();
-            let status = result.unwrap_or_else(|e| format!("failed: {e}"));
-            if !self.json {
+            let status = shown(&result);
+            if !self.apply && !self.json {
                 println!("{} {method} {sha} {status}", row.host);
             }
             let mut report = json!({"host":row.host,"method":method,"sha":sha,"status":status});
@@ -676,8 +727,9 @@ mod tests {
             r#"#!/bin/sh
 case "$*" in
  --version) echo old;;
- 'gate run --kind build -- cargo build --release --locked -j 2')
-    test -e "$HOME/allow" || exit 75
+ 'gate run --help') cat "$HOME/help";;
+ "gate run --kind build$(cat "$HOME/given") -- cargo build --release --locked -j 2")
+    test -e "$HOME/allow" || { printf 'one\ntwo\nthree\nfour\nfive\ngate denied (load)\n' >&2; exit 75; }
     mkdir -p target/release
     cp "$HOME/new" target/release/claudecat;;
  *) exit 99;;
@@ -701,8 +753,20 @@ esac
                 .output()
                 .unwrap()
         };
+        // an installed build that does not know --wait yet is asked without it
+        fs::write(home.path().join("help"), "--kind").unwrap();
+        fs::write(home.path().join("given"), "").unwrap();
+        assert_eq!(run().status.code(), Some(75));
+        fs::write(home.path().join("help"), "--kind --wait").unwrap();
+        assert_eq!(run().status.code(), Some(99));
+        fs::write(home.path().join("given"), " --wait 10m").unwrap();
         let first = run();
         assert_eq!(first.status.code(), Some(75), "{first:?}");
+        let said = String::from_utf8_lossy(&first.stdout);
+        assert!(
+            said.ends_with("SAID two\nSAID three\nSAID four\nSAID five\nSAID gate denied (load)\n"),
+            "{said}"
+        );
         assert_eq!(repo(&dir, &["rev-parse", "HEAD"]), sha);
         assert!(fs::read_to_string(&dst).unwrap().contains("echo old"));
         fs::write(home.path().join("allow"), "").unwrap();
@@ -713,6 +777,18 @@ esac
             fs::read(&dst).unwrap(),
             fs::read(home.path().join("new")).unwrap()
         );
+    }
+
+    #[test]
+    fn a_failure_names_its_step_first_and_then_what_was_said() {
+        let of = |script: &str| {
+            execute(&["/bin/sh".into(), "-c".into(), script.into()], None, 3).unwrap_err()
+        };
+        assert_eq!(
+            of("echo STEP a; echo STEP b; echo other; echo SAID x; echo SAID y; exit 9"),
+            "b (exit status: 9): x | y"
+        );
+        assert_eq!(of("exit 255"), "connect (exit status: 255)");
     }
 
     #[test]
