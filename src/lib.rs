@@ -27,6 +27,7 @@ pub mod fleet_return;
 pub mod fleet_role_cmd;
 pub mod fleet_roles;
 pub mod fleet_sessions;
+pub mod fleet_sessions_edit;
 pub mod fleet_settings;
 mod fleet_ssh_config;
 mod fleet_ssh_health;

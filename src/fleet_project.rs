@@ -522,6 +522,7 @@ mod tests {
             updated_at: None,
             squad: squad.map(str::to_owned),
             flagship: false,
+            squad_unread: false,
             state: "ok",
             reason: None,
         }

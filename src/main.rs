@@ -258,7 +258,7 @@ enum FleetAction {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum SessionsAction {
-    /// Create or replace one desired session (replacing every field of an existing row)
+    /// Create or replace one desired session (replacing every field of an existing row; to change some of them use `edit`)
     Set {
         /// Host the session runs on (`.` is this machine)
         host: String,
@@ -309,6 +309,14 @@ enum SessionsAction {
         /// The row is its squad's flagship (one per squad); needs --squad
         #[arg(long, requires = "squad")]
         flagship: bool,
+    },
+    /// Change some fields of an existing session and keep the rest; the change is only shown unless --apply
+    Edit {
+        /// Host the session runs on (`.` is this machine)
+        host: String,
+        session: String,
+        #[command(flatten)]
+        edit: Box<claudecat::fleet_sessions_edit::Changes>,
     },
     /// Stop starting a session automatically (a session running now is not stopped)
     Rm {
@@ -1079,6 +1087,17 @@ fn main() {
                     squad,
                     flagship,
                 }),
+                Some(SessionsAction::Edit {
+                    host: target,
+                    session,
+                    edit,
+                }) => claudecat::fleet_sessions_edit::sessions_edit(
+                    host.as_deref(),
+                    squad_filter.as_deref(),
+                    &target,
+                    &session,
+                    &edit,
+                ),
                 Some(SessionsAction::Rm {
                     host: target,
                     session,

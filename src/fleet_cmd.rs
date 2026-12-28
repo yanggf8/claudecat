@@ -1822,7 +1822,7 @@ pub fn sessions_set(given: SessionSet) -> i32 {
 }
 
 /// Why `set` refuses a second flagship of `squad`: the one it has, and what to do first.
-fn flagship_taken(what: &str, squad: &str, host: &str, session: &str) -> String {
+pub(crate) fn flagship_taken(what: &str, squad: &str, host: &str, session: &str) -> String {
     let (host, session) = (printable(host), printable(session));
     format!(
         "fleet {what}: squad {squad} already has a flagship: {host}/{session}; make that row a member first (`claudecat fleet sessions set {host} {session} … --squad {squad}` without --flagship), then set this one"
@@ -1832,7 +1832,7 @@ fn flagship_taken(what: &str, squad: &str, host: &str, session: &str) -> String 
 /// The `--host` and `--squad` of the listing, given before `rm` or `restart`: each only narrows
 /// the listing, so each is refused before anything is read, sent or typed — the refusal `set`
 /// makes (`sessions_set`), said for the subcommand it was given to.
-fn refuse_session_filters(
+pub(crate) fn refuse_session_filters(
     sub: &str,
     filter: Option<&str>,
     squad_filter: Option<&str>,

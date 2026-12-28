@@ -22748,3 +22748,415 @@ fn bad_owner_is_usage_exit_2() {
         assert_eq!(out.status.code(), Some(2), "{args:?}: {said}");
     }
 }
+
+/// `fleet sessions edit gpu s <extra>`: exit code, stdout, stderr.
+fn edit_in(db: &Sqlited, session: &str, extra: &[&str]) -> (i32, String, String) {
+    let mut args = vec!["fleet", "sessions", "edit", "gpu", session];
+    args.extend_from_slice(extra);
+    let o = run(&db.stub, &args);
+    (
+        o.status.code().unwrap_or(-1),
+        text(&o.stdout),
+        text(&o.stderr),
+    )
+}
+
+/// A row with every field given, for `edit` to leave alone.
+fn full_row(db: &Sqlited, session: &str) {
+    let given = [
+        "--window",
+        "claude",
+        "--start",
+        "resume",
+        "--arg",
+        "--remote-control",
+        "rc",
+        "--arg",
+        "--model",
+        "old",
+        "--env",
+        "NO_COLOR=1",
+        "--env",
+        "API_TOKEN=first-value",
+        "--nudge",
+        "go on",
+        "--notify",
+        "aib:b:n",
+        "--wake-on",
+        "aib:b:w",
+        "--group",
+        "grp",
+        "--aib-alias",
+        "one",
+        "--aib-alias",
+        "two",
+        "--squad",
+        "tools",
+        "--flagship",
+    ];
+    let (code, _, err) = set_in(db, "gpu", session, &given);
+    assert_eq!(code, 0, "{err}");
+}
+
+/// The one listed row `session`, as the JSON has it.
+fn listed_row(db: &Sqlited, session: &str) -> Value {
+    listed(&db.stub, &["fleet", "sessions", "--json"])
+        .into_iter()
+        .find(|r| r["session"] == session)
+        .unwrap()
+}
+
+/// The stored cells of a row, but for `updated_at`: also what the listing masks.
+fn cells_of(db: &Sqlited, session: &str) -> Vec<String> {
+    db.conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT json_array(window, dir, name, start, launcher, args, enabled, squad, flagship, env, nudge, notify, wake_on, group_name, aib_aliases) FROM claudecat_fleet_sessions_v2 WHERE session = ?",
+            [session],
+            |r| r.get::<_, String>(0),
+        )
+        .map(|text| {
+            serde_json::from_str::<Vec<Value>>(&text)
+                .unwrap()
+                .iter()
+                .map(Value::to_string)
+                .collect()
+        })
+        .unwrap()
+}
+
+/// `edit` shows the change and writes nothing; with `--apply` it writes that field and every other
+/// one stays, the flagship, the aliases and a masked env value included.
+#[test]
+fn sessions_edit_changes_what_is_given_and_keeps_the_rest() {
+    let db = sqlited();
+    full_row(&db, "s");
+    let before = cells_of(&db, "s");
+    let shown = "  args: [\"--remote-control\",\"rc\",\"--model\",\"old\"] -> [\"--remote-control\",\"rc\",\"--model\",\"new\"]\n";
+    let (code, out, err) = edit_in(&db, "s", &["--model", "new"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with(&format!("would change: gpu s\n{shown}")),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("nothing is written; give --apply to write it\n"),
+        "{out}"
+    );
+    assert_eq!(cells_of(&db, "s"), before);
+
+    let (code, out, err) = edit_in(&db, "s", &["--model", "new", "--apply"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with(&format!("change: gpu s\n{shown}")), "{out}");
+    assert!(out.contains("saved: gpu s\n"), "{out}");
+    assert!(out.contains("not checked: whether gpu"), "{out}");
+    let mut wanted = before.clone();
+    wanted[5] = json!("[\"--remote-control\",\"rc\",\"--model\",\"new\"]").to_string();
+    assert_eq!(cells_of(&db, "s"), wanted);
+
+    // the same again: nothing to change, nothing sent to be written
+    let (code, out, _) = edit_in(&db, "s", &["--model", "new", "--apply"]);
+    assert_eq!((code, out.as_str()), (0, "no change: gpu s\n"));
+}
+
+/// Every option reaches its own field, and `--clear` empties the ones a row may be without.
+#[test]
+fn sessions_edit_reaches_every_field() {
+    let db = sqlited();
+    full_row(&db, "s");
+    let given = [
+        "--dir",
+        "/srv/new",
+        "--name",
+        "m",
+        "--window",
+        "w2",
+        "--start",
+        "new",
+        "--launcher",
+        "zcode",
+        "--arg",
+        "--effort",
+        "high",
+        "--rm-arg",
+        "--remote-control",
+        "--env",
+        "API_TOKEN=second-value",
+        "--rm-env",
+        "NO_COLOR",
+        "--nudge",
+        "on",
+        "--notify",
+        "aib:b:n2",
+        "--wake-on",
+        "aib:b:w2",
+        "--group",
+        "g2",
+        "--aib-alias",
+        "three",
+        "--disable",
+        "--no-flagship",
+        "--apply",
+    ];
+    let (code, out, err) = edit_in(&db, "s", &given);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !out.contains("second-value") && !out.contains("first-value"),
+        "{out}"
+    );
+    assert!(out.contains("  env: "), "{out}");
+    let text = |s: &str| json!(s).to_string();
+    assert_eq!(
+        cells_of(&db, "s"),
+        [
+            text("w2"),
+            text("/srv/new"),
+            text("m"),
+            text("new"),
+            text("zcode"),
+            text("[\"--model\",\"old\",\"--effort\",\"high\"]"),
+            "0".into(),
+            text("tools"),
+            "0".into(),
+            text("{\"API_TOKEN\":\"second-value\"}"),
+            text("on"),
+            text("aib:b:n2"),
+            text("aib:b:w2"),
+            text("g2"),
+            text("[\"three\"]"),
+        ]
+    );
+    let cleared = [
+        "--clear",
+        "window",
+        "--clear",
+        "nudge",
+        "--clear",
+        "notify",
+        "--clear",
+        "wake-on",
+        "--clear",
+        "group",
+        "--clear",
+        "aib-alias",
+        "--clear",
+        "squad",
+        "--enable",
+        "--apply",
+    ];
+    let (code, _, err) = edit_in(&db, "s", &cleared);
+    assert_eq!(code, 0, "{err}");
+    let row = listed_row(&db, "s");
+    for field in ["window", "nudge", "notify", "wake_on", "group", "squad"] {
+        assert_eq!(row[field], Value::Null, "{field}: {row}");
+    }
+    assert_eq!(row["aib_aliases"], json!([]));
+    assert_eq!(row["enabled"], json!(true));
+}
+
+/// A masked env value that changes is told as a change, without either value.
+#[test]
+fn sessions_edit_tells_a_masked_change() {
+    let db = sqlited();
+    full_row(&db, "s");
+    let both = [
+        "--env",
+        "API_TOKEN=other-value",
+        "--env",
+        "NO_COLOR=0",
+        "--apply",
+    ];
+    let (code, out, err) = edit_in(&db, "s", &both);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\"NO_COLOR\":\"0\""), "{out}");
+    assert!(
+        out.contains("  env, not shown: a value -> another value (API_TOKEN)\n"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("first-value") && !out.contains("other-value"),
+        "{out}"
+    );
+    assert!(cells_of(&db, "s")[9].contains("other-value"));
+}
+
+/// What cannot be meant is refused with nothing written.
+#[test]
+fn sessions_edit_refuses_what_it_cannot_do() {
+    let db = sqlited();
+    full_row(&db, "s");
+    let twice = ["--arg", "--add-dir", "/a", "--arg", "--add-dir", "/b"];
+    let (code, _, err) = set_in(&db, "gpu", "t", &twice);
+    assert_eq!(code, 0, "{err}");
+    let before = (cells_of(&db, "s"), cells_of(&db, "t"));
+    for (session, args, said) in [
+        (
+            "s",
+            &["--rm-arg", "--effort"][..],
+            "the row has no flag --effort",
+        ),
+        ("s", &["--rm-env", "NONE"], "the row has no env key `NONE`"),
+        (
+            "s",
+            &["--env", "A=1", "--rm-env", "A"],
+            "env key `A` is both given and removed",
+        ),
+        (
+            "s",
+            &["--model", "a", "--arg", "--model", "b"],
+            "the flag --model is named twice",
+        ),
+        (
+            "s",
+            &["--group", "g", "--clear", "group"],
+            "--group is both given and cleared",
+        ),
+        (
+            "s",
+            &["--aib-alias", "g", "--clear", "aib-alias"],
+            "--aib-alias is both given and cleared",
+        ),
+        ("s", &["--model=-x"], "args value must not start with -"),
+        (
+            "s",
+            &["--dir", "/srv/t"],
+            "is already session `t`'s directory",
+        ),
+        (
+            "t",
+            &["--arg", "--add-dir", "/c"],
+            "the row has the flag --add-dir 2 times",
+        ),
+        ("t", &["--flagship"], "--flagship needs a squad"),
+        (
+            "t",
+            &["--squad", "tools", "--flagship"],
+            "squad tools already has a flagship: gpu/s",
+        ),
+        ("none", &["--model", "x"], "no session none on host gpu"),
+    ] {
+        let mut args = args.to_vec();
+        args.push("--apply");
+        let (code, out, err) = edit_in(&db, session, &args);
+        assert_eq!(code, 1, "{args:?}: {out}");
+        assert!(err.contains(said), "{args:?}: {err}");
+        assert!(out.is_empty(), "{args:?}: {out}");
+    }
+    let o = run(
+        &db.stub,
+        &["fleet", "sessions", "--host", "gpu", "edit", "gpu", "s"],
+    );
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!((cells_of(&db, "s"), cells_of(&db, "t")), before);
+}
+
+/// A cell that cannot be read reads as none given: written back, it would be lost with nobody told.
+#[test]
+fn sessions_edit_refuses_a_row_it_cannot_read_whole() {
+    for (column, said) in [
+        ("nudge", "nudge is not text"),
+        ("squad", "its squad or flagship cannot be read"),
+        ("flagship", "its squad or flagship cannot be read"),
+    ] {
+        let db = sqlited();
+        full_row(&db, "s");
+        let sql = format!("UPDATE claudecat_fleet_sessions_v2 SET {column} = x'0102'");
+        db.conn.lock().unwrap().execute(&sql, []).unwrap();
+        let (code, out, err) = edit_in(&db, "s", &["--model", "new", "--apply"]);
+        assert_eq!(code, 1, "{column}: {out}");
+        assert!(err.contains(said), "{column}: {err}");
+        let sql = format!(
+            "SELECT {column} = x'0102' AND args LIKE '%old%' FROM claudecat_fleet_sessions_v2"
+        );
+        let kept: bool = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(&sql, [], |r| r.get(0))
+            .unwrap();
+        assert!(kept, "{column}");
+    }
+}
+
+/// A flagship moved to another squad is a member there: that squad may have its own.
+#[test]
+fn sessions_edit_moves_a_flagship_as_a_member() {
+    let db = sqlited();
+    full_row(&db, "s");
+    let (code, out, err) = edit_in(&db, "s", &["--squad", "other", "--apply"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.contains("  squad: 'tools' -> 'other'\n  flagship: 1 -> 0\n"),
+        "{out}"
+    );
+    let row = listed_row(&db, "s");
+    assert_eq!(
+        (&row["squad"], &row["flagship"]),
+        (&json!("other"), &json!(false))
+    );
+}
+
+/// A row written by somebody else between the reading and the writing is not overwritten, and one
+/// removed meanwhile is not made again.
+#[test]
+fn sessions_edit_does_not_overwrite_a_change_made_meanwhile() {
+    for meanwhile in [
+        "UPDATE claudecat_fleet_sessions_v2 SET name = 'theirs', updated_at = '2026-01-01T00:00:00Z'",
+        "DELETE FROM claudecat_fleet_sessions_v2",
+    ] {
+        let armed = Arc::new(Mutex::new(false));
+        let on = Arc::clone(&armed);
+        let db = store_with(move |conn, body| {
+            // after the row was read
+            if body.to_string().contains("FROM claudecat_fleet_sessions_v2 WHERE host = ?")
+                && std::mem::take(&mut *on.lock().unwrap())
+            {
+                conn.execute(meanwhile, []).unwrap();
+            }
+        });
+        full_row(&db, "s");
+        *armed.lock().unwrap() = true;
+        let (code, out, err) = edit_in(&db, "s", &["--model", "new", "--apply"]);
+        assert_eq!(code, 1, "{out}");
+        assert!(err.contains("was changed or removed meanwhile"), "{err}");
+        assert!(!out.contains("saved: "), "{out}");
+        let names: Vec<Value> = listed(&db.stub, &["fleet", "sessions", "--json"])
+            .iter()
+            .map(|r| r["name"].clone())
+            .collect();
+        let left = if meanwhile.starts_with("UPDATE") {
+            vec![json!("theirs")]
+        } else {
+            vec![]
+        };
+        assert_eq!(names, left);
+    }
+}
+
+/// On the row's own machine its allowlist is asked, and a row it would not start is told of.
+#[test]
+fn sessions_edit_warns_of_a_row_this_machine_would_not_start() {
+    let db = sqlited();
+    let o = run(
+        &db.stub,
+        &[
+            "fleet", "sessions", "set", ".", "s", "--dir", "/srv/s", "--name", "n",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let edit = |flag: &[&str]| {
+        let mut args = vec!["fleet", "sessions", "edit", ".", "s"];
+        args.extend_from_slice(flag);
+        let o = run(&db.stub, &args);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+        assert!(!text(&o.stdout).contains("not checked"));
+        text(&o.stderr)
+    };
+    let err = edit(&["--launcher", "zcode"]);
+    assert!(
+        err.contains("this machine would not start the row: launcher `zcode`"),
+        "{err}"
+    );
+    assert_eq!(edit(&["--start", "new"]), "");
+}

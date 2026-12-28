@@ -71,6 +71,9 @@ pub const DOUBLE_FLAGSHIPS_SQL: &str = "SELECT squad, host, session FROM claudec
 /// binary from before env, and the row's env; for one from before wake_on, and the row's
 /// wake_on; for one from before the group and the aliases, and the row's own).
 pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (host, session, window, dir, name, start, launcher, args, enabled, updated_at, squad, flagship, env, nudge, notify, wake_on, group_name, aib_aliases) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host, session) DO UPDATE SET window = excluded.window, dir = excluded.dir, name = excluded.name, start = excluded.start, launcher = excluded.launcher, args = excluded.args, enabled = excluded.enabled, updated_at = excluded.updated_at, squad = excluded.squad, flagship = excluded.flagship, env = excluded.env, nudge = excluded.nudge, notify = excluded.notify, wake_on = excluded.wake_on, group_name = excluded.group_name, aib_aliases = excluded.aib_aliases";
+/// One existing row rewritten, only while it still is what was read: `updated_at` last. A row that
+/// was changed or removed since is not touched, and none is made.
+pub const UPDATE_SESSION_SQL: &str = "UPDATE claudecat_fleet_sessions_v2 SET window = ?3, dir = ?4, name = ?5, start = ?6, launcher = ?7, args = ?8, enabled = ?9, updated_at = ?10, squad = ?11, flagship = ?12, env = ?13, nudge = ?14, notify = ?15, wake_on = ?16, group_name = ?17, aib_aliases = ?18 WHERE host = ?1 AND session = ?2 AND updated_at = ?19";
 /// What `fleet sessions` and `fleet` read: the rows with their env, nudge, notify, wake_on and
 /// squad, and their aib group and aliases. `fleet ensure` keeps reading `SESSION_CELLS_OF_HOST_SQL`, with the squad but without the flagship: a squad
 /// decides nothing there beyond naming whose coordinator a board read is mirrored into. The env, nudge and notify sit at the cells after `updated_at`, where
@@ -253,6 +256,10 @@ pub struct Listed {
     pub squad: Option<String>,
     /// Whether the row is its squad's flagship.
     pub flagship: bool,
+    /// Whether the squad or the flagship could not be read, and so reads as none here. It makes no
+    /// row invalid, but who writes the row back must know.
+    #[serde(skip)]
+    pub squad_unread: bool,
     /// `ok`, or `invalid`: never used, and reported.
     pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -281,6 +288,7 @@ impl Listed {
             updated_at: Some(row.updated_at.clone()),
             squad: row.squad.clone(),
             flagship: false,
+            squad_unread: false,
             state: "invalid",
             reason: None,
         }
@@ -547,46 +555,51 @@ impl ListedHost {
 pub fn upsert_session_request(row: &SessionRow, membership: &Membership) -> Value {
     json!({"type": "execute", "stmt": {
         "sql": UPSERT_SESSION_SQL,
-        "args": [
-            text_arg(&row.host),
-            text_arg(&row.session),
-            row.window
-                .as_deref()
-                .map(text_arg)
-                .unwrap_or_else(|| json!({"type": "null"})),
-            text_arg(&row.dir),
-            text_arg(&row.name),
-            text_arg(row.start.as_str()),
-            text_arg(&row.launcher),
-            text_arg(&serde_json::to_string(&row.args).unwrap_or_else(|_| "[]".into())),
-            int_arg(i64::from(u8::from(row.enabled))),
-            text_arg(&row.updated_at),
-            membership
-                .squad
-                .as_deref()
-                .map(text_arg)
-                .unwrap_or_else(|| json!({"type": "null"})),
-            int_arg(i64::from(u8::from(membership.flagship))),
-            text_arg(&serde_json::to_string(&row.env).unwrap_or_else(|_| "{}".into())),
-            row.nudge
-                .as_deref()
-                .map(text_arg)
-                .unwrap_or_else(|| json!({"type": "null"})),
-            row.notify
-                .as_deref()
-                .map(text_arg)
-                .unwrap_or_else(|| json!({"type": "null"})),
-            row.wake_on
-                .as_deref()
-                .map(text_arg)
-                .unwrap_or_else(|| json!({"type": "null"})),
-            row.group
-                .as_deref()
-                .map(text_arg)
-                .unwrap_or_else(|| json!({"type": "null"})),
-            text_arg(&serde_json::to_string(&row.aib_aliases).unwrap_or_else(|_| "[]".into())),
-        ],
+        "args": session_args(row, membership),
     }})
+}
+
+/// The values of a row in the order of its columns, for the statements that write it.
+fn session_args(row: &SessionRow, membership: &Membership) -> Vec<Value> {
+    vec![
+        text_arg(&row.host),
+        text_arg(&row.session),
+        row.window
+            .as_deref()
+            .map(text_arg)
+            .unwrap_or_else(|| json!({"type": "null"})),
+        text_arg(&row.dir),
+        text_arg(&row.name),
+        text_arg(row.start.as_str()),
+        text_arg(&row.launcher),
+        text_arg(&serde_json::to_string(&row.args).unwrap_or_else(|_| "[]".into())),
+        int_arg(i64::from(u8::from(row.enabled))),
+        text_arg(&row.updated_at),
+        membership
+            .squad
+            .as_deref()
+            .map(text_arg)
+            .unwrap_or_else(|| json!({"type": "null"})),
+        int_arg(i64::from(u8::from(membership.flagship))),
+        text_arg(&serde_json::to_string(&row.env).unwrap_or_else(|_| "{}".into())),
+        row.nudge
+            .as_deref()
+            .map(text_arg)
+            .unwrap_or_else(|| json!({"type": "null"})),
+        row.notify
+            .as_deref()
+            .map(text_arg)
+            .unwrap_or_else(|| json!({"type": "null"})),
+        row.wake_on
+            .as_deref()
+            .map(text_arg)
+            .unwrap_or_else(|| json!({"type": "null"})),
+        row.group
+            .as_deref()
+            .map(text_arg)
+            .unwrap_or_else(|| json!({"type": "null"})),
+        text_arg(&serde_json::to_string(&row.aib_aliases).unwrap_or_else(|_| "[]".into())),
+    ]
 }
 
 pub fn upsert_host_request(row: &HostRow) -> Value {
@@ -800,8 +813,10 @@ fn read_session_row(row: &Value) -> Listed {
         updated_at: text(9),
         squad: text(13),
         flagship: cells[14] == Cell::Integer(1),
+        squad_unread: !matches!(cells[13], Cell::Text(_) | Cell::Null | Cell::Missing)
+            || !matches!(cells[14], Cell::Integer(0 | 1) | Cell::Missing),
         state: "invalid",
-        reason: (!clauses.is_empty()).then(|| format!("cannot be read: {}", clauses.join("; "))),
+        reason: (!clauses.is_empty()).then(|| format!("{CANNOT_BE_READ}{}", clauses.join("; "))),
     }
 }
 
@@ -1135,6 +1150,21 @@ impl<H: Http> Store<'_, H> {
     }
 
     /// Delete one desired session; `Ok(false)` when there was no such row.
+    /// Rewrite the existing row (its host and session) if it was last written at `read_at`;
+    /// whether it was.
+    pub fn update_session(
+        &self,
+        row: &SessionRow,
+        membership: &Membership,
+        read_at: &str,
+    ) -> Result<bool, String> {
+        self.sessions_ready()?;
+        let mut args = session_args(row, membership);
+        args.push(text_arg(read_at));
+        let update = json!({"type": "execute", "stmt": {"sql": UPDATE_SESSION_SQL, "args": args}});
+        Ok(affected_rows(&self.pipeline(vec![update])?[0])? > 0)
+    }
+
     pub fn remove_session(&self, host: &str, session: &str) -> Result<bool, String> {
         let delete = json!({"type": "execute", "stmt": {
             "sql": DELETE_SESSION_SQL, "args": [text_arg(host), text_arg(session)],
@@ -1885,6 +1915,9 @@ pub fn pane_command(shell: Shell, row: &SessionRow, home: &str) -> Result<String
     };
     Ok(line)
 }
+
+/// How the `reason` of a row begins that has a cell this build could not read.
+pub const CANNOT_BE_READ: &str = "cannot be read: ";
 
 /// What stands for a value that is not shown.
 pub const MASKED: &str = "***";
@@ -4212,6 +4245,7 @@ mod tests {
             updated_at: Some("2026-11-28T00:00:00Z".into()),
             squad: None,
             flagship: false,
+            squad_unread: false,
             state: "invalid",
             reason: Some("launcher must be a bare name of A-Z a-z 0-9 _ -".into()),
         };
@@ -4234,6 +4268,7 @@ mod tests {
             updated_at: None,
             squad: None,
             flagship: false,
+            squad_unread: false,
             state: "invalid",
             reason: Some(
                 "cannot be read: name, start, launcher, args, updated_at are missing; enabled is missing"
