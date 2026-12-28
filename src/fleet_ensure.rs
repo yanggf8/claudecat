@@ -2072,14 +2072,14 @@ fn still_starting(env: &Env, made: Option<u64>) -> bool {
     made.is_some_and(|made| env.clock.now().saturating_sub(made) < env.timing.pane_start.as_secs())
 }
 
-/// `new-session -d -s <session> -c <dir>` when the session is not there, then
-/// `new-window -d -t <$id> -n <window> -c <dir>` for a row that names a window the session
-/// has not. Both may start a server, so both go through the scope.
+/// `new-session -d -s <session> -c <dir>` when the session is not there, and
+/// `new-window -d -t <$id> -n <window> -c <dir>` for a row that names a window a session of
+/// several has not. Both may start a server, so both go through the scope.
 ///
 /// A session that is already there with exactly one window and none of the row's name — its
 /// claude exited and tmux renamed the window after the shell (`zsh` for `claude`) — has
 /// that one window renamed to the row's name and reused, not a second empty window beside
-/// it. With several windows nothing is guessed among them: the named window is created,
+/// it. So is the first window of a session made here. With several windows nothing is guessed among them: the named window is created,
 /// as before.
 ///
 /// A codex in the session keeps its window from being taken over (the named one is created).
@@ -2087,32 +2087,27 @@ fn still_starting(env: &Env, made: Option<u64>) -> bool {
 /// done: the reading that follows finds it there (`Judged::WrongWindow`).
 fn create_target(env: &Env, row: &SessionRow) -> Result<(), String> {
     let dir = expand(&row.dir, &env.home);
-    let panes = env.tmux.panes()?;
-    let existed = panes.iter().any(|p| p.session == row.session);
-    let session_id = match panes.iter().find(|p| p.session == row.session) {
-        Some(pane) => pane.session_id.clone(),
-        None => {
-            env.tmux.start_session(&row.session, &dir)?;
-            let Some(pane) = env
-                .tmux
-                .panes()?
-                .into_iter()
-                .find(|p| p.session == row.session)
-            else {
-                return Err(format!(
-                    "session `{}` was not created",
-                    printable(&row.session)
-                ));
-            };
-            pane.session_id.clone()
-        }
+    let mut panes = env.tmux.panes()?;
+    if !panes.iter().any(|p| p.session == row.session) {
+        env.tmux.start_session(&row.session, &dir)?;
+        panes = env.tmux.panes()?;
+    }
+    let Some(session_id) = panes
+        .iter()
+        .find(|p| p.session == row.session)
+        .map(|p| p.session_id.clone())
+    else {
+        return Err(format!(
+            "session `{}` was not created",
+            printable(&row.session)
+        ));
     };
     if let Some(window) = &row.window {
-        let named = existed
-            && panes
-                .iter()
-                .any(|p| p.session == row.session && p.window == *window);
-        // the session's one window, by id, where there is exactly one
+        let named = panes
+            .iter()
+            .any(|p| p.session == row.session && p.window == *window);
+        // the session's one window, by id, where there is exactly one: also that of a session
+        // made just now, which would else stay in front, empty, beside the row's (#49)
         let mut windows: Vec<&str> = panes
             .iter()
             .filter(|p| p.session == row.session)
@@ -2129,7 +2124,7 @@ fn create_target(env: &Env, row: &SessionRow) -> Result<(), String> {
         let claude = panes
             .iter()
             .any(|p| p.session == row.session && procs.has_claude_below(p.pane_pid));
-        match (existed && !named, windows.as_slice()) {
+        match (!named, windows.as_slice()) {
             (true, [_]) if claude => {}
             (true, [only]) if !codex => env.tmux.rename_window(only, window)?,
             _ if !named => env.tmux.new_window(&session_id, window, &dir)?,
@@ -5796,6 +5791,24 @@ mod tests {
             ("claude", "$1")
         );
         assert_eq!(h.w.panes.borrow().len(), 2, "no window was created");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_first_window_of_a_new_session_is_the_rows() {
+        let h = H::new();
+        let rows = vec![with(cells("bsr", "~/w"), 2, text("claude"))];
+        h.push(rows.clone());
+        let (code, said) = h.run(&Opts::default());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(!h.w.calls().iter().any(|c| c.starts_with("new-window")));
+        let panes = h.w.panes.borrow();
+        let windows: Vec<&str> = panes.iter().map(|p| p.window.as_str()).collect();
+        assert_eq!(windows, ["claude"]);
+        assert_eq!(
+            h.w.sent(),
+            [("%1".to_owned(), expected(&h, &rows[0], "bash"))]
+        );
     }
 
     #[cfg(target_os = "linux")]

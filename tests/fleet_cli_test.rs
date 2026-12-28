@@ -9254,6 +9254,42 @@ fn a_tmux_server_with_no_session_is_no_panes_and_the_rows_are_started() {
     );
 }
 
+/// A session made for a row that names its window has that window alone, and shows it (#49).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_made_for_a_named_window_has_no_empty_one_beside_it() {
+    let Some(tmux) = real_tmux() else {
+        eprintln!("SKIP: tmux is not installed");
+        return;
+    };
+    let rig = Rig::new(&tmux);
+    let _server = Server::guard(&rig);
+    rig.tmux_ok(&["start-server", ";", "set-option", "-g", "exit-empty", "off"]);
+    let dir = rig.path_of("w");
+    std::fs::create_dir_all(&dir).unwrap();
+    rig.row("bsr", &dir.to_string_lossy(), "claude");
+    exec(
+        &rig.db,
+        "UPDATE claudecat_fleet_sessions_v2 SET window = 'claude'",
+    );
+    for state in ["started", "ok"] {
+        let (code, said, err) = rig.ensure(&[]);
+        assert_eq!(
+            (code, state_of(&line_of(&said, "bsr/claude"))),
+            (0, state),
+            "{said:?} {err}"
+        );
+        let windows = rig.tmux_ok(&[
+            "list-windows",
+            "-t",
+            "=bsr",
+            "-F",
+            "#{window_name} #{window_active}",
+        ]);
+        assert_eq!(windows.trim(), "claude 1", "{said:?}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn an_ensure_that_is_not_boot_does_nothing_until_the_boot_is_done() {
