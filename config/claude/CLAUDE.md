@@ -21,6 +21,12 @@ Do small and medium work yourself. Use an agent when the work is large and self-
 - Broad code search → `Explore`
 - A second, independent read by Gemini → `agy-reviewer`
 
+### Handing work to another CLI (codex, sonnet, glm, muse)
+
+- Use `llm4cc run start --as ENGINE --role implement|review|play --task FILE --dir DIR --eta 25m [--on HOST|auto]`, then `llm4cc run wait RUN` and `llm4cc run result RUN`. It waits by itself while the machine is busy; `--on auto` picks a host that has the engine and the same clean commit in DIR (write DIR with `~`). Take the `--eta` it suggests unless this job is clearly larger or smaller.
+- A project with its own dispatch script keeps it and wraps it: `llm4cc run track … -- <command>`. That does not wait for room, so the script does (`claudecat gate run`).
+- The CLI that gets the work runs builds and tests through `claudecat gate run --kind build|test --wait 8m -- <command>`. Options: `llm4cc run --help`.
+
 ## Development Workflows
 
 ### Server Management
