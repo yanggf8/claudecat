@@ -4169,7 +4169,7 @@ fn sessions_set_nudge_and_notify_round_trip_show_and_are_checked() {
     assert_eq!(of("waker")["nudge"], "carry on; $HOME");
     assert_eq!(of("waker")["notify"], "aib:claude-code:NUC,mgpu");
     // the table: NUDGE is `default` for none, the text otherwise; NOTIFY and WAKE_ON `-` for none
-    let o = run(&db.stub, &["fleet", "sessions"]);
+    let o = run(&db.stub, &["fleet", "sessions", "--wide"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let lines: Vec<String> = text(&o.stdout)
         .lines()
@@ -4274,7 +4274,7 @@ fn sessions_set_wake_on_round_trips_shows_and_is_checked_as_a_notify_is() {
     assert_eq!(of("plain")["wake_on"], Value::Null);
     assert_eq!(of("reader")["wake_on"], "aib:claude-code:catgpu,NUC");
     // the table: WAKE_ON `-` for none, the text otherwise
-    let o = run(&db.stub, &["fleet", "sessions"]);
+    let o = run(&db.stub, &["fleet", "sessions", "--wide"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let lines: Vec<String> = text(&o.stdout)
         .lines()
@@ -4634,7 +4634,7 @@ fn set_warns_when_no_machine_has_pushed_under_the_host() {
 #[test]
 fn sessions_reports_every_row_and_says_why_one_is_invalid() {
     let db = sqlited();
-    run(&db.stub, &["fleet", "sessions"]);
+    run(&db.stub, &["fleet", "sessions", "--wide"]);
     exec(
         &db,
         "INSERT INTO claudecat_fleet_sessions_v2 (host, session, dir, name, start, launcher, args, enabled, updated_at) VALUES \
@@ -4646,7 +4646,7 @@ fn sessions_reports_every_row_and_says_why_one_is_invalid() {
          ('gpu', 'attach', '~/c/u', 'n', 'attach', 'claude', '[]', 1, '2026-11-28T00:00:00Z'), \
          ('gpu', 'off', '~/c/t', 'n', 'resume', 'claude', '[]', 0, '2026-11-28T00:00:00Z')",
     );
-    let o = run(&db.stub, &["fleet", "sessions"]);
+    let o = run(&db.stub, &["fleet", "sessions", "--wide"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let lines: Vec<String> = text(&o.stdout).lines().map(squeeze).collect();
     assert_eq!(
@@ -4843,7 +4843,7 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
     );
     // the table: the row's validity under ROW, the actual state after it, and the claude beyond
     // the list as an extra line of its host
-    let o = run(&db.stub, &["fleet", "sessions"]);
+    let o = run(&db.stub, &["fleet", "sessions", "--wide"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(
         text(&o.stdout).lines().map(squeeze).collect::<Vec<_>>(),
@@ -4944,7 +4944,7 @@ fn sessions_listing_says_whether_a_mac_claude_runs_below_the_session() {
     push_snapshot(&db, &mac("mac-mute", Some(false), vec![]));
     push_snapshot(&db, &mac("mac-old", None, vec![session(777, "bsr")]));
 
-    let o = run(&db.stub, &["fleet", "sessions"]);
+    let o = run(&db.stub, &["fleet", "sessions", "--wide"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let out = text(&o.stdout);
     let shown = |host: &str| {
@@ -5027,7 +5027,7 @@ fn sessions_listing_without_readable_snapshots_warns_once_and_shows_dashes() {
         ],
     );
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
-    let o = run(&db.stub, &["fleet", "sessions"]);
+    let o = run(&db.stub, &["fleet", "sessions", "--wide"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(
         text(&o.stderr).lines().collect::<Vec<_>>(),
@@ -5235,7 +5235,7 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
     );
     let hint = "fleet sessions: the old table `claudecat_fleet_sessions` is still there; it is neither read nor written -- drop it once you have checked its rows";
     assert_eq!(text(&o.stderr).lines().collect::<Vec<_>>(), [hint]);
-    let o = run(&db.stub, &["fleet", "sessions"]);
+    let o = run(&db.stub, &["fleet", "sessions", "--wide"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     assert_eq!(text(&o.stderr).lines().collect::<Vec<_>>(), [hint]);
     assert_eq!(
@@ -5248,7 +5248,7 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
     );
     // without the old table nothing is said of it
     let clean = sqlited();
-    let o = run(&clean.stub, &["fleet", "sessions"]);
+    let o = run(&clean.stub, &["fleet", "sessions", "--wide"]);
     assert!(
         !text(&o.stderr).contains("old table"),
         "{}",
@@ -5266,7 +5266,7 @@ fn the_old_table_is_neither_read_nor_written_and_is_reported_once() {
         "fleet sessions set: warning: no machine has pushed under host `nuc`; it must be that machine's own name\nfleet sessions set: nuc/s has no group; give one with `claudecat fleet sessions set … --group <name>` (`set` replaces the whole row)\n"
     );
     // and not again on the listing
-    let o = run(&clean.stub, &["fleet", "sessions"]);
+    let o = run(&clean.stub, &["fleet", "sessions", "--wide"]);
     assert_eq!(text(&o.stderr), "");
 }
 
@@ -6312,7 +6312,7 @@ fn on_its_own_host_two_rows_in_one_directory_are_both_invalid() {
             ("own", "ok", String::new()),
         ]
     );
-    let o = run_home(home.path(), &db.stub, &["fleet", "sessions"]);
+    let o = run_home(home.path(), &db.stub, &["fleet", "sessions", "--wide"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let lines: Vec<String> = text(&o.stdout).lines().map(squeeze).collect();
     assert_eq!(lines.len(), 5);
@@ -6378,7 +6378,7 @@ fn no_control_character_of_a_row_reaches_the_terminal_in_the_table_or_the_json()
         )
         .unwrap();
     for args in [
-        &["fleet", "sessions"][..],
+        &["fleet", "sessions", "--wide"][..],
         &["fleet", "sessions", "--json"][..],
     ] {
         let o = run(&db.stub, args);
@@ -13634,7 +13634,7 @@ fn the_listing_orders_by_squad_flagship_first_then_host_and_session_and_squadles
     assert_eq!(order(&["--squad", "bsr", "--host", "zzz"]), ["zzz/b0"]);
     assert_eq!(order(&["--squad", "nosuch"]), Vec::<String>::new());
     // the table in the same order
-    let o = run(&db.stub, &["fleet", "sessions"]);
+    let o = run(&db.stub, &["fleet", "sessions", "--wide"]);
     let firsts: Vec<String> = text(&o.stdout)
         .lines()
         .skip(2) // the supervisor line and the header
@@ -15253,7 +15253,7 @@ fn sessions_set_group_and_aliases_round_trip_clear_and_are_checked() {
     assert_eq!(of("plain")["group"], Value::Null);
     assert_eq!(of("plain")["aib_aliases"], json!([]));
     assert_eq!(of("plain")["aib_name"], "plain");
-    let o = run(&db.stub, &["fleet", "sessions"]);
+    let o = run(&db.stub, &["fleet", "sessions", "--wide"]);
     let lines: Vec<String> = text(&o.stdout)
         .lines()
         .skip(1) // the supervisor line above the table
@@ -15563,7 +15563,7 @@ fn fleet_sessions_shows_the_rows_own_env_aib_name_as_its_aib_name() {
         own["aib_name"], "chosen,name",
         "its own --env AIB_NAME, not the generated one: {own}"
     );
-    let o = run_home(home.path(), &db.stub, &["fleet", "sessions"]);
+    let o = run_home(home.path(), &db.stub, &["fleet", "sessions", "--wide"]);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
     let line = text(&o.stdout)
         .lines()
@@ -23203,4 +23203,27 @@ fn sessions_edit_warns_of_a_row_this_machine_would_not_start() {
         "{err}"
     );
     assert_eq!(edit(&["--start", "new"]), "");
+}
+
+/// The listing without `--wide`: the columns a person reads first, and in PROBLEM only what needs
+/// somebody. `--wide` has every column and is no matter for the JSON.
+#[test]
+fn sessions_listing_shows_first_what_a_person_reads_first() {
+    let db = sqlited();
+    full_row(&db, "s");
+    let (code, _, err) = set_in(&db, "gpu", "bad", &["--launcher", "zcode", "--disable"]);
+    assert_eq!(code, 0, "{err}");
+    let o = run(&db.stub, &["fleet", "sessions"]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    let out = text(&o.stdout);
+    let lines: Vec<String> = out.lines().skip(1).map(squeeze).collect();
+    assert_eq!(lines[0], "SQUAD HOST SESSION EN RUN ACTIVE MODEL PROBLEM");
+    assert!(lines[1].starts_with("tools* gpu s 1 - - old "), "{out}");
+    assert_eq!(
+        lines[2],
+        "- gpu bad 0 - - - launcher `zcode` is not in this machine's allowlist"
+    );
+    assert_eq!(lines[3], "MODEL is what the row gives; all columns: --wide");
+    let o = run(&db.stub, &["fleet", "sessions", "--wide", "--json"]);
+    assert_eq!(o.status.code(), Some(2));
 }

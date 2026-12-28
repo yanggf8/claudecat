@@ -105,6 +105,9 @@ enum FleetAction {
         /// Only this squad's sessions
         #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
         squad: Option<String>,
+        /// Every column, not only what a person reads first
+        #[arg(long, conflicts_with = "json")]
+        wide: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1045,9 +1048,10 @@ fn main() {
                 action,
                 host,
                 squad: squad_filter,
+                wide,
                 json,
             }) => match action {
-                None => claudecat::fleet_cmd::sessions_cmd(host, squad_filter, json),
+                None => claudecat::fleet_cmd::sessions_cmd(host, squad_filter, wide, json),
                 Some(SessionsAction::Set {
                     host: target,
                     session,

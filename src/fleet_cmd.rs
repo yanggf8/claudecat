@@ -2,9 +2,9 @@
 use crate::fleet_allow::{allow_path, load_allow, Allow};
 use crate::fleet_sessions::{
     check_key, check_row, check_ssh, doubled_flagships, note_aib, parse_env, printable,
-    render_hosts_json, render_hosts_table, render_sessions_table, sessions_lines, squad_lines,
-    squads, Doubled, HostRow, Membership, SessionRow, Start, NOTIFY_RULE, OLD_SESSIONS_TABLE,
-    UNIQUE_FAILED,
+    render_hosts_json, render_hosts_table, render_sessions_short, render_sessions_table,
+    sessions_lines, squad_lines, squads, Doubled, HostRow, Membership, SessionRow, Start,
+    NOTIFY_RULE, OLD_SESSIONS_TABLE, UNIQUE_FAILED,
 };
 use crate::fleet_store::{
     resolve_config, Config, FailKind, Row, Store, StoreError, UreqHttp, NO_CONFIG,
@@ -1525,7 +1525,8 @@ pub(crate) fn allow(home: &str) -> Result<Allow, String> {
 /// (`claudecat_fleet`, the same read `fleet` uses), so the actual process state of the session
 /// stands next to the desired one; the claudes the snapshots told of beyond the desired list
 /// are appended as extra lines, and obey `--host` while `--squad` leaves them out.
-pub fn sessions_cmd(host: Option<String>, squad: Option<String>, json: bool) -> i32 {
+/// The table has the columns a person reads first; with `wide`, all of them.
+pub fn sessions_cmd(host: Option<String>, squad: Option<String>, wide: bool, json: bool) -> i32 {
     let what = "sessions";
     let host = match host.map(|h| host_arg(&h)).transpose() {
         Ok(h) => h,
@@ -1608,7 +1609,12 @@ pub fn sessions_cmd(host: Option<String>, squad: Option<String>, json: bool) -> 
         );
     } else {
         println!("{}", supervisor.line(now));
-        print!("{}", render_sessions_table(&lines, now));
+        let table = if wide {
+            render_sessions_table
+        } else {
+            render_sessions_short
+        };
+        print!("{}", table(&lines, now));
         for line in &lines {
             if line.actual.as_ref().and_then(|a| a.program.as_deref()) == Some("codex")
                 && line.row.is_some()

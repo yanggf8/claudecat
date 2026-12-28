@@ -169,7 +169,9 @@ fn edited(row: &SessionRow, flagship: bool, edit: &Changes) -> Result<(SessionRo
 fn edit_args(args: &mut Vec<String>, edit: &Changes) -> Result<(), String> {
     let mut given: Vec<(&str, &str)> = edit
         .args
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| (p[0].as_str(), p[1].as_str()))
         .collect();
     if let Some(model) = &edit.model {

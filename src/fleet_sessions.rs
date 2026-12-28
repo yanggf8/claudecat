@@ -2493,6 +2493,117 @@ pub const RESTART_TO_APPLY: &str = "restart-to-apply";
 /// cell goes through `printable`, `args` and `env` (masked, `shown_env`) as JSON included: JSON
 /// escapes C0 itself, and would let DEL and C1 through as they are.
 pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
+    let mut out = align(&sessions_cells(lines, now));
+    out.push_str(&sessions_notes(lines, true));
+    out
+}
+
+/// The listing a person reads first: which session, whether it is to run and does, since when it is
+/// quiet, the model its row gives it, and what is wrong with it. Every other column is in
+/// `render_sessions_table` (`--wide`).
+pub fn render_sessions_short(lines: &[SessionsLine], now: u64) -> String {
+    let wide = sessions_cells(lines, now);
+    let at = |name: &str| wide[0].iter().position(|h| h == name);
+    let kept: Vec<usize> = ["SQUAD", "HOST", "SESSION", "EN", "RUN", "ACTIVE"]
+        .iter()
+        .filter_map(|name| at(name))
+        .collect();
+    let mut cells: Vec<Vec<String>> = wide
+        .iter()
+        .map(|row| kept.iter().map(|i| row[*i].clone()).collect())
+        .collect();
+    cells[0].extend(["MODEL".to_owned(), "PROBLEM".to_owned()]);
+    for (cells, line) in cells.iter_mut().skip(1).zip(lines) {
+        cells.push(row_model(line).map_or_else(|| "-".to_owned(), printable));
+        cells.push(problems(line).join(", "));
+    }
+    let mut out = align(&cells);
+    out.push_str(&sessions_notes(lines, false));
+    if lines.iter().any(|l| l.row.is_none()) {
+        out.push_str("EN -: runs, but is not in the list\n");
+    }
+    out.push_str("MODEL is what the row gives; all columns: --wide\n");
+    out
+}
+
+/// The `--model` among the row's flags: what the session is started with next.
+fn row_model(line: &SessionsLine) -> Option<&str> {
+    line.row
+        .as_ref()?
+        .args
+        .as_ref()?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .find(|pair| pair[0] == "--model")
+        .map(|pair| pair[1].as_str())
+}
+
+/// What needs somebody: a row that may not be used, a health other than working or waiting, a wake
+/// that did not help, and the flags. That a session is not in the list is said by its EN.
+fn problems(line: &SessionsLine) -> Vec<String> {
+    use crate::fleet_actual::{BUSY, IDLE, IDLE_SHELLS};
+    let mut out = Vec::new();
+    if let Some(row) = line.row.as_ref().filter(|r| r.state != "ok") {
+        out.push(
+            row.reason
+                .as_deref()
+                .map_or("invalid".to_owned(), printable),
+        );
+    }
+    if let Some(actual) = &line.actual {
+        out.extend(
+            actual
+                .health
+                .as_deref()
+                .filter(|h| ![BUSY, IDLE, IDLE_SHELLS].contains(h))
+                .map(printable),
+        );
+        // a status this build does not know may be anything
+        out.extend(actual.health_unknown.as_deref().map(|unknown| {
+            format!(
+                "?{}",
+                printable(&crate::fleet_actual::cap_unknown_status(unknown))
+            )
+        }));
+        out.extend(
+            actual
+                .wake
+                .as_deref()
+                .map(|w| format!("wake: {}", printable(w))),
+        );
+    }
+    out.extend(shown_flags(line).into_iter().filter(|f| {
+        let beyond = line.row.is_none() && f == crate::fleet_ensure::RUNNING_NOT_DESIRED;
+        !beyond && f != "disabled"
+    }));
+    out
+}
+
+/// The flags of a line as shown.
+fn shown_flags(line: &SessionsLine) -> Vec<String> {
+    // a disabled row is never shown as an absence alarm: the snapshot's
+    // `desired-not-running` (told before the row was disabled, say) reads
+    // `disabled` here; the JSON keeps the snapshot's own flag
+    let disabled = line.row.as_ref().and_then(|r| r.enabled) == Some(false);
+    line.actual
+        .as_ref()
+        .and_then(|a| {
+            a.flag.as_deref().map(|f| {
+                if disabled && f == crate::fleet_ensure::DESIRED_NOT_RUNNING {
+                    "disabled".to_owned()
+                } else {
+                    printable(f)
+                }
+            })
+        })
+        .into_iter()
+        .chain((line.restart_to_apply == Some(true)).then(|| RESTART_TO_APPLY.to_owned()))
+        .collect()
+}
+
+/// Every column of the listing, its header first.
+fn sessions_cells(lines: &[SessionsLine], now: u64) -> Vec<Vec<String>> {
     const HEADER: [&str; 28] = [
         "SQUAD", "HOST", "SESSION", "WINDOW", "START", "NAME", "DIR", "LAUNCHER", "ARGS", "ENV",
         "NUDGE", "NOTIFY", "WAKE_ON", "GROUP", "ALIASES", "AIB_NAME", "EN", "ROW", "REASON", "RUN",
@@ -2626,25 +2737,7 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
                 .unwrap_or_else(dash),
             told(&|a| a.wake.clone()),
             {
-                // a disabled row is never shown as an absence alarm: the snapshot's
-                // `desired-not-running` (told before the row was disabled, say) reads
-                // `disabled` here; the JSON keeps the snapshot's own flag
-                let disabled = row.and_then(|r| r.enabled) == Some(false);
-                let flags: Vec<String> = actual
-                    .and_then(|a| {
-                        a.flag.as_deref().map(|f| {
-                            if disabled && f == crate::fleet_ensure::DESIRED_NOT_RUNNING {
-                                "disabled".to_owned()
-                            } else {
-                                printable(f)
-                            }
-                        })
-                    })
-                    .into_iter()
-                    .chain(
-                        (line.restart_to_apply == Some(true)).then(|| RESTART_TO_APPLY.to_owned()),
-                    )
-                    .collect();
+                let flags = shown_flags(line);
                 if flags.is_empty() {
                     dash()
                 } else {
@@ -2668,7 +2761,12 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
                 .or_else(|| actual.map(|a| a.snapshot_at.as_str()))),
         ]);
     }
-    let mut out = align(&cells);
+    cells
+}
+
+/// What the marks of the RUN column mean, where they are in the listing.
+fn sessions_notes(lines: &[SessionsLine], wide: bool) -> String {
+    let mut out = String::new();
     if lines
         .iter()
         .any(|l| l.run_state == RunState::PlatformNotReported)
@@ -2676,9 +2774,11 @@ pub fn render_sessions_table(lines: &[SessionsLine], now: u64) -> String {
         out.push_str("n/a: the reporting build does not report sessions yet\n");
     }
     if lines.iter().any(|l| l.run_state == RunState::Stale) {
-        out.push_str(
-            "? = stale report: RUN is what the last report said (see SNAP), not what runs now; ACTUAL -* = unknown then\n",
-        );
+        out.push_str(if wide {
+            "? = stale report: RUN is what the last report said (see SNAP), not what runs now; ACTUAL -* = unknown then\n"
+        } else {
+            "? = stale report: RUN is what the last report said and how long ago, not what runs now\n"
+        });
     }
     out
 }
@@ -4973,6 +5073,81 @@ mod tests {
         // without one, the field is not there at all, as before
         let v: Value = serde_json::from_str(&render_sessions_json(&lines)).unwrap();
         assert!(v[0].as_object().unwrap().get("supervisor").is_none(), "{v}");
+    }
+
+    /// PROBLEM has what needs somebody and nothing else: a claude that works or waits, a row that
+    /// is off and a session beyond the list are none.
+    #[test]
+    fn the_short_listing_names_only_what_needs_somebody() {
+        let (lines, _) = sessions_lines(&[a_row("nuc", "bsr", None)], None, LISTING_NOW, 30 * 60);
+        let actual = |line: &mut SessionsLine, health: &str, wake: Option<&str>, flag: &str| {
+            line.actual = Some(ActualState {
+                health: Some(health.into()),
+                wake: wake.map(str::to_owned),
+                flag: Some(flag.into()).filter(|f: &String| !f.is_empty()),
+                running: Some(true),
+                pid: None,
+                pid_start: None,
+                activity_at: None,
+                health_unknown: None,
+                program: None,
+                snapshot_at: "2026-11-20T10:10:12Z".into(),
+            });
+        };
+        let with = |change: &dyn Fn(&mut SessionsLine)| {
+            let mut line = lines[0].clone();
+            actual(&mut line, "idle", None, "");
+            change(&mut line);
+            problems(&line)
+        };
+        for quiet in ["busy", "idle", "idle-shells"] {
+            let beyond = with(&|l| {
+                actual(l, quiet, None, "running-not-desired");
+                l.row = None;
+            });
+            assert!(beyond.is_empty(), "{beyond:?}");
+        }
+        // a row that is off and runs all the same is somebody's to look at
+        assert_eq!(
+            with(&|l| {
+                actual(l, "idle", None, "running-not-desired");
+                l.row.as_mut().unwrap().enabled = Some(false);
+            }),
+            ["running-not-desired"]
+        );
+        let mut stale = lines[0].clone();
+        stale.run_state = RunState::Stale;
+        let out = render_sessions_short(&[stale], LISTING_NOW);
+        assert!(out.contains("? = stale report"), "{out}");
+        assert!(!out.contains("SNAP") && !out.contains("ACTUAL"), "{out}");
+        assert_eq!(
+            with(&|l| {
+                actual(l, "api-error", Some("cannot-wake"), "desired-not-running");
+                l.restart_to_apply = Some(true);
+            }),
+            [
+                "api-error",
+                "wake: cannot-wake",
+                "desired-not-running",
+                "restart-to-apply"
+            ]
+        );
+        assert_eq!(
+            with(&|l| l.actual.as_mut().unwrap().health_unknown = Some("odd".into())),
+            ["?odd"]
+        );
+        assert!(with(&|l| {
+            actual(l, "idle", None, "desired-not-running");
+            l.row.as_mut().unwrap().enabled = Some(false);
+        })
+        .is_empty());
+        let mut line = lines[0].clone();
+        let row = line.row.as_mut().unwrap();
+        row.args = Some(vec!["--model".into(), "m\u{1b}[31m".into()]);
+        row.state = "invalid";
+        row.reason = Some("why\u{7}".into());
+        let out = render_sessions_short(&[line], LISTING_NOW);
+        assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
     }
 
     #[test]
