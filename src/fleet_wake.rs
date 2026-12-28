@@ -71,6 +71,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub mod remind;
+
 /// At most this many wakes of one episode.
 pub const WAKE_MAX_ENV: &str = "CLAUDECAT_WAKE_MAX";
 pub const WAKE_MAX_DEFAULT: u64 = 3;
@@ -100,6 +102,8 @@ pub const WAKE_SENDS_MAX_BYTES: u64 = 1 << 20;
 pub const SEND_STUCK: &str = "stuck";
 pub const SEND_BOARD: &str = "board";
 pub const SEND_BOOT: &str = "boot";
+/// A `cort remind` that came due (`remind`).
+pub const SEND_REMIND: &str = "remind";
 /// Which wake a supervisor-return sending belongs to (#16), as the wake-send record says it.
 pub const SEND_RETURN: &str = "return";
 
@@ -1226,6 +1230,7 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
     }
     let mut said: Option<String> = None;
     let mut board_said: Option<String> = None;
+    let mut remind_said: Option<String> = None;
     match health.as_deref() {
         Some(h @ (COMPACT_STUCK | API_ERROR)) => {
             let action = stuck(
@@ -1288,6 +1293,10 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             if allow_board {
                 board_said = board_round(env, state, row, &claude, &log, BoardWaker::Claude);
             }
+            // one wake a round: a reminder waits for the next where the board had something
+            if board_said.is_none() {
+                remind_said = remind::round(env, state, row, &claude, &log);
+            }
         }
         // a claude at work: any dialog is gone; the episode stays, for it may stop again at the
         // same line
@@ -1308,12 +1317,17 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             .detail
             .push_str(&printable(&format!("; wake {name}: {action}")));
     }
-    // a board wake is never an outcome of the wake column or of the exit code: it says itself
-    // in the row's detail, as the stuck wake does
+    // a board wake or a reminder's is never an outcome of the wake column or of the exit code:
+    // it says itself in the row's detail, as the stuck wake does
     if let Some(action) = board_said {
         outcome
             .detail
             .push_str(&printable(&format!("; board: {action}")));
+    }
+    if let Some(action) = remind_said {
+        outcome
+            .detail
+            .push_str(&printable(&format!("; remind: {action}")));
     }
 }
 
@@ -1456,7 +1470,7 @@ pub fn deliver_return_text(env: &Env, row: &SessionRow, text: &str) -> Result<()
             &claude,
             text,
             &mut None,
-            None,
+            &[],
             &row.session,
             SEND_RETURN,
             &guard,
@@ -1697,7 +1711,7 @@ fn boot_try(env: &Env, state: &mut StateFile, sleeper: &mut Sleeper, booted_at: 
         &target.nudge,
         // nothing of this boot's is in the box before the one boot wake
         &mut None,
-        None,
+        &[],
         &sleeper.row.session,
         SEND_BOOT,
         &target.guard,
@@ -2509,17 +2523,29 @@ fn fresh_target(
     row: &SessionRow,
     claude: &ClaudeId,
 ) -> Result<(String, u32, String), String> {
+    let look = Look::for_board(env, row, claude.pid)?;
+    let files = files_of(env, &look.procs, claude.pid);
+    typeable(env, &look, &files, claude, "skip:changed-since-board-read")
+}
+
+/// The pane of `claude` in the reading `look`, where it is still that very process, alone and
+/// idle, and `can_type` agrees; `changed` is the reason given where it is not.
+fn typeable(
+    env: &Env,
+    look: &Look,
+    files: &ClaudeFiles,
+    claude: &ClaudeId,
+    changed: &str,
+) -> Result<(String, u32, String), String> {
     let pid = claude.pid;
-    let look = Look::for_board(env, row, pid)?;
-    let again = files_of(env, &look.procs, pid);
     let same = look.claudes == [pid]
         && look.procs.procs.get(&pid).and_then(|p| p.start) == claude.start
-        && wakeable_idle(again.health.as_deref());
+        && wakeable_idle(files.health.as_deref());
     if !same {
-        return Err("skip:changed-since-board-read".to_owned());
+        return Err(changed.to_owned());
     }
     let mine = look.panes();
-    let (pane, comm) = can_type(env, &mine, &look.procs, pid, &again)?;
+    let (pane, comm) = can_type(env, &mine, &look.procs, pid, files)?;
     Ok((pane.pane_id.clone(), pane.pane_pid, comm))
 }
 
@@ -3639,9 +3665,11 @@ fn same_claude_status(env: &Env, claude: &ClaudeId) -> Option<String> {
 
 /// `submit_nudge` for a wake that comes after the boot wake's: the boot text the state file keeps
 /// of `session` is claudecat's own where it is still in the box, and is forgotten once the box
-/// was seen without it. `also_own` is a second text of this wake's own (the board wake's
-/// other nudge text, `board_round`): a single copy of it in the box is claudecat's too.
-/// Saved with the wake's own outcome.
+/// was seen without it. So are the reminders' texts it keeps (`remind_left`), forgotten once the
+/// box is known to be empty or to hold this wake's text; a send that stopped keeps them all.
+/// `also_own` is one more text of this wake's own (the board wake's other nudge text,
+/// `board_round`): a single copy of it in the box is claudecat's too. Saved with the wake's own
+/// outcome.
 #[allow(clippy::too_many_arguments)]
 fn submit_over_boot_text(
     env: &Env,
@@ -3655,11 +3683,19 @@ fn submit_over_boot_text(
     guard: &Guard,
 ) -> Result<&'static str, Stop> {
     let mut left = state.boot_left.get(session).cloned();
+    let reminders = state.remind_left.get(session).into_iter().flatten();
+    let own: Vec<&str> = also_own
+        .into_iter()
+        .chain(reminders.map(String::as_str))
+        .collect();
     let sent = submit_nudge(
-        env, pane_id, claude, nudge, &mut left, also_own, session, kind, guard,
+        env, pane_id, claude, nudge, &mut left, &own, session, kind, guard,
     );
     if left.is_none() {
         state.boot_left.remove(session);
+    }
+    if sent.is_ok() {
+        state.remind_left.remove(session);
     }
     sent
 }
@@ -4304,10 +4340,10 @@ fn record_send(env: &Env, session: &str, kind: &str, status: Option<&str>, outco
 ///    box of exactly one copy of that text and nothing else is claudecat's own too and is
 ///    cleared the same way (what remains between the presses being the start of it), while
 ///    anything more -- a second copy included -- is a draft. `left`
-///    is set to `None` once the box was seen without it. `also_own` is the same for one
-///    more text of this wake's own (the board wake's other nudge text): a box of exactly
-///    one copy of it is ours too, cleared the same way — the copy an earlier round typed
-///    under the other judgement is never read as a person's draft;
+///    is set to `None` once the box was seen without it. `also_own` is the same for
+///    more texts of claudecat's own (the board wake's other nudge text, reminders' texts): a
+///    box of exactly one copy of one of them is ours too, cleared the same way — the copy an
+///    earlier round typed is never read as a person's draft;
 /// 2. the nudge is typed alone, `SETTLE` is waited and the screen is read again: the wake
 ///    text really in the box, no dialog of any kind on the screen and the claude still at its
 ///    prompt, or no Enter is pressed and this sending ends, the text left for the next round;
@@ -4355,7 +4391,7 @@ fn submit_nudge(
     claude: &ClaudeId,
     nudge: &str,
     left: &mut Option<String>,
-    also_own: Option<&str>,
+    also_own: &[&str],
     session: &str,
     kind: &str,
     guard: &Guard,
@@ -4391,7 +4427,7 @@ fn submit_nudge_inner(
     claude: &ClaudeId,
     nudge: &str,
     left: &mut Option<String>,
-    also_own: Option<&str>,
+    also_own: &[&str],
     status_before: &mut Option<String>,
     guard: &Guard,
 ) -> Result<&'static str, Stop> {
@@ -4472,9 +4508,11 @@ fn submit_nudge_inner(
     // copy is not claudecat's to clear), however the copies of this wake's own nudge are
     // treated above
     let boot_text = match held {
-        Some(Held::Draft) => [left.clone(), also_own.map(str::to_owned)]
-            .into_iter()
-            .flatten()
+        Some(Held::Draft) => left
+            .iter()
+            .map(String::as_str)
+            .chain(also_own.iter().copied())
+            .map(str::to_owned)
             .find(|text| matches!(first.held(text), Some(Held::Nudges(1)))),
         _ => None,
     };
@@ -6186,6 +6224,7 @@ mod tests {
                 board: &self.board,
                 dispatch_delivery: &|_| Ok(()),
                 coordinator_board: &no_coordinator_board,
+                reminders: &|_| Err("not read here".to_owned()),
                 squads: &|| Ok(Vec::new()),
                 supervisor: Supervisor::Present,
             }
@@ -6545,6 +6584,7 @@ mod tests {
                 board: &self.board,
                 dispatch_delivery: &|_| Ok(()),
                 coordinator_board: &no_coordinator_board,
+                reminders: &|_| Err("not read here".to_owned()),
                 squads: &|| Ok(Vec::new()),
                 supervisor: Supervisor::Present,
             }

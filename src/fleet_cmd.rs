@@ -2791,6 +2791,7 @@ fn make_return_typer(
             board: &board,
             dispatch_delivery: &|_| Ok(()),
             coordinator_board: &no_board_sync,
+            reminders: &|_| Err("not read here".to_owned()),
             squads: &|| Err("not read here".to_owned()),
             supervisor: crate::fleet_afk::Supervisor::Present,
         };

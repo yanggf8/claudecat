@@ -797,7 +797,7 @@ Claude 有時在 compaction 之後或 API 錯誤之後停在提示字元，沒�
 
 任何一步 guard 拒絕：立刻停，`skip:guard`；還沒有任何鍵送出就不計次，已經送出過就保留計次。tmux 出錯（含讀畫面失敗）照 `skip:send-failed (…)`，計次。等待的秒數與次數是程式裡的常數（第一個鍵之前兩次閒置讀數相隔 2 秒、每次 `C-u` 後 0.3 秒、打字後 1 秒、確認 1 秒×10 次、再按 2 次），沒有環境變數也沒有旗標。一次叫醒最壞約 35 秒、跑很多次 tmux，這是刻意的，不另外縮短。
 
-**叫醒送出紀錄**：每次送出（一種叫醒的一次 `submit_nudge`，含只按 Enter 的）都在資料目錄的 `fleet-wake-sends.log`（同狀態檔的資料目錄：`CLAUDECAT_DATA_DIR`、`XDG_DATA_HOME`、`~/.local/share/claudecat`，0600、一行一個 JSON）留一筆：`ts`（時間）、`host`、`session`、是哪一種叫醒（`stuck` 卡住、`board` 板子、`boot` 開機）、第一個鍵之前最後讀到的 status（一個鍵都沒送時是放棄前最後讀到的；讀不到寫 `-`）、結尾（`submitted` 已送出、`not-submitted` 字打了 Enter 沒被收、`given-up` 這次放棄了）。ensure log（下一節）本來就記每個決定的 action，但沒有主機、是哪一種叫醒、送出前 status 與結尾這四樣合在一起的一筆，所以另有這個檔。只增寫（append-only）；超過 1 MiB（程式常數 `WAKE_SENDS_MAX_BYTES`）時把前一半丟掉（從中點起第一個換行之後留下；中點之後沒有換行就整個清空）、剩下整檔重寫，檔裡永遠只有這些欄位。畫面內容與板子訊息的內容絕不進這個檔，`host`、`session`、`status` 照其他欄位一樣跳脫（status 並封頂 32 字）。紀錄寫不進去不改這次叫醒的任何結果，只在 stderr 印一行說明。
+**叫醒送出紀錄**：每次送出（一種叫醒的一次 `submit_nudge`，含只按 Enter 的）都在資料目錄的 `fleet-wake-sends.log`（同狀態檔的資料目錄：`CLAUDECAT_DATA_DIR`、`XDG_DATA_HOME`、`~/.local/share/claudecat`，0600、一行一個 JSON）留一筆：`ts`（時間）、`host`、`session`、是哪一種叫醒（`stuck` 卡住、`board` 板子、`boot` 開機、`remind` 到期提醒）、第一個鍵之前最後讀到的 status（一個鍵都沒送時是放棄前最後讀到的；讀不到寫 `-`）、結尾（`submitted` 已送出、`not-submitted` 字打了 Enter 沒被收、`given-up` 這次放棄了）。ensure log（下一節）本來就記每個決定的 action，但沒有主機、是哪一種叫醒、送出前 status 與結尾這四樣合在一起的一筆，所以另有這個檔。只增寫（append-only）；超過 1 MiB（程式常數 `WAKE_SENDS_MAX_BYTES`）時把前一半丟掉（從中點起第一個換行之後留下；中點之後沒有換行就整個清空）、剩下整檔重寫，檔裡永遠只有這些欄位。畫面內容與板子訊息的內容絕不進這個檔，`host`、`session`、`status` 照其他欄位一樣跳脫（status 並封頂 32 字）。紀錄寫不進去不改這次叫醒的任何結果，只在 stderr 印一行說明。
 
 **episode 與次數**：一次停住是一個 episode，key 是讓它停住那一行的 `uuid`——`compact-stuck` 用 compaction 邊界行的 `uuid`（沒有就用它的 timestamp），`api-error` 用失敗的 assistant 行的 `uuid`（沒有 uuid 就沒有 key：不叫醒，log `skip:no-episode-key`）。每個 episode 最多叫醒 `CLAUDECAT_WAKE_MAX` 次（預設 3），兩次至少隔 `CLAUDECAT_WAKE_RETRY_MIN` 分鐘（預設 15）。次數與時間記在 ensure 狀態檔（每列一份，舊檔沒有這一段，讀成空的）。transcript 裡那一行之後出現 assistant 行（health 回到 `idle`，背景還有 shell 時是 `idle-shells`）＝episode 結束，狀態清掉（log `recovered`）；`busy` 不算結束（它不說 transcript 的事：對話框紀錄清除、episode 保留；pid 檔 `shell` 不是 busy，它照 idle 讀 transcript，見上面 health 的來源），之後在同一行又停住，次數與間隔照舊算。用完次數、間隔也過了、還是停著＝`cannot-wake`。　API 還沒好時，每次叫醒 Claude 都會重打一次、再寫一行新的失敗行（新的 `uuid`）：同一列連著的 `api-error` 都算**同一個** episode（次數照累計、照樣走到 `cannot-wake` 與通知），直到 claude 回到 idle 且沒有問題（`recovered`）才結束；episode 與對話框屬於一個 claude process（pid 加 process 啟動時間，記在狀態檔），那個 process 被換掉（claude 結束後重開）就結束，新的 claude 重新計次（log `claude-restarted`；舊狀態檔沒有這個記錄，視為已換）；`compact-stuck` 才以新的 compaction 開新的 episode。`api-error` 是 `rate_limit` 且 `quotaLimits.resetsAt` 可用（正整數、離現在不超過 8 天——最長的額度週期是一週，更遠的不相信，當沒有重置時間）時，重置時間還沒到就不打字、不計次：episode 照樣建立或保留，但 `wakes`、`last_wake_at`、`gave_up`、`notified_at` 都不動、不發通知，log 與回報寫 `skip:quota-until-HH:MM`（本機時間，不在同一天連日期一起寫）；這在用完次數的放棄判斷之前，所以先前用掉的次數不會在重置前就走到 `cannot-wake`。到了重置時間就一切照舊、用原來的次數繼續。這條規則之前已經因拒絕用掉次數或已經放棄的 episode 不特別處理。沒有可用的 `resetsAt`、或不是 `rate_limit`，照舊叫醒。
 
@@ -837,6 +837,16 @@ llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<se
 - **結果立刻存檔**：按鍵送出後馬上套用結果（游標推過、或留下 `told`、或留下最終計次）並存檔，不等整輪 ensure 結束；所以 ensure 在後面的列被殺掉，也不會重打，一批訊息即使跨過崩潰也絕不超過 `BOARD_WAKE_MAX` 次（進場時已用完次數的批次直接放棄、不送任何鍵）。叫醒字句也存在這批的狀態裡，列的 TO 中途被改也不變。
 - **次數**：一批訊息最多試 `BOARD_WAKE_MAX`＝3 次（常數，沒有環境變數）；只有真的送出過按鍵才計次，框裡有草稿或 claude 忙只是等。用完就放棄：游標推過這批、log `board-gave-up:#<first>`、**不發任何通知**（codex 例外：發列上的 `notify` 備援，見上一條）。讀板失敗：log `board-read-failed: <原因>`，其他什麼都不動。
 - **不是 attention**：板子叫醒絕不改 ensure 的結束碼、絕不設 WAKE 欄（那欄仍只講卡住的 episode）；它的結果只接在該列報告的後面（`; board: woken #8166` 這樣）。dry run 不打字也不動游標。
+
+**到期提醒的叫醒（`cort remind`，#48）**：提醒標明 `wake` 是 `<主機>/<session>` 時，到期後由那台的 `fleet ensure` 叫醒那個 session。沒有 `wake` 的提醒不叫任何人。
+
+- **叫誰**：提醒是整個專案共用，同一專案常在好幾台有 session，所以由提醒指名，和該列的 `host`、`session` 完全相同才算，同目錄的其他列都不叫。列要啟用。session 沒在跑時，ensure 先照常重開，等它閒下來再叫。只叫 Claude，不叫 codex。
+- **何時**：該列的 claude 閒置時，每輪執行 `cort remind list --open --root <列的目錄> --format json`（唯讀，5 秒上限）。現在時間到了 `due_at` 才叫，不看 `lead`，所以提前顯示的不會先叫。
+- **字句**：`[claudecat wake] cort 提醒 <id 前 12 碼> 到期了，內容看 cort remind show <id>，處理完請關閉或延期`，之後照舊接監督狀態那一句。提醒的內文不打字、不寫 log、不存檔。
+- **不重複**：以「id＋`due_at`」記在資料目錄的 `fleet-reminders.json`（0600），重開機也留著。叫過仍沒關閉，30 分鐘後再提醒，最多再 2 次，之後 log `remind-unhandled:<id>`。延期後 `due_at` 不同，到期會重新叫；關閉就不再叫，紀錄一併刪掉。這個檔壞掉時不叫（log `remind-memory-unreadable`），不當成沒叫過。
+- **保護**：與板子叫醒同一套檢查：15 分鐘內有人在用、框裡有草稿、有對話框、忙碌、held 都不打字，也不算一次。字打了卻沒送出，下一輪只補 Enter，試滿 3 次放棄（log `remind-gave-up:<id>`）。打過的字先記在狀態檔的 `remind_left` 再打，框裡若還留著完整的一份，之後各種叫醒都認得是自己打的，會清掉再打，不當成人的草稿；提醒已關閉也一樣。清到一半被中斷而剩下半句時認不得，要人自己清。
+- **一輪只叫一件**：板子有新訊息時先叫板子，提醒等下一輪；同時到期的多筆也是一輪一筆，先到期的先叫。
+- **失敗**：cort 不在、逾時或答錯都只 log `remind-read-failed: <原因>`，不影響 ensure 的結束碼和板子叫醒。標了這個 session、但 id 或 `due_at` 不能用的，log `remind-unusable:<筆數>`。舊版 cort 不會印 `wake`，等於都沒標。
 
 **沒有從 ap-compact-watch 接過來的**：它的 Monitor 檢查（`aib wait` 是否在跑、游標落後）、板子事件與心跳的叫醒、coordinator 缺席的警報、以 `claude agents --json` 找背景 session 再用臨時 `cw-wake-` tmux session `claude attach` 去叫醒的路徑（這裡只對本機 tmux session 裡、列所登記的 claude 打字），都還留在原專案。fleet 只接了「compaction／API 錯誤之後卡住的叫醒」與「對話框卡住的通知」。
 

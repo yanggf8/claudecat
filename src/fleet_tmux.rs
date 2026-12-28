@@ -498,7 +498,7 @@ enum BoundedInner {
 
 /// The one bounded runner behind `run_bounded` and `run_bounded_with_stderr`: run `program`
 /// with `args` (an argv array, never a shell), taking at most `budget`. Stdin is null and
-/// stdout is piped and capped at [`BOUNDED_STDOUT_CAP`] (more is drained and dropped, so the
+/// stdout is piped and capped at `stdout_cap` (more is drained and dropped, so the
 /// child is never blocked on a full pipe); stderr is null, unless `keep_stderr`, where it is
 /// piped and capped at [`BOUNDED_STDERR_CAP`] the same way. The child runs in a process group
 /// of its own and the whole group is killed past the budget, as the patrol kills its children,
@@ -510,6 +510,7 @@ fn run_bounded_inner(
     budget: Duration,
     keep_stderr: bool,
     path: Option<&std::ffi::OsStr>,
+    stdout_cap: usize,
 ) -> BoundedInner {
     use std::os::unix::process::CommandExt;
     if budget.is_zero() {
@@ -574,7 +575,7 @@ fn run_bounded_inner(
     let out_pump = child
         .stdout
         .take()
-        .map(|pipe| pump(Box::new(pipe), BOUNDED_STDOUT_CAP));
+        .map(|pipe| pump(Box::new(pipe), stdout_cap));
     let err_pump = if keep_stderr {
         child
             .stderr
@@ -656,7 +657,18 @@ fn run_bounded_inner(
 /// whole group is killed past the budget, as the patrol kills its children, so nothing it started
 /// is left behind.
 pub fn run_bounded(program: &str, args: &[&str], budget: Duration) -> BoundedOutcome {
-    match run_bounded_inner(program, args, budget, false, None) {
+    run_bounded_capped(program, args, budget, BOUNDED_STDOUT_CAP)
+}
+
+/// [`run_bounded`] with another cap on stdout, for an answer that can be longer and is of no use
+/// cut.
+pub fn run_bounded_capped(
+    program: &str,
+    args: &[&str],
+    budget: Duration,
+    stdout_cap: usize,
+) -> BoundedOutcome {
+    match run_bounded_inner(program, args, budget, false, None, stdout_cap) {
         BoundedInner::Ran(status, out, _, _) => BoundedOutcome::Ran(status, out),
         BoundedInner::NotFound => BoundedOutcome::NotFound,
         BoundedInner::Failed => BoundedOutcome::Failed,
@@ -672,7 +684,7 @@ pub fn run_bounded_with_path(
     budget: Duration,
     path: &std::ffi::OsStr,
 ) -> BoundedOutcome {
-    match run_bounded_inner(program, args, budget, false, Some(path)) {
+    match run_bounded_inner(program, args, budget, false, Some(path), BOUNDED_STDOUT_CAP) {
         BoundedInner::Ran(status, out, _, _) => BoundedOutcome::Ran(status, out),
         BoundedInner::NotFound => BoundedOutcome::NotFound,
         BoundedInner::Failed => BoundedOutcome::Failed,
@@ -694,7 +706,7 @@ pub fn run_bounded_with_stderr(
     args: &[&str],
     budget: Duration,
 ) -> Option<(std::process::ExitStatus, String, String, bool)> {
-    match run_bounded_inner(program, args, budget, true, None) {
+    match run_bounded_inner(program, args, budget, true, None, BOUNDED_STDOUT_CAP) {
         BoundedInner::Ran(status, out, err, cut) => Some((status, out, err, cut)),
         _ => None,
     }

@@ -46,6 +46,8 @@ pub const FAILURES_FILE: &str = "fleet-failures-posted.json";
 /// wake, the status read before it and how it ended. In the data directory, beside the state
 /// file; never a screen's contents nor a board message's text.
 pub const WAKE_SENDS_FILE: &str = "fleet-wake-sends.log";
+/// What was typed for `cort remind`s that came due (`fleet_wake::remind`); kept over a boot.
+pub const REMINDERS_FILE: &str = "fleet-reminders.json";
 /// How often a `--boot` run tries the whole ensure, the first time included, before it gives up
 /// and tells so; the regular ensure goes on from there.
 pub const BOOT_ATTEMPTS: u32 = 3;
@@ -145,6 +147,10 @@ impl Paths {
 
     pub fn wake_sends(&self) -> PathBuf {
         self.data_dir.join(WAKE_SENDS_FILE)
+    }
+
+    pub fn reminders(&self) -> PathBuf {
+        self.data_dir.join(REMINDERS_FILE)
     }
 }
 
@@ -298,6 +304,9 @@ pub struct Env<'a> {
     /// message for the row; what fails here is logged by the caller and never
     /// fails the wake.
     pub coordinator_board: &'a dyn Fn(&crate::fleet_coordinator::BoardSync) -> Result<(), String>,
+    /// `cort remind list --open` of the project in a directory, as cort printed it
+    /// (`fleet_wake::remind`): asked for a row whose claude is idle.
+    pub reminders: &'a dyn Fn(&str) -> Result<String, String>,
     /// Every host's rows for their squads (`Store::squad_rows`), one more attempt at each call:
     /// read only when a notice of a row the board does not reach is due.
     pub squads: &'a dyn Fn() -> Result<Vec<Listed>, String>,
@@ -459,6 +468,12 @@ pub struct StateFile {
     /// without it. By session name; a file from before it has none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub boot_left: BTreeMap<String, String>,
+    /// The same for the texts of reminders (`fleet_wake::remind`), every one that may still be
+    /// there: written before the keys, and dropped only once the box is known to hold something
+    /// else or nothing, whatever became of the reminder since. By session name; a file from
+    /// before it has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub remind_left: BTreeMap<String, Vec<String>>,
     /// The sessions of this boot whose claude was seen moving after the boot wake's keys
     /// (`fleet_wake::boot_wake`), by name: a separate mark from `boot_left`, which stays
     /// while the wake text may still be in the box (a claude seen moving may be busy from
@@ -3821,6 +3836,7 @@ fn with_environment(args: EnsureArgs, action: impl FnOnce(&Env) -> i32) -> i32 {
         board: &board,
         dispatch_delivery: &|d| crate::fleet_dispatch::record(&store()?, d),
         coordinator_board: &coordinator_board,
+        reminders: &crate::fleet_wake::remind::read_cort,
         squads: &|| Ok(store()?.squad_rows()?.0),
         // read once per ensure run, not per row
         supervisor: crate::fleet_afk::read_at(clock.now()),
@@ -4962,6 +4978,9 @@ mod tests {
         /// Every host's rows as Turso sent them, and how often they were read.
         squads: RefCell<Result<Vec<Vec<Value>>, String>>,
         squad_reads: Cell<usize>,
+        /// What cort answers of the open reminders, and the directories it was asked of.
+        reminders: RefCell<Result<String, String>>,
+        reminder_reads: RefCell<Vec<String>>,
     }
 
     struct FakeBoard<'a>(&'a H);
@@ -5075,6 +5094,8 @@ mod tests {
                 coordinator_fails: Cell::new(false),
                 squads: RefCell::new(Ok(Vec::new())),
                 squad_reads: Cell::new(0),
+                reminders: RefCell::new(Ok(r#"{"reminders":[]}"#.to_owned())),
+                reminder_reads: RefCell::new(Vec::new()),
             }
         }
 
@@ -5242,6 +5263,10 @@ mod tests {
                     }
                     self.coordinator_syncs.borrow_mut().push(sync.clone());
                     Ok(())
+                },
+                reminders: &|dir| {
+                    self.reminder_reads.borrow_mut().push(dir.to_owned());
+                    self.reminders.borrow().clone()
                 },
                 squads: &|| {
                     self.squad_reads.set(self.squad_reads.get() + 1);
@@ -7794,6 +7819,7 @@ mod tests {
             boards: BTreeMap::new(),
             boot_woken: BTreeSet::new(),
             boot_left: BTreeMap::new(),
+            remind_left: BTreeMap::new(),
             boot_moved: BTreeSet::new(),
             unreached: BTreeMap::new(),
             reach: BTreeMap::new(),
@@ -8536,6 +8562,7 @@ mod tests {
             boards: BTreeMap::new(),
             boot_woken: Default::default(),
             boot_left: Default::default(),
+            remind_left: Default::default(),
             boot_moved: Default::default(),
             unreached: Default::default(),
             reach: Default::default(),
@@ -11484,6 +11511,368 @@ mod tests {
                 first_sight: Some(7),
             })
         );
+    }
+
+    const REMIND_A: &str = "aaaaaaaaaaaa1111";
+    const REMIND_B: &str = "bbbbbbbbbbbb2222";
+
+    /// What cort answers: each reminder's id, how many seconds from `h.now` it is due, and the
+    /// session it names.
+    #[cfg(target_os = "linux")]
+    fn reminders(h: &H, all: &[(&str, i64, Option<&str>)]) {
+        let now = i128::from(h.now.get());
+        let all: Vec<Value> = all
+            .iter()
+            .map(|(id, due, wake)| {
+                let due = (now + i128::from(*due)) * 1_000_000_000;
+                let mut r = json!({"id": id, "due_at": due.to_string(), "text": "SECRET-TEXT",
+                    "state": "upcoming", "lead": 1});
+                if let Some(wake) = wake {
+                    r["wake"] = json!(wake);
+                }
+                r
+            })
+            .collect();
+        *h.reminders.borrow_mut() = Ok(json!({"project_id": "p", "reminders": all}).to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn remind_nudge(id: &str) -> String {
+        let id = &id[..12];
+        format!("[claudecat wake] cort 提醒 {id} 到期了，內容看 cort remind show {id}，處理完請關閉或延期")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_due_reminder_wakes_the_session_it_names_once_and_types_no_text_of_it() {
+        let h = H::new();
+        let (_, _, pane) = stuck_session(&h, "bsr", "idle", &[]);
+        let row = || wake_cells("bsr", None, None);
+        // not due yet (cort already shows it as upcoming), not marked, or another session's
+        reminders(
+            &h,
+            &[
+                (REMIND_A, 1, Some("me/bsr")),
+                (REMIND_B, -9, None),
+                ("cccccccccccc", -9, Some("other/bsr")),
+                ("dddddddddddd", -9, Some("me/another")),
+            ],
+        );
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty(), "{said:?}");
+        assert_eq!(
+            h.reminder_reads.borrow().as_slice(),
+            [format!("{}/bsr", h.home())]
+        );
+        // due: typed and entered, into that claude's pane
+        h.later();
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(h.w.sent(), [(pane, remind_nudge(REMIND_A))]);
+        assert_eq!(h.w.keys().last().unwrap(), "Enter");
+        assert_eq!(wake_actions(&h), ["remind-woken:aaaaaaaaaaaa"]);
+        assert!(
+            said.iter()
+                .any(|l| l.contains("; remind: woken aaaaaaaaaaaa")),
+            "{said:?}"
+        );
+        assert_eq!(reported(&h).wake, None);
+        // the next round, and the first of another boot: not again
+        h.later();
+        wake_run(&h, row());
+        h.push(vec![row()]);
+        h.run(&Opts {
+            new_boot: true,
+            ..Opts::default()
+        });
+        assert_eq!(h.w.sent().len(), 1);
+        let paths = h.paths(&Opts::default());
+        for file in [paths.log(), paths.state(), paths.reminders()] {
+            let text = fs::read_to_string(&file).unwrap_or_default();
+            assert!(!text.contains("SECRET-TEXT"), "{file:?}: {text}");
+        }
+        assert_eq!(mode(&paths.reminders()), 0o600);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reminder_left_open_is_told_three_times_and_a_deferred_one_afresh() {
+        let h = H::new();
+        idle_on_board(&h);
+        let row = || wake_cells("bsr", None, None);
+        reminders(&h, &[(REMIND_A, 0, Some("me/bsr"))]);
+        for _ in 0..200 {
+            wake_run(&h, row());
+            h.later();
+        }
+        assert_eq!(h.w.sent().len(), 3);
+        assert_eq!(
+            wake_actions(&h),
+            [
+                "remind-woken:aaaaaaaaaaaa",
+                "remind-woken:aaaaaaaaaaaa",
+                "remind-woken:aaaaaaaaaaaa",
+                "remind-unhandled:aaaaaaaaaaaa"
+            ]
+        );
+        // deferred: quiet until the new instant, then told again
+        reminders(&h, &[(REMIND_A, 90, Some("me/bsr"))]);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 3);
+        h.later();
+        h.later();
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 4);
+        // closed: nothing more, and nothing of it is kept
+        reminders(&h, &[]);
+        for _ in 0..40 {
+            h.later();
+            wake_run(&h, row());
+        }
+        assert_eq!(h.w.sent().len(), 4);
+        let kept = fs::read_to_string(h.paths(&Opts::default()).reminders()).unwrap();
+        assert!(!kept.contains(REMIND_A), "{kept}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_due_reminders_are_told_one_a_round_the_first_due_first() {
+        let h = H::new();
+        idle_on_board(&h);
+        let row = || wake_cells("bsr", None, None);
+        reminders(
+            &h,
+            &[
+                (REMIND_A, -5, Some("me/bsr")),
+                (REMIND_B, -50, Some("me/bsr")),
+            ],
+        );
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+        h.later();
+        wake_run(&h, row());
+        let sent: Vec<String> = h.w.sent().into_iter().map(|(_, text)| text).collect();
+        assert_eq!(sent, [remind_nudge(REMIND_B), remind_nudge(REMIND_A)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_claude_a_draft_and_someone_at_the_session_make_a_reminder_wait() {
+        let row = || wake_cells("bsr", None, None);
+        // busy: cort is not even asked
+        let h = H::new();
+        stuck_session(&h, "bsr", "busy", &[]);
+        reminders(&h, &[(REMIND_A, 0, Some("me/bsr"))]);
+        wake_run(&h, row());
+        assert!(h.w.keys().is_empty());
+        assert!(h.reminder_reads.borrow().is_empty());
+        // a person typed there a minute ago
+        let h = H::new();
+        idle_on_board(&h);
+        reminders(&h, &[(REMIND_A, 0, Some("me/bsr"))]);
+        h.w.client("bsr", h.now.get() - 60);
+        wake_run(&h, row());
+        assert!(h.w.keys().is_empty());
+        assert_eq!(wake_actions(&h), ["skip:attended"]);
+        // a draft in the box stays as it is, however often it is met, and is no try
+        let h = H::new();
+        idle_on_board(&h);
+        reminders(&h, &[(REMIND_A, 0, Some("me/bsr"))]);
+        h.w.input.replace(vec!["my draft".to_owned()]);
+        for _ in 0..5 {
+            wake_run(&h, row());
+            h.later();
+        }
+        assert!(h.w.keys().is_empty());
+        assert_eq!(*h.w.input.borrow(), ["my draft"]);
+        assert_eq!(wake_actions(&h), ["skip:input-has-draft"; 5]);
+        h.w.input.replace(vec![]);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reminder_not_taken_is_entered_again_and_given_up_after_three() {
+        let h = H::new();
+        idle_on_board(&h);
+        let row = || wake_cells("bsr", None, None);
+        reminders(&h, &[(REMIND_A, 0, Some("me/bsr"))]);
+        h.w.swallow_enter.set(true);
+        wake_run(&h, row());
+        assert_eq!(wake_actions(&h).last().unwrap(), "not-submitted");
+        assert_eq!(*h.w.input.borrow(), [remind_nudge(REMIND_A)]);
+        // the supervisor went away: the text in the box is entered as it is
+        h.supervisor.replace(crate::fleet_afk::Supervisor::Unknown {
+            reason: "x".to_owned(),
+        });
+        h.w.swallow_enter.set(false);
+        wake_run(&h, row());
+        assert_eq!(
+            wake_actions(&h).last().unwrap(),
+            "remind-woken:aaaaaaaaaaaa"
+        );
+        assert_eq!(h.w.sent().len(), 1, "typed a second time");
+        // never taken: three tries, then no key for it any more
+        let h = H::new();
+        idle_on_board(&h);
+        reminders(&h, &[(REMIND_A, 0, Some("me/bsr"))]);
+        h.w.swallow_enter.set(true);
+        for _ in 0..3 {
+            wake_run(&h, row());
+        }
+        assert_eq!(
+            wake_actions(&h).last().unwrap(),
+            "remind-gave-up:aaaaaaaaaaaa"
+        );
+        let keys = h.w.keys().len();
+        wake_run(&h, row());
+        assert_eq!(h.w.keys().len(), keys);
+        // its text is still in the box: the next reminder takes it out and goes on
+        h.w.swallow_enter.set(false);
+        reminders(
+            &h,
+            &[(REMIND_A, 0, Some("me/bsr")), (REMIND_B, 0, Some("me/bsr"))],
+        );
+        wake_run(&h, row());
+        assert_eq!(
+            wake_actions(&h).last().unwrap(),
+            "remind-woken:bbbbbbbbbbbb"
+        );
+        assert_eq!(h.w.sent().last().unwrap().1, remind_nudge(REMIND_B));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_closed_reminders_text_left_in_the_box_is_no_draft_to_the_board_or_the_stuck_wake() {
+        let left = || {
+            let h = H::new();
+            let (_, claude, _) = stuck_session(&h, "bsr", "idle", &[]);
+            board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+            wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+            reminders(&h, &[(REMIND_A, 0, Some("me/bsr"))]);
+            h.w.swallow_enter.set(true);
+            wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+            assert_eq!(*h.w.input.borrow(), [remind_nudge(REMIND_A)]);
+            h.w.swallow_enter.set(false);
+            reminders(&h, &[]);
+            (h, claude)
+        };
+        let (h, _) = left();
+        // closed, and a quiet round that forgets it, before mail comes
+        wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        assert_eq!(wake_actions(&h).last().unwrap(), "board-woken:#101");
+        assert_eq!(h.w.sent().last().unwrap().1, board_nudge(101, "catgpu"));
+        let state = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        assert!(state.remind_left.is_empty());
+        let (h, claude) = left();
+        let dir = format!("{}/bsr", h.home());
+        claude_files(&h, claude, "idle", &dir, &[api_error_line("a-1")]);
+        wake_run(&h, board_cells("bsr", "aib:claude-code:catgpu"));
+        assert_eq!(wake_actions(&h).last().unwrap(), "woken");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reminders_text_is_known_for_ours_after_a_crash_and_after_a_clear_that_failed() {
+        // the state file already names the text as its first key goes
+        let h = H::new();
+        idle_on_board(&h);
+        reminders(&h, &[(REMIND_A, 0, Some("me/bsr"))]);
+        let state_path = h.paths(&Opts::default()).state();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let into = Rc::clone(&seen);
+        h.w.after_press.borrow_mut().push((
+            0,
+            Box::new(move |_: &W| {
+                let state = StateFile::read(&state_path).unwrap();
+                into.borrow_mut()
+                    .extend(state.remind_left.get("bsr").cloned().unwrap_or_default());
+            }),
+        ));
+        h.w.swallow_enter.set(true);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(*seen.borrow(), [remind_nudge(REMIND_A)]);
+        // A is closed with its text in the box, B comes due, and the first key of the clearing
+        // is refused by tmux: A's text is still known, and the next round goes on
+        reminders(&h, &[(REMIND_B, 0, Some("me/bsr"))]);
+        h.w.swallow_enter.set(false);
+        h.w.refuse_press.set(Some(h.w.keys().len()));
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(*h.w.input.borrow(), [remind_nudge(REMIND_A)]);
+        h.w.refuse_press.set(None);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(
+            wake_actions(&h).last().unwrap(),
+            "remind-woken:bbbbbbbbbbbb"
+        );
+        let state = StateFile::read(&h.paths(&Opts::default()).state()).unwrap();
+        assert!(state.remind_left.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_board_wake_and_a_reminder_are_not_typed_in_one_round() {
+        let h = H::new();
+        idle_on_board(&h);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        reminders(&h, &[(REMIND_A, 0, Some("me/bsr"))]);
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(wake_actions(&h).last().unwrap(), "board-woken:#101");
+        wake_run(&h, row());
+        assert_eq!(
+            wake_actions(&h).last().unwrap(),
+            "remind-woken:aaaaaaaaaaaa"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cort_that_does_not_answer_and_a_broken_file_wake_nobody_and_change_no_exit_code() {
+        let h = H::new();
+        idle_on_board(&h);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        *h.reminders.borrow_mut() = Err("cort did not answer in time".to_owned());
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert_eq!(
+            wake_actions(&h),
+            [
+                "board-cursor-set",
+                "remind-read-failed: cort did not answer in time"
+            ]
+        );
+        // the board goes on
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        wake_run(&h, row());
+        assert_eq!(wake_actions(&h).last().unwrap(), "board-woken:#101");
+        let sent = h.w.sent().len();
+        reminders(&h, &[(REMIND_A, 0, Some("me/bsr"))]);
+        fs::write(h.paths(&Opts::default()).reminders(), "{").unwrap();
+        let (code, _) = wake_run(&h, row());
+        assert_eq!((code, h.w.sent().len()), (0, sent));
+        assert!(wake_actions(&h)
+            .last()
+            .unwrap()
+            .starts_with("remind-memory-unreadable"));
+        // a dry run neither asks nor types
+        fs::remove_file(h.paths(&Opts::default()).reminders()).unwrap();
+        let reads = h.reminder_reads.borrow().len();
+        h.push(vec![row()]);
+        h.run(&Opts {
+            dry_run: true,
+            ..Opts::default()
+        });
+        assert_eq!(h.reminder_reads.borrow().len(), reads);
+        assert_eq!(h.w.sent().len(), sent);
     }
 
     #[cfg(target_os = "linux")]
