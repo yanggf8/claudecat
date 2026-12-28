@@ -1,5 +1,6 @@
-# Formatting, clippy and the tests, on Linux and on a Mac, with a red gate
-# judged by ilogpipe (ccr-config's log triage) instead of only reported.
+# Formatting, clippy and the tests on Linux, with a red gate judged by ilogpipe
+# (ccr-config's log triage) instead of only reported. The Mac suite is not run here:
+# it is run on the fleet's own Mac before a deploy (see AGENTS.md), with no runner to wait for.
 name: CI
 
 on:
@@ -23,14 +24,9 @@ env:
 
 jobs:
   ci:
-    name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: ubuntu-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      # A leg that fails must not cancel the other one: each is read on its own.
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest] # x64 Ubuntu, Apple Silicon macOS
     steps:
       - uses: actions/checkout@v7
 
@@ -47,17 +43,10 @@ jobs:
           cache-on-failure: true
 
       # The `fleet ensure` tests drive a private tmux server, and with no tmux on the PATH they
-      # print "SKIP: tmux is not installed" and pass. zsh is one of the shells they type into
-      # (macOS has it already). The runner images come with neither tmux nor, on Ubuntu, zsh.
-      - name: Install tmux (Linux)
-        if: runner.os == 'Linux'
+      # print "SKIP: tmux is not installed" and pass. zsh is one of the shells they type into.
+      # The runner image comes with neither.
+      - name: Install tmux and zsh
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tmux zsh
-
-      - name: Install tmux (macOS)
-        if: runner.os == 'macOS'
-        run: brew install tmux
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
 
       - name: Test triage offline
         run: |
@@ -93,6 +82,12 @@ jobs:
           code=${PIPESTATUS[0]}
           echo "tests_exit=$code" >> "$GITHUB_ENV"
           [ "$code" = 0 ] || echo "::error title=tests is red::exit $code"
+
+      - name: Say that the Mac was not tested
+        if: ${{ !cancelled() }}
+        run: |
+          echo "::notice title=Mac 未測::這裡只跑 Ubuntu。部署前要在艦隊的 Mac 上跑完整測試（見 AGENTS.md）"
+          echo "**Mac 未測**：部署前要在艦隊的 Mac 上跑完整測試，見 AGENTS.md。" >> "$GITHUB_STEP_SUMMARY"
 
       # Build the judge only on failure. Raw logs stay on the runner.
       # The standalone driver accepts only enumerated verdicts and sends
@@ -141,7 +136,7 @@ jobs:
             if [ "${GITHUB_REF:-}" = refs/heads/main ]; then to=ccgpu,persona; fi
             {
               echo "To: $to"
-              echo "ilogpipe CI triage (claudecat/${{ matrix.os }}, ${GITHUB_SHA:-}): $1"
+              echo "ilogpipe CI triage (claudecat/ubuntu-latest, ${GITHUB_SHA:-}): $1"
               echo "verdict=${verdict:-unavailable}"
               echo "run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             } > "$RUNNER_TEMP/aib-body.txt"
