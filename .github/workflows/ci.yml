@@ -34,8 +34,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: with `stable`, a new clippy lint reddens code nobody changed. Raise it together
+      # with the hosts' own Rust.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.101.0
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
@@ -65,23 +68,31 @@ jobs:
       # Each gate records its own exit code and log, then the next gate runs
       # anyway: a red fmt must not hide whether clippy and the tests pass, and
       # the triage step below needs every red gate's log, not just the first.
+      # The step itself stays green, since a retry in the triage may still save
+      # the run: a red gate is told by an error annotation.
       - name: Format
         run: |
           set +e
           cargo fmt --check 2>&1 | tee "$RUNNER_TEMP/ci-format.log"
-          echo "format_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          code=${PIPESTATUS[0]}
+          echo "format_exit=$code" >> "$GITHUB_ENV"
+          [ "$code" = 0 ] || echo "::error title=format is red::exit $code"
 
       - name: Clippy
         run: |
           set +e
           cargo clippy --all-targets -- -D warnings 2>&1 | tee "$RUNNER_TEMP/ci-clippy.log"
-          echo "clippy_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          code=${PIPESTATUS[0]}
+          echo "clippy_exit=$code" >> "$GITHUB_ENV"
+          [ "$code" = 0 ] || echo "::error title=clippy is red::exit $code"
 
       - name: Tests
         run: |
           set +e
           cargo test --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/ci-tests.log"
-          echo "tests_exit=${PIPESTATUS[0]}" >> "$GITHUB_ENV"
+          code=${PIPESTATUS[0]}
+          echo "tests_exit=$code" >> "$GITHUB_ENV"
+          [ "$code" = 0 ] || echo "::error title=tests is red::exit $code"
 
       # Build the judge only on failure. Raw logs stay on the runner.
       # The standalone driver accepts only enumerated verdicts and sends
