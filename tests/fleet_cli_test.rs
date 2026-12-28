@@ -429,19 +429,31 @@ fn run(stub: &Stub, args: &[&str]) -> Output {
 /// (which may not know `afk` at all). The program a test wants is named by `CORT_BIN`
 /// (see `fake_cort` below for a run that says otherwise).
 fn write_fake_cort(home: &std::path::Path, body: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let program = home.join("fake-cort");
-    let _ = std::fs::create_dir_all(home);
     // only the one command claudecat is to run: any other arguments are an error, as the real
     // cort's are, so a run that asks cort the wrong way is never answered (`--json` once was)
-    std::fs::write(
-        &program,
-        format!(
-            "#!/bin/sh\n[ \"$*\" = 'afk status --format json' ] || {{ echo \"unexpected: $*\" >&2; exit 2; }}\nprintf '%s' '{body}'\n"
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!(
+        "#!/bin/sh\n[ \"$*\" = 'afk status --format json' ] || {{ echo \"unexpected: $*\" >&2; exit 2; }}\nprintf '%s' '{body}'\n"
+    );
+    // Called before every run, while a process of the run before may still be starting the file:
+    // it is left alone when it says the same already, and replaced whole when it does not. The
+    // shell writes it, so that this process never holds it open for writing: a parallel test's
+    // fork would keep it so, and starting it would be `Text file busy`.
+    if std::fs::read(&program).is_ok_and(|old| old == script.as_bytes()) {
+        return program;
+    }
+    let _ = std::fs::create_dir_all(home);
+    let wrote = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '%s' "$2" > "$1.$$" && chmod 755 "$1.$$" && mv -f "$1.$$" "$1""#,
+            "sh",
+        ])
+        .arg(&program)
+        .arg(&script)
+        .status()
+        .unwrap();
+    assert!(wrote.success(), "{} was not written", program.display());
     program
 }
 
@@ -449,6 +461,49 @@ fn write_fake_cort(home: &std::path::Path, body: &str) -> std::path::PathBuf {
 /// under, where claudecat read no state at all.
 fn present_cort(home: &std::path::Path) -> std::path::PathBuf {
     write_fake_cort(home, r#"{"afk":false}"#)
+}
+
+/// Every run of a test writes its fake cort anew, while a process the run before left behind may
+/// be starting it: the writer must not get `Text file busy`, nor the reader half a script.
+#[test]
+fn a_fake_cort_can_be_written_while_it_is_started() {
+    let t = tempfile::tempdir().unwrap();
+    let program = present_cort(t.path());
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let runners: Vec<_> = (0..4)
+            .map(|_| {
+                s.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        let o = Command::new("/bin/sh")
+                            .args(["-c", "exec \"$0\" afk status --format json"])
+                            .arg(&program)
+                            .output()
+                            .unwrap();
+                        let said = text(&o.stdout);
+                        assert!(
+                            said == r#"{"afk":false}"# || said == r#"{"afk":true}"#,
+                            "{said:?} {}",
+                            text(&o.stderr)
+                        );
+                    }
+                })
+            })
+            .collect();
+        let wrote = std::panic::catch_unwind(|| {
+            for turn in 0..600 {
+                present_cort(t.path());
+                if turn % 20 == 0 {
+                    write_fake_cort(t.path(), r#"{"afk":true}"#);
+                }
+            }
+        });
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        for runner in runners {
+            runner.join().expect("the fake cort answered every time");
+        }
+        assert!(wrote.is_ok(), "the fake cort could not be written");
+    });
 }
 
 /// The one way this file starts the claudecat binary: the background fleet push is off (a test
