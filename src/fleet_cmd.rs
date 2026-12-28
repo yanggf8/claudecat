@@ -894,7 +894,7 @@ pub fn show(json: bool) -> i32 {
             println!("{}", note.line());
         }
         print!("{}", render_table(&rows));
-        for line in crate::fleet_lease::warnings(&listed, &groups, |host| {
+        for line in crate::fleet_flagship::warnings(&groups, |host| {
             rows.iter()
                 .any(|r| r.host == host && r.state == State::Stale)
         }) {
@@ -2500,7 +2500,7 @@ pub fn coordinator_items_accept(
 /// `fleet coordinator show`: one view of a squad — flagship and wake capability
 /// (its snapshot's actual program, marked `*` where the snapshot is stale),
 /// the flagship host's tools, the runbook, source health and open items.
-pub fn coordinator_show(squad: String, full: bool, json: bool, cort_root: Option<&str>) -> i32 {
+pub fn coordinator_show(squad: String, full: bool, json: bool) -> i32 {
     let what = "coordinator show";
     let stale_secs = report_stale_limit_secs();
     let now_secs = crate::gate::unix_now();
@@ -2586,24 +2586,12 @@ pub fn coordinator_show(squad: String, full: bool, json: bool, cort_root: Option
         Ok(outcome) => outcome,
         Err(e) => return fail(&e),
     };
-    let inferred = cort_root
-        .is_none()
-        .then(|| crate::fleet_lease::project(&mine, &squad, &crate::host::resolve_host()?))
-        .flatten();
-    let lease = cort_root.or(inferred.as_deref()).map(|root| {
-        crate::fleet_lease::read(
-            root,
-            "coordinator",
-            flagship.as_ref().map(|f| f.host.as_str()),
-            Duration::from_secs(5),
-        )
-    });
     let stale = flagship
         .as_ref()
         .is_some_and(|f| f.snapshot_age_secs.is_some_and(|age| age > stale_secs));
     let warning = squads(&mine)
         .first()
-        .and_then(|group| crate::fleet_lease::warning(group, stale, lease.as_ref()));
+        .and_then(|group| crate::fleet_flagship::warning(group, stale));
     if json {
         let mut value = crate::fleet_coordinator::render_show_json(
             &squad,
@@ -2618,9 +2606,6 @@ pub fn coordinator_show(squad: String, full: bool, json: bool, cort_root: Option
         crate::fleet_role_cmd::add_captain_label(&mut value, label.as_deref());
         if let Some(warning) = warning {
             value["flagship_warning"] = warning.into();
-        }
-        if let Some(lease) = lease {
-            value["cort_lease"] = serde_json::json!(lease);
         }
         println!(
             "{}",
@@ -2641,9 +2626,6 @@ pub fn coordinator_show(squad: String, full: bool, json: bool, cort_root: Option
             "{}",
             crate::fleet_role_cmd::with_captain_line(&shown, label.as_deref())
         );
-        if let Some(lease) = lease {
-            println!("{}", lease.line());
-        }
         if let Some(warning) = warning {
             println!("{warning}");
         }

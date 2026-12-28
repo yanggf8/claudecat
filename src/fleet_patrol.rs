@@ -2607,14 +2607,14 @@ pub fn cmd_run() -> i32 {
         return fail(&format!("fleet patrol: {reason}"));
     }
     // Advisory only, after the heartbeat. Reuse the round's snapshots and
-    // never change its status, history or routing based on a cort lease.
+    // never change its status, history or routing.
     let mut dispatch_rows = Vec::new();
     if let Ok((rows, _)) = store.squad_rows() {
         let groups = crate::fleet_sessions::squads(&rows);
         if !groups.is_empty() {
             let limit = crate::fleet_cmd::report_stale_limit_secs();
             let now = crate::gate::unix_now();
-            for line in crate::fleet_lease::warnings(&rows, &groups, |host| {
+            for line in crate::fleet_flagship::warnings(&groups, |host| {
                 snapshots.iter().any(|s| {
                     s.host == host
                         && crate::fleet_view::parse_rfc3339_utc(&s.updated_at)

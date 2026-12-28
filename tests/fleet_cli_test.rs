@@ -16413,81 +16413,39 @@ fn coordinator_run_reports_once_and_never_sends_child_output() {
     assert_eq!(run_stage("exit 75").status.code(), Some(75));
 }
 
+/// A cort lease is one project's and a flagship one squad's: a live coordinator on another host
+/// is no reason to warn, and `cort role` is not even asked.
 #[test]
-fn coordinator_show_reads_only_the_requested_project_and_role() {
-    use std::os::unix::fs::PermissionsExt;
-    let db = sqlited();
-    coord_squad(&db);
-    let (code, _, err) = coord(&db, &["set", "--squad", "bsr", "--role", "lead"]);
-    assert_eq!(code, 0, "{err}");
-    let temp = tempfile::tempdir().unwrap();
-    let bin = temp.path().join("cort");
-    std::fs::write(&bin, r#"#!/bin/sh
-[ "$#" = 6 ] && [ "$*" = 'role who --root a repo --format json' ] || exit 2
-echo '{"project_id":"p","holders":[{"role":"lead","state":"live","session":"another"},{"role":"coordinator","state":"stale","session":"abc","host":"gpu","harness":null,"expires_at":"123"}]}'
-"#).unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let show = |extra: &[&str]| {
-        let mut args = vec!["fleet", "coordinator", "show", "--squad", "bsr"];
-        args.extend_from_slice(extra);
-        let out = run_vars(&db.stub, &[("CORT_BIN", bin.to_str())], &args);
-        assert!(out.status.success(), "{}", text(&out.stderr));
-        text(&out.stdout)
-    };
-    let json = |extra: &[&str]| serde_json::from_str::<Value>(&show(extra)).unwrap();
-    assert!(json(&["--json"]).get("cort_lease").is_none());
-    let v = json(&["--json", "--cort-root", "a repo"]);
-    assert_eq!(v["cort_lease"]["holder"]["state"], "stale");
-    assert_eq!(v["cort_lease"]["holder"]["expires_at"], "123");
-    assert_eq!(v["cort_lease"]["flagship_host_match"], true);
-    assert_eq!(v["flagship"]["session"], "main");
-    assert!(show(&["--cort-root", "a repo"]).contains("與旗艦同機，pane 未確認"));
-    let failed = json(&["--json", "--cort-root", "elsewhere"]);
-    assert_eq!(failed["cort_lease"]["status"], "probe-failed");
-    assert_eq!(failed["flagship"], v["flagship"]);
-}
-
-#[test]
-fn flagship_advice_in_fleet_patrol_and_show_follows_only_a_live_unique_holder() {
+fn flagship_advice_in_fleet_patrol_and_show_asks_no_cort_lease() {
     let rig = PatrolRig::new();
     let me = this_host();
     rig.host(&me, "u@me");
     rig.host("nuc", "u@nuc");
     assert_eq!(code(&rig.assign(".", "nuc")), 0);
-    // A disabled local flagship still identifies the squad's project.
-    let set = rig.run(&[
-        "fleet",
-        "sessions",
-        "set",
-        ".",
-        "old",
-        "--dir",
-        "~/work",
-        "--name",
-        "old",
-        "--squad",
-        "bsr",
-        "--flagship",
-        "--disable",
-    ]);
-    assert_eq!(code(&set), 0, "{}", text(&set.stderr));
+    let flagship = |extra: &[&str]| {
+        let mut args = vec!["fleet", "sessions", "set", ".", "old", "--dir", "~/work"];
+        args.extend_from_slice(&["--name", "old", "--squad", "bsr", "--flagship"]);
+        args.extend_from_slice(extra);
+        let set = rig.run(&args);
+        assert_eq!(code(&set), 0, "{}", text(&set.stderr));
+    };
+    flagship(&[]);
     assert_eq!(set_in(&rig.db, "nuc", "bsrnuc", &["--squad", "bsr"]).0, 0);
     put_snapshot(&rig.db, &me);
     put_snapshot(&rig.db, "nuc");
     let bin = rig.path_of("bin/cort");
-    let answer = |state: &str| {
-        let report = json!({"project_id":"p","holders":[{"role":"coordinator","host":"nuc","session":"id","state":state}]});
-        write_program(
-            &bin,
-            &format!(
-                r#"#!/bin/sh
+    let asked = rig.path_of("role-asked");
+    write_program(
+        &bin,
+        &format!(
+            r#"#!/bin/sh
 if [ "$1" = afk ]; then echo '{{"afk":false}}'; exit 0; fi
-[ "$*" = "role who --root $(cd "$HOME/work" && pwd -P) --format json" ] || exit 2
-echo '{report}'
-"#
-            ),
-        );
-    };
+if [ "$1" = role ]; then echo "$*" >> '{}'; fi
+echo '{{"project_id":"p","holders":[{{"role":"coordinator","host":"nuc","session":"id","state":"live"}}]}}'
+"#,
+            asked.display()
+        ),
+    );
     let run = |args: &[&str]| {
         let o = rig
             .command(&rig.db.stub.url, args)
@@ -16498,22 +16456,26 @@ echo '{report}'
         text(&o.stdout)
     };
     let show = &["fleet", "coordinator", "show", "--squad", "bsr"];
-    let cmd = "claudecat fleet coordinator transfer --squad bsr --to nuc/bsrnuc";
-    answer("live");
-    for args in [&["fleet"][..], &["fleet", "patrol"], show] {
+    let all = [&["fleet"][..], show, &["fleet", "patrol"]];
+    // no patrol yet: it would start the session of an enabled row of this host
+    for args in &all[..2] {
         let out = run(args);
-        assert!(
-            out.contains("已停用") && out.contains("不一致") && out.contains(cmd),
-            "{out}"
-        );
+        assert!(!out.contains("警示：小隊"), "{out}");
+        assert!(!out.contains("cort 租約"), "{out}");
     }
-    assert!(run(&["--help"]).contains("旗艦交接"));
-    answer("stale");
-    let out = run(show);
-    assert!(out.contains("已停用") && !out.contains(cmd), "{out}");
-    answer("live");
-    assert_eq!(set_in(&rig.db, "nuc", "other", &["--squad", "bsr"]).0, 0);
-    assert!(!run(show).contains("coordinator transfer"));
+    flagship(&["--disable"]);
+    for args in all {
+        let out = run(args);
+        assert!(out.contains("已停用") && !out.contains("不一致"), "{out}");
+        assert!(!out.contains("coordinator transfer"), "{out}");
+    }
+    let shown = run(&[show, &["--json"][..]].concat());
+    let shown: Value = serde_json::from_str(&shown).unwrap();
+    assert!(shown["flagship_warning"]
+        .as_str()
+        .unwrap()
+        .contains("已停用"));
+    assert!(shown.get("cort_lease").is_none());
     run(&[
         "fleet",
         "coordinator",
@@ -16533,6 +16495,17 @@ echo '{report}'
         out.contains("主機快照過期") && !out.contains("coordinator transfer"),
         "{out}"
     );
+    assert!(!asked.exists(), "cort role was asked");
+}
+
+/// The flag of the lease check went with it: said as an unknown one, not taken and ignored.
+#[test]
+fn coordinator_show_has_no_cort_root() {
+    let db = sqlited();
+    coord_squad(&db);
+    let (code, _, err) = coord(&db, &["show", "--squad", "bsr", "--cort-root", "x"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--cort-root"), "{err}");
 }
 
 fn wrangler_inventory(path: &str) -> claudecat::fleet_tools::Tools {
