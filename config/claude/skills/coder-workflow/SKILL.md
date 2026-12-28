@@ -47,7 +47,7 @@ R → Review:    /coder-review before commit
 | **Full** | All enforced | New projects, complex features |
 | **Adaptive** | Warnings only | Existing projects, quick iterations |
 | **Minimal** | Scope check only | Simple fixes |
-| **Bypass** | None | `/coder-off` |
+| **Bypass** | None | `(no-coder)` in the message |
 
 ## Workflow
 

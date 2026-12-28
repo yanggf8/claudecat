@@ -13,7 +13,7 @@ ClaudeCat gates heavy work on resources only: load (with the load reserved for r
 
 ```bash
 claudecat gate check [--kind build|test|e2e|other]   # exit 0 = may start; exit 75 = wait (reason on stderr)
-claudecat gate run [--kind …] -- <cmd>               # runs <cmd> under nice once it fits; the command's exit code, 75 when denied
+claudecat gate run [--kind …] [--wait 8m] -- <cmd>   # runs <cmd> under nice once it fits; the command's exit code, 75 when denied (with --wait: still denied after that time)
 claudecat status [--json]                            # this machine: load, memory, `capacity`, who holds a gate run
 claudecat fleet                                      # every machine: CPUS, MEM_GB, LOAD, HEADROOM, FREE_GB, BLOCKED, WARM, RUN, COMP, SESS
 claudecat fleet pick --need-mb 3072 --need-load 1    # machines with that much memory and load headroom, best first; exit 1 when none
@@ -29,12 +29,13 @@ claudecat fleet tools [--host H] [--json]            # every machine: codex, tur
 - **`fleet` figures of who runs.** RUN is `holders` (the `gate run` jobs) and COMP is `compiling` (compiler processes); they are two figures and never summed. `-` in the table and `null` in the JSON mean the row cannot tell, not that nothing runs: every `IDLE` row (the machine has stopped reporting), and `holders` on a machine still running a build from before #5955.
 - **`fleet tools`** shows codex, turso, wrangler and agy per machine: version, then `in`/`out`/`?` for the login and its expiry date where told (agy has no login told: its cell is the version only). `-` is a row from a build that told nothing of tools, `absent` is the binary not found on that host, and `?` is a probe that failed or a login that could not be told; a trailing `*` is a version off the fleet's most common one for that tool. Wrangler EXPIRED or EXPIRING (within 30 days) calls for the owner to check login. Never log in for them. Reading the table never upgrades tools.
 - **Wrangler upgrades**. Preview with `claudecat fleet tools upgrade wrangler --dry-run [--host H] [--to X.Y.Z]`. With no pin or override the preview uses an example only. `fleet tools pin wrangler X.Y.Z` stores the fleet target. Run the approved upgrade without `--dry-run` to update existing npm global installations (nvm or macOS /opt/homebrew) through the gate. Project dependencies and npx caches are excluded. Verify versions with `fleet tools`, and keep pending-asleep hosts separate.
-- On a denial, wait as the message says and then retry; do not poll with `sleep` in the foreground.
+- To wait for room use `gate run --wait <time>`; do not poll with `sleep`.
 
 **Fleet sessions and patrol** (design: `docs/2026-11-28-fleet-sessions-design.md`). Each machine except a Mac starts its missing Claude sessions at boot; a primary patrol machine then asks every machine to do the same every 10 minutes, and a backup takes over when the primary stalls.
 
 ```sh
 claudecat fleet sessions [--host H] [--squad Q] [--json]  # which tmux sessions each host should keep, squads first; `sessions set H S --dir D --name N [--squad Q [--flagship]]` writes one (`.` is this machine; one flagship per squad; squads are grouping only, ensure ignores them)
+claudecat fleet sessions edit H S …                   # change some fields of a row and keep the rest; shows the change, --apply writes it (`set` replaces every field)
 claudecat fleet hosts [--json]                        # how each host is reached, `user@addr[:port]`; `hosts set H user@addr[:port]` (`local` is not accepted)
 claudecat fleet ensure [--dry-run]                    # on THIS machine: start the sessions it is missing; exits 0, 3 (a person is needed: busy, attended) or 1 (an error)
 claudecat fleet patrol show [--json]                  # primary and backup, and how long ago each last patrolled; WARNING past 30 minutes
@@ -59,4 +60,4 @@ claudecat judges the roles; cort only shows `claudecat fleet whoami --as <H/S> -
 
 - Project memory is the separate `cort` skill (`cort memory`); `claudecat memory` hands everything but `eval-report` to `cort memory`.
 - No MCP server — never re-register one; the CLI is the only interface.
-- No `npm install -g claudecat` — install with `cargo install --path <repo>` from the Rust checkout; `~/.local/bin/claudecat` typically symlinks to the repo's `target/release/claudecat`.
+- No `npm install -g claudecat` — it is installed on the hosts with `claudecat fleet rollout`.

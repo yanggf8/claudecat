@@ -1,7 +1,7 @@
 //! `claudecat fleet config install|status`: sync this machine's Claude config files
-//! (`CLAUDE.md`, the three fleet agents and the CODER workflow skills under `skills/coder-*/`)
-//! from the copies embedded in the binary (`config/claude/…` in the repo, embedded with
-//! `include_str!`).
+//! (`CLAUDE.md`, the three fleet agents, the CODER workflow skills under `skills/coder-*/` and
+//! the `claudecat` skill) from the copies embedded in the binary (`config/claude/…` and
+//! `skills/claudecat/` in the repo, embedded with `include_str!`).
 //!
 //! Only the files in [`FILES`] are ever read or written. Deliberately out of scope:
 //! `settings.json`, `settings.local.json`, `projects/` and everything else in the
@@ -15,14 +15,14 @@ use std::path::{Path, PathBuf};
 pub const DRIFT_EXIT: i32 = 1;
 
 /// One file `fleet config` syncs: its path relative to the claude config directory, and the
-/// bytes it should hold (the repo's `config/claude/…`, embedded at build time).
+/// bytes it should hold (the repo's own copy, embedded at build time).
 pub struct ConfigFile {
     pub rel: &'static str,
     pub contents: &'static str,
 }
 
-/// The whole sync list: `CLAUDE.md`, the three fleet agents, then every file under the CODER
-/// workflow skills (`skills/coder-*/`). Nothing else in the config directory is touched --
+/// The whole sync list: `CLAUDE.md`, the three fleet agents, every file under the CODER
+/// workflow skills (`skills/coder-*/`), then the `claudecat` skill. Nothing else in the config directory is touched --
 /// no `settings.json`, no `settings.local.json`, no `projects/`, and no hooks (cort's,
 /// per README).
 pub const FILES: &[ConfigFile] = &[
@@ -95,6 +95,10 @@ pub const FILES: &[ConfigFile] = &[
         contents: include_str!(
             "../config/claude/skills/coder-workflow/references/claude-md-template.md"
         ),
+    },
+    ConfigFile {
+        rel: "skills/claudecat/SKILL.md",
+        contents: include_str!("../skills/claudecat/SKILL.md"),
     },
 ];
 
@@ -184,6 +188,15 @@ pub fn backup_stamp(now: u64) -> String {
     crate::fleet::rfc3339_utc(now).replace(':', "-")
 }
 
+/// The first link on the way from `config_dir` (itself not looked at) to `rel`, if any.
+fn link_on_the_way(config_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let mut path = config_dir.to_path_buf();
+    Path::new(rel).components().find_map(|part| {
+        path.push(part);
+        path.is_symlink().then(|| path.clone())
+    })
+}
+
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -195,12 +208,25 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// one is left alone (`unchanged`, no backup); a differing one is first copied byte-for-byte
 /// to `<config_dir>/backups/claudecat-config-<stamp>/<rel>`, then overwritten. Nothing else
 /// in `config_dir` is read, written or deleted -- `stamp` names the one backup directory of
-/// this run, so every file backed up in it lands together.
+/// this run, so every file backed up in it lands together. When a file to be written lies
+/// behind a link, nothing at all is written: the link may lead into a repo checkout.
 pub fn install_to(
     config_dir: &Path,
     files: &[ConfigFile],
     stamp: &str,
 ) -> Result<Vec<String>, String> {
+    for (rel, state) in plan(config_dir, files)? {
+        if state == State::Ok {
+            continue;
+        }
+        if let Some(link) = link_on_the_way(config_dir, rel) {
+            return Err(format!(
+                "{} is a link, and {rel} would be written through it; nothing was installed. \
+                 Move the link away and run this again",
+                link.display()
+            ));
+        }
+    }
     let mut lines = Vec::with_capacity(files.len());
     for file in files {
         let target = config_dir.join(file.rel);
@@ -413,6 +439,45 @@ mod tests {
         assert!(!dir.join("backups").exists(), "nothing differed, no backup");
     }
 
+    /// Two hosts had `skills/claudecat` as a link into the repo checkout: writing through it
+    /// would change the checkout, which nobody asked for.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_behind_a_link_is_refused_before_anything_is_written() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join(".claude");
+        let repo = t.path().join("repo/skills/x");
+        put(&repo, "SKILL.md", b"repo\n");
+        fs::create_dir_all(dir.join("skills")).unwrap();
+        std::os::unix::fs::symlink(&repo, dir.join("skills/x")).unwrap();
+        let files: &[ConfigFile] = &[
+            ConfigFile {
+                rel: "CLAUDE.md",
+                contents: "new-claude\n",
+            },
+            ConfigFile {
+                rel: "skills/x/SKILL.md",
+                contents: "new-skill\n",
+            },
+        ];
+        let err = install_to(&dir, files, "stamp").unwrap_err();
+        assert!(
+            err.contains(&dir.join("skills/x").display().to_string()),
+            "{err}"
+        );
+        assert!(err.contains("link"), "{err}");
+        assert_eq!(fs::read(repo.join("SKILL.md")).unwrap(), b"repo\n");
+        assert!(!dir.join("CLAUDE.md").exists(), "nothing was written");
+        assert!(!dir.join("backups").exists());
+        // the same bytes behind the link need no write, so they are no obstacle
+        put(&repo, "SKILL.md", b"new-skill\n");
+        let lines = install_to(&dir, files, "stamp").unwrap();
+        assert_eq!(
+            lines,
+            ["CLAUDE.md: installed", "skills/x/SKILL.md: unchanged"]
+        );
+    }
+
     #[test]
     fn settings_are_never_in_the_file_list() {
         let rels: Vec<&str> = FILES.iter().map(|f| f.rel).collect();
@@ -436,6 +501,7 @@ mod tests {
                 "skills/coder-workflow/SKILL.md",
                 "skills/coder-workflow/references/checklist.md",
                 "skills/coder-workflow/references/claude-md-template.md",
+                "skills/claudecat/SKILL.md",
             ]
         );
         for rel in &rels {
@@ -443,11 +509,11 @@ mod tests {
             assert!(!rel.contains("hook"), "{rel}: hooks are cort's");
             assert!(!rel.starts_with("projects"), "{rel} is out of scope");
         }
-        // the skills entries are exactly the CODER workflow skills
+        // the skills entries are exactly the CODER workflow skills and claudecat's own
         for rel in rels.iter().skip(4) {
             assert!(
-                rel.starts_with("skills/coder-"),
-                "{rel} is not a coder skill"
+                rel.starts_with("skills/coder-") || *rel == "skills/claudecat/SKILL.md",
+                "{rel} is not one of our skills"
             );
         }
         // and each embedded copy is the repo file of that name, non-empty

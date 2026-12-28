@@ -194,7 +194,7 @@ enum FleetAction {
         #[command(subcommand)]
         action: WakeTimerAction,
     },
-    /// Sync this machine's CLAUDE.md, fleet agents and CODER workflow skills from the
+    /// Sync this machine's CLAUDE.md, fleet agents, CODER workflow and claudecat skills from the
     /// copies built into claudecat (settings, program state and hooks -- cort's --
     /// deliberately untouched)
     Config {
@@ -705,7 +705,7 @@ enum KeysAction {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Install the embedded CLAUDE.md, fleet agents and CODER workflow skills into this
+    /// Install the embedded CLAUDE.md, fleet agents, CODER workflow and claudecat skills into this
     /// machine's claude config directory; a differing file is backed up under
     /// `backups/claudecat-config-<timestamp>/` first. Never touches settings.json,
     /// settings.local.json, projects/ or hooks

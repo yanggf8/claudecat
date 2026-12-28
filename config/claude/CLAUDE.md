@@ -12,50 +12,14 @@
 - Run it once only. If any step refuses (the role is now held), stop there: do not retry, do not rewrite it into a takeover (`cort wake --role ... --claim` or a claim on a held role). Report the refusal instead.
 - After it succeeds, verify with `cort role who` that this session (the brief's `session:` id) is the live holder, then continue with the task.
 
-## Agent-First Policy
+## Using agents
 
-### Mandatory Agent Usage
-**Default approach**: Agents first, manual work only for trivial operations.
+Do small and medium work yourself. Use an agent when the work is large and self-contained, when its output would flood this conversation, or when it can run beside other work. The number of tool calls is not a reason by itself.
 
-**Always use agents for:**
-- Any error/bug/performance issue → `software-troubleshooter`
-- Feature development → `fullstack-engineer`
-- Codebase exploration → `general-purpose`
-- File analysis → `agy-reviewer`
-- Multi-step tasks (>2 tool calls)
-
-**Manual work ONLY for:**
-- Single file reads with known paths
-- One-line typo fixes
-- Simple commands (git status, npm install)
-- Single-source small diagnosis (one known file/command answers it); `software-troubleshooter` is only for multi-source systematic diagnosis and never applies fixes
-
-### Agent Selection
-```
-Error/Bug/Performance → software-troubleshooter
-Feature/Architecture → fullstack-engineer  
-Search/Exploration → general-purpose
-File Analysis/Research → agy-reviewer
-```
-
-### Standard Workflow: Discovery → Analysis → Implementation
-```
-# 1. Discovery
-Task(subagent_type="general-purpose", description="Scan and categorize files")
-
-# 2. Analysis  
-Task(subagent_type="agy-reviewer", description="Analyze discovered files")
-
-# 3. Implementation
-Task(subagent_type="fullstack-engineer", description="Implement based on analysis")
-```
-
-### Tool Usage Rules
-- **Before complex tasks**: Create TodoWrite list
-- **Task parameters**: description (3-5 words), structured prompt, explicit subagent_type
-- **Batch operations**: Multiple Task calls in single message
-- **Quality target**: >80% of complex tasks use agents
-- **Git operations**: Use `git log:*` permission for commit history analysis
+- Diagnosis that needs several sources → `software-troubleshooter` (it reports, it never applies a fix)
+- Implementation with a clear scope → `fullstack-engineer`
+- Broad code search → `Explore`
+- A second, independent read by Gemini → `agy-reviewer`
 
 ## Development Workflows
 
@@ -142,4 +106,3 @@ Only run manually when project lacks pre-commit hooks:
 
 ### Escape
 - `(no-coder)` in any message to bypass
-- `/coder-off` to disable for session

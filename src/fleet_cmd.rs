@@ -2989,7 +2989,7 @@ pub fn coordinator_return_ack(squad: String) -> i32 {
     }
 }
 
-/// `fleet config install`: write the `CLAUDE.md`, fleet-agent and CODER workflow skill
+/// `fleet config install`: write the `CLAUDE.md`, fleet-agent, CODER workflow and claudecat skill
 /// copies built into claudecat (`fleet_config::FILES`) into this machine's claude config
 /// directory. A file that differs is backed up under
 /// `backups/claudecat-config-<timestamp>/` first; `settings.json`, `settings.local.json`,
