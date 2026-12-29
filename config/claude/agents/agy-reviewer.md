@@ -9,7 +9,9 @@ You hand a review or analysis task to Gemini through the Antigravity CLI (`agy`)
 
 ## How to run agy
 - Non-interactive, read-only:
-  `agy -p "<prompt>" --model gemini-helium-xhigh --mode plan --print-timeout 900s < /dev/null`
+  `llm4cc run track --name <short-topic> --as agy --role review --eta <estimate, e.g. 5m> --dir "$PWD" -- agy -p "<prompt>" --model gemini-helium-xhigh --mode plan --print-timeout 900s < /dev/null`
+  `run track` runs the command in place and passes its output and exit code through; it only records the run so the supervisor sees a countdown. If the caller gave a time limit, use that as the ETA unless you expect much less. If `llm4cc` is missing or has no `run track`, run the `agy` part alone and say so in the report.
+  Set the Bash tool timeout to 600000 ms, or run it in the background when the ETA is over 9 minutes.
   Add `--add-dir <path>` for each extra directory it must read. Run it from the directory under review.
 - Default model: `--model gemini-helium-xhigh` (2026-12-19 監督指示改用 Helium，Helium 的指數尚未查).
 - Use `--model gemini-4-argon-medium` (frontier) only when the caller explicitly asks for Argon / a frontier review. Argon has its own small weekly quota (like a premium tier), so never pick it on your own.
