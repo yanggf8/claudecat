@@ -624,8 +624,7 @@ fn view_text(view: &RolesView) -> String {
 }
 
 /// What one session is: its squad, that squad's captain, and whether it is the captain itself.
-/// The JSON keys are fixed, cort shows them; `host_coordinator` and `steward` are roles there
-/// are no more.
+/// The JSON keys are fixed: cort shows them.
 fn whoami<H: Http>(
     store: &Store<'_, H>,
     host: &str,
@@ -653,7 +652,7 @@ fn whoami<H: Http>(
         });
         let text = json!({"session": me, "known": known, "squad": squad,
             "squad_source": source.map(SquadSource::as_str), "captain": captain,
-            "is_captain": is_captain, "host_coordinator": null, "steward": null})
+            "is_captain": is_captain})
         .to_string();
         return Ok(Reply { text, code });
     }
@@ -1590,7 +1589,7 @@ mod tests {
             json!({"session": "h/a", "known": true, "squad": "tools", "squad_source": "row",
                 "captain": {"label": "隊長（監督指定）", "host": "h", "session": "a",
                     "state": "captain", "basis": "supervisor", "quote": "你帶", "by": "supervisor"},
-                "is_captain": true, "host_coordinator": null, "steward": null})
+                "is_captain": true})
         );
         let mate = who(&db, "g", "c");
         assert_eq!(mate["is_captain"], json!(false));

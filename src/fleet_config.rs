@@ -1,12 +1,15 @@
 //! `claudecat fleet config install|status`: sync this machine's Claude config files
-//! (`CLAUDE.md`, the three fleet agents, the CODER workflow skills under `skills/coder-*/` and
+//! (`CLAUDE.md`, the two fleet agents, the CODER workflow skills under `skills/coder-*/` and
 //! the `claudecat` skill) from the copies embedded in the binary (`config/claude/…` and
 //! `skills/claudecat/` in the repo, embedded with `include_str!`).
 //!
-//! Only the files in [`FILES`] are ever read or written. Deliberately out of scope:
+//! It also keeps one zsh setting in `~/.zshenv` ([`fleet_config_zsh`]).
+//!
+//! Beside that only the files in [`FILES`] are ever read or written. Deliberately out of scope:
 //! `settings.json`, `settings.local.json`, `projects/` and everything else in the
 //! config directory -- in particular the hooks, which cort owns (see README's boundary table).
 //! Extra files are never deleted.
+use crate::fleet_config_zsh;
 use std::path::{Path, PathBuf};
 
 /// `fleet config status` exit code when any synced file differs from the embedded copy or is
@@ -21,7 +24,7 @@ pub struct ConfigFile {
     pub contents: &'static str,
 }
 
-/// The whole sync list: `CLAUDE.md`, the three fleet agents, every file under the CODER
+/// The whole sync list: `CLAUDE.md`, the two fleet agents (`agy-reviewer` is llm4cc's), every file under the CODER
 /// workflow skills (`skills/coder-*/`), then the `claudecat` skill. Nothing else in the config directory is touched --
 /// no `settings.json`, no `settings.local.json`, no `projects/`, and no hooks (cort's,
 /// per README).
@@ -29,10 +32,6 @@ pub const FILES: &[ConfigFile] = &[
     ConfigFile {
         rel: "CLAUDE.md",
         contents: include_str!("../config/claude/CLAUDE.md"),
-    },
-    ConfigFile {
-        rel: "agents/agy-reviewer.md",
-        contents: include_str!("../config/claude/agents/agy-reviewer.md"),
     },
     ConfigFile {
         rel: "agents/fullstack-engineer.md",
@@ -257,21 +256,22 @@ pub fn install_to(
     Ok(lines)
 }
 
-/// `fleet config install` on this machine: sync [`FILES`] into its claude config directory.
+/// `fleet config install` on this machine: sync [`FILES`] into its claude config directory,
+/// then the zsh setting ([`fleet_config_zsh`]) into `~/.zshenv`.
 pub fn cmd_install() -> i32 {
-    let dir = match config_dir_this_machine() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("fleet config install: {e}");
-            return 1;
+    let installed = this_machine().and_then(|(home, shell, dir)| {
+        let stamp = backup_stamp(crate::gate::unix_now());
+        for line in install_to(&dir, FILES, &stamp)? {
+            println!("{line}");
         }
-    };
-    let stamp = backup_stamp(crate::gate::unix_now());
-    match install_to(&dir, FILES, &stamp) {
-        Ok(lines) => {
-            for line in &lines {
-                println!("{line}");
-            }
+        let backups = dir
+            .join("backups")
+            .join(format!("claudecat-config-{stamp}"));
+        fleet_config_zsh::install(&home, shell.as_deref(), &backups)
+    });
+    match installed {
+        Ok(line) => {
+            println!("{line}");
             0
         }
         Err(e) => {
@@ -283,14 +283,14 @@ pub fn cmd_install() -> i32 {
 
 /// `fleet config status` on this machine: read-only; exit [`DRIFT_EXIT`] on any drift.
 pub fn cmd_status() -> i32 {
-    let dir = match config_dir_this_machine() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("fleet config status: {e}");
-            return 1;
-        }
-    };
-    match status_to(&dir, FILES) {
+    let told = this_machine().and_then(|(home, shell, dir)| {
+        let (mut lines, exit) = status_to(&dir, FILES)?;
+        let zsh = fleet_config_zsh::state(&home, shell.as_deref())?;
+        lines.push(zsh.line());
+        let lacking = zsh == fleet_config_zsh::State::Missing;
+        Ok((lines, if lacking { DRIFT_EXIT } else { exit }))
+    });
+    match told {
         Ok((lines, exit)) => {
             for line in &lines {
                 println!("{line}");
@@ -302,6 +302,13 @@ pub fn cmd_status() -> i32 {
             1
         }
     }
+}
+
+/// The home, the login shell as `$SHELL` names it, and the claude config directory.
+fn this_machine() -> Result<(PathBuf, Option<String>, PathBuf), String> {
+    let dir = config_dir_this_machine()?;
+    let home = PathBuf::from(crate::fleet_cmd::home()?);
+    Ok((home, std::env::var("SHELL").ok(), dir))
 }
 
 #[cfg(test)]
@@ -485,7 +492,6 @@ mod tests {
             rels,
             [
                 "CLAUDE.md",
-                "agents/agy-reviewer.md",
                 "agents/fullstack-engineer.md",
                 "agents/software-troubleshooter.md",
                 "skills/coder-plan/SKILL.md",
@@ -510,7 +516,7 @@ mod tests {
             assert!(!rel.starts_with("projects"), "{rel} is out of scope");
         }
         // the skills entries are exactly the CODER workflow skills and claudecat's own
-        for rel in rels.iter().skip(4) {
+        for rel in rels.iter().skip(3) {
             assert!(
                 rel.starts_with("skills/coder-") || *rel == "skills/claudecat/SKILL.md",
                 "{rel} is not one of our skills"

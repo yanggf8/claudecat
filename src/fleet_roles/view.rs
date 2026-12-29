@@ -64,8 +64,7 @@ impl RolesView {
                     "hosts": s.hosts, "all_hosts": s.all_hosts, "captain": captain})
             })
             .collect();
-        // roles there are no more; the keys stay for who reads them
-        json!({"squads": squads, "host_coordinators": [], "steward": null})
+        json!({ "squads": squads })
     }
 }
 
@@ -260,8 +259,6 @@ mod tests {
                         "captain": {"host": "nuc", "session": "persona", "state": "captain",
                             "basis": "self", "quote": null, "by": "nuc/persona"}},
                 ],
-                "host_coordinators": [],
-                "steward": null,
             })
         );
     }

@@ -23402,3 +23402,33 @@ fn sessions_listing_shows_first_what_a_person_reads_first() {
     let o = run(&db.stub, &["fleet", "sessions", "--wide", "--json"]);
     assert_eq!(o.status.code(), Some(2));
 }
+
+/// `fleet config` keeps the zsh setting beside the synced files (#53).
+#[test]
+fn config_installs_and_reports_the_zsh_setting() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(".zshenv");
+    std::fs::write(&file, "export MINE=1\n").unwrap();
+    let run = |what: &str, shell: &str| {
+        claudecat_command(home.path())
+            .args(["fleet", "config", what])
+            .env("HOME", home.path())
+            .env("SHELL", shell)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .output()
+            .unwrap()
+    };
+    assert_eq!(code(&run("install", "/bin/bash")), 0);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "export MINE=1\n");
+    let bash = run("status", "/bin/bash");
+    assert_eq!(code(&bash), 0, "{}", text(&bash.stdout));
+    assert!(text(&bash.stdout).contains("~/.zshenv: not applicable (login shell: bash)"));
+    let lacking = run("status", "/bin/zsh");
+    assert_eq!(code(&lacking), 1);
+    assert!(text(&lacking.stdout).contains("~/.zshenv: missing"));
+    assert_eq!(code(&run("install", "/bin/zsh")), 0);
+    let now = std::fs::read_to_string(&file).unwrap();
+    assert!(now.starts_with("export MINE=1\n") && now.contains("sh_word_split no_nomatch\n"));
+    let good = run("status", "/bin/zsh");
+    assert_eq!(code(&good), 0, "{}", text(&good.stdout));
+}

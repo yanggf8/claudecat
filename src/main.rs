@@ -649,9 +649,10 @@ enum ConfigAction {
     /// Install the embedded CLAUDE.md, fleet agents, CODER workflow and claudecat skills into this
     /// machine's claude config directory; a differing file is backed up under
     /// `backups/claudecat-config-<timestamp>/` first. Never touches settings.json,
-    /// settings.local.json, projects/ or hooks
+    /// settings.local.json, projects/ or hooks. Where the login shell is zsh, also adds to
+    /// ~/.zshenv, if lacking, the line that makes Claude Code's commands read as in bash
     Install,
-    /// Read-only: `ok` / `differ` / `missing` per synced file; exit 1 on any drift or missing
+    /// Read-only: `ok` / `differ` / `missing` per synced file and the zsh setting; exit 1 on any drift or missing
     Status,
 }
 

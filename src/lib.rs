@@ -7,6 +7,7 @@ pub mod fleet_allow;
 pub mod fleet_cmd;
 pub mod fleet_codex;
 pub mod fleet_config;
+pub mod fleet_config_zsh;
 pub mod fleet_coordinator;
 mod fleet_dispatch;
 pub mod fleet_ensure;

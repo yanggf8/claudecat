@@ -2980,7 +2980,7 @@ pub fn coordinator_return_ack(squad: String) -> i32 {
 /// copies built into claudecat (`fleet_config::FILES`) into this machine's claude config
 /// directory. A file that differs is backed up under
 /// `backups/claudecat-config-<timestamp>/` first; `settings.json`, `settings.local.json`,
-/// `projects/` and the hooks (cort's) are never touched.
+/// `projects/` and the hooks (cort's) are never touched. The zsh setting goes to `~/.zshenv`.
 pub fn config_install() -> i32 {
     crate::fleet_config::cmd_install()
 }
