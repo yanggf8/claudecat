@@ -1,13 +1,17 @@
 # Formatting, clippy and the tests on Linux, with a red gate judged by ilogpipe
 # (ccr-config's log triage) instead of only reported. The Mac suite is not run here:
 # it is run on the fleet's own Mac before a deploy (see AGENTS.md), with no runner to wait for.
+# No deploy waits for this: once a day it looks at what main got since its last green run, on a
+# machine that has nothing of ours installed.
 name: CI
 
 on:
+  schedule:
+    - cron: '17 19 * * *' # 03:17 in Taipei
+  workflow_dispatch:
   push:
-    # The CI branches too, so that a change to this workflow is run from its own branch before
-    # it is merged.
-    branches: [main, 'ci/**']
+    # A change to this workflow is run from its own branch before it is merged.
+    branches: ['ci/**']
   pull_request:
 
 # A newer push to the same branch, or to the same pull request, replaces the run in progress.
@@ -18,12 +22,35 @@ concurrency:
 # Nothing here writes to the repository.
 permissions:
   contents: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # The daily run is for a commit that has had no green run yet.
+  due:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.due.outputs.run }}
+    steps:
+      - id: due
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            # The `ci` job's own result: a run that skipped it is green too.
+            for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success" -q '.workflow_runs[].id'); do
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" -q '.jobs[] | select(.name == "ubuntu-latest") | .conclusion' | grep -qx success && run=false
+            done
+          fi
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+
   ci:
+    needs: due
+    if: needs.due.outputs.run == 'true'
     name: ubuntu-latest
     runs-on: ubuntu-latest
     timeout-minutes: 30
