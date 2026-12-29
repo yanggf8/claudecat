@@ -365,6 +365,9 @@ pub struct Dialog {
     pub stuck: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notified_at: Option<u64>,
+    /// The question of `asks_to_run`, not one the claude's status tells of.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asks: bool,
 }
 
 /// What the wake keeps of one row in the ensure state file. A file written before the wake has
@@ -806,6 +809,98 @@ impl Log<'_, '_> {
     }
 }
 
+/// One round of a dialog that stands on the screen of the row's claude: once it has stood for
+/// `CLAUDECAT_DIALOG_STUCK_MIN` minutes the row's `notify` is told, or the fleet's `patrol_notify`
+/// where the row has none. `asks`: it is the question of `asks_to_run`.
+#[allow(clippy::too_many_arguments)]
+fn dialog(
+    env: &Env,
+    state: &mut StateFile,
+    key: &str,
+    row: &SessionRow,
+    claude: ClaudeId,
+    log: &Log,
+    now: u64,
+    asks: bool,
+) -> String {
+    let wake = &mut state.rows.entry(key.to_owned()).or_default().wake;
+    // the one kind answered and the other come since: another question, told of afresh
+    wake.dialog.take_if(|d| d.asks != asks);
+    let dialog = wake.dialog.get_or_insert(Dialog {
+        since: now,
+        claude: Some(claude),
+        stuck: false,
+        notified_at: None,
+        asks,
+    });
+    let stood = now.saturating_sub(dialog.since);
+    let minutes = stood / 60;
+    if stood < env.wake.dialog_secs {
+        let action = format!("dialog-waiting:{minutes}-min");
+        log.line(None, &action);
+        return action;
+    }
+    dialog.stuck = true;
+    log.line(None, DIALOG_STUCK);
+    let mut text = match asks {
+        true => format!("停在「Run anyway?」已 {minutes} 分鐘，等監督回答"),
+        false => format!("dialog for {minutes} min"),
+    };
+    if row.notify.is_some() {
+        notify(env, log, row, None, &text, &mut dialog.notified_at);
+    } else if notice_due(dialog.notified_at, now) {
+        match default_recipients(env, row) {
+            Ok(Some((board, to))) => {
+                text.push_str("。請轉告監督，不要代按");
+                // the first is to wake who it is for; the hourly ones after it are not
+                // and one to everybody would wake the row itself
+                let all = to
+                    .split(',')
+                    .any(|n| n == "*" || n.eq_ignore_ascii_case("all"));
+                let author = if dialog.notified_at.is_none() && !all {
+                    crate::fleet_dispatch::AUTHOR.to_owned()
+                } else {
+                    notice_author(env)
+                };
+                let at = &mut dialog.notified_at;
+                post_notice(env, log, row, None, (&board, &to), &author, &text, at);
+            }
+            Ok(None) => {}
+            Err(e) => log.line(None, &format!("notify-failed: {e}")),
+        }
+    }
+    DIALOG_STUCK.to_owned()
+}
+
+/// The fleet's `patrol_notify` without the names `row` itself is woken for: a wake typed into it
+/// would take the question away. `None` where that leaves nobody.
+fn default_recipients(env: &Env, row: &SessionRow) -> Result<Option<(String, String)>, String> {
+    let Some(target) = (env.patrol_notify)()? else {
+        return Ok(None);
+    };
+    let (board, to) = parse_notify(&target)?;
+    let own = match row.wake_on.as_deref().map(parse_wake_on) {
+        Some(Ok((own_board, own))) if own_board == board => own,
+        _ => String::new(),
+    };
+    let others: Vec<&str> = to
+        .split(',')
+        .filter(|name| !name.is_empty() && !own.split(',').any(|o| o.eq_ignore_ascii_case(name)))
+        .collect();
+    Ok((!others.is_empty()).then(|| (board, others.join(","))))
+}
+
+/// The author of a notice that wakes nobody (`is_for_row`).
+fn notice_author(env: &Env) -> String {
+    let host = env.self_host.as_deref().unwrap_or("?");
+    format!("claudecat@{}", printable(host))
+}
+
+/// Whether a notice last given at `notified_at` is due again.
+fn notice_due(notified_at: Option<u64>, now: u64) -> bool {
+    notified_at.is_none_or(|at| now.saturating_sub(at) >= NOTIFY_REPEAT_MIN * 60)
+}
+
 /// Tell the board of `row` — when the row names one — that `text` is so, unless it was told less
 /// than `NOTIFY_REPEAT_MIN` minutes ago (`notified_at`). A post that fails is logged and
 /// `notified_at` is left as it was, so the next round tries again.
@@ -821,7 +916,7 @@ fn notify(
         return;
     };
     let now = env.clock.now();
-    if notified_at.is_some_and(|at| now.saturating_sub(at) < NOTIFY_REPEAT_MIN * 60) {
+    if !notice_due(*notified_at, now) {
         return;
     }
     let Ok((board, to)) = parse_notify(target) else {
@@ -831,8 +926,23 @@ fn notify(
         );
         return;
     };
+    let author = notice_author(env);
+    let to = (board.as_str(), to.as_str());
+    post_notice(env, log, row, episode, to, &author, text, notified_at);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_notice(
+    env: &Env,
+    log: &Log,
+    row: &SessionRow,
+    episode: Option<&str>,
+    (board, to): (&str, &str),
+    author: &str,
+    text: &str,
+    notified_at: &mut Option<u64>,
+) {
     let host = env.self_host.as_deref().unwrap_or("?");
-    let author = format!("claudecat@{}", printable(host));
     // a notice that needs a person gains the AFK line while the supervisor is away; it still
     // goes to the board the row names -- claudecat writes no cort question
     let body = format!(
@@ -841,9 +951,9 @@ fn notify(
         row.session,
         env.supervisor.notice_suffix()
     );
-    match env.board.post(&board, &to, &author, &body) {
+    match env.board.post(board, to, author, &body) {
         Ok(()) => {
-            *notified_at = Some(now);
+            *notified_at = Some(env.clock.now());
             log.line(episode, "notified");
         }
         Err(e) => log.line(episode, &format!("notify-failed: {e}")),
@@ -1303,36 +1413,7 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             said = Some(action);
         }
         Some(DIALOG) => {
-            let wake = &mut state.rows.entry(key.clone()).or_default().wake;
-            let dialog = wake.dialog.get_or_insert(Dialog {
-                since: now,
-                claude: Some(claude),
-                stuck: false,
-                notified_at: None,
-            });
-            let minutes = now.saturating_sub(dialog.since) / 60;
-            let action = if now.saturating_sub(dialog.since) >= env.wake.dialog_secs {
-                dialog.stuck = true;
-                let text = format!("dialog for {minutes} min");
-                let mut at = dialog.notified_at;
-                log.line(None, DIALOG_STUCK);
-                notify(env, &log, row, None, &text, &mut at);
-                if let Some(d) = state
-                    .rows
-                    .entry(key.clone())
-                    .or_default()
-                    .wake
-                    .dialog
-                    .as_mut()
-                {
-                    d.notified_at = at;
-                }
-                DIALOG_STUCK.to_owned()
-            } else {
-                let action = format!("dialog-waiting:{minutes}-min");
-                log.line(None, &action);
-                action
-            };
+            let action = dialog(env, state, &key, row, claude, &log, now, false);
             said = Some(action);
         }
         Some(IDLE | IDLE_SHELLS) => {
@@ -1342,7 +1423,6 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
                 if let Some(over) = wake.episode.take() {
                     log.line(Some(&over.key), "recovered");
                 }
-                wake.dialog = None;
             }
             // the row's board messages, only now that the claude is idle and no episode or
             // dialog is live: the stuck wake acts in its own arms and never in this round
@@ -1355,6 +1435,19 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             }
             if row.on_demand && board_said.is_none() && remind_said.is_none() {
                 resume_said = on_demand::resume(env, state, row, &claude, &log);
+            }
+            // a question Claude Code asks beside an idle prompt: its status says nothing of it. It
+            // is told of as a dialog is, but keeps no wake away, and one that was typed has
+            // taken it off the screen
+            let asks = pane_of(&procs, &session_panes, pid)
+                .and_then(|p| env.tmux.capture(&p.pane_id).ok())
+                .map(|capture| asks_to_run(&capture));
+            if asks == Some(true) {
+                said = Some(dialog(env, state, &key, row, claude, &log, now, true));
+            } else {
+                // a screen that could not be read says nothing of the question seen before
+                let wake = &mut state.rows.entry(key.clone()).or_default().wake;
+                wake.dialog.take_if(|d| asks.is_some() || !d.asks);
             }
         }
         // a claude at work: any dialog is gone; the episode stays, for it may stop again at the
@@ -3940,6 +4033,34 @@ fn menu_line(line: &str) -> bool {
         || t.contains("Esc to cancel")
 }
 
+/// Whether Claude Code asks `Run anyway?` of a command that auto mode blocked. The question is a
+/// box of its own right above the input box, from `╭ Run anyway?` to a line `╰` that names the
+/// key to deny it, every line at column 0; what a conversation quotes of it is indented.
+/// Measured on a pane of 2026-12-29.
+pub(crate) fn asks_to_run(capture: &str) -> bool {
+    let lines: Vec<String> = capture
+        .lines()
+        .map(|l| styled(l).iter().map(|(c, _)| *c).collect())
+        .collect();
+    let is_rule = |l: &String| l.chars().take_while(|&c| c == '\u{2500}').count() >= RULE_MIN;
+    let Some(bottom) = lines.iter().rposition(is_rule) else {
+        return false;
+    };
+    let Some(top) = lines[..bottom].iter().rposition(is_rule) else {
+        return false;
+    };
+    let mut above = lines[..top]
+        .iter()
+        .rev()
+        .skip_while(|l| l.trim().is_empty());
+    above
+        .next()
+        .is_some_and(|l| l.starts_with('\u{2570}') && l.contains(" deny"))
+        && above
+            .find(|l| !l.starts_with('\u{2502}'))
+            .is_some_and(|l| l.starts_with("\u{256d} Run anyway?"))
+}
+
 /// The screen as `Screen`: the input box is between the last two rules of `─` of the capture,
 /// its first line at column 0 (after the escape sequences) `❯` and a no-break space and the
 /// others as they are. A screen with a menu in the box or just below it is a dialog, not a box:
@@ -5147,6 +5268,7 @@ mod tests {
             claude: None,
             stuck: false,
             notified_at: None,
+            asks: false,
         });
         assert_eq!(
             w.label(),

@@ -804,6 +804,8 @@ Claude 有時在 compaction 之後或 API 錯誤之後停在提示字元，沒�
 
 **對話框**：health 是 `dialog`（pid 檔 `waiting`）時**絕不打字**。連續 `CLAUDECAT_DIALOG_STUCK_MIN` 分鐘（預設 10；每輪 ensure 看一次，中間 health 變成別的就重新算）＝`dialog-stuck`。
 
+**「Run anyway?」**：auto mode 擋下指令後問的這個框，出現時 pid 檔仍是 `idle`，所以由畫面認：緊貼輸入框上方、從行首開始的 `╭ Run anyway?` 到 `╰ … deny` 那一框（對話裡引用的有縮排，不算）。每輪在各種叫醒之後看一次，停滿同樣的分鐘數也是 `dialog-stuck`、也通知。它不擋叫醒：叫醒的字打進輸入框，Claude 接著做事，框就不見了。Claude Code 改版換字就認不出來，和沒有這個功能一樣，不會按到任何鍵。
+
 **環境變數**（都是正整數；不是的印一行 stderr、照用預設，ensure 絕不為它失敗）：`CLAUDECAT_WAKE_MAX`（3）、`CLAUDECAT_WAKE_RETRY_MIN`（15）、`CLAUDECAT_DIALOG_STUCK_MIN`（10）、`CLAUDECAT_BOOT_WAKE_MAX_AGE_MIN`（60，一次執行離開機多久還打開機叫醒，見「開機叫醒」）；compact-stuck 的年齡仍是 `CLAUDECAT_STUCK_COMPACT_MIN`（10）。
 
 **怎麼報**：每個決定在 ensure log（`fleet-ensure.log`，一行一個 JSON）寫一行 `{"ts","kind":"wake","session","health","episode","action"}`，action 是 `woken`、`not-submitted`、`skip:<原因>`（含 `skip:input-unreadable`、`skip:input-has-draft`、`skip:input-not-cleared`、`skip:typed-not-seen`、`skip:changed-mid-wake`）、`skip:retry-in-N-min`、`skip:quota-until-HH:MM`（不在同一天連日期一起寫）、`cannot-wake`、`dialog-waiting:N-min`、`dialog-stuck`、`recovered`、`claude-restarted`、`notified`、`notify-failed: …`，以及板子叫醒的 `board-cursor-set`、`board-read-failed: …`、`board-woken:#<id>`、`board-gave-up:#<id>`（見下）。`fleet push` 的 `desired_sessions` 每列多 `wake`，`fleet sessions` 多 `WAKE` 欄（HEALTH 旁）。health 說不上來且原因是 pid 檔的 `status` 是該版不認得的值時，這個判斷本身不寫 wake log、也不改狀態；唯一的例外先發生、且與新的 health 無關：狀態檔裡的 episode 或對話框若屬於另一個 claude process（pid 或啟動時間不同），`wake_row` 會先清掉舊 episode 與對話框、寫一行 `claude-restarted`，新的 status 就算不認得也一樣。同一 process 的未知 status 才不改任何狀態，但那一列的 detail 會接 `; health cannot be told: status <x>`（原文封頂 32 字、已跳脫），`fleet sessions` 則在 HEALTH 欄以 `?<status>`、`--json` 的 `actual.health_unknown` 顯示同一個值。`cannot-wake` 或 `dialog-stuck` 的列讓 ensure 結束碼是 **5**，巡檢把那台記成 `attention`，原因固定（不含 session 名）：`ensure answered exit 5: a session could not be woken or sits in a dialog`。巡檢只看得到結束碼，所以原因帶不了 session 名與 health；哪一列看 `claudecat fleet sessions` 的 WAKE 欄，或看下面的板上訊息。
@@ -814,6 +816,8 @@ Claude 有時在 compaction 之後或 API 錯誤之後停在提示字元，沒�
 llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<session>: <compact-stuck|api-error> not woken after N tries"
 llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<session>: dialog for N min"
 ```
+
+列上**沒有** `notify` 時，只有對話框和「Run anyway?」會通知，發給 `fleet patrol notify` 設的收件人，句尾加「請轉告監督，不要代按」。第一則的作者是 `fleet-dispatch`，會叫醒收件的 session；之後每 60 分鐘那則是 `claudecat@<host>`，只貼不叫醒；收件人有 `all` 時第一則也是，免得叫醒該列自己。該列自己 `wake_on` 的名字不列為收件人，免得叫醒它把詢問蓋掉。沒設 `fleet patrol notify`、或扣掉後沒有人，就不發。「Run anyway?」的句子是 `<host>/<session>: 停在「Run anyway?」已 N 分鐘，等監督回答`。
 
 句子只有主機、session、health、次數與分鐘；絕不含 transcript 或 pane 的內容。`llm4cc` 找不到、結束碼不是 0、或 30 秒沒結束：log `notify-failed`、下一輪再試，ensure 不因此失敗。systemd user unit 的 PATH 沒有 `~/.local/bin`，所以呼叫前先把 `~/.local/bin` 與 `~/.cargo/bin` 放到 PATH 前面。
 

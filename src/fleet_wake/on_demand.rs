@@ -679,7 +679,11 @@ fn close_now(env: &Env, row: &SessionRow, files: &Files, done: Done) -> Result<(
         return Err(format!("the dispatch #{id} is unread"));
     }
     // last, after the slow questions: the box, and whether anything was submitted meanwhile
-    let screen = parse_screen(&env.tmux.capture(&pane.pane_id)?);
+    let capture = env.tmux.capture(&pane.pane_id)?;
+    if super::asks_to_run(&capture) {
+        return Err("it asks whether to run a blocked command".to_owned());
+    }
+    let screen = parse_screen(&capture);
     let typed = match screen.input.as_deref() {
         Some([]) => false,
         // left by a try whose Enter was refused

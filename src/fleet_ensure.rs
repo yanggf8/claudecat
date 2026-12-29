@@ -11256,6 +11256,131 @@ mod tests {
         assert!(h.w.sent().is_empty());
     }
 
+    /// The screen of 2026-12-29: a command that auto mode blocked, above the empty box.
+    #[cfg(target_os = "linux")]
+    fn run_anyway(h: &H, indent: &str) {
+        *h.w.screen.borrow_mut() = None;
+        let idle = h.w.screen_text();
+        let at = idle.find("\u{1b}[38;5;244m").unwrap();
+        let asked = [
+            "\u{256d} Run anyway? Auto mode blocked it: Undermining Oversight",
+            "\u{2502} Claude says: Record approval and push",
+            "\u{2502} \u{2502} git push origin master",
+            "\u{2570} ctrl+x y this session \u{b7} ctrl+x o once \u{b7} ctrl+x d deny \u{b7} Learn more",
+        ];
+        let asked: String = asked.iter().map(|l| format!("{indent}{l}\n")).collect();
+        *h.w.screen.borrow_mut() = Some(format!("{}{asked}{}", &idle[..at], &idle[at..]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_question_or_dialog_that_stays_is_told_to_the_patrols_people_without_a_notify() {
+        for health in ["idle", "waiting"] {
+            let h = H::new();
+            stuck_session(&h, "bsr", health, &[]);
+            if health == "idle" {
+                run_anyway(&h, "");
+            }
+            *h.watcher.borrow_mut() = Ok(Some("aib:claude-code:NUC,cat".to_owned()));
+            server_board(&h, 0, vec![]);
+            // the row itself is woken for `cat`
+            let row = || board_cells_with_to_in_aib_name("bsr", "aib:claude-code:cat");
+            assert_eq!(wake_run(&h, row()).0, 0);
+            minutes(&h, 9);
+            wake_run(&h, row());
+            assert!(h.posts.borrow().is_empty());
+            minutes(&h, 1);
+            let (code, said) = wake_run(&h, row());
+            assert_eq!(code, crate::fleet_ensure::WAKE_EXIT, "{said:?}");
+            minutes(&h, 30);
+            wake_run(&h, row());
+            let posts = h.posts.borrow().clone();
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            assert_eq!(
+                (posts[0].1.as_str(), posts[0].2.as_str()),
+                ("NUC", "fleet-dispatch")
+            );
+            let what = match health {
+                "idle" => "停在「Run anyway?」已 10 分鐘，等監督回答",
+                _ => "dialog for 10 min",
+            };
+            assert_eq!(posts[0].3, format!("me/bsr: {what}。請轉告監督，不要代按"));
+            // an hour on: said again, waking nobody
+            minutes(&h, 30);
+            wake_run(&h, row());
+            assert_eq!(h.posts.borrow()[1].2, "claudecat@me");
+            assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
+            // answered
+            *h.w.screen.borrow_mut() = None;
+            let pid = h.w.claude_pids()[0];
+            claude_files(&h, pid, "idle", &format!("{}/bsr", h.home()), &[]);
+            assert_eq!(wake_run(&h, row()).0, 0);
+            assert_eq!(reported(&h).wake, None);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_quoted_question_is_none_and_a_rows_own_notify_is_told_alone() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        run_anyway(&h, "  ");
+        *h.watcher.borrow_mut() = Ok(Some("aib:claude-code:NUC".to_owned()));
+        for _ in 0..2 {
+            assert_eq!(wake_run(&h, wake_cells("bsr", None, None)).0, 0);
+            minutes(&h, 20);
+        }
+        assert!(h.posts.borrow().is_empty());
+        // the row's own `notify` is told alone, as ever
+        run_anyway(&h, "");
+        let row = || wake_cells("bsr", None, Some("aib:b:t1"));
+        wake_run(&h, row());
+        minutes(&h, 10);
+        wake_run(&h, row());
+        let posts = h.posts.borrow().clone();
+        assert_eq!(posts.len(), 1);
+        assert_eq!((posts[0].0.as_str(), posts[0].1.as_str()), ("b", "t1"));
+        assert_eq!(posts[0].2, "claudecat@me");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_question_is_told_of_afresh_and_an_unread_screen_forgets_none() {
+        let h = H::new();
+        let (_, pid, _) = stuck_session(&h, "bsr", "waiting", &[]);
+        let row = || wake_cells("bsr", None, Some("aib:b:t1"));
+        wake_run(&h, row());
+        minutes(&h, 10);
+        wake_run(&h, row());
+        assert_eq!(h.posts.borrow().len(), 1);
+        // answered, and the other kind asked before the next round
+        claude_files(&h, pid, "idle", &format!("{}/bsr", h.home()), &[]);
+        run_anyway(&h, "");
+        minutes(&h, 1);
+        assert_eq!(wake_run(&h, row()).0, 0);
+        minutes(&h, 5);
+        h.w.capture_fails_from.set(Some(0));
+        wake_run(&h, row());
+        h.w.capture_fails_from.set(None);
+        minutes(&h, 5);
+        wake_run(&h, row());
+        let posts = h.posts.borrow().clone();
+        assert_eq!(posts.len(), 2, "{posts:?}");
+        assert!(posts[1].3.contains("已 10 分鐘"), "{posts:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_default_notice_to_everybody_wakes_nobody() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "waiting", &[]);
+        *h.watcher.borrow_mut() = Ok(Some("aib:claude-code:all".to_owned()));
+        wake_run(&h, wake_cells("bsr", None, None));
+        minutes(&h, 10);
+        wake_run(&h, wake_cells("bsr", None, None));
+        assert_eq!(h.posts.borrow()[0].2, "claudecat@me");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_row_without_notify_only_logs() {
@@ -15493,6 +15618,7 @@ mod tests {
                 claude: None,
                 stuck: true,
                 notified_at: Some(4),
+                asks: false,
             }),
         };
         let back: StateFile =
