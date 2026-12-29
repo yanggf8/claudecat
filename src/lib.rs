@@ -21,6 +21,7 @@ pub mod fleet_ops;
 pub mod fleet_patrol;
 pub mod fleet_proc;
 pub mod fleet_project;
+pub mod fleet_project_status;
 pub mod fleet_report;
 mod fleet_resources;
 pub mod fleet_return;

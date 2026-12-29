@@ -17655,6 +17655,122 @@ exit 0
     assert_eq!(active["running"], true);
 }
 
+/// A machine without systemd, as every Mac (#52), says so; it is not a service in doubt.
+#[test]
+fn inbox_service_says_a_machine_without_systemd_does_not_support_it() {
+    let rig = PatrolRig::new();
+    assert_eq!(set_in(&rig.db, &this_host(), "alpha", &[]).0, 0);
+    std::fs::remove_file(rig.path_of("bin/systemctl")).unwrap();
+    // a Mac asks this program for its name, and the PATH below has no other
+    write_program(
+        &rig.path_of("bin/hostname"),
+        &format!("#!/bin/sh\necho '{}'\n", this_host()),
+    );
+    let run = |arg: &str| {
+        rig.command(
+            &rig.db.stub.url,
+            &["fleet", "inbox", "watch", "--session", "alpha", arg],
+        )
+        .env("PATH", rig.path_of("bin"))
+        .output()
+        .unwrap()
+    };
+    let status = run("--status");
+    assert_eq!(code(&status), 0, "{}", text(&status.stderr));
+    let state: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(state["service"], "unsupported");
+    assert!(text(&status.stderr).contains("not supported on this machine"));
+    for arg in ["--start", "--stop"] {
+        let refused = run(arg);
+        assert_eq!(code(&refused), 1);
+        assert!(text(&refused.stderr).contains("not supported on this machine"));
+    }
+}
+
+/// `fleet project status` (#52): this machine read directly, the others over ssh, and nothing
+/// that was not answered passes for the same.
+#[test]
+fn project_status_reads_every_machine_and_leaves_the_unreachable_unknown() {
+    let rig = PatrolRig::new();
+    let repo = rig.path_of("a/r");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false", "-C"])
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        text(&out.stdout).trim().to_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["remote", "add", "origin", "https://github.com/o/r.git"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    write_program(
+        &rig.path_of("bin/ssh"),
+        r#"#!/bin/sh
+for last; do :; done
+echo "$*" >> "$HOME/asked"
+case "$*" in
+*u@there*) echo '{"checkouts":[],"worktrees":0,"unreadable":[]}' ;;
+*) exit 255 ;;
+esac
+"#,
+    );
+    let run = |args: &[&str]| {
+        rig.command(&rig.db.stub.url, args)
+            .current_dir(&repo)
+            // no test asks GitHub
+            .env("GIT_ALLOW_PROTOCOL", "none")
+            .output()
+            .unwrap()
+    };
+    for (host, ssh) in [("there", "u@there"), ("gone", "u@gone")] {
+        let set = run(&["fleet", "hosts", "set", host, ssh]);
+        assert_eq!(code(&set), 0, "{}", text(&set.stderr));
+    }
+    let out = run(&["fleet", "project", "status", "--json"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let told: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(told["project"], "github.com/o/r");
+    assert_eq!(told["in_sync"], false);
+    assert!(told["github_error"].is_string());
+    let of = |host: &str| {
+        let hosts = told["hosts"].as_array().unwrap();
+        hosts.iter().find(|h| h["host"] == host).unwrap().clone()
+    };
+    let mine = of(&this_host());
+    assert_eq!(mine["checkouts"][0]["commit"], head);
+    assert_eq!(mine["checkouts"][0]["github"]["state"], "unknown");
+    assert_eq!(of("there")["state"], "absent");
+    assert_eq!(of("gone")["state"], "unknown");
+    let asked = std::fs::read_to_string(rig.path_of("asked")).unwrap();
+    assert_eq!(asked.lines().filter(|l| l.contains("--local")).count(), 2);
+
+    let shown = text(&run(&["fleet", "project", "status"]).stdout).to_string();
+    assert!(shown.contains("結論：有不明的，不能說一致"), "{shown}");
+    // what the other machine runs is what this one answers
+    let local = run(&[
+        "fleet",
+        "project",
+        "status",
+        "--local",
+        "--project",
+        "github.com/o/r",
+        "--also",
+        "~/a/r",
+    ]);
+    assert_eq!(code(&local), 0, "{}", text(&local.stderr));
+    let local: Value = serde_json::from_slice(&local.stdout).unwrap();
+    assert_eq!(local["checkouts"].as_array().unwrap().len(), 1);
+    // no remote, nothing to compare
+    git(&["remote", "remove", "origin"]);
+    assert_eq!(code(&run(&["fleet", "project", "status"])), 1);
+}
+
 #[test]
 fn inbox_ilogpipe_is_explicit_sanitized_and_advisory() {
     let rig = PatrolRig::new();
@@ -22763,8 +22879,9 @@ fn project_and_join_help_list_their_flags() {
     for (args, listed) in [
         (
             &["fleet", "project"][..],
-            &["show", "register", "backfill"][..],
+            &["show", "status", "register", "backfill"][..],
         ),
+        (&["fleet", "project", "status"], &["--dir", "--json"]),
         (&["fleet", "project", "show"], &["--dir", "--json"]),
         (
             &["fleet", "project", "register"],

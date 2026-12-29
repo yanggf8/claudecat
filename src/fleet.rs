@@ -721,6 +721,9 @@ fn linux_sessions_within(
     (sessions, Some(!broken))
 }
 
+/// The most checkouts a scan tells: a list this long may have been cut.
+pub const MOST_CHECKOUTS: usize = 500;
+
 /// First-level checkouts under the three workspace directories, in sorted order.
 pub fn scan_checkouts(home: &Path) -> Option<Vec<String>> {
     let mut found = Vec::new();
@@ -749,7 +752,7 @@ pub fn scan_checkouts(home: &Path) -> Option<Vec<String>> {
         }
     }
     found.sort();
-    found.truncate(500);
+    found.truncate(MOST_CHECKOUTS);
     Some(found)
 }
 

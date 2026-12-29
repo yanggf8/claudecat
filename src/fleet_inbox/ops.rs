@@ -813,6 +813,17 @@ impl Watch {
     }
     fn service(&self, host: &str) -> Result<(), String> {
         let unit = self.unit();
+        // a Mac has none, nor has every Linux; not the same as a service that cannot be told
+        let supported = std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|d| d.join("systemctl").is_file())
+        });
+        if !supported {
+            let why = "not supported on this machine: it has no systemd (a Mac never has); run `fleet inbox watch` in the foreground";
+            if !self.status {
+                return Err(format!("--start and --stop are {why}"));
+            }
+            eprintln!("fleet inbox watch: the background service is {why}");
+        }
         let lock = cache(&self.session).with_extension("lock");
         let busy = match crate::fleet_ensure::take_lock_that_is(&lock) {
             Ok(guard) => guard.is_none(),
@@ -832,7 +843,7 @@ impl Watch {
                         "active" | "inactive" | "failed" | "activating" | "deactivating"
                     )
                 })
-                .unwrap_or_else(|| "unknown".into());
+                .unwrap_or_else(|| if supported { "unknown" } else { "unsupported" }.into());
             return output(
                 &serde_json::json!({"unit":unit,"running":busy,"service":service,"last":observed(host,&self.session)}),
             );

@@ -363,6 +363,21 @@ enum ProjectAction {
         #[arg(long)]
         json: bool,
     },
+    /// On which commit each machine has this project, against GitHub; nothing is changed or fetched
+    Status {
+        /// The project's directory; the current one when not given
+        #[arg(long, conflicts_with = "local")]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        /// Only what this machine has, as JSON: what the asking machine runs here
+        #[arg(long, hide = true, requires = "project")]
+        local: bool,
+        #[arg(long, hide = true, requires = "local")]
+        project: Option<String>,
+        #[arg(long, hide = true, requires = "local")]
+        also: Option<String>,
+    },
     /// Register a project to a squad (the first registration stands)
     Register {
         /// The squad (1-32 of a-z 0-9 -)
@@ -1177,6 +1192,14 @@ fn main() {
             },
             Some(FleetAction::Project { action }) => match action {
                 ProjectAction::Show { dir, json } => claudecat::fleet_role_cmd::show(dir, json),
+                ProjectAction::Status {
+                    project: Some(project),
+                    also,
+                    ..
+                } => claudecat::fleet_project_status::local_cmd(&project, also.as_deref()),
+                ProjectAction::Status { dir, json, .. } => {
+                    claudecat::fleet_project_status::status_cmd(dir, json)
+                }
                 ProjectAction::Register {
                     squad,
                     project,

@@ -33,7 +33,7 @@ fn address(host: &str) -> Result<HostRow, String> {
         .ok_or_else(|| format!("no usable fleet hosts entry for {host}"))
 }
 
-fn command(row: &HostRow, local: bool, script: &str) -> Result<Vec<String>, String> {
+pub(crate) fn command(row: &HostRow, local: bool, script: &str) -> Result<Vec<String>, String> {
     let checked = format!(
         "test \"$(hostname)\" = {} || exit 78\n{}",
         quote(&row.host),

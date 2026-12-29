@@ -189,9 +189,11 @@ pub fn normalize_remote(url: &str) -> Option<String> {
         }
         _ => (false, url),
     };
-    // A `user@` before the host says who fetched, not which repository.
-    let rest = match rest.find('@') {
-        Some(at) if !rest[..at].contains(['/', ':']) => &rest[at + 1..],
+    // A `user@` before the host says who fetched, not which repository; with a scheme it may
+    // be `user:password@`, which must not get into a key that is printed and stored.
+    let before_path = rest.find('/').unwrap_or(rest.len());
+    let rest = match rest[..before_path].rfind('@') {
+        Some(at) if had_scheme || !rest[..at].contains(':') => &rest[at + 1..],
         _ => rest,
     };
     let slash = rest.find('/')?;
@@ -334,6 +336,14 @@ mod tests {
 
     #[test]
     fn normalize_user_and_case() {
+        for url in [
+            "https://me:s3cret@github.com/o/r.git",
+            "https://me:s3c@ret@github.com/o/r.git",
+            "https://s3cret@github.com/o/r",
+            "ssh://git:s3cret@github.com/o/r",
+        ] {
+            assert_eq!(normalize_remote(url).as_deref(), Some("github.com/o/r"));
+        }
         assert_eq!(
             normalize_remote("ssh://git@GitHub.com/Foo/Bar/").as_deref(),
             Some("github.com/Foo/Bar")
