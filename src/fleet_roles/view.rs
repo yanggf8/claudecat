@@ -1,13 +1,14 @@
-//! How the roles are shown (#47): the labels, and the one reading of the sessions and roles that
-//! the CLI prints and hands to cort as JSON. claudecat judges the roles; a reader only shows them.
+//! How the captains are shown: the labels, and the one reading of the sessions and the captains
+//! that the CLI prints and hands to cort as JSON. claudecat judges who leads; a reader only shows
+//! it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
 
 use super::{
-    parse_role_row, RoleRow, BASIS_ELECTED, BASIS_SUPERVISOR, CREATE_ROLES_SQL, ROLE_CAPTAIN,
-    ROLE_HOST_COORDINATOR, ROLE_STEWARD, SCOPE_FLEET, STATE_CAPTAIN,
+    ensure_role_columns, read_role_row, RoleRow, BASIS_ACTING, BASIS_SELF, BASIS_SUPERVISOR,
+    SELECT_CAPTAINS_SQL,
 };
 use crate::fleet_sessions::{cell, rows_of, Cell, CREATE_SESSIONS_SQL};
 use crate::fleet_store::{execute, Http, Store};
@@ -15,27 +16,17 @@ use crate::fleet_store::{execute, Http, Store};
 /// Every session row, for who is in which squad.
 const SELECT_MEMBERS_SQL: &str =
     "SELECT squad, host, session, flagship, enabled FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
-/// Every role, the columns in the order `parse_role_row` reads them.
-const SELECT_ROLES_SQL: &str = "SELECT scope, role, host, session, state, basis, quote, by, updated_at FROM claudecat_fleet_roles ORDER BY scope, role";
 
-const RESERVE_LABEL: &str = "預備隊長（未經指定或選出）";
-
-/// What a squad's captain is called. Only a `captain` row whose basis is the supervisor's
-/// appointment or the agents' election makes a captain; a flagship alone, a reserve row or any
-/// other row is a reserve captain.
-pub fn captain_label(flagship: Option<&str>, captain: Option<&RoleRow>) -> String {
-    let label = match captain {
-        Some(row) if row.state == STATE_CAPTAIN && row.basis == BASIS_SUPERVISOR => {
-            "隊長（監督指定）"
-        }
-        Some(row) if row.state == STATE_CAPTAIN && row.basis == BASIS_ELECTED => {
-            "隊長（Agent 選出）"
-        }
-        Some(_) => RESERVE_LABEL,
-        None if flagship.is_some() => RESERVE_LABEL,
-        None => "無隊長",
-    };
-    label.to_owned()
+/// What a squad's captain is called. A flagship alone is no captain.
+pub fn captain_label(captain: Option<&RoleRow>) -> &'static str {
+    match captain.map(|row| row.basis.as_str()) {
+        None => "沒有人在帶",
+        Some(BASIS_SUPERVISOR) => "隊長（監督指定）",
+        Some(BASIS_SELF) => "隊長（自己出來帶）",
+        Some(BASIS_ACTING) => "代理隊長",
+        // written by another build
+        Some(_) => "隊長",
+    }
 }
 
 /// One squad as it is shown.
@@ -45,20 +36,17 @@ pub struct SquadRole {
     /// The flagship row as `HOST/SESSION`.
     pub flagship: Option<String>,
     pub captain: Option<RoleRow>,
-    pub label: String,
+    pub label: &'static str,
     /// The distinct hosts of the squad's enabled rows.
     pub hosts: usize,
     /// The distinct hosts of all the squad's rows, enabled or not.
     pub all_hosts: usize,
 }
 
-/// Every role in the fleet as it is shown.
+/// Every squad as it is shown, by name: each one a session row or a captain row names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RolesView {
-    /// By name: each squad a session row or a captain row names.
     pub squads: Vec<SquadRole>,
-    pub host_coordinators: Vec<RoleRow>,
-    pub steward: Option<RoleRow>,
 }
 
 impl RolesView {
@@ -76,32 +64,9 @@ impl RolesView {
                     "hosts": s.hosts, "all_hosts": s.all_hosts, "captain": captain})
             })
             .collect();
-        let host_coordinators: Vec<Value> = self
-            .host_coordinators
-            .iter()
-            .map(|r| json!({"host": r.host, "session": r.session, "basis": r.basis}))
-            .collect();
-        let steward = self
-            .steward
-            .as_ref()
-            .map(|r| json!({"host": r.host, "session": r.session, "quote": r.quote}));
-        json!({"squads": squads, "host_coordinators": host_coordinators, "steward": steward})
+        // roles there are no more; the keys stay for who reads them
+        json!({"squads": squads, "host_coordinators": [], "steward": null})
     }
-}
-
-/// Who the steward is, and the supervisor's words for what it looks after. Without one, each
-/// squad's captain does that work; a part the row does not hold is `-`.
-pub fn steward_text(steward: Option<&RoleRow>) -> String {
-    let Some(row) = steward else {
-        return "由各隊長兼任".to_owned();
-    };
-    let part = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".to_owned());
-    format!(
-        "{}/{}：{}",
-        part(&row.host),
-        part(&row.session),
-        part(&row.quote)
-    )
 }
 
 /// What the session rows say of one squad.
@@ -112,19 +77,19 @@ struct Members {
     all_hosts: BTreeSet<String>,
 }
 
-/// Read the squads and the roles in one pipeline. A squad that is not text is no squad and a
+/// Read the squads and the captains in one pipeline. A squad that is not text is no squad and a
 /// flagship that is not the integer 1 is none, as the session list reads them; a row of a squad
-/// or a role that cannot be read is an error, not a row left out.
+/// or a captain that cannot be read is an error, not a row left out.
 pub fn roles_view<H: Http>(store: &Store<'_, H>) -> Result<RolesView, String> {
+    ensure_role_columns(store)?;
     let results = store.pipeline(vec![
         execute(CREATE_SESSIONS_SQL),
-        execute(CREATE_ROLES_SQL),
         execute(SELECT_MEMBERS_SQL),
-        execute(SELECT_ROLES_SQL),
+        execute(SELECT_CAPTAINS_SQL),
     ])?;
 
     let mut squads: BTreeMap<String, Members> = BTreeMap::new();
-    for row in rows_of(&results[2]) {
+    for row in rows_of(&results[1]) {
         let Cell::Text(squad) = cell(row, 0) else {
             continue;
         };
@@ -152,26 +117,15 @@ pub fn roles_view<H: Http>(store: &Store<'_, H>) -> Result<RolesView, String> {
     }
 
     let mut captains = BTreeMap::new();
-    let mut host_coordinators = Vec::new();
-    let mut steward = None;
-    for row in rows_of(&results[3]) {
-        let cells: Vec<Cell> = (0..9).map(|i| cell(row, i)).collect();
-        let Some(role) = parse_role_row(&cells) else {
+    for row in rows_of(&results[2]) {
+        let Some(captain) = read_role_row(row) else {
             return Err(format!(
-                "fleet roles: cannot read the role row of scope {:?}, role {:?}",
-                cells[0].text(),
-                cells[1].text()
+                "fleet roles: cannot read the captain row of squad {:?}",
+                cell(row, 0).text()
             ));
         };
-        match role.role.as_str() {
-            ROLE_CAPTAIN => {
-                squads.entry(role.scope.clone()).or_default();
-                captains.insert(role.scope.clone(), role);
-            }
-            ROLE_HOST_COORDINATOR => host_coordinators.push(role),
-            ROLE_STEWARD if role.scope == SCOPE_FLEET => steward = Some(role),
-            _ => {}
-        }
+        squads.entry(captain.scope.clone()).or_default();
+        captains.insert(captain.scope.clone(), captain);
     }
 
     let squads = squads
@@ -179,7 +133,7 @@ pub fn roles_view<H: Http>(store: &Store<'_, H>) -> Result<RolesView, String> {
         .map(|(squad, members)| {
             let captain = captains.remove(&squad);
             SquadRole {
-                label: captain_label(members.flagship.as_deref(), captain.as_ref()),
+                label: captain_label(captain.as_ref()),
                 squad,
                 flagship: members.flagship,
                 captain,
@@ -188,32 +142,14 @@ pub fn roles_view<H: Http>(store: &Store<'_, H>) -> Result<RolesView, String> {
             }
         })
         .collect();
-    Ok(RolesView {
-        squads,
-        host_coordinators,
-        steward,
-    })
+    Ok(RolesView { squads })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fleet_roles::{ensure_tables, BASIS_REGISTERED, STATE_RESERVE};
+    use crate::fleet_roles::ensure_tables;
     use crate::fleet_test_turso::Sqlite;
-
-    fn captain(state: &str, basis: &str) -> RoleRow {
-        RoleRow {
-            scope: "tools".into(),
-            role: ROLE_CAPTAIN.into(),
-            host: Some("nuc".into()),
-            session: Some("persona".into()),
-            state: state.into(),
-            basis: basis.into(),
-            quote: None,
-            by: "nuc/persona".into(),
-            updated_at: 1,
-        }
-    }
 
     fn db() -> Sqlite {
         let db = Sqlite::new();
@@ -227,47 +163,23 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn label_reserve_when_flagship_without_row() {
-        assert_eq!(
-            captain_label(Some("NUC11i5/persona"), None),
-            "預備隊長（未經指定或選出）"
-        );
+    fn captain(db: &Sqlite, squad: &str, basis: &str) {
+        db.exec(&format!("INSERT INTO claudecat_fleet_roles (scope, role, host, session, state, basis, by, created_at, updated_at) VALUES ('{squad}', 'captain', 'nuc', 'persona', 'captain', '{basis}', 'nuc/persona', 1, 1)"));
     }
 
     #[test]
-    fn label_reserve_row() {
-        let row = captain(STATE_RESERVE, BASIS_REGISTERED);
-        assert_eq!(
-            captain_label(None, Some(&row)),
-            "預備隊長（未經指定或選出）"
-        );
-        // the state decides before the basis does
-        let row = captain(STATE_RESERVE, BASIS_SUPERVISOR);
-        assert_eq!(
-            captain_label(None, Some(&row)),
-            "預備隊長（未經指定或選出）"
-        );
-    }
-
-    #[test]
-    fn label_supervisor() {
-        let row = captain(STATE_CAPTAIN, BASIS_SUPERVISOR);
-        assert_eq!(
-            captain_label(Some("nuc/persona"), Some(&row)),
-            "隊長（監督指定）"
-        );
-    }
-
-    #[test]
-    fn label_elected() {
-        let row = captain(STATE_CAPTAIN, BASIS_ELECTED);
-        assert_eq!(captain_label(None, Some(&row)), "隊長（Agent 選出）");
-    }
-
-    #[test]
-    fn label_none() {
-        assert_eq!(captain_label(None, None), "無隊長");
+    fn each_basis_has_its_label() {
+        for (basis, label) in [
+            ("supervisor", "隊長（監督指定）"),
+            ("self", "隊長（自己出來帶）"),
+            ("acting", "代理隊長"),
+            ("elected", "隊長"),
+        ] {
+            let db = db();
+            captain(&db, "tools", basis);
+            assert_eq!(roles_view(&db.store()).unwrap().squads[0].label, label);
+        }
+        assert_eq!(captain_label(None), "沒有人在帶");
     }
 
     #[test]
@@ -277,16 +189,16 @@ mod tests {
         session(&db, "nuc", "second", "'tools'", 0, 1);
         session(&db, "gpu", "ccgpu", "'tools'", 0, 1);
         session(&db, "mac", "off", "'tools'", 0, 0);
-        session(&db, "think", "bsr", "'bsr'", 0, 1);
+        session(&db, "think", "bsr", "'bsr'", 1, 1);
         session(&db, "think", "loose", "NULL", 0, 1);
         // a squad only its captain row names is shown too
-        db.exec("INSERT INTO claudecat_fleet_roles VALUES ('new', 'captain', 'h', 's', 'reserve', 'registered', NULL, 'h/s', 1, 1)");
-        db.exec("INSERT INTO claudecat_fleet_roles VALUES ('tools', 'captain', 'nuc', 'persona', 'captain', 'supervisor', 'lead', 'supervisor', 1, 1)");
-        db.exec("INSERT INTO claudecat_fleet_roles VALUES ('gpu', 'host-coordinator', 'gpu', 'ccgpu', 'held', 'claimed', NULL, 'gpu/ccgpu', 1, 1)");
-        db.exec("INSERT INTO claudecat_fleet_roles VALUES ('fleet', 'steward', 'nuc', 'persona', 'held', 'supervisor', 'the tools', 'supervisor', 1, 1)");
+        captain(&db, "new", "self");
+        captain(&db, "tools", "supervisor");
+        // a role there is no more is nobody's captain
+        db.exec("INSERT INTO claudecat_fleet_roles (scope, role, host, session, state, basis, by, created_at, updated_at) VALUES ('fleet', 'steward', 'nuc', 'persona', 'held', 'supervisor', 'supervisor', 1, 1)");
 
         let view = roles_view(&db.store()).unwrap();
-        let seen: Vec<(&str, Option<&str>, usize, usize, &str)> = view
+        let seen: Vec<_> = view
             .squads
             .iter()
             .map(|s| {
@@ -295,44 +207,33 @@ mod tests {
                     s.flagship.as_deref(),
                     s.hosts,
                     s.all_hosts,
-                    s.label.as_str(),
+                    s.label,
                 )
             })
             .collect();
         assert_eq!(
             seen,
             vec![
-                ("bsr", None, 1, 1, "無隊長"),
-                ("new", None, 0, 0, "預備隊長（未經指定或選出）"),
+                // a flagship is no captain
+                ("bsr", Some("think/bsr"), 1, 1, "沒有人在帶"),
+                ("new", None, 0, 0, "隊長（自己出來帶）"),
                 // mac's row is disabled: counted in all, not in the enabled
                 ("tools", Some("nuc/persona"), 2, 3, "隊長（監督指定）"),
             ]
-        );
-        assert_eq!(view.host_coordinators.len(), 1);
-        assert_eq!(view.host_coordinators[0].session.as_deref(), Some("ccgpu"));
-        assert_eq!(
-            steward_text(view.steward.as_ref()),
-            "nuc/persona：the tools"
         );
     }
 
     #[test]
     fn view_of_an_empty_database() {
         let db = Sqlite::new();
-        assert_eq!(
-            roles_view(&db.store()),
-            Ok(RolesView {
-                squads: vec![],
-                host_coordinators: vec![],
-                steward: None,
-            })
-        );
+        assert_eq!(roles_view(&db.store()), Ok(RolesView { squads: vec![] }));
     }
 
     #[test]
     fn view_refuses_what_it_cannot_read() {
         let bad_role = db();
-        bad_role.exec("INSERT INTO claudecat_fleet_roles VALUES ('tools', 'captain', 'h', 's', 'captain', 'elected', NULL, 'h/s', 1, 'later')");
+        captain(&bad_role, "tools", "self");
+        bad_role.exec("UPDATE claudecat_fleet_roles SET updated_at = 'later'");
         let e = roles_view(&bad_role.store()).unwrap_err();
         assert!(e.contains("\"tools\""), "{e}");
 
@@ -343,58 +244,25 @@ mod tests {
     }
 
     #[test]
-    fn view_steward_default() {
-        assert_eq!(steward_text(None), "由各隊長兼任");
-        let db = db();
-        assert_eq!(roles_view(&db.store()).unwrap().steward, None);
-    }
-
-    #[test]
-    fn view_json_keys() {
-        fn keys(v: &Value) -> Vec<&str> {
-            let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            keys
-        }
+    fn view_json_keeps_its_shape() {
         let db = db();
         session(&db, "nuc", "persona", "'tools'", 1, 1);
         session(&db, "think", "bsr", "'bsr'", 0, 1);
-        db.exec("INSERT INTO claudecat_fleet_roles VALUES ('tools', 'captain', 'nuc', 'persona', 'captain', 'elected', NULL, 'nuc/persona', 1, 1)");
-        db.exec("INSERT INTO claudecat_fleet_roles VALUES ('nuc', 'host-coordinator', 'nuc', 'persona', 'held', 'claimed', NULL, 'nuc/persona', 1, 1)");
-
-        let json = roles_view(&db.store()).unwrap().to_json();
-        assert_eq!(keys(&json), ["host_coordinators", "squads", "steward"]);
-        for squad in json["squads"].as_array().unwrap() {
-            assert_eq!(
-                keys(squad),
-                [
-                    "all_hosts",
-                    "captain",
-                    "flagship",
-                    "hosts",
-                    "label",
-                    "squad"
-                ]
-            );
-        }
-        assert_eq!(json["squads"][0]["captain"], Value::Null);
-        assert_eq!(json["squads"][0]["flagship"], Value::Null);
+        captain(&db, "tools", "self");
         assert_eq!(
-            json["squads"][1]["captain"],
-            json!({"host": "nuc", "session": "persona", "state": "captain",
-                "basis": "elected", "quote": null, "by": "nuc/persona"})
-        );
-        assert_eq!(
-            json["host_coordinators"],
-            json!([{"host": "nuc", "session": "persona", "basis": "claimed"}])
-        );
-        assert_eq!(json["steward"], Value::Null);
-
-        db.exec("INSERT INTO claudecat_fleet_roles VALUES ('fleet', 'steward', 'nuc', 'persona', 'held', 'supervisor', 'q', 'supervisor', 1, 1)");
-        let json = roles_view(&db.store()).unwrap().to_json();
-        assert_eq!(
-            json["steward"],
-            json!({"host": "nuc", "session": "persona", "quote": "q"})
+            roles_view(&db.store()).unwrap().to_json(),
+            json!({
+                "squads": [
+                    {"squad": "bsr", "flagship": null, "label": "沒有人在帶", "hosts": 1,
+                        "all_hosts": 1, "captain": null},
+                    {"squad": "tools", "flagship": "nuc/persona", "label": "隊長（自己出來帶）",
+                        "hosts": 1, "all_hosts": 1,
+                        "captain": {"host": "nuc", "session": "persona", "state": "captain",
+                            "basis": "self", "quote": null, "by": "nuc/persona"}},
+                ],
+                "host_coordinators": [],
+                "steward": null,
+            })
         );
     }
 }

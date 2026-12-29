@@ -1,24 +1,19 @@
-//! The commands on projects and roles (#47): `fleet project`, `fleet join`, `fleet role` and
+//! The commands on projects and captains: `fleet project`, `fleet join`, `fleet captain` and
 //! `fleet whoami`, and the captain line of `fleet coordinator show`.
 //!
 //! Each command is in two parts: a function over a `Store` that answers with the text to print
 //! and the exit code, and a shell that reads this machine (its name, its directory, its home,
-//! the clock) and prints. A role command tells the squad on the board; the board is a seam.
+//! the clock) and prints. A captain command tells the squad on the board; the board is a seam.
 
 use crate::fleet_afk::Supervisor;
 use crate::fleet_cmd::{coordinator_owner, fail, home, host_arg, with_store};
 use crate::fleet_project::{self, BackfillPlan, ProjectRow, Registered};
-use crate::fleet_roles::captain::{self, CandidateOutcome, ElectOutcome};
-use crate::fleet_roles::host::{self, ClaimOutcome};
+use crate::fleet_roles::captain::{self, EndOutcome, Standing, TakeOutcome, AWAY_SECS};
 use crate::fleet_roles::join::JoinOutcome;
-use crate::fleet_roles::objection::{self, ObjectOutcome};
-use crate::fleet_roles::view::{captain_label, roles_view, steward_text, RolesView};
-use crate::fleet_roles::{
-    ensure_tables, Actor, Notice, RoleRow, BASIS_ELECTED, BASIS_SUPERVISOR, ROLE_HOST_COORDINATOR,
-    ROLE_STEWARD, SCOPE_FLEET, STATE_CAPTAIN,
-};
-use crate::fleet_sessions::{doubled_flagships, expand, printable, Doubled};
-use crate::fleet_store::{Http, Store};
+use crate::fleet_roles::view::{captain_label, roles_view, RolesView};
+use crate::fleet_roles::{ensure_tables, watch, Actor, RoleRow};
+use crate::fleet_sessions::{doubled_flagships, expand, printable, Doubled, Listed};
+use crate::fleet_store::{Http, Store, UreqHttp};
 use crate::fleet_wake::{Board, Llm4cc, LLM4CC};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -283,329 +278,318 @@ fn join<H: Http>(
             printable(squad)
         ),
         JoinOutcome::NoSquad => format!(
-            "沒有負責 {project} 的小隊；可登記預備隊長：claudecat fleet role candidate --squad <名稱> --as {owner}"
+            "沒有負責 {project} 的小隊；可登記：claudecat fleet project register --squad <名稱> --as {owner}"
         ),
     };
     Ok(Reply { text, code })
-}
-
-/// Tell `squad` on its board, `by` as the author: the board and addressee it went to.
-fn announce<H: Http, B: Board>(
-    store: &Store<'_, H>,
-    board: &B,
-    squad: &str,
-    by: &str,
-    body: &str,
-) -> Result<Notice, String> {
-    let notice = objection::squad_notice(store, squad)?;
-    board.post(&notice.board, &notice.to, by, body)?;
-    Ok(notice)
-}
-
-/// The supervisor's words are the ground of what is done in their name: none is a usage error.
-fn no_words(quote: &str) -> Option<Reply> {
-    quote.trim().is_empty().then(|| Reply {
-        text: "--quote 不能是空的".to_owned(),
-        code: 2,
-    })
 }
 
 fn refused(text: String) -> Reply {
     Reply { text, code: 1 }
 }
 
-/// Register the reserve captain and tell the squad. The registration stands whether or not the
-/// notice goes out.
-fn role_candidate<H: Http, B: Board>(
-    store: &Store<'_, H>,
-    board: &B,
-    project: &str,
-    squad: &str,
-    host: &str,
-    session: &str,
-    now: i64,
-) -> Result<Reply, String> {
-    ready(store)?;
-    let outcome = captain::candidate(store, project, squad, host, session, now)?;
-    let by = format!("{host}/{session}");
-    let (key, name, owner) = (printable(project), printable(squad), printable(&by));
-    Ok(match outcome {
-        CandidateOutcome::Registered => {
-            let mut text = format!("已登記 {owner} 為 {name} 的預備隊長（專案 {key}）");
-            let body = format!(
-                "預備隊長登記：{owner} 登記為 {name}（專案 {key}）的預備隊長。先到先得，可提出異議：claudecat fleet role object --squad {name} --as <你的 H/S> --quote \"<理由>\""
-            );
-            if let Err(e) = announce(store, board, squad, &by, &body) {
-                text.push_str(&format!("\n已登記，但公告失敗：{}", printable(&e)));
-            }
-            ok(text)
-        }
-        CandidateOutcome::AlreadyReserve => ok(format!("你已是 {name} 的預備隊長")),
-        CandidateOutcome::NoRow => refused(format!(
-            "沒有 {owner} 的 session 列；先用 claudecat fleet sessions set 建立"
-        )),
-        CandidateOutcome::OtherSquad { mine } => refused(format!(
-            "{owner} 在小隊 {}，不能登記為 {name} 的預備隊長",
-            printable(&mine)
-        )),
-        CandidateOutcome::ProjectTaken(row) => refused(format!(
-            "專案 {key} 已屬小隊 {}（{} 登記）；改用 claudecat fleet join --as {owner} 加入",
-            printable(&row.squad),
-            printable(&row.registered_by)
-        )),
-        CandidateOutcome::SquadHasCaptain(row) => {
-            let label = captain_label(None, Some(&row));
-            let held = format!(
-                "{}/{}",
-                row.host.as_deref().unwrap_or("-"),
-                row.session.as_deref().unwrap_or("-")
-            );
-            if held != by {
-                refused(format!("小隊 {name} 已有 {}：{label}", printable(&held)))
-            } else if row.state == STATE_CAPTAIN {
-                ok(format!("你已是 {name} 的{label}"))
-            } else {
-                ok(format!("你已是 {name} 的預備隊長"))
-            }
-        }
-    })
+/// Where a session's squad was read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SquadSource {
+    Row,
+    Project,
 }
 
-/// The reserve captain's election, told to the squad. The election stands whether or not the
-/// notice goes out.
-fn role_elect<H: Http, B: Board>(
-    store: &Store<'_, H>,
-    board: &B,
-    squad: &str,
-    host: &str,
-    session: &str,
-    now: i64,
-) -> Result<Reply, String> {
-    ready(store)?;
-    let outcome = captain::elect(store, squad, host, session, now)?;
-    let (name, owner) = (printable(squad), printable(&format!("{host}/{session}")));
-    Ok(match outcome {
-        ElectOutcome::Elected => {
-            let mut text = format!("{owner} 當選 {name} 的隊長");
-            let body = format!(
-                "隊長當選：{owner} 經 Agent 選出為 {name} 的隊長（先到先得，可提出異議）。"
-            );
-            if let Err(e) = announce(store, board, squad, &format!("{host}/{session}"), &body) {
-                text.push_str(&format!("\n已當選，但公告失敗：{}", printable(&e)));
-            }
-            ok(text)
+impl SquadSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            SquadSource::Row => "row",
+            SquadSource::Project => "project",
         }
-        ElectOutcome::NotReserve => {
-            refused(format!("{owner} 不是 {name} 的預備隊長，不能申請當選"))
-        }
-        ElectOutcome::SingleHost { hosts } => refused(format!(
-            "小隊 {name} 目前只在 {hosts} 台機器上，跨兩台以上才能申請當選"
-        )),
-        ElectOutcome::NoRow => refused(format!(
-            "小隊 {name} 沒有預備隊長；先用 claudecat fleet role candidate 登記"
-        )),
-    })
-}
-
-fn role_appoint<H: Http, B: Board>(
-    store: &Store<'_, H>,
-    board: &B,
-    squad: &str,
-    host: &str,
-    session: &str,
-    quote: &str,
-    now: i64,
-) -> Result<Reply, String> {
-    if let Some(reply) = no_words(quote) {
-        return Ok(reply);
     }
-    ready(store)?;
-    captain::appoint(store, squad, host, session, quote, now)?;
-    let (name, to) = (printable(squad), printable(&format!("{host}/{session}")));
-    let mut text = format!("已指定 {to} 為 {name} 的隊長");
-    let body = format!("監督指定 {to} 為 {name} 的隊長。");
-    if let Err(e) = announce(store, board, squad, "supervisor", &body) {
-        text.push_str(&format!("\n已指定，但公告失敗：{}", printable(&e)));
-    }
-    Ok(ok(text))
 }
 
-fn role_object<H: Http, B: Board>(
-    store: &Store<'_, H>,
-    board: &B,
-    supervisor: &Supervisor,
-    squad: &str,
-    who: &Actor,
-    quote: &str,
-    now: i64,
-) -> Result<Reply, String> {
-    if let Some(reply) = no_words(quote) {
-        return Ok(reply);
-    }
-    ready(store)?;
-    // A notice target that cannot be read is a failed post, which `object` weighs itself.
-    let notice = objection::squad_notice(store, squad);
-    let outcome = objection::object(
-        store,
-        board,
-        notice.as_ref().map_err(String::as_str),
-        supervisor,
-        squad,
-        who,
-        quote,
-        now,
-    )?;
-    let name = printable(squad);
-    Ok(match outcome {
-        ObjectOutcome::Revoked {
-            row,
-            posted,
-            told_on_return,
-        } => {
-            let held = format!(
-                "{}/{}",
-                row.host.as_deref().unwrap_or("-"),
-                row.session.as_deref().unwrap_or("-")
-            );
-            let mut text = format!(
-                "已撤銷 {name} 的隊長 {}（{}）\n",
-                printable(&held),
-                captain_label(None, Some(&row))
-            );
-            text.push_str(&match posted.and(notice.as_ref().map_err(String::clone)) {
-                Ok(notice) => format!(
-                    "公告：已發到 {}（To: {}）",
-                    printable(&notice.board),
-                    printable(&notice.to)
-                ),
-                Err(e) => format!("公告失敗：{}", printable(&e)),
-            });
-            if told_on_return {
-                text.push_str("\n監督不在，已排進監督回來的摘要");
-            }
-            ok(text)
-        }
-        ObjectOutcome::NoCaptain => refused(format!("小隊 {name} 沒有隊長登記；沒有任何更動")),
-        ObjectOutcome::NotMember => refused(format!(
-            "{} 不是小隊 {name} 的隊員，不能提出異議；沒有任何更動",
-            printable(&who.by())
-        )),
-        ObjectOutcome::NotAnnounced(e) => refused(format!(
-            "監督指定的隊長要先在隊內公告才能撤銷；公告失敗：{}；沒有任何更動",
-            printable(&e)
-        )),
-    })
-}
+/// The project of the directory this command runs in, asked only where a row says no squad.
+/// `None` where the session is on another machine: this directory says nothing of it.
+type Here<'a> = Option<&'a dyn Fn() -> Result<String, String>>;
 
-/// `H/S` of a role row, a part the row does not hold as `-`.
-fn holder(row: &RoleRow) -> String {
-    printable(&format!(
-        "{}/{}",
-        row.host.as_deref().unwrap_or("-"),
-        row.session.as_deref().unwrap_or("-")
-    ))
-}
-
-/// Claim the coordinator of `host` for `session` of `of`, the host `--as` names: a session
-/// coordinates only the machine it is on. Another holder is exit code 1.
-fn host_claim<H: Http>(
+/// The row of `host`/`session`.
+fn session_row<H: Http>(
     store: &Store<'_, H>,
     host: &str,
-    of: &str,
     session: &str,
-    quote: Option<&str>,
-    now: i64,
-) -> Result<Reply, String> {
-    if let Some(reply) = quote.and_then(no_words) {
-        return Ok(reply);
+) -> Result<Option<Listed>, String> {
+    let (rows, doubled) = store.squad_rows()?;
+    warn(&doubled);
+    let row = rows
+        .into_iter()
+        .find(|r| r.host == host && r.session == session);
+    if row.as_ref().is_some_and(|r| r.squad_unread) {
+        return Err(format!("the squad of {host}/{session} cannot be read"));
     }
-    if host != of {
-        return Ok(Reply {
-            text: format!(
-                "--as 的主機 {} 和 --host {} 不同；session 只能當自己那台的同機協調員",
-                printable(of),
-                printable(host)
-            ),
-            code: 2,
-        });
+    Ok(row)
+}
+
+/// The squad a session is in: its row's, else the one that looks after the project here.
+fn squad_of<H: Http>(
+    store: &Store<'_, H>,
+    row: Option<&Listed>,
+    here: Here,
+) -> Result<Option<(String, SquadSource)>, String> {
+    if let Some(squad) = row.and_then(|r| r.squad.clone()) {
+        return Ok(Some((squad, SquadSource::Row)));
     }
-    ready(store)?;
-    let actor = match quote {
-        Some(quote) => Actor::Supervisor {
-            quote: quote.to_owned(),
-        },
-        None => Actor::Agent {
-            host: of.to_owned(),
-            session: session.to_owned(),
-        },
+    let Some(here) = here else {
+        return Ok(None);
     };
-    let outcome = host::host_coordinator_claim(store, host, session, &actor, now)?;
-    let (name, owner) = (printable(host), printable(&format!("{of}/{session}")));
-    Ok(match outcome {
-        ClaimOutcome::Claimed => ok(format!("{owner} 成為 {name} 的同機協調員")),
-        ClaimOutcome::AlreadyMine => ok(format!("{owner} 已是 {name} 的同機協調員")),
-        ClaimOutcome::HeldBy(row) => refused(format!(
-            "{name} 的同機協調員是 {}；沒有任何更動",
-            holder(&row)
-        )),
-    })
+    let mut project = here()?;
+    loop {
+        if let Some(row) = fleet_project::lookup(store, &project)? {
+            return Ok(Some((row.squad, SquadSource::Project)));
+        }
+        // A remote names the project from any directory of it. A directory's own key does not:
+        // the directories above it are asked, short of the home and the root.
+        let above = match project.strip_prefix("dir:").and(project.rsplit_once('/')) {
+            Some((above, _)) if !matches!(above, "dir:" | "dir:~") => above.to_owned(),
+            _ => return Ok(None),
+        };
+        project = above;
+    }
 }
 
-fn host_release<H: Http>(
-    store: &Store<'_, H>,
-    host: &str,
-    session: &str,
-    now: i64,
-) -> Result<Reply, String> {
-    ready(store)?;
-    let (name, owner) = (printable(host), printable(&format!("{host}/{session}")));
-    Ok(
-        if host::host_coordinator_release(store, host, session, now)? {
-            ok(format!("{owner} 已放掉 {name} 的同機協調員"))
+/// Who asks for a change of captain, and why.
+struct Ask {
+    squad: Option<String>,
+    /// `--as`: the session that takes, is named, or ends.
+    host: String,
+    session: String,
+    /// The supervisor asks, not the session.
+    supervisor: bool,
+    /// The reason, or the supervisor's words.
+    words: String,
+    /// This command runs in a session another agent dispatched.
+    dispatched: bool,
+}
+
+impl Ask {
+    fn actor(&self) -> Actor {
+        if self.supervisor {
+            Actor::Supervisor {
+                quote: self.words.clone(),
+            }
         } else {
-            refused(format!("{owner} 不是 {name} 的同機協調員；沒有任何更動"))
-        },
+            Actor::Agent {
+                host: self.host.clone(),
+                session: self.session.clone(),
+            }
+        }
+    }
+
+    /// A change says why: a blank reason is a usage error.
+    fn no_words(&self) -> Option<Reply> {
+        let flag = if self.supervisor {
+            "--quote"
+        } else {
+            "--reason"
+        };
+        self.words.trim().is_empty().then(|| Reply {
+            text: format!("{flag} 不能是空的"),
+            code: 2,
+        })
+    }
+}
+
+/// A captain as it is told: its label and who it is, and for whom it stands in.
+fn captain_text(row: &RoleRow) -> String {
+    let original = row
+        .original()
+        .map_or_else(String::new, |o| format!("（原隊長 {}）", printable(o)));
+    format!(
+        "{} {}{original}",
+        captain_label(Some(row)),
+        printable(&row.holder())
     )
 }
 
-fn host_show<H: Http>(store: &Store<'_, H>, host: &str) -> Result<Reply, String> {
-    ensure_tables(store)?;
-    let row = host::role(store, host, ROLE_HOST_COORDINATOR)?;
-    Ok(ok(format!(
-        "{} 的同機協調員：{}",
-        printable(host),
-        row.as_ref().map_or_else(|| "-".to_owned(), holder)
-    )))
+const NO_SQUAD: &str = "這個專案還沒有小隊";
+
+/// The seams of a command that changes a captain.
+struct Told<'a, B: Board> {
+    board: &'a B,
+    supervisor: &'a dyn Fn() -> Supervisor,
 }
 
-fn steward_appoint<H: Http>(
+fn captain_take<H: Http, B: Board>(
     store: &Store<'_, H>,
-    host: &str,
-    session: &str,
-    quote: &str,
+    told: &Told<'_, B>,
+    ask: &Ask,
+    here: Here,
     now: i64,
 ) -> Result<Reply, String> {
-    if let Some(reply) = no_words(quote) {
+    if let Some(reply) = ask.no_words() {
+        return Ok(reply);
+    }
+    let (host, session) = (ask.host.as_str(), ask.session.as_str());
+    let me = printable(&format!("{host}/{session}"));
+    if ask.dispatched || session.starts_with("sdk-") {
+        return Ok(refused(
+            "被派工的 session 不能當隊長，也不能指定隊長".to_owned(),
+        ));
+    }
+    ready(store)?;
+    ensure_tables(store)?;
+    let Some(row) = session_row(store, host, session)? else {
+        return Ok(refused(format!(
+            "沒有 {me} 的 session 列；先用 claudecat fleet sessions set 建立"
+        )));
+    };
+    if row.enabled != Some(true) {
+        return Ok(refused(format!(
+            "{me} 的 session 列沒有啟用，當掉不會重開，不能當隊長"
+        )));
+    }
+    let squad = match (&row.squad, &ask.squad) {
+        (Some(mine), Some(given)) if mine != given => {
+            return Ok(refused(format!(
+                "{me} 在小隊 {}，不能當 {} 的隊長",
+                printable(mine),
+                printable(given)
+            )))
+        }
+        (_, Some(given)) => given.clone(),
+        (_, None) => match (squad_of(store, Some(&row), here)?, here) {
+            (Some((squad, _)), _) => squad,
+            (None, Some(_)) => {
+                return Ok(refused(format!(
+                "{NO_SQUAD}；用 --squad 說是哪一隊，或先用 claudecat fleet project register 登記"
+            )))
+            }
+            (None, None) => {
+                return Ok(refused(format!(
+                    "{me} 在別台又沒有小隊；用 --squad 說是哪一隊"
+                )))
+            }
+        },
+    };
+    let name = printable(&squad);
+    let outcome = captain::take(store, &squad, host, session, &ask.actor(), &ask.words, now)?;
+    let (mut lines, mut row_now) = match outcome {
+        TakeOutcome::Taken(row) => (vec![format!("{name} 現在由{}帶", captain_text(&row))], row),
+        TakeOutcome::Already(row) => (vec![format!("{name} 已經由{}帶", captain_text(&row))], row),
+        TakeOutcome::Beaten(row) => {
+            return Ok(refused(format!(
+                "{name} 剛由{}帶；沒有任何更動",
+                captain_text(&row)
+            )))
+        }
+        TakeOutcome::Held(row, standing) => {
+            let mine = format!("{host}/{session}");
+            let why = match standing {
+                Standing::There if row.original() == Some(mine.as_str()) => {
+                    "他在，請等他交還".to_owned()
+                }
+                Standing::There => "他在".to_owned(),
+                Standing::Away(secs) => format!(
+                    "他不在 {} 分鐘，滿 {} 分鐘才能接手",
+                    secs.max(0) / 60,
+                    AWAY_SECS / 60
+                ),
+                Standing::CannotTell => {
+                    "查不到他在不在（巡檢最近 30 分鐘沒有判斷），當作還在".to_owned()
+                }
+            };
+            return Ok(refused(format!(
+                "{name} 由{}帶：{why}；沒有任何更動",
+                captain_text(&row)
+            )));
+        }
+    };
+    if row.on_demand {
+        lines.push(format!(
+            "提醒：{me} 是有事才開的 session，視窗關著時會算不在"
+        ));
+    }
+    let (rest, whole) = captain::finish(
+        store,
+        told.board,
+        told.supervisor,
+        &mut row_now,
+        now,
+        &|| false,
+    );
+    lines.extend(rest);
+    Ok(Reply {
+        text: lines.join("\n"),
+        code: i32::from(!whole),
+    })
+}
+
+/// `runs` says whether a session runs, `None` where that cannot be told.
+fn captain_end<H: Http, B: Board>(
+    store: &Store<'_, H>,
+    told: &Told<'_, B>,
+    ask: &Ask,
+    here: Here,
+    runs: &dyn Fn(&str, &str) -> Option<bool>,
+    now: i64,
+) -> Result<Reply, String> {
+    if let Some(reply) = ask.no_words() {
         return Ok(reply);
     }
     ready(store)?;
-    host::steward_set(store, host, session, quote, now)?;
-    Ok(ok(format!(
-        "已指定 {} 為總管",
-        printable(&format!("{host}/{session}"))
-    )))
-}
-
-fn steward_show<H: Http>(store: &Store<'_, H>) -> Result<Reply, String> {
     ensure_tables(store)?;
-    let row = host::role(store, SCOPE_FLEET, ROLE_STEWARD)?;
-    Ok(ok(format!(
-        "總管：{}",
-        printable(&steward_text(row.as_ref()))
-    )))
+    let me = printable(&format!("{}/{}", ask.host, ask.session));
+    let row = session_row(store, &ask.host, &ask.session)?;
+    let mine = squad_of(store, row.as_ref(), here)?.map(|(squad, _)| squad);
+    let Some(squad) = ask.squad.clone().or_else(|| mine.clone()) else {
+        return Ok(refused(format!(
+            "說不出 {me} 的小隊；用 --squad 說是哪一隊"
+        )));
+    };
+    let name = printable(&squad);
+    let outcome = captain::end(
+        store,
+        told.board,
+        told.supervisor,
+        &squad,
+        &ask.actor(),
+        &ask.words,
+        mine.as_deref() == Some(squad.as_str()),
+        now,
+    )?;
+    Ok(match outcome {
+        EndOutcome::Ended(row, lines) => {
+            let mut text = format!("{}不再帶 {name}，現在沒有人在帶", captain_text(&row));
+            for line in lines {
+                text.push('\n');
+                text.push_str(&line);
+            }
+            ok(text)
+        }
+        EndOutcome::HandedBack(mut row) => {
+            let mut lines = vec![format!("{name} 已交還，由{}帶", captain_text(&row))];
+            if let (Some(host), Some(session)) = (&row.host, &row.session) {
+                match runs(host, session) {
+                    Some(true) => {}
+                    Some(false) => lines.push("警告：原隊長看起來沒有在跑".to_owned()),
+                    None => lines.push("警告：查不到原隊長在不在".to_owned()),
+                }
+            }
+            let (rest, whole) =
+                captain::finish(store, told.board, told.supervisor, &mut row, now, &|| false);
+            lines.extend(rest);
+            Reply {
+                text: lines.join("\n"),
+                code: i32::from(!whole),
+            }
+        }
+        EndOutcome::Nobody => refused(format!("{name} 沒有人在帶；沒有任何更動")),
+        EndOutcome::NotMember => refused(format!(
+            "{me} 不是小隊 {name} 的隊員，不能換人；沒有任何更動"
+        )),
+        EndOutcome::Supervisors(row) => refused(format!(
+            "{name} 的{}是監督的指定，要換請問監督；沒有任何更動",
+            captain_text(&row)
+        )),
+    })
 }
 
-fn role_show<H: Http>(store: &Store<'_, H>, as_json: bool) -> Result<Reply, String> {
+fn captain_show<H: Http>(store: &Store<'_, H>, as_json: bool) -> Result<Reply, String> {
     ready(store)?;
     let view = roles_view(store)?;
     Ok(ok(if as_json {
@@ -615,115 +599,84 @@ fn role_show<H: Http>(store: &Store<'_, H>, as_json: bool) -> Result<Reply, Stri
     }))
 }
 
-/// Every squad in a line, then the host coordinators and the steward.
+/// Every squad in a line.
 fn view_text(view: &RolesView) -> String {
-    let mut lines: Vec<String> = view
+    if view.squads.is_empty() {
+        return "還沒有小隊".to_owned();
+    }
+    let lines: Vec<String> = view
         .squads
         .iter()
         .map(|s| {
             format!(
                 "{}  {}  旗艦 {}  啟用 {} 台／共 {} 台",
                 printable(&s.squad),
-                s.label,
+                s.captain
+                    .as_ref()
+                    .map_or_else(|| s.label.to_owned(), captain_text),
                 printable(s.flagship.as_deref().unwrap_or("-")),
                 s.hosts,
                 s.all_hosts
             )
         })
         .collect();
-    lines.extend(
-        view.host_coordinators
-            .iter()
-            .map(|r| format!("同機協調員：{}", holder(r))),
-    );
-    if view.host_coordinators.is_empty() {
-        lines.push("同機協調員：-".to_owned());
-    }
-    lines.push(format!(
-        "總管：{}",
-        printable(&steward_text(view.steward.as_ref()))
-    ));
     lines.join("\n")
 }
 
-/// What one session is: its squad, that squad's captain, whether it is the captain itself, the
-/// coordinator of its host and the steward. The JSON keys are fixed, cort shows them.
+/// What one session is: its squad, that squad's captain, and whether it is the captain itself.
+/// The JSON keys are fixed, cort shows them; `host_coordinator` and `steward` are roles there
+/// are no more.
 fn whoami<H: Http>(
     store: &Store<'_, H>,
     host: &str,
     session: &str,
+    here: Here,
     as_json: bool,
 ) -> Result<Reply, String> {
     ready(store)?;
     let view = roles_view(store)?;
-    let (rows, doubled) = store.squad_rows()?;
-    warn(&doubled);
-    let row = rows
-        .into_iter()
-        .find(|r| r.host == host && r.session == session);
+    let row = session_row(store, host, session)?;
     let known = row.is_some();
-    // a session with no row is not the same as one in no squad
-    let code = i32::from(!known);
-    let squad = row.and_then(|r| r.squad);
+    // a session with no row is not the same as one in no squad; on this machine its project says
+    let code = i32::from(!known && here.is_none());
+    let (squad, source) = squad_of(store, row.as_ref(), here)?.unzip();
     let shown = squad
         .as_deref()
         .and_then(|name| view.squads.iter().find(|s| s.squad == name));
-    // A flagship with no role row is a reserve captain: who it is is told, how is `null`.
-    let captain = shown.and_then(|s| match (&s.captain, &s.flagship) {
-        (Some(c), _) => Some(
-            json!({"label": s.label, "host": c.host, "session": c.session,
-            "state": c.state, "basis": c.basis, "quote": c.quote, "by": c.by}),
-        ),
-        (None, Some(flagship)) => {
-            let (h, sn) = flagship.split_once('/')?;
-            Some(json!({"label": s.label, "host": h, "session": sn,
-                "state": null, "basis": null, "quote": null, "by": null}))
-        }
-        (None, None) => None,
-    });
-    let is_captain = shown.and_then(|s| s.captain.as_ref()).is_some_and(|c| {
-        c.state == STATE_CAPTAIN
-            && (c.basis == BASIS_SUPERVISOR || c.basis == BASIS_ELECTED)
-            && c.host.as_deref() == Some(host)
-            && c.session.as_deref() == Some(session)
-    });
-    let coordinator = view
-        .host_coordinators
-        .iter()
-        .find(|r| r.host.as_deref() == Some(host));
+    let captain = shown.and_then(|s| s.captain.as_ref());
+    let is_captain = captain.is_some_and(|c| c.is(host, session));
     let me = format!("{host}/{session}");
     if as_json {
-        let all = view.to_json();
-        let coordinator =
-            coordinator.map(|r| json!({"host": r.host, "session": r.session, "basis": r.basis}));
-        let value = json!({"session": me, "known": known, "squad": squad, "captain": captain,
-            "is_captain": is_captain, "host_coordinator": coordinator,
-            "steward": all["steward"]});
-        let text = value.to_string();
+        let captain = captain.map(|c| {
+            json!({"label": captain_label(Some(c)), "host": c.host, "session": c.session,
+                "state": c.state, "basis": c.basis, "quote": c.quote, "by": c.by})
+        });
+        let text = json!({"session": me, "known": known, "squad": squad,
+            "squad_source": source.map(SquadSource::as_str), "captain": captain,
+            "is_captain": is_captain, "host_coordinator": null, "steward": null})
+        .to_string();
         return Ok(Reply { text, code });
     }
-    if !known {
-        return Ok(refused(format!("沒有 {} 的 session 列", printable(&me))));
-    }
-    let captain_text = captain.as_ref().map_or_else(
-        || "-".to_owned(),
-        |c| {
-            let part = |key: &str| c[key].as_str().unwrap_or("-").to_owned();
-            printable(&format!(
-                "{} {}/{}",
-                part("label"),
-                part("host"),
-                part("session")
-            ))
-        },
-    );
+    let Some(squad) = squad else {
+        return Ok(Reply {
+            text: match (known, here) {
+                (_, Some(_)) => NO_SQUAD.to_owned(),
+                (true, None) => format!("{} 沒有小隊", printable(&me)),
+                (false, None) => format!("沒有 {} 的 session 列", printable(&me)),
+            },
+            code,
+        });
+    };
     Ok(ok(format!(
-        "session：{}\n小隊：{}\n隊長：{captain_text}\n本 session 是隊長：{}\n同機協調員：{}\n總管：{}",
+        "session：{}\n小隊：{}{}\n隊長：{}\n本 session 是隊長：{}",
         printable(&me),
-        printable(squad.as_deref().unwrap_or("-")),
+        printable(&squad),
+        match source {
+            Some(SquadSource::Project) => "（依所在專案）",
+            _ => "",
+        },
+        captain.map_or_else(|| captain_label(None).to_owned(), captain_text),
         if is_captain { "是" } else { "否" },
-        coordinator.map_or_else(|| "-".to_owned(), holder),
-        printable(&steward_text(view.steward.as_ref()))
     )))
 }
 
@@ -737,7 +690,8 @@ pub(crate) fn squad_captain_label<H: Http>(
         .squads
         .into_iter()
         .find(|s| s.squad == squad)
-        .map_or_else(|| captain_label(None, None), |s| s.label))
+        .map_or(captain_label(None), |s| s.label)
+        .to_owned())
 }
 
 /// `coordinator show`'s text with the captain's line, under the flagship's where the squad has
@@ -898,160 +852,117 @@ fn llm4cc(home: &str) -> Llm4cc {
     }
 }
 
-/// `fleet role candidate`
-pub fn candidate_cmd(squad: String, dir: Option<PathBuf>, owner: String) -> i32 {
-    let what = "role candidate";
-    let (host, session) = match owner_arg(&owner) {
+/// `--as`, and whether that session is on this machine.
+fn asking(owner: &str) -> Result<(String, String, bool), String> {
+    let (host, session) = owner_arg(owner)?;
+    let here = crate::host::resolve_host().as_deref() == Some(host.as_str());
+    Ok((host, session, here))
+}
+
+fn read_supervisor() -> Supervisor {
+    crate::fleet_afk::read_at(crate::gate::unix_now())
+}
+
+fn current_project() -> Result<String, String> {
+    project_here(None)
+}
+
+/// `fleet captain take` and `fleet captain end`. `quote` is given where the supervisor asks,
+/// `reason` where the session does; clap holds the command to one of the two.
+fn captain_cmd(
+    what: &str,
+    squad: Option<String>,
+    owner: &str,
+    reason: Option<String>,
+    quote: Option<String>,
+    run: impl FnOnce(&Store<'static, UreqHttp>, &Told<'_, Llm4cc>, &Ask, Here) -> Result<Reply, String>,
+) -> i32 {
+    let (host, session, here) = match asking(owner) {
         Ok(parts) => parts,
         Err(e) => return usage(what, &e),
     };
-    let reply = (|| {
-        let project = project_here(dir.as_deref())?;
-        let board = llm4cc(&home()?);
-        with_store(what, |s| {
-            role_candidate(s, &board, &project, &squad, &host, &session, now())
-        })
-    })();
-    finish(what, reply)
-}
-
-/// `fleet role elect`
-pub fn elect_cmd(squad: String, owner: String) -> i32 {
-    let what = "role elect";
-    let (host, session) = match owner_arg(&owner) {
-        Ok(parts) => parts,
-        Err(e) => return usage(what, &e),
-    };
-    let reply = (|| {
-        let board = llm4cc(&home()?);
-        with_store(what, |s| {
-            role_elect(s, &board, &squad, &host, &session, now())
-        })
-    })();
-    finish(what, reply)
-}
-
-/// `fleet role appoint`: clap holds the command to `--by supervisor`.
-pub fn appoint_cmd(squad: String, to: String, quote: String) -> i32 {
-    let what = "role appoint";
-    let (host, session) = match owner_arg(&to) {
-        Ok(parts) => parts,
-        Err(e) => return usage(what, &e),
-    };
-    let reply = (|| {
-        let board = llm4cc(&home()?);
-        with_store(what, |s| {
-            role_appoint(s, &board, &squad, &host, &session, &quote, now())
-        })
-    })();
-    finish(what, reply)
-}
-
-/// `fleet role object`. `owner` (`--as`) is given where an agent objects, none where the
-/// supervisor does; clap holds the command to one of the two.
-pub fn object_cmd(squad: String, owner: Option<String>, quote: String) -> i32 {
-    let what = "role object";
-    let who = match owner {
-        Some(owner) => match owner_arg(&owner) {
-            Ok((host, session)) => Actor::Agent { host, session },
-            Err(e) => return usage(what, &e),
-        },
-        None => Actor::Supervisor {
-            quote: quote.clone(),
-        },
+    let ask = Ask {
+        squad,
+        host,
+        session,
+        supervisor: quote.is_some(),
+        words: quote.or(reason).unwrap_or_default(),
+        dispatched: std::env::var("CORT_WAKE_CLAIM").as_deref() == Ok("0"),
     };
     let reply = home().and_then(|home| {
-        let board = llm4cc(&home);
-        let at = now();
-        let supervisor = crate::fleet_afk::read_at(crate::gate::unix_now());
-        with_store(what, |s| {
-            role_object(s, &board, &supervisor, &squad, &who, &quote, at)
-        })
+        let told = Told {
+            board: &llm4cc(&home),
+            supervisor: &read_supervisor,
+        };
+        let here: Here = if here { Some(&current_project) } else { None };
+        with_store(what, |s| run(s, &told, &ask, here))
     });
     finish(what, reply)
 }
 
-/// The host a `--host` names, this machine's when not given.
-fn host_or_here(host: Option<String>) -> Result<String, String> {
-    host_arg(host.as_deref().unwrap_or("."))
+/// `fleet captain take`
+pub fn take_cmd(
+    squad: Option<String>,
+    owner: String,
+    reason: Option<String>,
+    quote: Option<String>,
+) -> i32 {
+    captain_cmd(
+        "captain take",
+        squad,
+        &owner,
+        reason,
+        quote,
+        |s, told, ask, here| captain_take(s, told, ask, here, now()),
+    )
 }
 
-/// `fleet role host-coordinator claim`. `quote` is given where the supervisor claims.
-pub fn host_claim_cmd(host: Option<String>, owner: String, quote: Option<String>) -> i32 {
-    let what = "role host-coordinator claim";
-    let parsed = owner_arg(&owner).and_then(|owner| Ok((owner, host_or_here(host)?)));
-    let ((of, session), host) = match parsed {
-        Ok(parsed) => parsed,
-        Err(e) => return usage(what, &e),
-    };
-    let reply = with_store(what, |s| {
-        host_claim(s, &host, &of, &session, quote.as_deref(), now())
-    });
-    finish(what, reply)
+/// `fleet captain end`
+pub fn end_cmd(
+    squad: Option<String>,
+    owner: String,
+    reason: Option<String>,
+    quote: Option<String>,
+) -> i32 {
+    captain_cmd(
+        "captain end",
+        squad,
+        &owner,
+        reason,
+        quote,
+        |s, told, ask, here| {
+            let runs = |host: &str, session: &str| {
+                let stale = crate::fleet_cmd::report_stale_limit_secs();
+                watch::runs(&s.list().ok()?, host, session, now(), stale)
+            };
+            captain_end(s, told, ask, here, &runs, now())
+        },
+    )
 }
 
-/// `fleet role host-coordinator release`: the host is the one `--as` names.
-pub fn host_release_cmd(owner: String) -> i32 {
-    let what = "role host-coordinator release";
-    let (host, session) = match owner_arg(&owner) {
-        Ok(parts) => parts,
-        Err(e) => return usage(what, &e),
-    };
-    let reply = with_store(what, |s| host_release(s, &host, &session, now()));
-    finish(what, reply)
-}
-
-/// `fleet role host-coordinator show`
-pub fn host_show_cmd(host: Option<String>) -> i32 {
-    let what = "role host-coordinator show";
-    let host = match host_or_here(host) {
-        Ok(host) => host,
-        Err(e) => return usage(what, &e),
-    };
-    let reply = with_store(what, |s| host_show(s, &host));
-    finish(what, reply)
-}
-
-/// `fleet role steward set`: clap holds the command to `--by supervisor`.
-pub fn steward_set_cmd(to: String, quote: String) -> i32 {
-    let what = "role steward set";
-    let (host, session) = match owner_arg(&to) {
-        Ok(parts) => parts,
-        Err(e) => return usage(what, &e),
-    };
-    let reply = with_store(what, |s| steward_appoint(s, &host, &session, &quote, now()));
-    finish(what, reply)
-}
-
-/// `fleet role steward show`
-pub fn steward_show_cmd() -> i32 {
-    let what = "role steward show";
-    finish(what, with_store(what, steward_show))
-}
-
-/// `fleet role show`
-pub fn role_show_cmd(as_json: bool) -> i32 {
-    let what = "role show";
-    finish(what, with_store(what, |s| role_show(s, as_json)))
+/// `fleet captain show`
+pub fn captain_show_cmd(as_json: bool) -> i32 {
+    let what = "captain show";
+    finish(what, with_store(what, |s| captain_show(s, as_json)))
 }
 
 /// `fleet whoami`
 pub fn whoami_cmd(owner: String, as_json: bool) -> i32 {
     let what = "whoami";
-    let (host, session) = match owner_arg(&owner) {
+    let (host, session, here) = match asking(&owner) {
         Ok(parts) => parts,
         Err(e) => return usage(what, &e),
     };
-    let reply = with_store(what, |s| whoami(s, &host, &session, as_json));
+    let here: Here = if here { Some(&current_project) } else { None };
+    let reply = with_store(what, |s| whoami(s, &host, &session, here, as_json));
     finish(what, reply)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet_roles::testing::FakeBoard;
     use crate::fleet_test_turso::Sqlite;
-    use crate::fleet_wake::BoardMessage;
-    use std::cell::RefCell;
 
     fn some(v: &str) -> Option<String> {
         Some(v.to_owned())
@@ -1095,41 +1006,6 @@ mod tests {
         vec![some(project), some(squad), some(source), some(by), None]
     }
 
-    #[derive(Default)]
-    struct FakeBoard {
-        down: bool,
-        /// (board, to, author, body) of every post tried.
-        posts: RefCell<Vec<[String; 4]>>,
-    }
-
-    impl Board for FakeBoard {
-        fn post(&self, board: &str, to: &str, author: &str, body: &str) -> Result<(), String> {
-            self.posts
-                .borrow_mut()
-                .push([board, to, author, body].map(str::to_owned));
-            if self.down {
-                Err("board unreachable".to_owned())
-            } else {
-                Ok(())
-            }
-        }
-
-        fn read(&self, _: &str, _: Option<u64>) -> Result<Vec<BoardMessage>, String> {
-            unreachable!("a role command reads no board")
-        }
-
-        fn pending(&self, _: &str, _: &str) -> Result<Option<u64>, String> {
-            unreachable!("a role command reads no board")
-        }
-    }
-
-    fn down() -> FakeBoard {
-        FakeBoard {
-            down: true,
-            ..FakeBoard::default()
-        }
-    }
-
     fn reply(code: i32, text: &str) -> Reply {
         Reply {
             text: text.to_owned(),
@@ -1137,322 +1013,272 @@ mod tests {
         }
     }
 
-    fn roles(db: &Sqlite) -> Vec<Vec<Option<String>>> {
-        db.query_strings("SELECT scope, host, session, state FROM claudecat_fleet_roles")
-    }
-
-    /// `h/s` and `g/t` are in no squad yet.
-    fn role_db() -> Sqlite {
+    /// `h/a`, `h/b` and `g/c` sail in tools, all of them enabled.
+    fn squad_db() -> Sqlite {
         let db = db();
-        add_row(&db, "h", "s", "/d", "NULL");
-        add_row(&db, "g", "t", "/d", "NULL");
+        for (host, session) in [("h", "a"), ("h", "b"), ("g", "c")] {
+            add_row(&db, host, session, "/d", "'tools'");
+        }
         db
     }
 
-    fn candidacy(db: &Sqlite, board: &FakeBoard, project: &str, host: &str, name: &str) -> Reply {
-        role_candidate(&db.store(), board, project, "tools", host, name, 7).unwrap()
-    }
-
-    fn objection(db: &Sqlite, board: &FakeBoard, supervisor: &Supervisor, who: &Actor) -> Reply {
-        role_object(&db.store(), board, supervisor, "tools", who, "換人", 9).unwrap()
-    }
-
-    fn away() -> Supervisor {
-        Supervisor::Afk {
-            since: "2026-12-18T00:00:00Z".into(),
-            until: None,
-            note: None,
-            maybe_back_at: None,
+    fn ask(owner: &str, supervisor: bool, words: &str) -> Ask {
+        let (host, session) = owner.split_once('/').unwrap();
+        Ask {
+            squad: None,
+            host: host.into(),
+            session: session.into(),
+            supervisor,
+            words: words.into(),
+            dispatched: false,
         }
     }
 
-    #[test]
-    fn candidate_posts_once() {
-        let db = role_db();
-        let board = FakeBoard::default();
-        assert_eq!(
-            candidacy(&db, &board, "k", "h", "s"),
-            reply(0, "已登記 h/s 為 tools 的預備隊長（專案 k）")
-        );
-        assert_eq!(
-            *board.posts.borrow(),
-            vec![[
-                "claude-code",
-                "tools",
-                "h/s",
-                "預備隊長登記：h/s 登記為 tools（專案 k）的預備隊長。先到先得，可提出異議：claudecat fleet role object --squad tools --as <你的 H/S> --quote \"<理由>\"",
-            ]
-            .map(str::to_owned)]
-        );
+    fn project_k() -> Result<String, String> {
+        Ok("k".to_owned())
     }
 
-    #[test]
-    fn candidate_taken_posts_nothing() {
-        let db = role_db();
-        let board = FakeBoard::default();
-        let taken = role_candidate(&db.store(), &board, "k", "bsr", "h", "s", 7).unwrap();
-        assert_eq!(
-            taken,
-            reply(
-                1,
-                "專案 k 已屬小隊 tools（h/s 登記）；改用 claudecat fleet join --as h/s 加入"
-            )
-        );
-        assert!(board.posts.borrow().is_empty());
-        assert!(roles(&db).is_empty());
+    fn take_at(db: &Sqlite, board: &FakeBoard, ask: &Ask, here: Here, now: i64) -> Reply {
+        let told = Told {
+            board,
+            supervisor: &|| Supervisor::Present,
+        };
+        captain_take(&db.store(), &told, ask, here, now).unwrap()
     }
 
+    fn take(db: &Sqlite, ask: &Ask) -> Reply {
+        take_at(db, &FakeBoard::default(), ask, None, 100)
+    }
+
+    fn end(db: &Sqlite, ask: &Ask, runs: Option<bool>) -> Reply {
+        let told = Told {
+            board: &FakeBoard::default(),
+            supervisor: &|| Supervisor::Present,
+        };
+        captain_end(&db.store(), &told, ask, None, &|_, _| runs, 200).unwrap()
+    }
+
+    /// The patrol's word on whoever leads.
+    fn judged(db: &Sqlite, away: &str, at: i64) {
+        db.exec(&format!(
+            "UPDATE claudecat_fleet_roles SET away_since = {away}, judged_at = {at}"
+        ));
+    }
+
+    const POSTED: &str = "公告：已發到 claude-code（To: tools）";
+
     #[test]
-    fn candidate_board_down_still_registered() {
-        let db = role_db();
+    fn take_says_who_leads_and_a_second_is_told() {
+        let db = squad_db();
         assert_eq!(
-            candidacy(&db, &down(), "k", "h", "s"),
+            take(&db, &ask("h/a", false, "要改版")),
             reply(
                 0,
-                "已登記 h/s 為 tools 的預備隊長（專案 k）\n已登記，但公告失敗：board unreachable"
+                &format!("tools 現在由隊長（自己出來帶） h/a帶\n{POSTED}")
             )
         );
         assert_eq!(
-            roles(&db),
-            vec![vec![some("tools"), some("h"), some("s"), some("reserve")]]
+            take(&db, &ask("h/a", false, "要改版")),
+            reply(0, "tools 已經由隊長（自己出來帶） h/a帶")
         );
+        let refusal = |now| {
+            take_at(
+                &db,
+                &FakeBoard::default(),
+                &ask("h/b", false, "我來"),
+                None,
+                now,
+            )
+        };
+        let held = |why: &str| {
+            reply(
+                1,
+                &format!("tools 由隊長（自己出來帶） h/a帶：{why}；沒有任何更動"),
+            )
+        };
+        let unknown = held("查不到他在不在（巡檢最近 30 分鐘沒有判斷），當作還在");
+        assert_eq!(refusal(5000), unknown);
+        judged(&db, "NULL", 5000);
+        assert_eq!(refusal(5000), held("他在"));
+        judged(&db, "4000", 5000);
+        assert_eq!(refusal(5000), held("他不在 16 分鐘，滿 30 分鐘才能接手"));
+        // the last word is as old as that itself
+        judged(&db, "1000", 3200);
+        assert_eq!(refusal(5000), unknown);
+        assert_eq!(refusal(4999).code, 0);
     }
 
     #[test]
-    fn candidate_again_is_already_reserve() {
-        let db = role_db();
-        let board = FakeBoard::default();
-        candidacy(&db, &board, "k", "h", "s");
+    fn take_refuses_who_cannot_lead() {
+        let db = squad_db();
+        db.exec("UPDATE claudecat_fleet_sessions_v2 SET enabled = 0 WHERE session = 'b'");
+        add_row(&db, "h", "sdk-1", "/d", "'tools'");
+        let told = "被派工的 session 不能當隊長，也不能指定隊長";
+        assert_eq!(take(&db, &ask("h/sdk-1", false, "r")), reply(1, told));
+        let mut dispatched = ask("h/a", false, "r");
+        dispatched.dispatched = true;
+        assert_eq!(take(&db, &dispatched), reply(1, told));
         assert_eq!(
-            candidacy(&db, &board, "k", "h", "s"),
-            reply(0, "你已是 tools 的預備隊長")
-        );
-        assert_eq!(board.posts.borrow().len(), 1);
-    }
-
-    #[test]
-    fn candidate_refusals_each_say_why() {
-        let db = role_db();
-        add_row(&db, "h", "b", "/d", "'bsr'");
-        let board = FakeBoard::default();
-        assert_eq!(
-            candidacy(&db, &board, "k", "h", "gone"),
+            take(&db, &ask("h/gone", false, "r")),
             reply(
                 1,
                 "沒有 h/gone 的 session 列；先用 claudecat fleet sessions set 建立"
             )
         );
         assert_eq!(
-            candidacy(&db, &board, "k", "h", "b"),
-            reply(1, "h/b 在小隊 bsr，不能登記為 tools 的預備隊長")
+            take(&db, &ask("h/b", true, "你帶")),
+            reply(1, "h/b 的 session 列沒有啟用，當掉不會重開，不能當隊長")
         );
-        assert!(board.posts.borrow().is_empty());
-        candidacy(&db, &board, "k", "h", "s");
+        let mut other = ask("h/a", false, "r");
+        other.squad = some("bsr");
         assert_eq!(
-            candidacy(&db, &board, "k", "g", "t"),
-            reply(1, "小隊 tools 已有 h/s：預備隊長（未經指定或選出）")
+            take(&db, &other),
+            reply(1, "h/a 在小隊 tools，不能當 bsr 的隊長")
+        );
+        assert_eq!(
+            take(&db, &ask("h/a", false, " ")),
+            reply(2, "--reason 不能是空的")
+        );
+        assert_eq!(
+            take(&db, &ask("h/a", true, "")),
+            reply(2, "--quote 不能是空的")
+        );
+        assert!(roles_view(&db.store()).unwrap().squads[0].captain.is_none());
+    }
+
+    #[test]
+    fn take_of_a_row_in_no_squad_goes_by_the_project_here() {
+        let db = db();
+        add_row(&db, "h", "s", "/d", "NULL");
+        let ask = ask("h/s", false, "r");
+        assert_eq!(
+            take(&db, &ask),
+            reply(1, "h/s 在別台又沒有小隊；用 --squad 說是哪一隊")
+        );
+        let none = || Ok("other".to_owned());
+        assert_eq!(
+            take_at(&db, &FakeBoard::default(), &ask, Some(&none), 100),
+            reply(
+                1,
+                "這個專案還沒有小隊；用 --squad 說是哪一隊，或先用 claudecat fleet project register 登記"
+            )
+        );
+        db.exec("UPDATE claudecat_fleet_sessions_v2 SET on_demand = 1");
+        let done = take_at(&db, &FakeBoard::default(), &ask, Some(&project_k), 100);
+        assert_eq!(
+            done,
+            reply(
+                0,
+                &format!("tools 現在由隊長（自己出來帶） h/s帶\n提醒：h/s 是有事才開的 session，視窗關著時會算不在\n{POSTED}")
+            )
+        );
+        // it is in the squad now, and its flagship
+        assert_eq!(
+            db.query_strings("SELECT squad, flagship FROM claudecat_fleet_sessions_v2"),
+            vec![vec![some("tools"), some("1")]]
+        );
+    }
+
+    #[test]
+    fn end_by_who_may_and_by_who_may_not() {
+        let db = squad_db();
+        add_row(&db, "h", "x", "/d", "'bsr'");
+        assert_eq!(
+            end(&db, &ask("h/a", false, "r"), None),
+            reply(1, "tools 沒有人在帶；沒有任何更動")
+        );
+        take(&db, &ask("h/a", true, "你帶"));
+        let mut outsider = ask("h/x", false, "r");
+        outsider.squad = some("tools");
+        assert_eq!(
+            end(&db, &outsider, None),
+            reply(1, "h/x 不是小隊 tools 的隊員，不能換人；沒有任何更動")
+        );
+        assert_eq!(
+            end(&db, &ask("h/b", false, "r"), None),
+            reply(
+                1,
+                "tools 的隊長（監督指定） h/a是監督的指定，要換請問監督；沒有任何更動"
+            )
+        );
+        assert_eq!(
+            end(&db, &ask("h/a", true, "先不用"), None),
+            reply(
+                0,
+                "隊長（監督指定） h/a不再帶 tools，現在沒有人在帶\n公告：已發到 claude-code（To: tools,a）"
+            )
+        );
+        assert_eq!(end(&db, &ask("h/a", false, " "), None).code, 2);
+    }
+
+    #[test]
+    fn hand_back_warns_where_the_original_is_not_seen() {
+        for (runs, warning) in [
+            (Some(true), ""),
+            (Some(false), "\n警告：原隊長看起來沒有在跑"),
+            (None, "\n警告：查不到原隊長在不在"),
+        ] {
+            let db = squad_db();
+            take(&db, &ask("h/a", true, "你帶"));
+            judged(&db, "100", 1900);
+            let acting = take_at(
+                &db,
+                &FakeBoard::default(),
+                &ask("h/b", false, "有事"),
+                None,
+                1900,
+            );
+            assert!(
+                acting
+                    .text
+                    .starts_with("tools 現在由代理隊長 h/b（原隊長 h/a）帶\n"),
+                "{acting:?}"
+            );
+            let told = Told {
+                board: &FakeBoard::default(),
+                supervisor: &|| Supervisor::Present,
+            };
+            let ask = ask("h/b", false, "派了 #1 給 g/c");
+            let done = captain_end(&db.store(), &told, &ask, None, &|_, _| runs, 2000).unwrap();
+            assert_eq!(
+                done,
+                reply(
+                    0,
+                    &format!("tools 已交還，由隊長（監督指定） h/a帶{warning}\n公告：已發到 claude-code（To: tools,a）")
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_flagship_that_cannot_move_is_said_and_mended_by_the_same_command() {
+        let db = squad_db();
+        let board = FakeBoard::default();
+        db.exec("CREATE TRIGGER t BEFORE UPDATE OF flagship ON claudecat_fleet_sessions_v2 BEGIN SELECT RAISE(ABORT, 'boom'); END");
+        let done = take_at(&db, &board, &ask("h/a", false, "r"), None, 100);
+        assert_eq!(done.code, 1);
+        assert!(done.text.contains("旗艦還沒移過去：") && done.text.contains("boom"));
+        assert_eq!(who(&db, "h", "a")["is_captain"], json!(true));
+        db.exec("DROP TRIGGER t");
+        assert_eq!(
+            take_at(&db, &board, &ask("h/a", false, "r"), None, 101),
+            reply(0, "tools 已經由隊長（自己出來帶） h/a帶")
+        );
+        assert_eq!(
+            db.query_strings("SELECT session FROM claudecat_fleet_sessions_v2 WHERE flagship = 1"),
+            vec![vec![some("a")]]
         );
         assert_eq!(board.posts.borrow().len(), 1);
     }
 
     #[test]
-    fn candidate_who_is_captain_is_not_called_reserve() {
-        let db = role_db();
-        add_row(&db, "h", "c", "/d", "'tools'");
-        role_appoint(
-            &db.store(),
-            &FakeBoard::default(),
-            "tools",
-            "h",
-            "c",
-            "你帶",
-            5,
-        )
-        .unwrap();
-        assert_eq!(
-            candidacy(&db, &FakeBoard::default(), "k", "h", "c"),
-            reply(0, "你已是 tools 的隊長（監督指定）")
-        );
-    }
-
-    #[test]
-    fn elect_single_host_says_why() {
-        let db = role_db();
-        candidacy(&db, &FakeBoard::default(), "k", "h", "s");
-        let elect = |host: &str, name: &str| {
-            role_elect(&db.store(), &FakeBoard::default(), "tools", host, name, 8).unwrap()
-        };
-        assert_eq!(
-            elect("h", "s"),
-            reply(1, "小隊 tools 目前只在 1 台機器上，跨兩台以上才能申請當選")
-        );
-        assert_eq!(
-            elect("g", "t"),
-            reply(1, "g/t 不是 tools 的預備隊長，不能申請當選")
-        );
-        db.exec("UPDATE claudecat_fleet_sessions_v2 SET squad = 'tools' WHERE session = 't'");
-        assert_eq!(elect("h", "s"), reply(0, "h/s 當選 tools 的隊長"));
-        assert_eq!(
-            role_elect(&db.store(), &FakeBoard::default(), "bsr", "h", "s", 8).unwrap(),
-            reply(
-                1,
-                "小隊 bsr 沒有預備隊長；先用 claudecat fleet role candidate 登記"
-            )
-        );
-    }
-
-    #[test]
-    fn appoint_announces_to_the_squad() {
-        let db = role_db();
-        add_row(&db, "h", "c", "/d", "'tools'");
-        let board = FakeBoard::default();
-        let done = role_appoint(&db.store(), &board, "tools", "h", "c", "你帶", 5).unwrap();
-        assert_eq!(done, reply(0, "已指定 h/c 為 tools 的隊長"));
-        assert_eq!(
-            *board.posts.borrow(),
-            vec![[
-                "claude-code",
-                "tools",
-                "supervisor",
-                "監督指定 h/c 為 tools 的隊長。"
-            ]
-            .map(str::to_owned)]
-        );
-        let unheard = role_appoint(&db.store(), &down(), "tools", "h", "c", "你帶", 6).unwrap();
-        assert_eq!(
-            unheard,
-            reply(
-                0,
-                "已指定 h/c 為 tools 的隊長\n已指定，但公告失敗：board unreachable"
-            )
-        );
-    }
-
-    #[test]
-    fn appoint_and_object_refuse_an_empty_quote() {
-        let db = role_db();
-        add_row(&db, "h", "c", "/d", "'tools'");
-        let board = FakeBoard::default();
-        let done = role_appoint(&db.store(), &board, "tools", "h", "c", " ", 5).unwrap();
-        assert_eq!(done.code, 2);
-        let who = Actor::Supervisor { quote: " ".into() };
-        let done = role_object(&db.store(), &board, &away(), "tools", &who, " ", 9).unwrap();
-        assert_eq!(done.code, 2);
-        assert!(board.posts.borrow().is_empty());
-        assert!(roles(&db).is_empty());
-    }
-
-    /// `h/c` is appointed captain of tools, `h/m` sails in it.
-    fn appointed_db() -> Sqlite {
-        let db = role_db();
-        add_row(&db, "h", "c", "/d", "'tools'");
-        add_row(&db, "h", "m", "/d", "'tools'");
-        role_appoint(
-            &db.store(),
-            &FakeBoard::default(),
-            "tools",
-            "h",
-            "c",
-            "你帶",
-            5,
-        )
-        .unwrap();
-        db
-    }
-
-    fn member() -> Actor {
-        Actor::Agent {
-            host: "h".into(),
-            session: "m".into(),
-        }
-    }
-
-    const REVOKED: &str =
-        "已撤銷 tools 的隊長 h/c（隊長（監督指定））\n公告：已發到 claude-code（To: tools）";
-
-    #[test]
-    fn object_told_on_return_line() {
-        let db = appointed_db();
-        assert_eq!(
-            objection(&db, &FakeBoard::default(), &away(), &member()),
-            reply(0, &format!("{REVOKED}\n監督不在，已排進監督回來的摘要"))
-        );
-        let db = appointed_db();
-        assert_eq!(
-            objection(&db, &FakeBoard::default(), &Supervisor::Present, &member()),
-            reply(0, REVOKED)
-        );
-    }
-
-    #[test]
-    fn object_that_changes_nothing_says_so() {
-        let db = appointed_db();
-        assert_eq!(
-            objection(&db, &down(), &away(), &member()),
-            reply(
-                1,
-                "監督指定的隊長要先在隊內公告才能撤銷；公告失敗：board unreachable；沒有任何更動"
-            )
-        );
-        assert_eq!(roles(&db).len(), 1);
-        let outsider = Actor::Agent {
-            host: "g".into(),
-            session: "t".into(),
-        };
-        assert_eq!(
-            objection(&db, &FakeBoard::default(), &away(), &outsider),
-            reply(1, "g/t 不是小隊 tools 的隊員，不能提出異議；沒有任何更動")
-        );
-        let none = role_object(
-            &db.store(),
-            &FakeBoard::default(),
-            &away(),
-            "bsr",
-            &supervisor(),
-            "換人",
-            9,
-        )
-        .unwrap();
-        assert_eq!(none, reply(1, "小隊 bsr 沒有隊長登記；沒有任何更動"));
-    }
-
-    #[test]
-    fn object_with_an_unreadable_notice_target_is_a_failed_post() {
-        let db = appointed_db();
-        db.exec("INSERT INTO claudecat_fleet_coordinators (squad, backup, created_at, updated_at) VALUES ('tools', 'ops', 1, 1) ON CONFLICT(squad) DO UPDATE SET backup = excluded.backup");
-        let board = FakeBoard::default();
-        assert_eq!(
-            objection(&db, &board, &Supervisor::Present, &supervisor()),
-            reply(
-                0,
-                "已撤銷 tools 的隊長 h/c（隊長（監督指定））\n公告失敗：the backup of squad tools is not aib:BOARD:TO"
-            )
-        );
-        assert!(board.posts.borrow().is_empty());
-        assert!(roles(&db).is_empty());
-    }
-
-    #[test]
-    fn object_revokes_and_tells_a_failed_post() {
-        let db = appointed_db();
-        assert_eq!(
-            objection(&db, &down(), &Supervisor::Present, &supervisor()),
-            reply(
-                0,
-                "已撤銷 tools 的隊長 h/c（隊長（監督指定））\n公告失敗：board unreachable"
-            )
-        );
-        assert!(roles(&db).is_empty());
-    }
-
-    #[test]
-    fn join_text_no_squad_suggests_candidate() {
+    fn join_text_no_squad_suggests_registering() {
         let db = db();
         let reply = join(&db.store(), "other", "h", "s", false, 7).unwrap();
         assert_eq!(reply.code, 0);
         assert_eq!(
             reply.text,
-            "沒有負責 other 的小隊；可登記預備隊長：claudecat fleet role candidate --squad <名稱> --as h/s"
+            "沒有負責 other 的小隊；可登記：claudecat fleet project register --squad <名稱> --as h/s"
         );
     }
 
@@ -1726,240 +1552,144 @@ mod tests {
         assert_eq!(row_project("src", home), None);
     }
 
-    /// `h/s` is reserve of tools, which `g/t` sails in too: two hosts.
-    fn electable_db() -> Sqlite {
-        let db = role_db();
-        candidacy(&db, &FakeBoard::default(), "k", "h", "s");
-        db.exec("UPDATE claudecat_fleet_sessions_v2 SET squad = 'tools' WHERE session = 't'");
-        db
-    }
-
     #[test]
-    fn elect_announces_to_the_squad() {
-        let db = electable_db();
-        let board = FakeBoard::default();
-        let done = role_elect(&db.store(), &board, "tools", "h", "s", 8).unwrap();
-        assert_eq!(done, reply(0, "h/s 當選 tools 的隊長"));
+    fn captain_show_text_lines() {
+        let db = squad_db();
+        add_row(&db, "h", "x", "/d", "'bsr'");
+        take(&db, &ask("h/a", true, "你帶"));
         assert_eq!(
-            *board.posts.borrow(),
-            vec![[
-                "claude-code",
-                "tools",
-                "h/s",
-                "隊長當選：h/s 經 Agent 選出為 tools 的隊長（先到先得，可提出異議）。"
-            ]
-            .map(str::to_owned)]
-        );
-    }
-
-    #[test]
-    fn elect_board_down_still_elected() {
-        let db = electable_db();
-        let done = role_elect(&db.store(), &down(), "tools", "h", "s", 8).unwrap();
-        assert_eq!(
-            done,
+            captain_show(&db.store(), false).unwrap(),
             reply(
                 0,
-                "h/s 當選 tools 的隊長\n已當選，但公告失敗：board unreachable"
+                "bsr  沒有人在帶  旗艦 -  啟用 1 台／共 1 台\ntools  隊長（監督指定） h/a  旗艦 h/a  啟用 2 台／共 2 台"
             )
         );
-        assert_eq!(
-            roles(&db),
-            vec![vec![some("tools"), some("h"), some("s"), some("captain")]]
-        );
-    }
-
-    /// `h/c` captain of tools and coordinator of `h`, `h/m` in it, `g/t` in no squad.
-    fn shown_db() -> Sqlite {
-        let db = appointed_db();
-        db.exec("UPDATE claudecat_fleet_sessions_v2 SET flagship = 1 WHERE session = 'c'");
-        host_claim(&db.store(), "h", "h", "c", None, 6).unwrap();
-        steward_appoint(&db.store(), "h", "c", "工具", 6).unwrap();
-        db
-    }
-
-    #[test]
-    fn role_show_text_lines() {
-        let db = shown_db();
-        assert_eq!(
-            role_show(&db.store(), false).unwrap(),
-            reply(
-                0,
-                "tools  隊長（監督指定）  旗艦 h/c  啟用 1 台／共 1 台\n同機協調員：h/c\n總管：h/c：工具"
-            )
-        );
-        let empty = Sqlite::new();
-        assert_eq!(
-            role_show(&empty.store(), false).unwrap(),
-            reply(0, "同機協調員：-\n總管：由各隊長兼任")
-        );
-    }
-
-    #[test]
-    fn role_show_json_is_view_json() {
-        let db = shown_db();
-        let shown = role_show(&db.store(), true).unwrap();
+        let shown = captain_show(&db.store(), true).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&shown.text).unwrap(),
             roles_view(&db.store()).unwrap().to_json()
         );
+        assert_eq!(
+            captain_show(&Sqlite::new().store(), false).unwrap(),
+            reply(0, "還沒有小隊")
+        );
     }
 
     fn who(db: &Sqlite, host: &str, session: &str) -> Value {
-        let reply = whoami(&db.store(), host, session, true).unwrap();
+        let reply = whoami(&db.store(), host, session, None, true).unwrap();
         assert_eq!(reply.code, 0);
         serde_json::from_str(&reply.text).unwrap()
     }
 
     #[test]
-    fn whoami_json_keys() {
-        let db = shown_db();
-        let value = who(&db, "h", "c");
-        let mut keys: Vec<&String> = value.as_object().unwrap().keys().collect();
-        keys.sort();
+    fn whoami_of_the_captain_and_its_mates() {
+        let db = squad_db();
+        take(&db, &ask("h/a", true, "你帶"));
         assert_eq!(
-            keys,
-            [
-                "captain",
-                "host_coordinator",
-                "is_captain",
-                "known",
-                "session",
-                "squad",
-                "steward"
-            ]
-        );
-        assert_eq!(
-            value,
-            json!({"session": "h/c", "known": true, "squad": "tools",
-                "captain": {"label": "隊長（監督指定）", "host": "h", "session": "c",
+            who(&db, "h", "a"),
+            json!({"session": "h/a", "known": true, "squad": "tools", "squad_source": "row",
+                "captain": {"label": "隊長（監督指定）", "host": "h", "session": "a",
                     "state": "captain", "basis": "supervisor", "quote": "你帶", "by": "supervisor"},
-                "is_captain": true,
-                "host_coordinator": {"host": "h", "session": "c", "basis": "claimed"},
-                "steward": {"host": "h", "session": "c", "quote": "工具"}})
+                "is_captain": true, "host_coordinator": null, "steward": null})
         );
-        let mate = who(&db, "h", "m");
+        let mate = who(&db, "g", "c");
         assert_eq!(mate["is_captain"], json!(false));
-        assert_eq!(mate["captain"]["session"], json!("c"));
+        assert_eq!(mate["captain"]["session"], json!("a"));
         assert_eq!(
-            whoami(&db.store(), "h", "c", false).unwrap().text,
-            "session：h/c\n小隊：tools\n隊長：隊長（監督指定） h/c\n本 session 是隊長：是\n同機協調員：h/c\n總管：h/c：工具"
-        );
-    }
-
-    #[test]
-    fn whoami_reserve_is_not_captain() {
-        let db = role_db();
-        candidacy(&db, &FakeBoard::default(), "k", "h", "s");
-        let value = who(&db, "h", "s");
-        assert_eq!(value["captain"]["state"], json!("reserve"));
-        assert_eq!(value["is_captain"], json!(false));
-        // a flagship with no role row: who, but not how
-        let db = role_db();
-        add_row(&db, "h", "f", "/d", "'bsr'");
-        db.exec("UPDATE claudecat_fleet_sessions_v2 SET flagship = 1 WHERE session = 'f'");
-        let value = who(&db, "h", "f");
-        assert_eq!(
-            value["captain"],
-            json!({"label": "預備隊長（未經指定或選出）", "host": "h", "session": "f",
-                "state": null, "basis": null, "quote": null, "by": null})
-        );
-        assert_eq!(value["is_captain"], json!(false));
-    }
-
-    #[test]
-    fn whoami_not_in_squad() {
-        let db = shown_db();
-        assert_eq!(
-            who(&db, "g", "t"),
-            json!({"session": "g/t", "known": true, "squad": null, "captain": null,
-                "is_captain": false, "host_coordinator": null,
-                "steward": {"host": "h", "session": "c", "quote": "工具"}})
-        );
-        assert_eq!(
-            whoami(&db.store(), "g", "t", false).unwrap(),
+            whoami(&db.store(), "h", "a", None, false).unwrap(),
             reply(
                 0,
-                "session：g/t\n小隊：-\n隊長：-\n本 session 是隊長：否\n同機協調員：-\n總管：h/c：工具"
+                "session：h/a\n小隊：tools\n隊長：隊長（監督指定） h/a\n本 session 是隊長：是"
             )
         );
+        // stood in for, it is told before it gives out more work
+        judged(&db, "100", 1900);
+        take_at(
+            &db,
+            &FakeBoard::default(),
+            &ask("h/b", false, "有事"),
+            None,
+            1900,
+        );
+        assert_eq!(who(&db, "h", "a")["is_captain"], json!(false));
+        let acting = who(&db, "h", "b");
+        assert_eq!(acting["is_captain"], json!(true));
+        assert_eq!(acting["captain"]["label"], json!("代理隊長"));
     }
 
     #[test]
-    fn whoami_unknown_session_exit_1() {
-        let db = shown_db();
+    fn whoami_where_nobody_leads() {
+        let db = squad_db();
+        // a flagship is no captain
+        db.exec("UPDATE claudecat_fleet_sessions_v2 SET flagship = 1 WHERE session = 'a'");
+        let value = who(&db, "h", "a");
         assert_eq!(
-            whoami(&db.store(), "g", "gone", false).unwrap(),
-            reply(1, "沒有 g/gone 的 session 列")
+            (&value["captain"], &value["is_captain"]),
+            (&json!(null), &json!(false))
         );
-        let shown = whoami(&db.store(), "g", "gone", true).unwrap();
-        assert_eq!(shown.code, 1);
-        assert_eq!(
-            serde_json::from_str::<Value>(&shown.text).unwrap(),
-            json!({"session": "g/gone", "known": false, "squad": null, "captain": null,
-                "is_captain": false, "host_coordinator": null,
-                "steward": {"host": "h", "session": "c", "quote": "工具"}})
-        );
+        let text = whoami(&db.store(), "h", "a", None, false).unwrap().text;
+        assert!(text.contains("\n隊長：沒有人在帶\n"), "{text}");
     }
 
     #[test]
-    fn host_claim_held_exit_1() {
+    fn whoami_goes_by_the_project_on_this_machine_alone() {
         let db = db();
-        let claim = |session: &str, quote: Option<&str>| {
-            host_claim(&db.store(), "h", "h", session, quote, 6).unwrap()
+        add_row(&db, "h", "s", "/d", "NULL");
+        let ask = |session: &str, here: Here| {
+            let reply = whoami(&db.store(), "h", session, here, true).unwrap();
+            let v: Value = serde_json::from_str(&reply.text).unwrap();
+            (
+                reply.code,
+                v["known"].clone(),
+                v["squad"].clone(),
+                v["squad_source"].clone(),
+            )
         };
-        assert_eq!(claim("a", None), reply(0, "h/a 成為 h 的同機協調員"));
-        assert_eq!(claim("a", None), reply(0, "h/a 已是 h 的同機協調員"));
+        let none = || Ok("other".to_owned());
+        let project = json!("project");
+        let null = Value::Null;
+        for (session, known) in [("s", true), ("gone", false)] {
+            assert_eq!(
+                ask(session, Some(&project_k)),
+                (0, json!(known), json!("tools"), project.clone())
+            );
+            assert_eq!(
+                ask(session, Some(&none)),
+                (0, json!(known), null.clone(), null.clone())
+            );
+            assert_eq!(
+                ask(session, None),
+                (i32::from(!known), json!(known), null.clone(), null.clone())
+            );
+        }
+        let text = |here: Here| whoami(&db.store(), "h", "gone", here, false).unwrap();
+        assert_eq!(text(Some(&none)), reply(0, "這個專案還沒有小隊"));
+        assert_eq!(text(None), reply(1, "沒有 h/gone 的 session 列"));
+        assert!(text(Some(&project_k))
+            .text
+            .contains("小隊：tools（依所在專案）\n隊長：沒有人在帶\n"));
+        let broken = || Err("no directory".to_owned());
         assert_eq!(
-            claim("b", None),
-            reply(1, "h 的同機協調員是 h/a；沒有任何更動")
-        );
-        assert_eq!(
-            host_show(&db.store(), "h").unwrap(),
-            reply(0, "h 的同機協調員：h/a")
-        );
-        assert_eq!(
-            claim("b", Some("換 b")),
-            reply(0, "h/b 成為 h 的同機協調員")
-        );
-        assert_eq!(
-            host_release(&db.store(), "h", "a", 7).unwrap(),
-            reply(1, "h/a 不是 h 的同機協調員；沒有任何更動")
-        );
-        assert_eq!(
-            host_release(&db.store(), "h", "b", 7).unwrap(),
-            reply(0, "h/b 已放掉 h 的同機協調員")
-        );
-        assert_eq!(
-            host_show(&db.store(), "h").unwrap(),
-            reply(0, "h 的同機協調員：-")
+            whoami(&db.store(), "h", "gone", Some(&broken), true),
+            Err("no directory".to_owned())
         );
     }
 
     #[test]
-    fn host_claim_and_steward_usage_errors_write_nothing() {
+    fn a_directory_of_a_registered_directory_is_that_project() {
         let db = db();
-        let other = host_claim(&db.store(), "h", "g", "s", None, 6).unwrap();
-        assert_eq!(other.code, 2);
-        let blank = host_claim(&db.store(), "h", "h", "s", Some(" "), 6).unwrap();
-        assert_eq!(blank.code, 2);
-        assert_eq!(
-            steward_appoint(&db.store(), "h", "s", " ", 6).unwrap().code,
-            2
-        );
-        assert!(roles(&db).is_empty());
-        assert_eq!(
-            steward_show(&db.store()).unwrap(),
-            reply(0, "總管：由各隊長兼任")
-        );
-        assert_eq!(
-            steward_appoint(&db.store(), "h", "s", "工具", 6).unwrap(),
-            reply(0, "已指定 h/s 為總管")
-        );
-        assert_eq!(
-            steward_show(&db.store()).unwrap(),
-            reply(0, "總管：h/s：工具")
-        );
+        project_register(&db.store(), "dir:~/p", "bsr", &agent(), false, 1).unwrap();
+        project_register(&db.store(), "dir:~", "home", &agent(), false, 1).unwrap();
+        let squad = |key: &str| {
+            let here = || Ok(key.to_owned());
+            squad_of(&db.store(), None, Some(&here))
+                .unwrap()
+                .map(|(squad, _)| squad)
+        };
+        assert_eq!(squad("dir:~/p/src/deep"), some("bsr"));
+        assert_eq!(squad("dir:~/pq/src"), None);
+        assert_eq!(squad("dir:/abs/path"), None);
+        assert_eq!(squad("github.com/a/b"), None);
     }
 
     /// `coordinator show`'s real text, with and without a flagship.
@@ -2002,10 +1732,14 @@ mod tests {
 
     #[test]
     fn coordinator_show_has_captain_label() {
-        let db = shown_db();
+        let db = squad_db();
+        take(&db, &ask("h/a", true, "你帶"));
         let label = squad_captain_label(&db.store(), "tools").unwrap();
         assert_eq!(label, "隊長（監督指定）");
-        assert_eq!(squad_captain_label(&db.store(), "bsr").unwrap(), "無隊長");
+        assert_eq!(
+            squad_captain_label(&db.store(), "bsr").unwrap(),
+            "沒有人在帶"
+        );
         let mut value = json!({"squad": "tools"});
         add_captain_label(&mut value, Some(&label));
         assert_eq!(value["captain_label"], json!("隊長（監督指定）"));

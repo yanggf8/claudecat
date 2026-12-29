@@ -53,10 +53,15 @@ claudecat fleet patrol                                # one round; exits 1 on an
 
 ## At session start
 
-1. `claudecat fleet join --as <H/S>` (`.` as H is this machine) puts the session in the squad that looks after the project of the current directory.
-2. Only when it answers that no squad looks after the project: `claudecat fleet role candidate --squad <name> --as <H/S>` registers a reserve captain. A captain is one the supervisor appointed or the agents elected (`role elect`).
+Nothing to register. `claudecat fleet whoami --as <H/S>` (`.` as H is this machine) says the squad and who leads it.
 
-claudecat judges the roles; cort only shows `claudecat fleet whoami --as <H/S> --json`. `claudecat fleet role show` lists every squad's captain, the host coordinators and the steward.
+1. No role means member of the squad that looks after the project of the current directory.
+2. The supervisor names the captain (`claudecat fleet captain take --as <H/S> --by supervisor --quote <words>`).
+3. Nobody is named and somebody has to lead: `claudecat fleet captain take --as <H/S> --reason <why>`. The one row a squad has decides who was first; exit 1 says who leads instead. A captain away for 30 minutes can be taken over from the same way, and one the supervisor named is then only stood in for: when it is back, `fleet captain end --as <H/S> --reason <what is under way>` hands the place back.
+
+A captain checks `fleet whoami` before each dispatch: no longer captain, stop; it cannot be read, dispatch nothing new. A captain only divides and pushes on work the supervisor has approved; merging, deploying and spending still wait for the supervisor.
+
+claudecat judges who leads; cort only shows `claudecat fleet whoami --as <H/S> --json`. `claudecat fleet captain show` lists every squad's captain.
 
 ## Boundaries
 

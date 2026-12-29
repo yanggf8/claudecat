@@ -95,6 +95,9 @@ pub(crate) const SLEEP_POST_KILL_MARGIN: Duration = Duration::from_secs(5);
 fn sleep_post_outer_timeout(bound: Duration) -> Duration {
     bound + crate::fleet_wake::POST_TIMEOUT + SLEEP_POST_KILL_MARGIN
 }
+/// How long the captains' part of a round may begin new posts. It runs beside the sleep posting,
+/// under the same bounds, so it adds nothing to what `ROUND_MARGIN` has to hold.
+const CAPTAINS_BUDGET: Duration = SLEEP_POST_BUDGET;
 /// What the unit's `TimeoutStartSec=` says (README): the budget, then the whole `HOST_TIMEOUT` of
 /// the last host (started just before the budget was spent), then the margin. Without a timeout
 /// of its own the unit has systemd's default, 90 s, and a longer round is killed before it writes
@@ -139,6 +142,14 @@ pub struct HostHistory {
     pub host: String,
     pub result: String,
     pub consecutive: u32,
+    /// Rounds in a row the ssh to it failed (`count_ssh_down`).
+    #[serde(default, skip_serializing_if = "none_down")]
+    pub ssh_down: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde calls it by reference
+fn none_down(rounds: &u32) -> bool {
+    *rounds == 0
 }
 
 /// The history file: each host of the last round that ran.
@@ -158,9 +169,40 @@ impl PatrolHistory {
                     host: h.host.clone(),
                     result: h.result.clone(),
                     consecutive: h.consecutive,
+                    ssh_down: 0,
                 })
                 .collect(),
         }
+    }
+
+    /// Count the rounds in a row whose ssh failed, once this round's are known, those that ask a
+    /// silent host to push too. A round that reached the host, or did not try, starts it again.
+    fn count_ssh_down(
+        &mut self,
+        previous: &[HostHistory],
+        hosts: &[HostResult],
+        observations: &[SshObservation],
+    ) {
+        for h in &mut self.hosts {
+            let down = hosts
+                .iter()
+                .any(|r| r.host == h.host && matches!(r.result.as_str(), UNREACHABLE | SILENT))
+                && observations.iter().any(|o| o.host == h.host && !o.up);
+            let before = previous.iter().find(|p| p.host == h.host);
+            h.ssh_down = match down {
+                true => before.map_or(0, |p| p.ssh_down).saturating_add(1),
+                false => 0,
+            };
+        }
+    }
+
+    /// The hosts that could not be reached for `UNREACHABLE_ROUNDS` in a row.
+    fn long_unreachable(&self) -> Vec<String> {
+        self.hosts
+            .iter()
+            .filter(|h| h.ssh_down >= UNREACHABLE_ROUNDS)
+            .map(|h| h.host.clone())
+            .collect()
     }
 
     /// As the result file is written: whole, private (0600 from its creation), renamed into place.
@@ -1023,6 +1065,35 @@ fn push_failure_line(host: &str, outcome: &Outcome, timeout: Duration) -> Option
         "fleet patrol: {}: asking it to push failed: {said}",
         printable(host)
     ))
+}
+
+/// The captains' part of the round (`fleet_roles::watch`) on a thread of its own, beside the
+/// steps after it, so that it holds none of them up. What comes back is waited for at the end.
+fn watch_captains(
+    board: crate::fleet_wake::Llm4cc,
+    unreachable: Vec<String>,
+) -> std::sync::mpsc::Receiver<()> {
+    let (done, heard) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let began = std::time::Instant::now();
+        let lines = match open_store() {
+            Ok(store) => crate::fleet_roles::watch::round(
+                &store,
+                &board,
+                &|| crate::fleet_afk::read_at(crate::gate::unix_now()),
+                &unreachable,
+                &crate::fleet_cmd::report_stale_limit_secs,
+                crate::gate::unix_now() as i64,
+                &|| began.elapsed() >= CAPTAINS_BUDGET,
+            ),
+            Err(e) => vec![e],
+        };
+        for line in lines {
+            eprintln!("fleet patrol: captains: {line}");
+        }
+        let _ = done.send(());
+    });
+    heard
 }
 
 struct SshObservation {
@@ -2656,6 +2727,19 @@ pub fn cmd_run() -> i32 {
             PathBuf::from(&home).join(".cargo/bin"),
         ],
     };
+    // only a round that was effective judges who is away
+    let captains = effective.then(|| {
+        let mut history = PatrolHistory::after(&result.hosts);
+        history.count_ssh_down(&previous, &result.hosts, &observations);
+        if let Err(e) = history.save(&history_path()) {
+            eprintln!("fleet patrol: which hosts ssh does not reach could not be kept: {e}");
+        }
+        let unreachable = history.long_unreachable();
+        (
+            std::time::Instant::now(),
+            watch_captains(board.clone(), unreachable),
+        )
+    });
     // whole step on its own thread: inside at `SLEEP_POST_BUDGET` (nothing new is begun
     // past it), outside at `sleep_post_outer_timeout`, so a post started just before the
     // inner bound still ends and is recorded inside, and only a hung database call or
@@ -2697,6 +2781,12 @@ pub fn cmd_run() -> i32 {
         }
     }
     crate::fleet_dispatch::patrol(dispatch_rows, board);
+    if let Some((began, heard)) = captains {
+        let left = sleep_post_outer_timeout(CAPTAINS_BUDGET).saturating_sub(began.elapsed());
+        if heard.recv_timeout(left).is_err() {
+            eprintln!("fleet patrol: captains: not finished, the next round goes on");
+        }
+    }
     // Last, after all operational decisions, writes and notifications.
     findings.automatic("patrol");
     code
@@ -5641,6 +5731,7 @@ mod tests {
             host: host.into(),
             result: result.into(),
             consecutive: n,
+            ssh_down: 0,
         };
         let past = vec![last("nuc", UNREACHABLE, 2), last("gpu", OK, 7)];
         assert_eq!(consecutive(&past, "nuc", UNREACHABLE), 3);
@@ -5660,6 +5751,46 @@ mod tests {
             state: if ok { "ok" } else { "invalid" },
             reason: (!ok).then(|| "ssh must be `user@host[:port]`".to_owned()),
         }
+    }
+
+    #[test]
+    fn a_host_is_long_unreachable_after_three_rounds_whose_ssh_failed() {
+        let mut past = Vec::new();
+        let mut round = |result: &str, up: Option<bool>| {
+            let hosts = [HostResult {
+                host: "h".into(),
+                result: result.into(),
+                reason: String::new(),
+                consecutive: 9,
+            }];
+            let seen: Vec<SshObservation> = up
+                .map(|up| SshObservation {
+                    host: "h".into(),
+                    at: 0,
+                    up,
+                })
+                .into_iter()
+                .collect();
+            let mut history = PatrolHistory::after(&hosts);
+            history.count_ssh_down(&past, &hosts, &seen);
+            past = history.hosts.clone();
+            !history.long_unreachable().is_empty()
+        };
+        // unreachable, then silent and asked to push: ssh failed in each
+        assert!(!round(UNREACHABLE, Some(false)));
+        assert!(!round(SILENT, Some(false)));
+        assert!(round(SILENT, Some(false)));
+        // silent for long, but ssh answered: the count starts again
+        assert!(!round(SILENT, Some(true)));
+        assert!(!round(SILENT, Some(false)));
+        assert!(!round(SILENT, Some(false)));
+        // a round that did not ask, or was only slow, says nothing of it
+        for (result, up) in [(SILENT, None), (TIMEOUT, Some(false))] {
+            assert!(!round(result, up));
+            assert!(!round(SILENT, Some(false)));
+            assert!(!round(SILENT, Some(false)));
+        }
+        assert!(round(SILENT, Some(false)));
     }
 
     /// A snapshot row as `store.list()` reads it: `host` last reported at `updated_at`, of `os`.
@@ -5942,6 +6073,7 @@ mod tests {
             host: host.into(),
             result: result.into(),
             consecutive: n,
+            ssh_down: 0,
         };
 
         let tape = Tape::default();
@@ -6721,11 +6853,13 @@ mod tests {
                         host: "nuc".into(),
                         result: UNREACHABLE.into(),
                         consecutive: 2,
+                        ssh_down: 0,
                     },
                     HostHistory {
                         host: "gpu".into(),
                         result: OK.into(),
                         consecutive: 7,
+                        ssh_down: 0,
                     },
                 ]
             },
@@ -7122,6 +7256,7 @@ mod tests {
                 host: "d".into(),
                 result: SKIPPED.into(),
                 consecutive: 4,
+                ssh_down: 0,
             }],
         );
         assert!(ran.is_empty());
@@ -7194,6 +7329,7 @@ mod tests {
                 host: "old".into(),
                 result: SILENT.into(),
                 consecutive: 2,
+                ssh_down: 0,
             }],
             runner: &Fake::new(&tape, Outcome::Exited(Some(0)), &[]),
             ssh: PathBuf::from("ssh"),

@@ -215,10 +215,10 @@ enum FleetAction {
         #[command(subcommand)]
         action: ProjectAction,
     },
-    /// The fleet's roles: a squad's captain, a host's coordinator and the steward
-    Role {
+    /// Who leads a squad: take it, end it, or show every squad's captain
+    Captain {
         #[command(subcommand)]
-        action: RoleAction,
+        action: CaptainAction,
     },
     /// Put a session in the squad that looks after its project
     Join {
@@ -231,7 +231,7 @@ enum FleetAction {
         #[arg(long)]
         json: bool,
     },
-    /// What a session is: its squad, the captain, its host's coordinator and the steward
+    /// What a session is: its squad, the captain, and whether it is the captain itself
     Whoami {
         /// The session asked about (`.` as HOST is this machine)
         #[arg(long = "as", value_name = "HOST/SESSION")]
@@ -399,126 +399,39 @@ enum ProjectAction {
     },
 }
 
+/// Who asks for a change of captain, and why.
+#[derive(clap::Args)]
+struct CaptainAsk {
+    /// The squad (1-32 of a-z 0-9 -); the session's own when not given
+    #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+    squad: Option<String>,
+    /// The session (`.` as HOST is this machine)
+    #[arg(long = "as", value_name = "HOST/SESSION")]
+    owner: String,
+    /// Why; an acting captain that ends says here what it hands over
+    #[arg(long, required_unless_present = "by", conflicts_with_all = ["by", "quote"])]
+    reason: Option<String>,
+    /// The supervisor asks; needs --quote
+    #[arg(long, value_parser = ["supervisor"], requires = "quote")]
+    by: Option<String>,
+    /// The supervisor's words
+    #[arg(long, requires = "by")]
+    quote: Option<String>,
+}
+
 #[derive(Subcommand)]
-enum RoleAction {
-    /// Register as the reserve captain of a squad for a project (first come, first served)
-    Candidate {
-        /// The squad (1-32 of a-z 0-9 -)
-        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
-        squad: String,
-        /// The project's directory; the current one when not given
-        #[arg(long)]
-        dir: Option<PathBuf>,
-        /// The session that registers (`.` as HOST is this machine)
-        #[arg(long = "as", value_name = "HOST/SESSION")]
-        owner: String,
-    },
-    /// The reserve captain asks to be elected (the squad must be on two hosts or more)
-    Elect {
-        /// The squad (1-32 of a-z 0-9 -)
-        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
-        squad: String,
-        /// The reserve captain (`.` as HOST is this machine)
-        #[arg(long = "as", value_name = "HOST/SESSION")]
-        owner: String,
-    },
-    /// The supervisor names a squad's captain
-    Appoint {
-        /// The squad (1-32 of a-z 0-9 -)
-        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
-        squad: String,
-        /// The session that becomes captain (`.` as HOST is this machine)
-        #[arg(long, value_name = "HOST/SESSION")]
-        to: String,
-        #[arg(long, required = true, value_parser = ["supervisor"])]
-        by: String,
-        /// The supervisor's words
-        #[arg(long)]
-        quote: String,
-    },
-    /// Object to a squad's captain: the registration is revoked and the squad is told
-    Object {
-        /// The squad (1-32 of a-z 0-9 -)
-        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
-        squad: String,
-        /// The squad member that objects (`.` as HOST is this machine)
-        #[arg(
-            long = "as",
-            value_name = "HOST/SESSION",
-            required_unless_present = "by",
-            conflicts_with = "by"
-        )]
-        owner: Option<String>,
-        /// The supervisor objects
-        #[arg(long, value_parser = ["supervisor"])]
-        by: Option<String>,
-        /// The reason, or the supervisor's words
-        #[arg(long)]
-        quote: String,
-    },
-    /// The one session that handles a machine's own affairs
-    HostCoordinator {
-        #[command(subcommand)]
-        action: HostCoordinatorAction,
-    },
-    /// The steward of the fleet, named by the supervisor
-    Steward {
-        #[command(subcommand)]
-        action: StewardAction,
-    },
-    /// Every squad's captain, the host coordinators and the steward
+enum CaptainAction {
+    /// Lead a squad nobody leads, or whose captain has been away for 30 minutes; the supervisor
+    /// names anybody at any time
+    Take(CaptainAsk),
+    /// Stop leading, or have a captain that came forward by itself stop; one that only stands in
+    /// gives the place back
+    End(CaptainAsk),
+    /// Every squad's captain
     Show {
         #[arg(long)]
         json: bool,
     },
-}
-
-#[derive(Subcommand)]
-enum HostCoordinatorAction {
-    /// Take a machine's coordinator where nobody holds it (the supervisor may reassign)
-    Claim {
-        /// The machine (`.`, or not given, is this one)
-        #[arg(long)]
-        host: Option<String>,
-        /// The session that becomes coordinator, on that machine
-        #[arg(long = "as", value_name = "HOST/SESSION")]
-        owner: String,
-        /// The supervisor assigns; needs --quote
-        #[arg(long, value_parser = ["supervisor"], requires = "quote")]
-        by: Option<String>,
-        /// The supervisor's words
-        #[arg(long, requires = "by")]
-        quote: Option<String>,
-    },
-    /// Give up the coordinator this session holds
-    Release {
-        /// The holder (`.` as HOST is this machine)
-        #[arg(long = "as", value_name = "HOST/SESSION")]
-        owner: String,
-    },
-    /// Who coordinates a machine
-    Show {
-        /// The machine (`.`, or not given, is this one)
-        #[arg(long)]
-        host: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum StewardAction {
-    /// The supervisor names the steward and what it looks after
-    Set {
-        /// The session that becomes steward (`.` as HOST is this machine)
-        #[arg(long, value_name = "HOST/SESSION")]
-        to: String,
-        #[arg(long, required = true, value_parser = ["supervisor"])]
-        by: String,
-        /// The supervisor's words
-        #[arg(long)]
-        quote: String,
-    },
-    /// Who the steward is and what it looks after
-    Show,
 }
 
 #[derive(Subcommand)]
@@ -1277,46 +1190,14 @@ fn main() {
                 }
                 ProjectAction::Backfill { apply } => claudecat::fleet_role_cmd::backfill_cmd(apply),
             },
-            Some(FleetAction::Role { action }) => match action {
-                RoleAction::Candidate { squad, dir, owner } => {
-                    claudecat::fleet_role_cmd::candidate_cmd(squad, dir, owner)
+            Some(FleetAction::Captain { action }) => match action {
+                CaptainAction::Take(ask) => {
+                    claudecat::fleet_role_cmd::take_cmd(ask.squad, ask.owner, ask.reason, ask.quote)
                 }
-                RoleAction::Elect { squad, owner } => {
-                    claudecat::fleet_role_cmd::elect_cmd(squad, owner)
+                CaptainAction::End(ask) => {
+                    claudecat::fleet_role_cmd::end_cmd(ask.squad, ask.owner, ask.reason, ask.quote)
                 }
-                RoleAction::Appoint {
-                    squad,
-                    to,
-                    by: _,
-                    quote,
-                } => claudecat::fleet_role_cmd::appoint_cmd(squad, to, quote),
-                RoleAction::Object {
-                    squad,
-                    owner,
-                    by: _,
-                    quote,
-                } => claudecat::fleet_role_cmd::object_cmd(squad, owner, quote),
-                RoleAction::HostCoordinator { action } => match action {
-                    HostCoordinatorAction::Claim {
-                        host,
-                        owner,
-                        by: _,
-                        quote,
-                    } => claudecat::fleet_role_cmd::host_claim_cmd(host, owner, quote),
-                    HostCoordinatorAction::Release { owner } => {
-                        claudecat::fleet_role_cmd::host_release_cmd(owner)
-                    }
-                    HostCoordinatorAction::Show { host } => {
-                        claudecat::fleet_role_cmd::host_show_cmd(host)
-                    }
-                },
-                RoleAction::Steward { action } => match action {
-                    StewardAction::Set { to, by: _, quote } => {
-                        claudecat::fleet_role_cmd::steward_set_cmd(to, quote)
-                    }
-                    StewardAction::Show => claudecat::fleet_role_cmd::steward_show_cmd(),
-                },
-                RoleAction::Show { json } => claudecat::fleet_role_cmd::role_show_cmd(json),
+                CaptainAction::Show { json } => claudecat::fleet_role_cmd::captain_show_cmd(json),
             },
             Some(FleetAction::Whoami { owner, json }) => {
                 claudecat::fleet_role_cmd::whoami_cmd(owner, json)
@@ -1447,38 +1328,26 @@ fn main() {
 mod tests {
     use super::*;
 
-    /// The exit code clap gives the arguments after `fleet role`, `None` where they parse.
+    /// The exit code clap gives the arguments after `fleet captain`, `None` where they parse.
     fn refused(args: &str) -> Option<i32> {
-        let all = ["claudecat", "fleet", "role"];
+        let all = ["claudecat", "fleet", "captain"];
         Cli::try_parse_from(all.into_iter().chain(args.split(' ')))
             .err()
             .map(|e| e.exit_code())
     }
 
     #[test]
-    fn appoint_requires_quote() {
-        let full = "appoint --squad s --to h/s --by supervisor --quote q";
-        assert_eq!(refused(full), None);
-        assert_eq!(
-            refused("appoint --squad s --to h/s --by supervisor"),
-            Some(2)
-        );
-        assert_eq!(refused("appoint --squad s --to h/s --quote q"), Some(2));
-        assert_eq!(
-            refused("appoint --squad s --to h/s --by agent --quote q"),
-            Some(2)
-        );
-    }
-
-    #[test]
-    fn object_takes_one_of_as_and_by_with_a_quote() {
-        assert_eq!(refused("object --squad s --as h/s --quote q"), None);
-        assert_eq!(refused("object --squad s --by supervisor --quote q"), None);
-        assert_eq!(refused("object --squad s --quote q"), Some(2));
-        assert_eq!(refused("object --squad s --as h/s"), Some(2));
-        assert_eq!(
-            refused("object --squad s --as h/s --by supervisor --quote q"),
-            Some(2)
-        );
+    fn a_change_of_captain_has_a_reason_or_the_supervisor_s_words() {
+        for what in ["take", "end"] {
+            let with = |rest: &str| refused(&format!("{what} --as h/s {rest}"));
+            assert_eq!(with("--reason r"), None);
+            assert_eq!(with("--squad s --by supervisor --quote q"), None);
+            assert_eq!(with("--squad s"), Some(2));
+            assert_eq!(with("--quote q"), Some(2));
+            assert_eq!(with("--by supervisor"), Some(2));
+            assert_eq!(with("--by agent --quote q"), Some(2));
+            assert_eq!(with("--reason r --quote q"), Some(2));
+            assert_eq!(with("--reason r --by supervisor --quote q"), Some(2));
+        }
     }
 }
