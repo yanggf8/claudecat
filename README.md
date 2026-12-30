@@ -338,6 +338,12 @@ claudecat fleet ssh config --remove --apply   # 移除
   - `config` 或它 `Include` 的檔案裡，比 `Host *` 窄的 `Host` 或 `Match` 會把這些名稱帶到別處（`HostName`、`User`、`Port`、`ProxyJump`、`ProxyCommand`）。`Host *` 視為預設值，登記的設定優先。可能套用到這些名稱的 `Match exec` 區塊只要設了其中任一項就拒絕，因為命令不會執行，無從判斷。
   - 套用後某個名稱的 `ProxyJump` 或 `ProxyCommand` 會跟原本不同（含系統的 `/etc/ssh` 設定），或既有的 `Include` 會讀到備份檔。
   - 要寫入的目錄可由他人寫入，或檔案在寫入前被改過。
+- **同一個區網的兩台先走內網**（#54）。兩台都登記同一個 `lan-` 開頭的能力時，互相的設定會多一行 `ProxyCommand`：先試對方在區網的位址，連不上才走登記的位址，最多多花約 2 秒。`ssh`、`scp`、`rsync`、git 和 claudecat 自己都適用，其他機器的設定不變。
+  - 登記：`claudecat fleet hosts set <主機> user@addr[:port] --cap lan-home`（`--cap` 會整組取代，原有的要一起寫），再到兩台各跑一次 `ssh config --apply`。
+  - 位址不登記，每次用 `<主機名>.local` 查，換了位址也不用改。只採用區網的私有位址。
+  - 主機指紋仍照登記的位址核對，內網位址換成別台機器時 ssh 會拒絕。
+  - 對方的防火牆要准許從內網連它的 SSH 埠，沒開就照舊走登記的位址。
+  - 自己的設定已經替這台指定 `ProxyJump` 或 `ProxyCommand` 時拒絕執行。要暫時跳過：`ssh -o ProxyCommand=none <主機>`。
 - 不改金鑰、`known_hosts` 或主機指紋驗證。可加 `--json`。
 - `tools --check-ssh` 新增 `off-path`，代表在常見安裝路徑找到可執行檔，但非互動 SSH 找不到該命令。它與 `missing` 都會回非零。快照路徑來自上次回報。
 - `wake-timer history` 預設查本機，可用 `--json`。每輪結束在該機資料目錄的 `wake-history.json` 保留最近 256 筆。每次讀 1 到 100 筆，最新在前。遠端查詢需要 SSH 及支援此指令的版本。每筆有 UTC 起訖、Windows 上次喚醒、寫入結果、ensure 階段結果與當時 SSH 監聽。手動與排程執行都會留下紀錄，安裝前的資料不回填。恢復只表示兩次觀測之間由停聽轉為監聽，無法推斷誰啟動了服務。

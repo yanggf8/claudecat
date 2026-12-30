@@ -33,6 +33,7 @@ pub mod fleet_sessions_edit;
 pub mod fleet_settings;
 mod fleet_ssh_config;
 mod fleet_ssh_health;
+mod fleet_ssh_lan;
 pub mod fleet_store;
 #[cfg(test)]
 pub(crate) mod fleet_test_turso;

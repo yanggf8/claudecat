@@ -23432,3 +23432,178 @@ fn config_installs_and_reports_the_zsh_setting() {
     let good = run("status", "/bin/zsh");
     assert_eq!(code(&good), 0, "{}", text(&good.stdout));
 }
+
+// ---- the LAN first (#54) -----------------------------------------------------------
+
+/// Registers this machine, and gives `caps` to it and to `BoxA`.
+fn on_one_lan(rig: &SshConfigRig, mine: &str, of_box_a: &str) {
+    exec(
+        &rig.db,
+        &format!(
+            "INSERT OR REPLACE INTO claudecat_fleet_hosts (host, ssh, updated_at, caps) VALUES ({}, 'me@192.0.2.50', '2026-01-01T00:00:00Z', {})",
+            sql_text(&this_host()),
+            sql_text(mine)
+        ),
+    );
+    exec(
+        &rig.db,
+        &format!(
+            "UPDATE claudecat_fleet_hosts SET caps = {} WHERE host = 'BoxA'",
+            sql_text(of_box_a)
+        ),
+    );
+}
+
+#[test]
+fn ssh_config_tries_the_lan_first_only_between_hosts_of_one_lan() {
+    let rig = ssh_config_rig();
+    on_one_lan(&rig, "[]", "[]");
+    rig.ok(&["--apply"]);
+    let plain = std::fs::read_to_string(rig.generated()).unwrap();
+    assert!(!plain.contains("ProxyCommand"), "{plain}");
+
+    // one side alone, or two LANs, change nothing
+    for (mine, theirs) in [
+        (r#"["lan-home"]"#, "[]"),
+        ("[]", r#"["lan-home"]"#),
+        (r#"["lan-home"]"#, r#"["lan-office"]"#),
+        (r#"["gpu"]"#, r#"["gpu"]"#),
+    ] {
+        on_one_lan(&rig, mine, theirs);
+        assert!(rig.ok(&[]).contains("nothing to change"), "{mine} {theirs}");
+    }
+
+    on_one_lan(&rig, r#"["gpu","lan-home"]"#, r#"["lan-home"]"#);
+    rig.ok(&["--apply"]);
+    let lan = std::fs::read_to_string(rig.generated()).unwrap();
+    let line = lan
+        .split_inclusive('\n')
+        .find(|l| l.contains("ProxyCommand"))
+        .unwrap();
+    assert!(
+        line.starts_with("    ProxyCommand /")
+            && line.ends_with("/claudecat fleet ssh dial boxa.local %h %p\n"),
+        "{line}"
+    );
+    assert_eq!(lan.matches("ProxyCommand").count(), 1, "{lan}");
+    assert_eq!(lan.replace(line, ""), plain, "nothing else changes");
+    rig.goes_to_the_registry();
+    assert!(rig.ssh_g(&["ann@192.0.2.10"]).1.contains("boxa.local"));
+    // the ssh of a Mac says `proxycommand none`
+    assert!(!rig.ssh_g(&["boxb.local"]).1.contains(" dial "));
+    assert!(rig.ok(&["--apply"]).contains("nothing to change"));
+
+    // and back
+    on_one_lan(&rig, "[]", r#"["lan-home"]"#);
+    rig.ok(&["--apply"]);
+    assert_eq!(std::fs::read_to_string(rig.generated()).unwrap(), plain);
+}
+
+#[test]
+fn ssh_config_does_not_take_the_place_of_the_users_own_proxy() {
+    for own in ["ProxyCommand nc %h %p", "ProxyJump gate.example"] {
+        let rig = ssh_config_rig().with_config(format!("Host *\n  {own}\n").as_bytes(), 0o600);
+        on_one_lan(&rig, r#"["lan-home"]"#, r#"["lan-home"]"#);
+        let said = rig.refused();
+        assert!(said.contains("proxy"), "{said}");
+    }
+}
+
+/// The dialler passes bytes both ways as they come, and ends when the other end does. The name is
+/// on no LAN, so it is the registered address that answers, within the time a lookup may take.
+#[test]
+fn ssh_dial_falls_back_to_the_registered_address_and_passes_bytes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        // no line end: it must not wait for one
+        s.write_all(b"SSH-").unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).unwrap();
+        s.write_all(&got).unwrap();
+        got.len()
+    });
+    let started = std::time::Instant::now();
+    let home = tempfile::tempdir().unwrap();
+    let mut child = claudecat_command(home.path())
+        .args(["fleet", "ssh", "dial", "no-such-box.invalid"])
+        .args(["127.0.0.1", &port])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = child.stdout.take().unwrap();
+    // a dialler that holds bytes back fails this test instead of hanging it
+    let pid = child.id();
+    let (done, ended) = std::sync::mpsc::channel::<()>();
+    let watch = std::thread::spawn(move || {
+        if ended.recv_timeout(std::time::Duration::from_secs(20))
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+        }
+    });
+    let mut head = [0u8; 4];
+    out.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"SSH-");
+    let waited = started.elapsed();
+    assert!(waited < std::time::Duration::from_secs(5), "{waited:?}");
+    let sent: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let mut input = child.stdin.take().unwrap();
+    let copy = sent.clone();
+    let writer = std::thread::spawn(move || input.write_all(&copy).unwrap());
+    let mut back = Vec::new();
+    out.read_to_end(&mut back).unwrap();
+    writer.join().unwrap();
+    assert!(back == sent, "{} bytes came back", back.len());
+    assert_eq!(server.join().unwrap(), sent.len());
+    drop(done);
+    watch.join().unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn ssh_dial_says_which_host_did_not_answer() {
+    let port = {
+        let gone = TcpListener::bind("127.0.0.1:0").unwrap();
+        gone.local_addr().unwrap().port().to_string()
+    };
+    let home = tempfile::tempdir().unwrap();
+    let o = claudecat_command(home.path())
+        .args(["fleet", "ssh", "dial", "no-such-box.invalid"])
+        .args(["127.0.0.1", &port])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let said = text(&o.stderr);
+    assert!(
+        said.contains(&format!("connect to host 127.0.0.1 port {port}: ")),
+        "{said}"
+    );
+    assert!(o.stdout.is_empty());
+}
+
+/// ssh killed, and a server that neither answers nor closes: the dialler does not stay behind.
+#[test]
+fn ssh_dial_ends_soon_after_its_input_does() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let home = tempfile::tempdir().unwrap();
+    let mut child = claudecat_command(home.path())
+        .args(["fleet", "ssh", "dial", "no-such-box.invalid"])
+        .args(["127.0.0.1", &port])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _silent = listener.accept().unwrap();
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(40) {
+            let _ = child.kill();
+            panic!("the dialler is still there");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}

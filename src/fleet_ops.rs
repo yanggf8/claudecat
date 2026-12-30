@@ -102,6 +102,13 @@ pub enum Ssh {
         #[arg(long)]
         json: bool,
     },
+    /// Connect stdin and stdout to a host, by its LAN first (ssh runs it, as a ProxyCommand)
+    #[command(hide = true)]
+    Dial {
+        lan_name: String,
+        host: String,
+        port: u16,
+    },
 }
 impl Ssh {
     pub fn run(self) -> i32 {
@@ -112,6 +119,11 @@ impl Ssh {
                 remove,
                 json,
             } => crate::fleet_ssh_config::run(apply, remove, json),
+            Self::Dial {
+                lan_name,
+                host,
+                port,
+            } => crate::fleet_ssh_lan::dial(&lan_name, &host, port),
         })
     }
 }

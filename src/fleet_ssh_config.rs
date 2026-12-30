@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use crate::fleet_nicks::NickList;
 use crate::fleet_ops::Scratch;
 use crate::fleet_sessions::{is_control, is_invisible_format, printable, split_ssh, ListedHost};
+use crate::fleet_ssh_lan::{is_ours, proxy_command, share_a_lan};
 
 /// The command that brings this machine's SSH config in line with the registry.
 pub(crate) const FIX: &str = "claudecat fleet ssh config --apply";
@@ -47,6 +48,8 @@ struct Entry {
     host: String,
     patterns: Vec<String>,
     to: Endpoint,
+    /// The `ProxyCommand` that tries the LAN this machine shares with it first.
+    lan: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,11 +133,12 @@ fn check_destination(host: &str, what: &str, name: &str, address: &str) -> Resul
 /// What the registry says, whole: one row or nickname that cannot be used refuses all of it, as
 /// does a name two hosts claim. `ssh BoxA` and `ssh boxa` going to two machines would be a trap,
 /// so names are held apart without regard to case, though ssh itself would tell them apart.
-/// `me` is this machine's own name.
+/// `me` is this machine's own name, `program` the claudecat its ssh is to run.
 fn entries(
     rows: &[ListedHost],
     (nicks, skipped): &NickList,
     me: &str,
+    program: &Path,
 ) -> Result<Vec<Entry>, String> {
     if rows.is_empty() {
         return Err("no host is registered; add one with `claudecat fleet hosts set`".to_owned());
@@ -148,6 +152,11 @@ fn entries(
     let mut owners: BTreeMap<String, &str> = BTreeMap::new();
     let short = me.split('.').next().unwrap_or(me);
     let is_me = |name: &str| name.eq_ignore_ascii_case(me) || name.eq_ignore_ascii_case(short);
+    let my_caps = rows
+        .iter()
+        .find(|r| is_me(&r.host))
+        .and_then(|r| r.caps.clone())
+        .unwrap_or_default();
     let mut entries = Vec::new();
     for listed in rows {
         let host = listed.host.as_str();
@@ -197,6 +206,9 @@ fn entries(
                 address: address.to_owned(),
                 port: port.unwrap_or(22) as u16,
             },
+            lan: (!is_me(host) && share_a_lan(&my_caps, &row.caps))
+                .then(|| proxy_command(program, host))
+                .transpose()?,
         });
     }
     Ok(entries)
@@ -213,6 +225,9 @@ fn render(entries: &[Entry]) -> String {
             e.to.user,
             e.to.port
         ));
+        if let Some(command) = &e.lan {
+            out.push_str(&format!("    ProxyCommand {command}\n"));
+        }
     }
     out
 }
@@ -912,11 +927,15 @@ impl Ssh {
         let mut answers = Vec::new();
         for name in question.names {
             let options = entry_of(question.with, name).map_or(Vec::new(), |e| {
-                vec![
+                let lan = e.lan.iter().map(|c| format!("-oProxyCommand={c}"));
+                [
                     format!("-oHostName={}", e.to.address),
                     format!("-oUser={}", e.to.user),
                     format!("-oPort={}", e.to.port),
                 ]
+                .into_iter()
+                .chain(lan)
+                .collect()
             });
             for shell in &shells {
                 let (code, out, err) = self.run(file, name, &[shell], &options)?;
@@ -935,7 +954,7 @@ impl Ssh {
 
 /// Every name goes where the registry says, by the proxy it had without ours, if any: a proxy for
 /// every host is the user's default, but our `HostName` must not make a `Match` hold that brings
-/// one in.
+/// one in. One of ours, of now or of an earlier run, takes the place of none.
 fn check_answers(entries: &[Entry], before: &[Answer], after: &[Answer]) -> Result<(), String> {
     for (b, a) in before.iter().zip(after) {
         let Some(e) = entry_of(entries, &a.name) else {
@@ -955,8 +974,23 @@ fn check_answers(entries: &[Entry], before: &[Answer], after: &[Answer]) -> Resu
                 e.to
             ));
         }
+        if let Some(command) = &e.lan {
+            if a.value("proxycommand") != command {
+                return Err(format!(
+                    "with the result `ssh {}` has the proxycommand {}, not the one that tries the LAN first",
+                    a.name,
+                    printable(a.value("proxycommand"))
+                ));
+            }
+        }
+        let theirs = |answer: &Answer, key: &str| {
+            Some(answer.value(key))
+                .filter(|v| !is_ours(v))
+                .unwrap_or("none")
+                .to_owned()
+        };
         for key in ["proxyjump", "proxycommand"] {
-            if a.value(key) != b.value(key) {
+            if theirs(a, key) != theirs(b, key) {
                 return Err(format!(
                     "with the result `ssh {}` has the {key} {}, and without it {}: a Match in the config, the user's or the system's, goes by the address",
                     a.name,
@@ -1566,7 +1600,9 @@ fn prepare(registry: Option<(Vec<ListedHost>, NickList)>) -> Result<Prepared, St
     let (mut registered, mut left_out, mut text) = (Vec::new(), Vec::new(), None);
     if let Some((rows, nicks)) = registry {
         let me = crate::fleet_cmd::host_arg(".")?;
-        registered = entries(&rows, &nicks, &me)?;
+        let program = std::env::current_exe()
+            .map_err(|e| format!("claudecat's own path cannot be told: {e}"))?;
+        registered = entries(&rows, &nicks, &me, &program)?;
         if let Some(ssh) = &ssh {
             left_out = leave_out_refused(ssh, &mut registered)?;
         }
@@ -1909,6 +1945,7 @@ mod tests {
                 address: "192.0.2.10".to_owned(),
                 port: 22,
             },
+            lan: None,
         }];
         let said = |name: &str, user: &str| Answer {
             name: name.to_owned(),
