@@ -2466,20 +2466,29 @@ pub(crate) fn to_names(body: &str) -> Vec<&str> {
 /// never for it — a row would be woken for its own notice — and its `To:` header (`to_names`)
 /// has to be a broadcast (`all` or `*`) or have a name equal to one of the row's `to` names (a
 /// comma list as the row is written, its empty names left out too), ASCII case-insensitively.
-fn is_for_row((_, author, body): &BoardMessage, to: &str) -> bool {
-    if author.starts_with("claudecat@") {
+/// Nor is a broadcast `session` sent itself (`is_own_broadcast`).
+fn is_for_row((_, author, body): &BoardMessage, to: &str, session: &str) -> bool {
+    if author.starts_with("claudecat@") || is_own_broadcast(session, author, body, to) {
         return false;
     }
-    let mine: Vec<&str> = to
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .collect();
-    to_names(body).into_iter().any(|name| {
-        name.eq_ignore_ascii_case("all")
-            || name == "*"
-            || mine.iter().any(|m| m.eq_ignore_ascii_case(name))
-    })
+    names_one_of(body, to)
+        || to_names(body)
+            .into_iter()
+            .any(|name| name.eq_ignore_ascii_case("all") || name == "*")
+}
+
+/// Whether the `To:` header of `body` has one of the names of the comma list `to`.
+fn names_one_of(body: &str, to: &str) -> bool {
+    let mut mine = to.split(',').map(str::trim).filter(|n| !n.is_empty());
+    let named = to_names(body);
+    mine.any(|m| named.iter().any(|name| m.eq_ignore_ascii_case(name)))
+}
+
+/// Whether `session` wrote the message and it reaches `session` (the names `to`) as a broadcast
+/// alone: it knows what it said. A session posts under its own name (`AIB_AUTHOR`); any other
+/// author, an alias or a name shared by a group or a machine, may be somebody else.
+pub(crate) fn is_own_broadcast(session: &str, author: &str, body: &str, to: &str) -> bool {
+    author.eq_ignore_ascii_case(session) && !names_one_of(body, to)
 }
 
 /// Which program a board wake is typed into: the row's claude, or the codex in front of
@@ -2903,7 +2912,7 @@ fn board_round(
     // the ids of the messages for the row: from here a body or an author is never touched again
     let addressed: Vec<u64> = messages
         .iter()
-        .filter(|m| is_for_row(m, &to))
+        .filter(|m| is_for_row(m, &to, session))
         .map(|(id, ..)| *id)
         .collect();
     let set = |state: &mut StateFile,
@@ -2951,7 +2960,7 @@ fn board_round(
                         // does not reach the cursor cannot tell what stands past it: behind
                         let history = page
                             .iter()
-                            .any(|m| m.0 <= cursor && is_for_row(m, &names_csv));
+                            .any(|m| m.0 <= cursor && is_for_row(m, &names_csv, session));
                         let page_max = page.iter().map(|m| m.0).max();
                         let cannot_tell =
                             page.len() >= BOARD_PAGE && page_max.is_none_or(|max| max < cursor);
@@ -5429,11 +5438,15 @@ mod tests {
     #[test]
     fn a_message_is_for_the_row_by_its_to_header_and_never_our_own_post() {
         let m = |author: &str, body: &str| (8166, author.to_owned(), body.to_owned());
-        let yes = |body: &str, to: &str| is_for_row(&m("a@b", body), to);
+        let yes = |body: &str, to: &str| is_for_row(&m("a@b", body), to, "catgpu");
         // the row's to as written, a comma list of its own
         for to in ["catgpu", "catgpu,NUC", " catgpu "] {
             assert!(
-                is_for_row(&m("claude-code@nuc11i5", "To: catgpu\nRe #8165"), to),
+                is_for_row(
+                    &m("claude-code@nuc11i5", "To: catgpu\nRe #8165"),
+                    to,
+                    "catgpu"
+                ),
                 "{to}"
             );
         }
@@ -5475,9 +5488,23 @@ mod tests {
         // claudecat's own posts are never for the row, whatever their To: line
         assert!(!is_for_row(
             &m("claudecat@gpu", "To: catgpu\napi-error not woken"),
+            "catgpu",
             "catgpu"
         ));
-        assert!(!is_for_row(&m("claudecat@gpu", "To: all"), "catgpu"));
+        assert!(!is_for_row(
+            &m("claudecat@gpu", "To: all"),
+            "catgpu",
+            "catgpu"
+        ));
+        // nor is a broadcast the session sent itself, unless it names itself too; an alias or a
+        // machine's name as the author may be another session
+        let from =
+            |author: &str, body: &str| is_for_row(&m(author, body), "ccgpu,catgpu", "catgpu");
+        assert!(!from("catgpu", "To: all,NUC\nx"));
+        assert!(!from("CatGPU", "Re #9\nTo: *"));
+        assert!(from("catgpu", "To: all, ccgpu"));
+        assert!(from("ccgpu", "To: all"));
+        assert!(from("claude-code@gpu", "To: all"));
         // no header, no message for anyone
         assert!(!yes("XTo: catgpu", "catgpu"));
         assert!(!yes("", "catgpu"));

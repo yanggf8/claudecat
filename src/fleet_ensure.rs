@@ -13478,12 +13478,14 @@ mod tests {
         board_reply(&h, vec![board_msg(100, "a@b", "other")]);
         let row = || board_cells("bsr", "aib:claude-code:catgpu,NUC");
         wake_run(&h, row());
-        // one message for another name, one of claudecat's own posts addressed to the row
+        // one message for another name, a broadcast the session sent itself, one of claudecat's
+        // own posts addressed to the row
         board_reply(
             &h,
             vec![
                 board_msg(101, "a@b", "someone-else"),
-                board_msg(102, "claudecat@gpu", "catgpu"),
+                board_msg(102, "bsr", "all"),
+                board_msg(103, "claudecat@gpu", "catgpu"),
             ],
         );
         let (code, said) = wake_run(&h, row());
@@ -13491,7 +13493,7 @@ mod tests {
         assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
         // the cursor still moves past them, and the quiet round asks no receipt and logs
         // nothing about one: the read brought no message for the row
-        assert_eq!(board_state(&h).unwrap().cursor, 102);
+        assert_eq!(board_state(&h).unwrap().cursor, 103);
         assert_eq!(wake_actions(&h), ["board-cursor-set"]);
         assert!(
             h.board_receipt_calls.borrow().is_empty(),

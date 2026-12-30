@@ -281,8 +281,33 @@ impl Scope {
         })?;
         self.decode(&bytes)
     }
+    /// A reply of llm4cc without the broadcasts the session sent itself.
+    fn without_own_broadcasts(&self, bytes: &[u8]) -> serde_json::Result<serde_json::Value> {
+        let mut reply: serde_json::Value = serde_json::from_slice(bytes)?;
+        let to = self.to.join(",");
+        let keep = |list: Option<&mut serde_json::Value>| {
+            if let Some(list) = list.and_then(serde_json::Value::as_array_mut) {
+                list.retain(|m| {
+                    let (author, body) = (m["author"].as_str(), m["body"].as_str());
+                    !author.zip(body).is_some_and(|(author, body)| {
+                        crate::fleet_wake::is_own_broadcast(&self.session, author, body, &to)
+                    })
+                });
+            }
+        };
+        keep(reply.get_mut("messages"));
+        keep(reply.get_mut("hits"));
+        let boards = reply.get_mut("boards").and_then(|b| b.as_array_mut());
+        for board in boards.into_iter().flatten() {
+            keep(board.get_mut("pending"));
+        }
+        Ok(reply)
+    }
     fn decode(&self, bytes: &[u8]) -> Result<Vec<Board>, String> {
-        let reply: Reply = serde_json::from_slice(bytes).map_err(|_| "unsupported-pending")?;
+        let reply: Reply = self
+            .without_own_broadcasts(bytes)
+            .and_then(serde_json::from_value)
+            .map_err(|_| "unsupported-pending")?;
         if !reply.failed.is_empty() {
             return Err("pending-unavailable".into());
         }
@@ -355,6 +380,7 @@ impl Scope {
         }
     }
     fn decode_wait(&self, bytes: &[u8]) -> Result<WaitPage, String> {
+        let told = self.without_own_broadcasts(bytes).map_err(|_| "bad wait")?;
         #[derive(Deserialize)]
         struct WaitMessage {
             id: u64,
@@ -373,7 +399,7 @@ impl Scope {
                 #[serde(default)]
                 failed: Vec<serde::de::IgnoredAny>,
             }
-            let reply: Single = serde_json::from_slice(bytes).map_err(|_| "bad wait")?;
+            let reply: Single = serde_json::from_value(told).map_err(|_| "bad wait")?;
             if reply.board != *board || !safe_name(&reply.board) || !reply.failed.is_empty() {
                 return Err("bad wait".into());
             }
@@ -415,7 +441,7 @@ impl Scope {
             #[serde(default)]
             failed: Vec<serde::de::IgnoredAny>,
         }
-        let reply: All = serde_json::from_slice(bytes).map_err(|_| "bad wait")?;
+        let reply: All = serde_json::from_value(told).map_err(|_| "bad wait")?;
         if !reply.failed.is_empty()
             || reply.cursors.keys().any(|b| !safe_name(b))
             || reply.truncated_boards.iter().any(|b| !safe_name(b))
@@ -1992,6 +2018,53 @@ mod tests {
         );
         assert_eq!(next[1].pending.len(), 1);
         assert_eq!(next.len(), 2, "a board left out was read to its end");
+    }
+
+    #[test]
+    fn a_broadcast_of_the_session_itself_is_not_unread_and_the_others_stay() {
+        let mut scope = Scope {
+            session: "alpha".into(),
+            host: "gpu".into(),
+            to: vec!["alpha".into(), "group".into()],
+            reader: "alpha".into(),
+            board: None,
+        };
+        let m = |id: u64, author: &str, to: &str| {
+            serde_json::json!({"board": "work", "id": id, "author": author,
+                "body": format!("To: {to}\nx"), "created_at": 1})
+        };
+        let all = [
+            m(5, "alpha", "all"),
+            m(6, "beta", "all"),
+            m(7, "alpha", "all,group"),
+        ];
+        let bytes = |v: serde_json::Value| serde_json::to_vec(&v).unwrap();
+        let boards = scope
+            .decode(&bytes(
+                serde_json::json!({"reader": "alpha", "to": scope.to, "boards": [
+                {"board": "work", "receipt": 4, "no_receipt": false, "truncated": false, "pending": all}]}),
+            ))
+            .unwrap();
+        let ids: Vec<u64> = boards[0].pending.iter().map(|p| p.id).collect();
+        assert_eq!(ids, [6, 7]);
+        let hits = |page: WaitPage| {
+            // the cursor passes what was left out
+            assert_eq!(page.cursors["work"], 7);
+            page.hits.iter().map(|h| h.id).collect::<Vec<_>>()
+        };
+        let page = scope
+            .decode_wait(&bytes(
+                serde_json::json!({"cursors": {"work": 7}, "hits": all}),
+            ))
+            .unwrap();
+        assert_eq!(hits(page), [6, 7]);
+        scope.board = Some("work".into());
+        let page = scope
+            .decode_wait(&bytes(
+                serde_json::json!({"board": "work", "cursor": 7, "messages": all}),
+            ))
+            .unwrap();
+        assert_eq!(hits(page), [6, 7]);
     }
 
     #[test]

@@ -412,7 +412,9 @@ fn look_for_dispatch(
         let page = env.board.read(&board, Some(since))?;
         entry.found.extend(
             page.iter()
-                .filter(|m| is_for_row(m, &to) && crate::fleet_dispatch::explicit(&m.2))
+                .filter(|m| {
+                    is_for_row(m, &to, &row.session) && crate::fleet_dispatch::explicit(&m.2)
+                })
                 .map(|m| m.0),
         );
         since = highest(&page).unwrap_or(since).max(since);
