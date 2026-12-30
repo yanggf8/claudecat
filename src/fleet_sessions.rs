@@ -41,8 +41,8 @@ const ADDED_COLUMNS: [(&str, &str); 9] = [
 ];
 /// The squad, env, nudge, notify, wake_on, group_name and aib_aliases columns on their own: the added
 /// columns `fleet ensure` reads (the line it types carries the env and the aib names; the wake
-/// types the nudge, posts to the notify, reads the wake_on board and mirrors that read into
-/// the row's squad), so `session_cells` adds
+/// types the nudge, posts to the notify, reads the wake_on board; the squad says whom to tell
+/// that the board does not reach the row), so `session_cells` adds
 /// them alone where `sessions_ready` would add all.
 const ENV_COLUMN_DEFINITION: &str = "env TEXT NOT NULL DEFAULT '{}'";
 /// NULL is the default nudge, no notify is log only, and no wake_on means the board is never
@@ -79,7 +79,7 @@ pub const UPSERT_SESSION_SQL: &str = "INSERT INTO claudecat_fleet_sessions_v2 (h
 pub const UPDATE_SESSION_SQL: &str = "UPDATE claudecat_fleet_sessions_v2 SET window = ?3, dir = ?4, name = ?5, start = ?6, launcher = ?7, args = ?8, enabled = ?9, updated_at = ?10, squad = ?11, flagship = ?12, env = ?13, nudge = ?14, notify = ?15, wake_on = ?16, group_name = ?17, aib_aliases = ?18, on_demand = ?19 WHERE host = ?1 AND session = ?2 AND updated_at = ?20";
 /// What `fleet sessions` and `fleet` read: the rows with their env, nudge, notify, wake_on and
 /// squad, and their aib group and aliases. `fleet ensure` keeps reading `SESSION_CELLS_OF_HOST_SQL`, with the squad but without the flagship: a squad
-/// decides nothing there beyond naming whose coordinator a board read is mirrored into. The env, nudge and notify sit at the cells after `updated_at`, where
+/// decides nothing there beyond whom to tell that the board does not reach the row. The env, nudge and notify sit at the cells after `updated_at`, where
 /// that reading has them too; the squad, the flagship, the wake_on, the group and the aliases
 /// follow, so no cell that was has moved.
 pub const LIST_SESSIONS_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, flagship, wake_on, group_name, aib_aliases, on_demand FROM claudecat_fleet_sessions_v2 ORDER BY host, session";
@@ -92,7 +92,7 @@ pub const SELECT_SESSIONS_OF_HOST_SQL: &str = "SELECT host, session, window, dir
 /// `SELECT_SESSIONS_OF_HOST_SQL` and the env, nudge, notify, squad, wake_on, group and aliases at the
 /// cells after `updated_at`, where the listing reads them too, but not the flagship, which
 /// no line typed into a pane needs. The squad is read (its cell stands where the listing
-/// reads it) so a board wake can mirror its read into that squad's coordinator tables; the
+/// reads it) to find whom to tell that the board does not reach the row; the
 /// flagship's cell is there as a NULL all the same, so every
 /// cell sits at the index the listing reads it at and none had to move.
 pub const SESSION_CELLS_OF_HOST_SQL: &str = "SELECT host, session, window, dir, name, start, launcher, args, enabled, updated_at, env, nudge, notify, squad, NULL AS flagship, wake_on, group_name, aib_aliases, on_demand FROM claudecat_fleet_sessions_v2 WHERE host = ? ORDER BY host, session";
@@ -206,10 +206,8 @@ pub struct SessionRow {
     pub enabled: bool,
     pub updated_at: String,
     /// The squad the row belongs to; `None` is no squad. `fleet ensure` reads
-    /// it for two things only: mirroring a board wake's read into that squad's
-    /// coordinator sources and items (a row with no squad mirrors nothing), and
-    /// whom to tell that the board does not reach the row. It decides nothing
-    /// else there.
+    /// it for one thing only: whom to tell that the board does not reach the
+    /// row. It decides nothing else there.
     pub squad: Option<String>,
 }
 
@@ -258,9 +256,8 @@ pub struct Listed {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     /// The squad, `None` for none: always in the JSON, as `null` there. Only who sails with
-    /// whom: it never makes a row invalid. `fleet ensure` reads it only to mirror a board
-    /// wake's read into that squad's coordinator tables and to find whom to tell that the board
-    /// does not reach the row; it decides nothing else there.
+    /// whom: it never makes a row invalid. `fleet ensure` reads it only to
+    /// find whom to tell that the board does not reach the row; it decides nothing else there.
     pub squad: Option<String>,
     /// Whether the row is its squad's flagship.
     pub flagship: bool,
@@ -1088,8 +1085,8 @@ impl<H: Http> Store<'_, H> {
     /// squad, env, nudge, notify, wake_on, group_name and aib_aliases columns are added to a table that
     /// lacks them first: of the columns added after the table was first made they are the ones
     /// this flow reads (the line typed into a pane carries the env and the aib names; the wake
-    /// types the nudge, posts to the notify, reads the wake_on board and mirrors that read into
-    /// the row's squad), so an ensure must not fail because no `fleet sessions` has
+    /// types the nudge, posts to the notify, reads the wake_on board; the squad says whom to tell
+    /// that the board does not reach the row), so an ensure must not fail because no `fleet sessions` has
     /// migrated the table yet. The flagship it never reads is left to
     /// `sessions_ready`.
     pub fn session_cells(&self, host: &str) -> Result<Vec<Vec<Value>>, String> {

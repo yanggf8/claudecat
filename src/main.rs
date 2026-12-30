@@ -1,8 +1,6 @@
 use claudecat::gate::{self, Kind};
-use claudecat::memory_eval;
 
 use clap::{Parser, Subcommand};
-use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -37,14 +35,6 @@ enum Commands {
     Status {
         #[arg(long)]
         json: bool,
-    },
-    /// 查詢或記錄有來源的專案記憶；使用 Turso Database 同步
-    #[command(
-        after_help = "其餘子指令（configure、record、recall、status、sync 等）原樣轉交給 cort；用法見 `cort memory --help`。"
-    )]
-    Memory {
-        #[command(subcommand)]
-        action: MemoryAction,
     },
 }
 
@@ -201,7 +191,7 @@ enum FleetAction {
         #[command(subcommand)]
         action: ConfigAction,
     },
-    /// The coordinator of a squad: its runbook, source health and open items, in Turso
+    /// The coordinator of a squad: who holds it, handing it over, and its backup, in Turso
     Coordinator {
         #[command(subcommand)]
         action: CoordinatorAction,
@@ -460,30 +450,24 @@ enum CaptainAction {
 
 #[derive(Subcommand)]
 enum CoordinatorAction {
-    /// Publish or change a squad's runbook or backup (at least one field; an empty --backup clears it)
+    /// Set a squad's backup (an empty --backup clears it)
     Set {
         /// The squad (1-32 of a-z 0-9 -)
         #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
         squad: String,
-        /// The runbook file to publish whole (at most 1 MiB, never empty)
-        #[arg(long)]
-        file: Option<PathBuf>,
         /// The backup notice target, `aib:BOARD:TO`; empty clears it
         #[arg(long, value_name = "aib:BOARD:TO")]
-        backup: Option<String>,
+        backup: String,
     },
-    /// Flagship, wake capability, tools login, runbook, source health and open items of a squad, in one view
+    /// Flagship, wake capability, tools login, members and backup of a squad, in one view
     Show {
         /// The squad (1-32 of a-z 0-9 -)
         #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
         squad: String,
-        /// Print the runbook text whole (the hash stands without it)
-        #[arg(long)]
-        full: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Hand the flagship of a squad to another of its rows and reassign its open items
+    /// Hand the flagship of a squad to another of its rows
     Transfer {
         /// The squad (1-32 of a-z 0-9 -)
         #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
@@ -494,139 +478,6 @@ enum CoordinatorAction {
         /// A note echoed in the report only (nothing is stored)
         #[arg(long, allow_hyphen_values = true)]
         note: Option<String>,
-    },
-    /// Report whether a source answered
-    Source {
-        #[command(subcommand)]
-        action: CoordinatorSourceAction,
-    },
-    /// The open items of a squad
-    Items {
-        #[command(subcommand)]
-        action: CoordinatorItemsAction,
-    },
-    /// Watch this workstation for the supervisor's return (Windows+WSL, opt-in via
-    /// ~/.config/claudecat/fleet-return.toml) and deliver a summary to the flagship once
-    /// per return; `--simulate-return` injects one event for testing (not a detection result)
-    ReturnWatch {
-        /// The squad to report on (defaults to the config file's squad)
-        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
-        squad: Option<String>,
-        /// Inject one return event now instead of sampling (test entry point)
-        #[arg(long)]
-        simulate_return: bool,
-    },
-    /// Assemble and print the supervisor-return summary (reads only: writes no state)
-    ReturnPreview {
-        /// The squad (1-32 of a-z 0-9 -)
-        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
-        squad: String,
-    },
-    /// Confirm the delivered return summary was reported (delivered -> acked)
-    ReturnAck {
-        /// The squad (1-32 of a-z 0-9 -)
-        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
-        squad: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum CoordinatorSourceAction {
-    /// Say a source answered (`--ok`, clearing its error) or failed (`--error KIND`)
-    Set {
-        /// The squad (1-32 of a-z 0-9 -)
-        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
-        squad: String,
-        /// The source name, as reported (free string)
-        #[arg(long)]
-        source: String,
-        /// The source answered just now
-        #[arg(long)]
-        ok: bool,
-        /// The source failed just now, with its kind (for example `login_expired`)
-        #[arg(long, value_name = "KIND")]
-        error: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum CoordinatorItemsAction {
-    /// Run a command and report its exit to this open item and its aib board
-    Run(claudecat::fleet_item_run::ReportRun),
-    /// Record an item (a repeated source+ref reports the stored row instead)
-    Add {
-        /// The squad (1-32 of a-z 0-9 -)
-        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
-        squad: String,
-        /// The source the item came from (free string)
-        #[arg(long)]
-        source: String,
-        /// The item's reference within the source (its natural key with the source)
-        #[arg(long = "ref", value_name = "REF")]
-        source_ref: String,
-        /// What the item is about
-        #[arg(long, allow_hyphen_values = true)]
-        title: String,
-        /// Who owns it, HOST/SESSION (`.` is this machine); the flagship by default
-        #[arg(long, value_name = "HOST/SESSION")]
-        owner: Option<String>,
-        /// The next step; empty is none
-        #[arg(long, allow_hyphen_values = true)]
-        next: Option<String>,
-        /// When it is due, epoch seconds
-        #[arg(long, value_name = "EPOCH")]
-        due: Option<String>,
-    },
-    /// List a squad's items (accepted ones only with --all)
-    List {
-        /// The squad (1-32 of a-z 0-9 -)
-        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
-        squad: String,
-        /// Include accepted items
-        #[arg(long)]
-        all: bool,
-    },
-    /// Change an item (any status to any status; accepted needs evidence)
-    Update {
-        /// The squad (1-32 of a-z 0-9 -)
-        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
-        squad: String,
-        /// The source the item came from
-        #[arg(long)]
-        source: String,
-        /// The item's reference within the source
-        #[arg(long = "ref", value_name = "REF")]
-        source_ref: String,
-        /// received, read, working, waiting-evidence or accepted
-        #[arg(long, value_name = "STATUS")]
-        status: Option<String>,
-        /// The next step; empty clears it
-        #[arg(long, allow_hyphen_values = true)]
-        next: Option<String>,
-        /// The acceptance evidence; empty clears it
-        #[arg(long, allow_hyphen_values = true)]
-        evidence: Option<String>,
-        /// When it is due, epoch seconds; empty clears it
-        #[arg(long, value_name = "EPOCH")]
-        due: Option<String>,
-        /// Who owns it now, HOST/SESSION
-        #[arg(long, value_name = "HOST/SESSION")]
-        owner: Option<String>,
-    },
-    /// Accept an item: `update --status accepted`, evidence required
-    Accept {
-        /// The squad (1-32 of a-z 0-9 -)
-        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
-        squad: String,
-        /// The source the item came from
-        #[arg(long)]
-        source: String,
-        /// The item's reference within the source
-        #[arg(long = "ref", value_name = "REF")]
-        source_ref: String,
-        /// The acceptance evidence (stored evidence stands where none is given)
-        #[arg(long, allow_hyphen_values = true)]
-        evidence: Option<String>,
     },
 }
 
@@ -887,64 +738,8 @@ enum GateAction {
     /// Remove cort's hook gate registration
     Uninstall,
 }
-/// ClaudeCat answers `eval-report` and the help of `memory` itself. Every other `memory`
-/// subcommand（configure、record、recall、status、sync、usage …）goes to `cort memory` whole in
-/// `main()`, before the arguments are parsed; so does `memory help <X>` for any of them.
-#[derive(Subcommand)]
-enum MemoryAction {
-    /// 統計人工評分的成對試驗，檢查每筆原始輸出的 SHA-256
-    EvalReport {
-        file: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
-}
-
-/// What `main()` hands to `cort memory` before clap parses anything, or `None` when ClaudeCat
-/// answers the arguments itself.
-fn forwarded_to_cort(raw: &[OsString]) -> Option<Vec<OsString>> {
-    if raw.first()?.as_os_str() != OsStr::new("memory") {
-        return None;
-    }
-    match raw.get(1).and_then(|arg| arg.to_str()) {
-        // ClaudeCat's own: `eval-report`, and the help of `memory` itself (`memory --help`
-        // stays here: forwarded, it hid the verb only ClaudeCat answers).
-        None | Some("eval-report" | "--help" | "-h") => None,
-        // `memory help <X>`: clap would answer it, and it knows none of cort's verbs, so it
-        // refused them. The help of any other verb is cort's to give: it is asked for as
-        // `memory <X> --help`, with what followed the verb kept after it.
-        Some("help") => match raw.get(2).and_then(|arg| arg.to_str()) {
-            None | Some("eval-report") => None,
-            Some(verb) if verb.starts_with('-') => None,
-            Some(_) => {
-                let mut args = vec![
-                    OsString::from("memory"),
-                    raw[2].clone(),
-                    OsString::from("--help"),
-                ];
-                args.extend_from_slice(&raw[3..]);
-                Some(args)
-            }
-        },
-        Some(_) => Some(raw.to_vec()),
-    }
-}
 
 fn main() {
-    // Cortexyoung owns the shared memory database. ClaudeCat remains a client, forwarding the
-    // memory verbs and their stdin unchanged so it cannot acquire a second active ledger.
-    let raw: Vec<_> = std::env::args_os().skip(1).collect();
-    if let Some(args) = forwarded_to_cort(&raw) {
-        // the same lookup as every other call of cort: a service's PATH has no ~/.cargo/bin
-        let bin = claudecat::gate::cort_program();
-        match std::process::Command::new(bin).args(&args).status() {
-            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-            Err(e) => {
-                eprintln!("cannot run cort memory: {e}");
-                std::process::exit(1);
-            }
-        }
-    }
     let cli = Cli::parse();
     match cli.command {
         Commands::Gate { action } => std::process::exit(match action {
@@ -1239,72 +1034,14 @@ fn main() {
                 claudecat::fleet_role_cmd::join_cmd(dir, owner, json)
             }
             Some(FleetAction::Coordinator { action }) => match action {
-                CoordinatorAction::Set {
-                    squad,
-                    file,
-                    backup,
-                } => claudecat::fleet_cmd::coordinator_set(squad, file, backup),
-                CoordinatorAction::Show { squad, full, json } => {
-                    claudecat::fleet_cmd::coordinator_show(squad, full, json)
+                CoordinatorAction::Set { squad, backup } => {
+                    claudecat::fleet_cmd::coordinator_set(squad, backup)
+                }
+                CoordinatorAction::Show { squad, json } => {
+                    claudecat::fleet_cmd::coordinator_show(squad, json)
                 }
                 CoordinatorAction::Transfer { squad, to, note } => {
                     claudecat::fleet_cmd::coordinator_transfer(squad, to, note)
-                }
-                CoordinatorAction::Source {
-                    action:
-                        CoordinatorSourceAction::Set {
-                            squad,
-                            source,
-                            ok,
-                            error,
-                        },
-                } => claudecat::fleet_cmd::coordinator_source_set(squad, source, ok, error),
-                CoordinatorAction::Items { action } => match action {
-                    CoordinatorItemsAction::Run(run) => run.run(),
-                    CoordinatorItemsAction::Add {
-                        squad,
-                        source,
-                        source_ref,
-                        title,
-                        owner,
-                        next,
-                        due,
-                    } => claudecat::fleet_cmd::coordinator_items_add(
-                        squad, source, source_ref, title, owner, next, due,
-                    ),
-                    CoordinatorItemsAction::List { squad, all } => {
-                        claudecat::fleet_cmd::coordinator_items_list(squad, all)
-                    }
-                    CoordinatorItemsAction::Update {
-                        squad,
-                        source,
-                        source_ref,
-                        status,
-                        next,
-                        evidence,
-                        due,
-                        owner,
-                    } => claudecat::fleet_cmd::coordinator_items_update(
-                        squad, source, source_ref, status, next, evidence, due, owner,
-                    ),
-                    CoordinatorItemsAction::Accept {
-                        squad,
-                        source,
-                        source_ref,
-                        evidence,
-                    } => claudecat::fleet_cmd::coordinator_items_accept(
-                        squad, source, source_ref, evidence,
-                    ),
-                },
-                CoordinatorAction::ReturnWatch {
-                    squad,
-                    simulate_return,
-                } => claudecat::fleet_cmd::coordinator_return_watch(squad, simulate_return),
-                CoordinatorAction::ReturnPreview { squad } => {
-                    claudecat::fleet_cmd::coordinator_return_preview(squad)
-                }
-                CoordinatorAction::ReturnAck { squad } => {
-                    claudecat::fleet_cmd::coordinator_return_ack(squad)
                 }
             },
             Some(FleetAction::Cort(action)) => claudecat::fleet_cmd::cort_rollout(action),
@@ -1320,39 +1057,6 @@ fn main() {
                 json,
             }) => claudecat::fleet_cmd::tools_cmd(host, json, check_ssh),
         }),
-        Commands::Memory { action } => match action {
-            MemoryAction::EvalReport { file, json } => match memory_eval::report(&file) {
-                Ok(report) if json => match serde_json::to_string_pretty(&report) {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => {
-                        eprintln!("memory eval-report JSON: {e}");
-                        std::process::exit(1);
-                    }
-                },
-                Ok(report) => {
-                    println!(
-                        "paired memory eval: trials={} complete_pairs={} incomplete_pairs={}",
-                        report.total_trials,
-                        report.complete_pairs,
-                        report.incomplete_pairs.len()
-                    );
-                    println!(
-                        "correct: on={} off={} improved={} regressed={} both_correct={} both_wrong={}",
-                        report.overall.memory_on_correct,
-                        report.overall.memory_off_correct,
-                        report.overall.improved,
-                        report.overall.regressed,
-                        report.overall.both_correct,
-                        report.overall.both_wrong
-                    );
-                    println!("{}", report.reading);
-                }
-                Err(e) => {
-                    eprintln!("memory eval-report: {e}");
-                    std::process::exit(1);
-                }
-            },
-        },
     }
 }
 

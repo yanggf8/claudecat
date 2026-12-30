@@ -25,6 +25,10 @@ fn claudecat_command(dir: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudecat"));
     cmd.env("CORT_BIN", dir.join("no-cort"))
         .env("CLAUDECAT_FLEET_AUTOPUSH", "0")
+        // no fleet: a denial would read the machine's own for the hosts with room
+        .env_remove("CLAUDECAT_FLEET_URL")
+        .env_remove("CLAUDECAT_FLEET_TOKEN")
+        .env("CORT_MEMORY_DIR", dir.join("no-cort-memory"))
         .env("BIN", env!("CARGO_BIN_EXE_claudecat"));
     cmd
 }
@@ -483,7 +487,18 @@ fn load_over_limit_denies() {
     let f = Fixture::new("6.01", 0);
     let o = f.run(&["gate", "check"]);
     assert_eq!(code(&o), 75);
-    assert!(String::from_utf8_lossy(&o.stderr).contains("load"));
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "no fleet, so nothing of other machines: {lines:?}"
+    );
+    assert!(lines[0].starts_with("gate denied (load) "), "{lines:?}");
+    assert!(
+        lines[1].contains("claudecat gate run --kind other --wait 10m -- <command>"),
+        "{lines:?}"
+    );
 }
 
 #[test]

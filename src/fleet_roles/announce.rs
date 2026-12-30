@@ -3,8 +3,7 @@
 //! command run again, or the patrol -- does that and nothing twice.
 
 use super::{captain_row, opt_text, statement, RoleRow, ROLE_CAPTAIN};
-use crate::fleet_afk::Supervisor;
-use crate::fleet_coordinator::{add_item, CoordinatorItem, ItemStatus, CREATE_COORDINATORS_SQL};
+use crate::fleet_coordinator::CREATE_COORDINATORS_SQL;
 use crate::fleet_sessions::{affected_rows, cell, parse_notify, printable, rows_of, Cell};
 use crate::fleet_settings::PATROL_NOTIFY;
 use crate::fleet_store::{execute, int_arg, text_arg, Http, Store};
@@ -14,7 +13,7 @@ use serde_json::json;
 
 /// The board a squad's notices go to where its coordinator row names no backup.
 const DEFAULT_BOARD: &str = "claude-code";
-/// The `backup` cell of a squad's coordinator row, read here and not through `get_coordinator`,
+/// The `backup` cell of a squad's coordinator row, read here and not through `get_backup`,
 /// which cannot tell a row that is not there from one it cannot read: a row that is there
 /// must not fall back to the default board.
 const SELECT_BACKUP_SQL: &str = "SELECT backup FROM claudecat_fleet_coordinators WHERE squad = ?";
@@ -186,48 +185,22 @@ pub(super) fn tell_squad<H: Http, B: Board>(
 }
 
 /// Tell the supervisor that a captain they named no longer leads: a post to the patrol's
-/// watcher, and an item for their return where they are not known to be there or nobody watches.
+/// watcher, where one is set.
 pub(super) fn tell_supervisor<H: Http, B: Board>(
     store: &Store<'_, H>,
     board: &B,
-    supervisor: &Supervisor,
-    squad: &str,
     owed: &Owed,
 ) -> Result<String, String> {
-    let watcher = store.setting(PATROL_NOTIFY)?;
-    let mut told = Vec::new();
-    if watcher.is_none() || !matches!(supervisor, Supervisor::Present) {
-        let named = owed.other.as_deref().unwrap_or("-");
-        // the same item again where a post failed and is tried once more
-        add_item(
-            store,
-            &CoordinatorItem {
-                squad: squad.to_owned(),
-                source: "role".to_owned(),
-                source_ref: format!("{}:{named}", owed.at),
-                title: format!("隊長更換告知：{squad} 的 {named} 不再帶隊"),
-                owner: "supervisor".to_owned(),
-                status: ItemStatus::Received,
-                next_step: None,
-                due_at: None,
-                evidence: Some(owed.body.clone()),
-                last_seen_at: owed.at,
-                created_at: owed.at,
-                updated_at: owed.at,
-            },
-        )?;
-        told.push("已排進監督回來的摘要".to_owned());
-    }
-    if let Some(watcher) = watcher {
-        let (name, to) = parse_notify(&watcher)?;
-        board.post(&name, &to, &owed.by, &owed.body)?;
-        told.push(format!(
-            "已發到 {}（To: {}）",
-            printable(&name),
-            printable(&to)
-        ));
-    }
-    Ok(format!("告知監督：{}", told.join("；")))
+    let Some(watcher) = store.setting(PATROL_NOTIFY)? else {
+        return Ok("告知監督：沒有設定要通知誰（fleet patrol notify），只告知小隊".to_owned());
+    };
+    let (name, to) = parse_notify(&watcher)?;
+    board.post(&name, &to, &owed.by, &owed.body)?;
+    Ok(format!(
+        "告知監督：已發到 {}（To: {}）",
+        printable(&name),
+        printable(&to)
+    ))
 }
 
 /// Post what `row`'s change still owes: each post is taken before it is made, so of a command and
@@ -235,7 +208,6 @@ pub(super) fn tell_supervisor<H: Http, B: Board>(
 pub(super) fn post_owed<H: Http, B: Board>(
     store: &Store<'_, H>,
     board: &B,
-    supervisor: &dyn Fn() -> Supervisor,
     row: &mut RoleRow,
     spent: &dyn Fn() -> bool,
 ) -> Vec<String> {
@@ -248,9 +220,7 @@ pub(super) fn post_owed<H: Http, B: Board>(
         let taken = mark(store, row, step, false);
         let sent = match (taken, row.owed()) {
             (Ok(Marked::Mine), Some(owed)) if i == 0 => tell_squad(store, board, &row.scope, &owed),
-            (Ok(Marked::Mine), Some(owed)) => {
-                tell_supervisor(store, board, &supervisor(), &row.scope, &owed)
-            }
+            (Ok(Marked::Mine), Some(owed)) => tell_supervisor(store, board, &owed),
             (Ok(_), _) => continue,
             (Err(e), _) => {
                 lines.push(format!("公告還沒發：{}；巡檢會補", printable(&e)));

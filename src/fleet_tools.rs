@@ -560,15 +560,24 @@ pub(crate) fn collect_tools_with_program_path(
     }
 }
 
-/// The version of the Claude Code installed at `path`: its installer keeps each version as a file
-/// `claude/versions/<version>` and `path` a link to one of them. Another kind of install is
-/// unknown.
+/// The version of the Claude Code installed at `path`, a link its installer points at
+/// `claude/versions/<version>`. That is a file, or on a Mac a link on into an app bundle, so the
+/// links are followed one at a time. Another kind of install is unknown.
 fn installed_claude_version(path: &Path) -> Option<String> {
-    let file = std::fs::canonicalize(path).ok()?;
-    let version = file.file_name()?.to_str()?;
-    (file.parent()?.ends_with("claude/versions")
-        && version.starts_with(|c: char| c.is_ascii_digit()))
-    .then(|| printable(version).chars().take(MAX_VERSION_CHARS).collect())
+    const MAX_LINKS: usize = 8;
+    let mut path = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let dir = path.parent()?;
+        let name = path.file_name()?.to_str()?;
+        if dir.ends_with("claude/versions") && name.starts_with(|c: char| c.is_ascii_digit()) {
+            // a link to a version that is gone tells of none
+            return path
+                .exists()
+                .then(|| printable(name).chars().take(MAX_VERSION_CHARS).collect());
+        }
+        path = dir.join(std::fs::read_link(&path).ok()?);
+    }
+    None
 }
 
 /// `<program> --version`, bounded: the outer `None` is the binary not being found, `Some(None)` a
@@ -1803,6 +1812,15 @@ mod tests {
         assert_eq!(claude.version.as_deref(), Some("2.1.358"));
         assert_eq!(claude.path.as_deref(), link.to_str());
         assert_eq!(claude.logged_in, None);
+
+        // a Mac's: the version is itself a relative link into an app bundle
+        let app = "bundles/2.1.358@2e91/claude.app/Contents/MacOS/claude";
+        fs::remove_file(&installed).unwrap();
+        std::os::unix::fs::symlink(app, &installed).unwrap();
+        assert_eq!(collect().and_then(|c| c.version), None, "its app is gone");
+        executable(&installed.parent().unwrap().join(app), "#!/bin/sh\n");
+        let version = collect().and_then(|c| c.version);
+        assert_eq!(version.as_deref(), Some("2.1.358"));
 
         // another kind of install is there, its version unknown
         fs::remove_file(&link).unwrap();

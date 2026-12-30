@@ -6,7 +6,6 @@ use super::{
     captain_row, event_stmt, opt_int, opt_text, statement, Actor, RoleRow, BASIS_ACTING,
     BASIS_SELF, BASIS_SUPERVISOR, ROLE_CAPTAIN, STATE_CAPTAIN,
 };
-use crate::fleet_afk::Supervisor;
 use crate::fleet_coordinator::transfer;
 use crate::fleet_sessions::{affected_rows, cell, printable, rows_of, Cell};
 use crate::fleet_store::{int_arg, text_arg, Http, Store};
@@ -267,9 +266,7 @@ fn as_read(row: &RoleRow) -> Vec<Value> {
 pub fn finish<H: Http, B: Board>(
     store: &Store<'_, H>,
     board: &B,
-    supervisor: &dyn Fn() -> Supervisor,
     row: &mut RoleRow,
-    now: i64,
     spent: &dyn Fn() -> bool,
 ) -> (Vec<String>, bool) {
     let mut lines = Vec::new();
@@ -278,7 +275,7 @@ pub fn finish<H: Http, B: Board>(
         return (lines, whole);
     };
     if owed.flagship {
-        match seat(store, row, now) {
+        match seat(store, row) {
             Ok(true) => {}
             Ok(false) => {
                 lines.push("隊長那一格剛又換人，其餘步驟不做；請再查 fleet whoami".to_owned());
@@ -310,17 +307,17 @@ pub fn finish<H: Http, B: Board>(
             lines.push(format!("事件紀錄沒有寫好：{}", printable(&e)));
         }
     }
-    lines.extend(post_owed(store, board, supervisor, row, spent));
+    lines.extend(post_owed(store, board, row, spent));
     (lines, whole)
 }
 
 /// Make the captain its squad's flagship. `false`: another leads by now, and has it instead.
-fn seat<H: Http>(store: &Store<'_, H>, row: &mut RoleRow, now: i64) -> Result<bool, String> {
+fn seat<H: Http>(store: &Store<'_, H>, row: &mut RoleRow) -> Result<bool, String> {
     let (Some(host), Some(session)) = (row.host.clone(), row.session.clone()) else {
         return Err("the captain row names no session".to_owned());
     };
     join_squad(store, &row.scope, &host, &session)?;
-    transfer(store, &row.scope, &host, &session, now)?;
+    transfer(store, &row.scope, &host, &session)?;
     if mark(store, row, |o| &mut o.flagship, false)? != Marked::Changed {
         return Ok(true);
     }
@@ -334,7 +331,7 @@ fn seat<H: Http>(store: &Store<'_, H>, row: &mut RoleRow, now: i64) -> Result<bo
         if given.as_ref() == Some(&holder) {
             break;
         }
-        transfer(store, &row.scope, host, session, now)?;
+        transfer(store, &row.scope, host, session)?;
         given = Some(holder);
     }
     Ok(false)
@@ -358,11 +355,9 @@ pub enum EndOutcome {
 /// End the captain of `squad` for `actor`; `member` says whether an agent sails with the squad. A
 /// captain that only stands in hands the place back; any other end leaves nobody, and the flagship
 /// where it is.
-#[allow(clippy::too_many_arguments)] // the seams and who asks
 pub fn end<H: Http, B: Board>(
     store: &Store<'_, H>,
     board: &B,
-    supervisor: &dyn Fn() -> Supervisor,
     squad: &str,
     actor: &Actor,
     words: &str,
@@ -440,7 +435,7 @@ pub fn end<H: Http, B: Board>(
     // no row is left for the patrol to find these on
     let mut said = vec![tell_squad(store, board, squad, &owed)];
     if owed.supervisor {
-        said.push(tell_supervisor(store, board, &supervisor(), squad, &owed));
+        said.push(tell_supervisor(store, board, &owed));
     }
     lines.extend(
         said.into_iter()
@@ -566,16 +561,6 @@ mod tests {
         }
     }
 
-    fn present() -> Supervisor {
-        Supervisor::Present
-    }
-
-    fn unknown() -> Supervisor {
-        Supervisor::Unknown {
-            reason: "cort not found".into(),
-        }
-    }
-
     /// The whole of a take: what it came to and the lines.
     fn take_on<H: Http>(
         store: &Store<'_, H>,
@@ -592,7 +577,7 @@ mod tests {
         let outcome = take(store, "tools", host, session, by, &words, now)?;
         let lines = match &outcome {
             TakeOutcome::Taken(row) | TakeOutcome::Already(row) => {
-                finish(store, board, &unknown, &mut row.clone(), now, &|| false).0
+                finish(store, board, &mut row.clone(), &|| false).0
             }
             _ => Vec::new(),
         };
@@ -612,7 +597,7 @@ mod tests {
     }
 
     fn end_by(db: &Sqlite, board: &FakeBoard, who: &Actor, now: i64) -> Result<EndOutcome, String> {
-        end(&db.store(), board, &present, "tools", who, "why", true, now)
+        end(&db.store(), board, "tools", who, "why", true, now)
     }
 
     /// The patrol found whoever leads away since `since`, and still so at `at`.
@@ -835,15 +820,6 @@ mod tests {
                 ["ops", "boss", "h/b", body].map(str::to_owned),
             ]
         );
-        let items = "SELECT squad, source, source_ref, owner, status, evidence FROM claudecat_fleet_coordinator_items";
-        assert_eq!(
-            db.query_strings(items),
-            vec![
-                ["tools", "role", "2000:h/a", "supervisor", "received", body]
-                    .map(|s| Some(s.to_owned()))
-                    .to_vec()
-            ]
-        );
         // the next one acts for the same captain
         away(&db, 2100, 4000);
         agent_takes(&db, &board, "g/c", 4000);
@@ -863,14 +839,7 @@ mod tests {
         let Ok(EndOutcome::HandedBack(row)) = end_by(&db, &board, &actor("h/b"), 2200) else {
             panic!("not handed back");
         };
-        let (lines, whole) = finish(
-            &db.store(),
-            &board,
-            &present,
-            &mut row.clone(),
-            2200,
-            &|| false,
-        );
+        let (lines, whole) = finish(&db.store(), &board, &mut row.clone(), &|| false);
         assert!(whole, "{lines:?}");
         assert_eq!(lead(&db), is("h/a", "supervisor", None));
         assert_eq!(led(&db).unwrap().quote.as_deref(), Some(WORDS));
@@ -903,7 +872,7 @@ mod tests {
             else {
                 panic!("not handed back");
             };
-            let done = finish(&db.store(), &board, &present, &mut row, 2200, &|| false);
+            let done = finish(&db.store(), &board, &mut row, &|| false);
             assert_eq!(done.1, whole, "{done:?}");
             assert_eq!(posts(&board), 1);
             if !whole {
@@ -961,7 +930,6 @@ mod tests {
         let out = end(
             &http.store(),
             &board,
-            &present,
             "tools",
             &actor("h/b"),
             "why",
@@ -1024,7 +992,6 @@ mod tests {
         let ended = end(
             &http.store(),
             &board,
-            &present,
             "tools",
             &actor("h/a"),
             "why",
@@ -1114,7 +1081,6 @@ mod tests {
         let out = end(
             &http.store(),
             &board,
-            &present,
             "tools",
             &actor("g/c"),
             "why",
@@ -1146,8 +1112,14 @@ mod tests {
         let Ok(EndOutcome::Ended(_, lines)) = end_by(&db, &board, &actor("h/a"), 200) else {
             panic!("not ended");
         };
-        // no watcher is set: an item, though the supervisor is there
-        assert_eq!(lines[1], "告知監督：已排進監督回來的摘要");
+        // no watcher is set
+        assert_eq!(
+            lines,
+            [
+                "公告：已發到 claude-code（To: tools,a）",
+                "告知監督：沒有設定要通知誰（fleet patrol notify），只告知小隊"
+            ]
+        );
     }
 
     #[test]

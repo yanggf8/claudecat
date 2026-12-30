@@ -7,7 +7,6 @@ use super::{
     ensure_role_columns, opt_int, opt_text, read_role_row, statement, RoleRow, ROLE_CAPTAIN,
     SELECT_CAPTAINS_SQL,
 };
-use crate::fleet_afk::Supervisor;
 use crate::fleet_ensure::{BUSY, ELSEWHERE, INDETERMINATE};
 use crate::fleet_sessions::{printable, rows_of};
 use crate::fleet_store::{execute, int_arg, text_arg, Http, Row, Store};
@@ -107,11 +106,9 @@ fn judge<H: Http>(
 /// The captains' part of an effective round: the lines to print. The host reports are read here
 /// and not taken from the round's beginning, which its ensures have made old. No post is begun
 /// once `spent`.
-#[allow(clippy::too_many_arguments)] // the seams and what the round found
 pub fn round<H: Http, B: Board>(
     store: &Store<'_, H>,
     board: &B,
-    supervisor: &dyn Fn() -> Supervisor,
     unreachable: &[String],
     stale_secs: &dyn Fn() -> u64,
     now: i64,
@@ -137,7 +134,7 @@ pub fn round<H: Http, B: Board>(
     }
     for row in &mut rows {
         lines.extend(
-            finish(store, board, supervisor, row, now, spent)
+            finish(store, board, row, spent)
                 .0
                 .into_iter()
                 .map(|line| format!("{}: {line}", printable(&row.scope))),
@@ -196,14 +193,7 @@ mod tests {
         else {
             panic!("not taken");
         };
-        finish(
-            &db.store(),
-            &board,
-            &|| Supervisor::Present,
-            &mut row,
-            at,
-            &|| false,
-        );
+        finish(&db.store(), &board, &mut row, &|| false);
         board.down.set(false);
         (db, board)
     }
@@ -215,15 +205,7 @@ mod tests {
         now: i64,
     ) -> Vec<String> {
         let unreachable: Vec<String> = unreachable.iter().map(|h| (*h).to_owned()).collect();
-        round(
-            store,
-            board,
-            &|| Supervisor::Present,
-            &unreachable,
-            &|| 1800,
-            now,
-            &|| false,
-        )
+        round(store, board, &unreachable, &|| 1800, now, &|| false)
     }
 
     /// (away since, judged at) as seconds from `NOW`.
@@ -382,15 +364,7 @@ mod tests {
         assert_eq!(patrol(&db.store(), &board, &[], NOW).len(), 1);
         // no time left: nothing is begun
         let (db, board) = led(true);
-        round(
-            &db.store(),
-            &board,
-            &|| Supervisor::Present,
-            &[],
-            &|| 1800,
-            NOW,
-            &|| true,
-        );
+        round(&db.store(), &board, &[], &|| 1800, NOW, &|| true);
         assert!(board.posts.borrow().is_empty());
     }
 

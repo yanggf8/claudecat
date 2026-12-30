@@ -10,11 +10,11 @@ pub mod fleet_config;
 pub mod fleet_config_zsh;
 pub mod fleet_coordinator;
 mod fleet_dispatch;
+mod fleet_elsewhere;
 pub mod fleet_ensure;
 mod fleet_flagship;
 pub mod fleet_history;
 pub mod fleet_host_meta;
-mod fleet_ilogpipe;
 pub mod fleet_inbox;
 pub mod fleet_keys;
 pub mod fleet_nicks;
@@ -25,7 +25,6 @@ pub mod fleet_project;
 pub mod fleet_project_status;
 pub mod fleet_report;
 mod fleet_resources;
-pub mod fleet_return;
 pub mod fleet_role_cmd;
 pub mod fleet_roles;
 pub mod fleet_sessions;
@@ -51,8 +50,6 @@ pub mod gate_stats;
 pub mod host;
 #[cfg(target_os = "macos")]
 pub mod host_macos;
-mod ilogpipe;
-pub mod memory_eval;
 
 /// The commit this binary was built from, as build.rs read it: 40 hex, then `-dirty` when what it
 /// is built from differed from that commit, or `unknown` where git could not tell.
@@ -83,4 +80,3 @@ mod build_commit_tests {
     }
 }
 pub mod fleet_cort;
-pub mod fleet_item_run;

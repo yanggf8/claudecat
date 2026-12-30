@@ -238,7 +238,7 @@ pub(crate) fn ensure_role_columns<H: Http>(store: &Store<'_, H>) -> Result<(), S
 }
 
 /// Make every table the role commands touch where it is not there: the roles and their events,
-/// the projects, the sessions and the three coordinator tables.
+/// the projects, the sessions and the coordinators.
 pub fn ensure_tables<H: Http>(store: &Store<'_, H>) -> Result<(), String> {
     ensure_role_columns(store)?;
     store
@@ -247,8 +247,6 @@ pub fn ensure_tables<H: Http>(store: &Store<'_, H>) -> Result<(), String> {
             execute(crate::fleet_project::CREATE_PROJECTS_SQL),
             execute(CREATE_SESSIONS_SQL),
             execute(crate::fleet_coordinator::CREATE_COORDINATORS_SQL),
-            execute(crate::fleet_coordinator::CREATE_SOURCES_SQL),
-            execute(crate::fleet_coordinator::CREATE_ITEMS_SQL),
         ])
         .map(|_| ())
 }
@@ -371,8 +369,6 @@ mod tests {
             "claudecat_fleet_projects",
             "claudecat_fleet_sessions_v2",
             "claudecat_fleet_coordinators",
-            "claudecat_fleet_coordinator_sources",
-            "claudecat_fleet_coordinator_items",
         ] {
             assert!(names.contains(&vec![some(table)]), "{table} is missing");
         }

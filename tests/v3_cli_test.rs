@@ -1,4 +1,4 @@
-//! The V3 command line (#5950): gate and fleet, and the `memory` forwarder. The V2 navigation
+//! The V3 command line (#5950): gate and fleet. The V2 navigation
 //! suite is retired, no command writes a local `usage.db` any more, and the documents say so.
 mod common;
 
@@ -188,16 +188,15 @@ fn no_command_makes_a_local_usage_db() {
 
 /// What a V2 claudecat left on a machine is user data. A `usage.db` and a project map already
 /// in the data directory stay as they were, byte for byte, whatever runs after the upgrade: the
-/// retired verbs (refused), `memory usage` (forwarded to cort) and the commands that remain.
+/// retired verbs (refused) and the commands that remain.
 #[test]
 fn an_existing_usage_db_and_map_stay_as_they_were() {
     const DB: &[u8] =
         b"SQLite format 3\0 a navigation_log and a memory_recall_log live here\n\x1a\x7f";
     const MAP: &[u8] = b"# claudecat Project Map\n\n- **Root**: `/x`\n";
     const PROJECT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    // Each command with the exit code it answers with: cort's own 7 for the forwarded verb.
-    let kept: [(&[&str], &[i32]); 4] = [
-        (&["memory", "usage"], &[7]),
+    // Each command with the exit codes it answers with.
+    let kept: [(&[&str], &[i32]); 3] = [
         (&["status", "--json"], &[0]),
         (&["gate", "check"], &[0, 75]),
         (&["gate", "usage"], &[0]),
@@ -205,16 +204,12 @@ fn an_existing_usage_db_and_map_stay_as_they_were() {
     let retired = RETIRED.iter().map(|args| (*args, &[2][..]));
     for (args, codes) in retired.chain(kept) {
         let dir = common::temp_dir();
-        let (cort, _) = common::fake_cort(&dir);
         let map = dir.join("data/projects").join(PROJECT).join("map.md");
         fs::create_dir_all(map.parent().unwrap()).unwrap();
         let db = dir.join("data/usage.db");
         fs::write(&db, DB).unwrap();
         fs::write(&map, MAP).unwrap();
-        let out = claudecat(&dir, args)
-            .env("CORT_BIN", &cort)
-            .output()
-            .expect("claudecat");
+        let out = run(&dir, args);
         assert!(
             codes.contains(&code(&out)),
             "{args:?}: exit {} {}",
@@ -311,10 +306,9 @@ fn doc_check_readme_says_the_v2_code_is_gone_and_an_existing_usage_db_stays() {
 }
 
 /// A doc check: in the section of what is no longer offered, the commands said to be rejected
-/// with exit 2 are the seven top-level verbs, named. `memory usage` is not one of them: it is
-/// said separately to be forwarded to cort.
+/// with exit 2 are the seven top-level verbs, named.
 #[test]
-fn doc_check_readme_rejects_the_top_level_verbs_and_forwards_memory_usage_apart() {
+fn doc_check_readme_rejects_the_top_level_verbs() {
     let (_, gone) = no_longer_offered();
     let sentences: Vec<&str> = gone.split('。').collect();
     let rejected: Vec<&str> = sentences
@@ -342,17 +336,6 @@ fn doc_check_readme_rejects_the_top_level_verbs_and_forwards_memory_usage_apart(
             rejected[0]
         );
     }
-    assert!(
-        !rejected[0].contains("memory usage"),
-        "`memory usage` is forwarded, not rejected: {}",
-        rejected[0]
-    );
-    assert!(
-        sentences
-            .iter()
-            .any(|sentence| sentence.contains("memory usage") && sentence.contains("轉交")),
-        "no sentence says `memory usage` is forwarded: {sentences:?}"
-    );
 }
 
 /// A doc check: the two documents of the V2 era say at their top that they are history, and

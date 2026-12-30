@@ -1,5 +1,4 @@
 use super::{names, route, safe_name, Llm4cc, LLM4CC};
-use crate::fleet_ilogpipe::{Fault, Findings};
 use crate::{
     data_dir, fleet_cmd as cmd,
     fleet_sessions::{exported_aib_name, parse_wake_on, Listed},
@@ -28,9 +27,6 @@ pub(super) enum Action {
         board: Option<String>,
         #[arg(long)]
         json: bool,
-        /// Request one ilogpipe advisory on stderr using anomaly counts only
-        #[arg(long)]
-        explain: bool,
     },
     /// Preview or bind a local delivery pane without changing autostart
     Target {
@@ -55,9 +51,6 @@ pub(super) enum Action {
         squad: Option<String>,
         #[arg(long)]
         json: bool,
-        /// Request one ilogpipe advisory on stderr using anomaly counts only
-        #[arg(long)]
-        explain: bool,
     },
 }
 
@@ -104,7 +97,6 @@ impl Action {
                 session,
                 board,
                 json,
-                explain,
             } => {
                 let host = cmd::host_arg(&host)?;
                 if !safe_name(&session) || board.as_deref().is_some_and(|b| !safe_name(b)) {
@@ -127,9 +119,6 @@ impl Action {
                     }
                     report
                 };
-                if explain {
-                    report.advisory().explain();
-                }
                 if json {
                     return output(&report);
                 }
@@ -166,17 +155,11 @@ impl Action {
                 Ok(())
             }
             Self::Watch(args) => args.run(&me),
-            Self::Status {
-                host,
-                squad,
-                json,
-                explain,
-            } => status(
+            Self::Status { host, squad, json } => status(
                 &me,
                 host.as_deref().map(cmd::host_arg).transpose()?,
                 squad,
                 json,
-                explain,
             ),
         }
     }
@@ -1285,49 +1268,6 @@ struct Report {
     findings: Vec<String>,
 }
 impl Report {
-    fn advisory(&self) -> Findings {
-        let mut symptoms = Findings::default();
-        let mut add = |fault| symptoms.add(&self.host, &self.session, fault);
-        match self.mode.as_str() {
-            "disabled" => return symptoms,
-            "invalid" => add(Fault::InvalidRegistration),
-            "unconfigured" => add(Fault::Unconfigured),
-            _ => match &self.route {
-                Some(r) if r.reason == "ambiguous" => add(Fault::AmbiguousPane),
-                Some(r) if r.target.is_some() => {}
-                _ => add(Fault::NoTarget),
-            },
-        }
-        if !self.missing_aliases.is_empty() {
-            add(Fault::MissingAlias)
-        }
-        if self.watch == "lost" {
-            add(Fault::WatchLost)
-        }
-        if self.watch == "degraded" {
-            add(Fault::WatchDegraded)
-        }
-        if let Some(e) = self.pending_error.as_deref() {
-            add(if e == "permission-denied" {
-                Fault::PermissionDenied
-            } else {
-                Fault::BoardReadFailed
-            });
-        }
-        if self.board_read.as_ref().is_some_and(|c| c.failed) {
-            add(Fault::BoardReadFailed)
-        }
-        for b in self.boards.iter().flatten() {
-            if b.no_receipt {
-                add(Fault::NoReceipt)
-            }
-            if b.truncated {
-                add(Fault::Truncated)
-            }
-        }
-        symptoms
-    }
-
     fn show(&self) {
         let val = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
         println!(
@@ -1449,7 +1389,10 @@ fn diagnose(
                 .collect()
         });
     if row.squad.is_none() {
-        d.findings.push("No squad: coordinator mirroring and squad escalation unavailable. Direct delivery still works when configured".into())
+        d.findings.push(
+            "No squad: squad escalation unavailable. Direct delivery still works when configured"
+                .into(),
+        )
     } else {
         d.flagship = rows
             .iter()
@@ -1632,42 +1575,6 @@ pub struct Pulse {
     patrol_cursor: Option<String>,
 }
 impl Pulse {
-    pub(crate) fn findings(&self, host: &str, session: &str, now: u64, out: &mut Findings) {
-        if !self.valid() {
-            return;
-        }
-        let mut add = |fault| out.add(host, session, fault);
-        if self.checked != 0 {
-            match state(
-                self.checked,
-                self.deadline,
-                self.once,
-                self.error.is_some(),
-                now,
-            ) {
-                "lost" => add(Fault::WatchLost),
-                "degraded" => add(Fault::WatchDegraded),
-                "stale" => return,
-                _ => {}
-            }
-            if self.error.as_deref() == Some("permission-denied") {
-                add(Fault::PermissionDenied)
-            }
-            if self.no_receipt {
-                add(Fault::NoReceipt)
-            }
-            if self.truncated {
-                add(Fault::Truncated)
-            }
-            if self.deliver && self.target.is_none() {
-                add(Fault::NoTarget)
-            }
-        }
-        if self.board_read.as_ref().is_some_and(|c| c.failed) {
-            add(Fault::BoardReadFailed)
-        }
-    }
-
     fn valid(&self) -> bool {
         crate::fleet_view::parse_rfc3339_utc(&self.registration).is_some()
             && self.board.as_deref().is_none_or(safe_name)
@@ -1858,14 +1765,7 @@ pub(crate) fn snapshot(
 fn label(t: &route::Target) -> String {
     format!("{}/{}", t.pane, t.program)
 }
-fn status(
-    me: &str,
-    host: Option<String>,
-    squad: Option<String>,
-    json: bool,
-    explain: bool,
-) -> Result<(), String> {
-    let mut symptoms = Findings::default();
+fn status(me: &str, host: Option<String>, squad: Option<String>, json: bool) -> Result<(), String> {
     let rows = rows()?;
     let snapshots=select("SELECT host, updated_at, CASE WHEN json_valid(payload) THEN json_extract(payload,'$.inbox') END FROM claudecat_fleet").unwrap_or_default();
     let limit = report_limit();
@@ -1909,13 +1809,6 @@ fn status(
         }
         .filter(|p| p.valid() && Some(&p.registration) == r.updated_at.as_ref());
         let p = obs.as_ref();
-        if explain && r.enabled == Some(true) && sleeping == Some(false) {
-            if freshness == Some("stale") {
-                symptoms.add(&r.host, &r.session, Fault::StaleSnapshot);
-            } else if let Some(v) = p {
-                v.findings(&r.host, &r.session, now, &mut symptoms);
-            }
-        }
         let read = p.and_then(|v| v.board_read.as_ref());
         let watch = p.filter(|v| v.checked > 0).map_or("unknown", |v| {
             state(v.checked, v.deadline, v.once, v.error.is_some(), now)
@@ -2063,9 +1956,6 @@ fn status(
             "dispatch":w.dispatch,"dispatches":w.dispatches,"oldest_waiting":w.oldest_waiting,"step":step,
             "snapshot":freshness,"sleep_expected":sleeping
         }));
-    }
-    if explain {
-        symptoms.explain();
     }
     work.explain();
     if json {

@@ -564,7 +564,7 @@ impl Rollout {
             );
         }
         // Every host builds for itself, so they go side by side. Each is told as it ends, the
-        // JSON and the findings are in the order of the inventory.
+        // JSON is in the order of the inventory.
         let results: Vec<Result<String, String>> = std::thread::scope(|scope| {
             let running: Vec<_> = rows
                 .iter()
@@ -588,12 +588,8 @@ impl Rollout {
                 .collect()
         });
         let mut reports = Vec::new();
-        let mut findings = crate::fleet_ilogpipe::Findings::default();
         let mut failed = false;
         for (row, result) in rows.iter().zip(results) {
-            if self.apply {
-                findings.rollout(&row.host, result.as_ref().err().map(String::as_str));
-            }
             failed |= result.is_err();
             let status = shown(&result);
             if !self.apply && !self.json {
@@ -611,9 +607,6 @@ impl Rollout {
             reports.push(report);
         }
         drop(scratch);
-        if self.apply {
-            findings.automatic("rollout");
-        }
         if self.json {
             println!("{}", json!(reports));
         }

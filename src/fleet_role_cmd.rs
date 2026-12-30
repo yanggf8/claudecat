@@ -5,7 +5,6 @@
 //! and the exit code, and a shell that reads this machine (its name, its directory, its home,
 //! the clock) and prints. A captain command tells the squad on the board; the board is a seam.
 
-use crate::fleet_afk::Supervisor;
 use crate::fleet_cmd::{coordinator_owner, fail, home, host_arg, with_store};
 use crate::fleet_project::{self, BackfillPlan, ProjectRow, Registered};
 use crate::fleet_roles::captain::{self, EndOutcome, Standing, TakeOutcome, AWAY_SECS};
@@ -408,15 +407,9 @@ fn captain_text(row: &RoleRow) -> String {
 
 const NO_SQUAD: &str = "這個專案還沒有小隊";
 
-/// The seams of a command that changes a captain.
-struct Told<'a, B: Board> {
-    board: &'a B,
-    supervisor: &'a dyn Fn() -> Supervisor,
-}
-
 fn captain_take<H: Http, B: Board>(
     store: &Store<'_, H>,
-    told: &Told<'_, B>,
+    board: &B,
     ask: &Ask,
     here: Here,
     now: i64,
@@ -504,14 +497,7 @@ fn captain_take<H: Http, B: Board>(
             "提醒：{me} 是有事才開的 session，視窗關著時會算不在"
         ));
     }
-    let (rest, whole) = captain::finish(
-        store,
-        told.board,
-        told.supervisor,
-        &mut row_now,
-        now,
-        &|| false,
-    );
+    let (rest, whole) = captain::finish(store, board, &mut row_now, &|| false);
     lines.extend(rest);
     Ok(Reply {
         text: lines.join("\n"),
@@ -522,7 +508,7 @@ fn captain_take<H: Http, B: Board>(
 /// `runs` says whether a session runs, `None` where that cannot be told.
 fn captain_end<H: Http, B: Board>(
     store: &Store<'_, H>,
-    told: &Told<'_, B>,
+    board: &B,
     ask: &Ask,
     here: Here,
     runs: &dyn Fn(&str, &str) -> Option<bool>,
@@ -544,8 +530,7 @@ fn captain_end<H: Http, B: Board>(
     let name = printable(&squad);
     let outcome = captain::end(
         store,
-        told.board,
-        told.supervisor,
+        board,
         &squad,
         &ask.actor(),
         &ask.words,
@@ -570,8 +555,7 @@ fn captain_end<H: Http, B: Board>(
                     None => lines.push("警告：查不到原隊長在不在".to_owned()),
                 }
             }
-            let (rest, whole) =
-                captain::finish(store, told.board, told.supervisor, &mut row, now, &|| false);
+            let (rest, whole) = captain::finish(store, board, &mut row, &|| false);
             lines.extend(rest);
             Reply {
                 text: lines.join("\n"),
@@ -858,10 +842,6 @@ fn asking(owner: &str) -> Result<(String, String, bool), String> {
     Ok((host, session, here))
 }
 
-fn read_supervisor() -> Supervisor {
-    crate::fleet_afk::read_at(crate::gate::unix_now())
-}
-
 fn current_project() -> Result<String, String> {
     project_here(None)
 }
@@ -874,7 +854,7 @@ fn captain_cmd(
     owner: &str,
     reason: Option<String>,
     quote: Option<String>,
-    run: impl FnOnce(&Store<'static, UreqHttp>, &Told<'_, Llm4cc>, &Ask, Here) -> Result<Reply, String>,
+    run: impl FnOnce(&Store<'static, UreqHttp>, &Llm4cc, &Ask, Here) -> Result<Reply, String>,
 ) -> i32 {
     let (host, session, here) = match asking(owner) {
         Ok(parts) => parts,
@@ -889,12 +869,9 @@ fn captain_cmd(
         dispatched: std::env::var("CORT_WAKE_CLAIM").as_deref() == Ok("0"),
     };
     let reply = home().and_then(|home| {
-        let told = Told {
-            board: &llm4cc(&home),
-            supervisor: &read_supervisor,
-        };
+        let board = llm4cc(&home);
         let here: Here = if here { Some(&current_project) } else { None };
-        with_store(what, |s| run(s, &told, &ask, here))
+        with_store(what, |s| run(s, &board, &ask, here))
     });
     finish(what, reply)
 }
@@ -912,7 +889,7 @@ pub fn take_cmd(
         &owner,
         reason,
         quote,
-        |s, told, ask, here| captain_take(s, told, ask, here, now()),
+        |s, board, ask, here| captain_take(s, board, ask, here, now()),
     )
 }
 
@@ -929,12 +906,12 @@ pub fn end_cmd(
         &owner,
         reason,
         quote,
-        |s, told, ask, here| {
+        |s, board, ask, here| {
             let runs = |host: &str, session: &str| {
                 let stale = crate::fleet_cmd::report_stale_limit_secs();
                 watch::runs(&s.list().ok()?, host, session, now(), stale)
             };
-            captain_end(s, told, ask, here, &runs, now())
+            captain_end(s, board, ask, here, &runs, now())
         },
     )
 }
@@ -1038,11 +1015,7 @@ mod tests {
     }
 
     fn take_at(db: &Sqlite, board: &FakeBoard, ask: &Ask, here: Here, now: i64) -> Reply {
-        let told = Told {
-            board,
-            supervisor: &|| Supervisor::Present,
-        };
-        captain_take(&db.store(), &told, ask, here, now).unwrap()
+        captain_take(&db.store(), board, ask, here, now).unwrap()
     }
 
     fn take(db: &Sqlite, ask: &Ask) -> Reply {
@@ -1050,11 +1023,15 @@ mod tests {
     }
 
     fn end(db: &Sqlite, ask: &Ask, runs: Option<bool>) -> Reply {
-        let told = Told {
-            board: &FakeBoard::default(),
-            supervisor: &|| Supervisor::Present,
-        };
-        captain_end(&db.store(), &told, ask, None, &|_, _| runs, 200).unwrap()
+        captain_end(
+            &db.store(),
+            &FakeBoard::default(),
+            ask,
+            None,
+            &|_, _| runs,
+            200,
+        )
+        .unwrap()
     }
 
     /// The patrol's word on whoever leads.
@@ -1233,12 +1210,16 @@ mod tests {
                     .starts_with("tools 現在由代理隊長 h/b（原隊長 h/a）帶\n"),
                 "{acting:?}"
             );
-            let told = Told {
-                board: &FakeBoard::default(),
-                supervisor: &|| Supervisor::Present,
-            };
             let ask = ask("h/b", false, "派了 #1 給 g/c");
-            let done = captain_end(&db.store(), &told, &ask, None, &|_, _| runs, 2000).unwrap();
+            let done = captain_end(
+                &db.store(),
+                &FakeBoard::default(),
+                &ask,
+                None,
+                &|_, _| runs,
+                2000,
+            )
+            .unwrap();
             assert_eq!(
                 done,
                 reply(
@@ -1693,7 +1674,7 @@ mod tests {
 
     /// `coordinator show`'s real text, with and without a flagship.
     fn rendered(flagship: Option<&crate::fleet_coordinator::FlagshipView>) -> String {
-        crate::fleet_coordinator::render_show("tools", None, flagship, &[], &[], &[], None, false)
+        crate::fleet_coordinator::render_show("tools", None, flagship, &[], None)
     }
 
     #[test]

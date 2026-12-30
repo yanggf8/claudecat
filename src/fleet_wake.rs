@@ -5,11 +5,7 @@
 //! paste and swallows the Enter). The only screen read is the input box and the words `esc to
 //! interrupt`, to see what is typed there and whether it was submitted; nothing here reads a
 //! transcript's text, and a board is read only for a row with `wake_on` — its `To:` lines and
-//! its ids, and of a message nothing but its id is ever written anywhere — with one
-//! exception: a row with a squad also mirrors each read into that squad's coordinator
-//! tables (`sync_board_read`), where a message's item carries its id and the capped first
-//! meaningful line of its body as the title. The mirror never moves a cursor, a receipt
-//! or a `told`, and its failure is only logged.
+//! its ids, and of a message nothing but its id is ever written anywhere.
 //!
 //! Per row, per episode — one stop of one conversation, told by the `uuid` of the line that
 //! stopped it — the wake is tried at most `CLAUDECAT_WAKE_MAX` times, `CLAUDECAT_WAKE_RETRY_MIN`
@@ -105,8 +101,6 @@ pub const SEND_BOARD: &str = "board";
 pub const SEND_BOOT: &str = "boot";
 /// A `cort remind` that came due (`remind`).
 pub const SEND_REMIND: &str = "remind";
-/// Which wake a supervisor-return sending belongs to (#16), as the wake-send record says it.
-pub const SEND_RETURN: &str = "return";
 
 /// The text typed for one wake: `base` under the fixed prefix and, where the supervisor is
 /// AFK (`（監督 AFK，自 HH:MM，自己決定，不行就放 cort question，不要停下來等）`) or cannot be told
@@ -201,13 +195,6 @@ const BOARD_UNREAD: &str = "board-unread";
 /// (`board-responded:#<first id>`). Claude's confirmed wake keeps `board-woken`.
 const BOARD_NO_RESPONSE: &str = "board-no-response";
 const BOARD_RESPONDED: &str = "board-responded";
-/// Mirroring a board read into the coordinator tables failed: logged with no
-/// reason attached (the store's words are not carried anywhere new), and the
-/// board wake goes on exactly as it would have without the mirror.
-const BOARD_COORDINATOR_FAILED: &str = "board-coordinator-failed";
-/// The longest title a mirrored board message gets, in characters: the first
-/// meaningful line of its body, `printable`-escaped and cut here.
-const BOARD_TITLE_MAX_CHARS: usize = 80;
 /// The reader every `board read` of ensure carries: its receipt is its own and nobody uses
 /// it, so an ensure read marks nothing read for a real name — whatever `AIB_NAME` ensure's
 /// environment or `~/.secrets` would otherwise name (removing the variable is not enough:
@@ -1587,91 +1574,6 @@ pub(crate) fn in_row_window<'p>(row: &SessionRow, session: &[&'p Pane]) -> Vec<&
         .collect()
 }
 
-/// Type the supervisor-return summary `text` into `row`'s pane, where that can safely be
-/// done (#16): the same typing paths as a board wake — a claude through `can_type` +
-/// `submit_nudge`, a codex (the manual-takeover case) through `fresh_codex_target` +
-/// `submit_codex_nudge` — idle and alone in front of its pane, the session not held and
-/// not attended. Where the row names a window, only the claude or codex of that window is
-/// the row's (`skip:not-in-row-window` where there is one only elsewhere). `Ok(())` is 已通知： the text went into the box and was submitted
-/// (a claude `woken`; a codex responded or its box emptied with the prompt taken in).
-/// Anything else is `Err` with the skip as it is logged, and nothing is retried here:
-/// the caller keeps the summary pending and tries again on a later tick. No `wake_on`
-/// is required of the row, and no board is read.
-pub fn deliver_return_text(env: &Env, row: &SessionRow, text: &str) -> Result<(), String> {
-    let panes = env
-        .tmux
-        .panes()
-        .map_err(|e| format!("skip:panes-unreadable ({e})"))?;
-    let session_panes: Vec<&Pane> = panes.iter().filter(|p| p.session == row.session).collect();
-    if session_panes.iter().any(|p| p.held) {
-        return Err("skip:held".to_owned());
-    }
-    let procs = env.procs.snapshot();
-    let session_pids: Vec<u32> = session_panes.iter().map(|p| p.pane_pid).collect();
-    let own = in_row_window(row, &session_panes);
-    let pane_pids: Vec<u32> = own.iter().map(|p| p.pane_pid).collect();
-    // a claude below the row's panes: exactly one, idle, through `can_type`
-    let claudes = outermost(&procs, &claudes_below(&procs, &pane_pids));
-    if let [pid] = claudes.as_slice() {
-        let pid = *pid;
-        let files = files_of(env, &procs, pid);
-        let (pane, comm) = can_type(env, &own, &procs, pid, &files)?;
-        let claude = ClaudeId {
-            pid,
-            start: procs.procs.get(&pid).and_then(|p| p.start),
-        };
-        let guard = guard_of(env, pane.pane_pid, comm);
-        return match submit_nudge(
-            env,
-            &pane.pane_id,
-            &claude,
-            text,
-            &mut None,
-            &[],
-            &row.session,
-            SEND_RETURN,
-            &guard,
-        ) {
-            Ok(WOKEN) => Ok(()),
-            Ok(other) => Err(format!("skip:{other}")),
-            Err(stop) => Err(stop.action),
-        };
-    }
-    if !claudes.is_empty() {
-        return Err("skip:several-claudes".to_owned());
-    }
-    // a codex in front of a pane (the #17 path)
-    match codex_pids(env.procs, &procs, &pane_pids).as_slice() {
-        [pid] => {
-            let pid = *pid;
-            let codex = ClaudeId {
-                pid,
-                start: procs.procs.get(&pid).and_then(|p| p.start),
-            };
-            let (pane_id, pane_pid, comm) =
-                fresh_codex_target(env, &codex, Look::now(env, &row.session).in_row(row))?;
-            let guard = Guard {
-                pane_pid,
-                idle_since: env.clock.now().saturating_sub(env.timing.attended_window),
-                comm,
-            };
-            match submit_codex_nudge(env, &pane_id, &codex, text, &row.session, &guard) {
-                CodexOutcome::Responded | CodexOutcome::NoResponse => Ok(()),
-                CodexOutcome::NotSubmitted => Err("skip:not-submitted".to_owned()),
-                CodexOutcome::Skip { action, .. } => Err(action),
-            }
-        }
-        [] if row.window.is_some()
-            && (!claudes_below(&procs, &session_pids).is_empty()
-                || !codex_pids(env.procs, &procs, &session_pids).is_empty()) =>
-        {
-            Err(NOT_IN_ROW_WINDOW.to_owned())
-        }
-        [] => Err("skip:no-claude-or-codex".to_owned()),
-        _ => Err("skip:several-codex".to_owned()),
-    }
-}
-
 /// Why a session is not typed into, and whether that may pass within the wait: a claude only just
 /// started may not be at its prompt, or have drawn its box, yet.
 fn may_pass(why: &str) -> bool {
@@ -2783,92 +2685,6 @@ fn board_receipt_names(row: &SessionRow, to: &str, home: &str) -> Option<(String
     Some((reader, names))
 }
 
-/// The coordinator error kind of a failed board read, from the shapes `read`
-/// already gives (`run` above): the program could not be run or waited for, it
-/// did not end in time, or it exited (or was killed) — the transport itself —
-/// is `unreachable`; anything else (it answered, but not in the shape a read
-/// is made of) is `read_failed`. The reason itself is never stored: only this
-/// coarse kind reaches the coordinator tables.
-fn board_error_kind(why: &str) -> &'static str {
-    if why.starts_with("llm4cc cannot be run")
-        || why.starts_with("llm4cc cannot be waited for")
-        || why.starts_with("llm4cc exited")
-        || why.contains("killed by a signal")
-        || why.contains("did not end within")
-    {
-        "unreachable"
-    } else {
-        "read_failed"
-    }
-}
-
-/// The title a board message is mirrored under: the first meaningful line of
-/// its body — past a leading `Re #<id>`/`To:` header pair and blank lines, as
-/// `to_names` reads them — `printable`-escaped and cut at
-/// `BOARD_TITLE_MAX_CHARS` characters. A body with no such line (a bare
-/// header) falls back to the board and id, which are all the wake ever
-/// writes of a message elsewhere.
-fn board_item_title(body: &str, board: &str, id: u64) -> String {
-    let header = |line: &str| -> bool {
-        let line = line.trim();
-        line.get(..3)
-            .is_some_and(|head| head.eq_ignore_ascii_case("to:"))
-            || line.strip_prefix("Re #").is_some_and(|digits| {
-                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-            })
-    };
-    let meaningful = body
-        .lines()
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .skip_while(|line| line.trim().is_empty() || header(line))
-        .map(str::trim)
-        .find(|line| !line.is_empty());
-    let title: String = meaningful
-        .map(printable)
-        .unwrap_or_default()
-        .chars()
-        .take(BOARD_TITLE_MAX_CHARS)
-        .collect();
-    let title = title.trim();
-    if title.is_empty() {
-        format!("aib:{board} #{id}")
-    } else {
-        title.to_owned()
-    }
-}
-
-/// Mirror one board read of `row` into its squad's coordinator tables, through
-/// `env.coordinator_board` (`fleet_coordinator::sync_board` in production):
-/// a successful read that brought messages for the row records the source ok
-/// and one received item per message; a failed read records the source error
-/// kind. A row with no squad mirrors nothing. A failed mirror is one
-/// `board-coordinator-failed` log line — no reason attached — and never
-/// touches the wake: the cursor, the receipt and the typing go on as they
-/// would have without it.
-fn sync_board_read(
-    env: &Env,
-    log: &Log,
-    row: &SessionRow,
-    board: &str,
-    error_kind: Option<&'static str>,
-    messages: Vec<crate::fleet_coordinator::BoardMessageSync>,
-) {
-    let Some(squad) = row.squad.as_deref() else {
-        return;
-    };
-    let sync = crate::fleet_coordinator::BoardSync {
-        squad: squad.to_owned(),
-        source: format!("aib:{board}"),
-        owner: format!("{}/{}", row.host, row.session),
-        now: env.clock.now(),
-        error_kind: error_kind.map(str::to_owned),
-        messages,
-    };
-    if (env.coordinator_board)(&sync).is_err() {
-        log.line(None, BOARD_COORDINATOR_FAILED);
-    }
-}
-
 /// Save the state file right after a board wake's outcome is applied, not at the end of the run:
 /// the keys went, and a run killed on a later row must not type again or try past the max. A
 /// save that fails is logged and the run goes on.
@@ -3018,12 +2834,7 @@ pub(crate) fn watch_round(
 /// that sent keys; a skip before any key, a draft in the box or a busy claude is not a try and
 /// waits. At the max the batch is given up on — the cursor moves past it — and nothing is
 /// posted. A read that fails is logged and changes nothing. Of the messages nothing but their
-/// ids is written anywhere: not to the log, the state file, the board or the pane — except
-/// the coordinator mirror (`sync_board_read`): for a row with a squad, a read that brought
-/// messages for the row records the source ok and one received item per message (id as the
-/// ref, the capped first meaningful line as the title), and a failed read records the
-/// source's error kind; a mirror that cannot be written is only logged
-/// (`board-coordinator-failed`) and none of the above changes for it.
+/// ids is written anywhere: not to the log, the state file, the board or the pane.
 ///
 /// The action as it goes into the row's report (`; board: …`), or `None` where nothing was
 /// done that says anything.
@@ -3064,17 +2875,6 @@ fn board_round(
     let messages = match result {
         Ok(messages) => messages,
         Err(why) => {
-            // the source's health mirrors the read (a failed query is never
-            // zero items); the mirror's own failure is only logged, inside
-            // sync_board_read, and changes none of what follows
-            sync_board_read(
-                env,
-                log,
-                row,
-                &board,
-                Some(board_error_kind(&why)),
-                Vec::new(),
-            );
             log.line(None, &format!("{BOARD_READ_FAILED}: {why}"));
             return None;
         }
@@ -3123,28 +2923,6 @@ fn board_round(
         set(state, past, None, None);
         return None;
     }
-    // the messages this read brought for the row mirror into the squad's
-    // coordinator items (source ok, one received item each; a repeat round
-    // re-mirrors the same ids and the items' natural key keeps one row per
-    // message). Only a read that brought something for the row mirrors, so a
-    // quiet round writes nothing; a failed mirror is only logged above and
-    // the wake below goes on untouched — cursor, receipt and told alike.
-    sync_board_read(
-        env,
-        log,
-        row,
-        &board,
-        None,
-        messages
-            .iter()
-            .filter(|m| is_for_row(m, &to))
-            .map(|(id, _, body)| crate::fleet_coordinator::BoardMessageSync {
-                id: *id,
-                title: board_item_title(body, &board, *id),
-                next_step: format!("看 {board} 板 #{id} 起給 {to} 的新訊息"),
-            })
-            .collect(),
-    );
     // how far the claude itself has read this board, asked only now that the read brought a
     // message for the row: `pending` gives only the receipt `r`. `receipt` is the one this
     // round may judge by — told, not behind, and its nudge within the limit — and
@@ -6300,10 +6078,6 @@ mod tests {
         }
     }
 
-    fn no_coordinator_board(_: &crate::fleet_coordinator::BoardSync) -> Result<(), String> {
-        Ok(())
-    }
-
     fn no_rows() -> Result<Vec<Vec<serde_json::Value>>, String> {
         Err("no rows".to_owned())
     }
@@ -6409,7 +6183,6 @@ mod tests {
                 wake: WakeConfig::default(),
                 board: &self.board,
                 dispatch_delivery: &|_| Ok(()),
-                coordinator_board: &no_coordinator_board,
                 reminders: &|_| Err("not read here".to_owned()),
                 squads: &|| Ok(Vec::new()),
                 supervisor: Supervisor::Present,
@@ -6769,7 +6542,6 @@ mod tests {
                 wake: WakeConfig::default(),
                 board: &self.board,
                 dispatch_delivery: &|_| Ok(()),
-                coordinator_board: &no_coordinator_board,
                 reminders: &|_| Err("not read here".to_owned()),
                 squads: &|| Ok(Vec::new()),
                 supervisor: Supervisor::Present,
@@ -6883,172 +6655,6 @@ mod tests {
             tmux.keys.borrow().as_slice(),
             [format!("type {CODEX_NUDGE}"), "Enter".to_owned()]
         );
-    }
-
-    #[test]
-    fn a_return_summary_is_delivered_into_a_manual_takeover_codex_pane() {
-        // #16/#17: the flagship row registers claude but a codex actually runs in
-        // front of its pane (the manual-takeover case): the return summary goes
-        // through the codex typing path, text and Enter as separate presses.
-        let h = CodexHarness::new();
-        let tmux = ScriptTmux::new();
-        tmux.working_after_enter.set(1);
-        *tmux.panes.borrow_mut() = vec![Pane {
-            session: "main".to_owned(),
-            session_id: "$1".to_owned(),
-            window_id: "@1".to_owned(),
-            pane_id: "%1".to_owned(),
-            pane_pid: 100,
-            in_mode: false,
-            dead: false,
-            attached: 0,
-            held: false,
-            window_index: 0,
-            active: true,
-            window: "w".to_owned(),
-        }];
-        let env = h.env(&tmux);
-        let row = SessionRow {
-            host: "me".to_owned(),
-            session: "main".to_owned(),
-            window: None,
-            dir: "/work".to_owned(),
-            name: "flagship".to_owned(),
-            start: crate::fleet_sessions::Start::Continue,
-            launcher: "claude".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            nudge: None,
-            notify: None,
-            wake_on: None,
-            group: None,
-            aib_aliases: Vec::new(),
-            on_demand: false,
-            enabled: true,
-            updated_at: "2026-12-14T00:00:00Z".to_owned(),
-            squad: Some("bsr".to_owned()),
-        };
-        let text = "監督回來摘要（bsr）：進行中 T-1";
-        assert_eq!(deliver_return_text(&env, &row, text), Ok(()));
-        assert_eq!(
-            tmux.keys.borrow().as_slice(),
-            [format!("type {text}"), "Enter".to_owned()],
-            "the summary is typed, then entered as its own press"
-        );
-        // a busy codex: nothing typed, the caller keeps the summary pending
-        let tmux = ScriptTmux::new();
-        tmux.working_polls.set(1_000_000);
-        *tmux.panes.borrow_mut() = vec![Pane {
-            session: "main".to_owned(),
-            session_id: "$1".to_owned(),
-            window_id: "@1".to_owned(),
-            pane_id: "%1".to_owned(),
-            pane_pid: 100,
-            in_mode: false,
-            dead: false,
-            attached: 0,
-            held: false,
-            window_index: 0,
-            active: true,
-            window: "w".to_owned(),
-        }];
-        let env = h.env(&tmux);
-        let err = deliver_return_text(&env, &row, text).unwrap_err();
-        assert!(err.contains("codex-busy"), "{err}");
-        assert!(
-            tmux.keys.borrow().is_empty(),
-            "nothing typed into a busy codex"
-        );
-    }
-
-    #[test]
-    fn a_return_summary_goes_only_to_the_rows_window() {
-        let pane = |window: &str, n: u32, pane_pid: u32| Pane {
-            session: "main".to_owned(),
-            session_id: "$1".to_owned(),
-            window_id: format!("@{n}"),
-            pane_id: format!("%{n}"),
-            pane_pid,
-            in_mode: false,
-            dead: false,
-            attached: 0,
-            held: false,
-            window_index: n,
-            active: true,
-            window: window.to_owned(),
-        };
-        let row = |window: &str| SessionRow {
-            host: "me".to_owned(),
-            session: "main".to_owned(),
-            window: Some(window.to_owned()),
-            dir: "/work".to_owned(),
-            name: "flagship".to_owned(),
-            start: crate::fleet_sessions::Start::Continue,
-            launcher: "claude".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            nudge: None,
-            notify: None,
-            wake_on: None,
-            group: None,
-            aib_aliases: Vec::new(),
-            on_demand: false,
-            enabled: true,
-            updated_at: "2026-12-14T00:00:00Z".to_owned(),
-            squad: Some("bsr".to_owned()),
-        };
-        let text = "監督回來摘要（bsr）：進行中 T-1";
-        // the one idle claude, or the one codex, runs in window `dev`
-        for program in ["claude", "codex"] {
-            let mut h = CodexHarness::new();
-            h.procs.0.procs.get_mut(&4242).unwrap().comm = program.to_owned();
-            fs::write(
-                std::path::Path::new(&h.home).join(".claude/sessions/4242.json"),
-                r#"{"pid":4242,"sessionId":"s1","cwd":"/work","status":"idle"}"#,
-            )
-            .unwrap();
-            // the row's window `claude` is gone, then there with a shell only
-            for panes in [
-                vec![pane("dev", 1, 100)],
-                vec![pane("dev", 1, 100), pane("claude", 2, 200)],
-            ] {
-                let tmux = ScriptTmux::new();
-                tmux.claude.set(program == "claude");
-                *tmux.panes.borrow_mut() = panes;
-                let env = h.env(&tmux);
-                assert_eq!(
-                    deliver_return_text(&env, &row("claude"), text),
-                    Err("skip:not-in-row-window".to_owned()),
-                    "{program}"
-                );
-                assert!(tmux.keys.borrow().is_empty(), "{program}");
-            }
-            // the same reading with the row on that window does type
-            let tmux = ScriptTmux::new();
-            tmux.claude.set(program == "claude");
-            tmux.working_after_enter.set(1);
-            *tmux.panes.borrow_mut() = vec![pane("dev", 1, 100)];
-            let env = h.env(&tmux);
-            let done = deliver_return_text(&env, &row("dev"), text);
-            assert!(!tmux.keys.borrow().is_empty(), "{program}: {done:?}");
-            // and beside a claude of another window, which is not this row's
-            let other = h.procs.0.procs[&4242].clone();
-            h.procs.0.procs.insert(
-                5555,
-                crate::fleet_proc::Proc {
-                    comm: "claude".to_owned(),
-                    ..other
-                },
-            );
-            h.procs.0.ppids.insert(5555, 200);
-            let tmux = ScriptTmux::new();
-            tmux.claude.set(program == "claude");
-            tmux.working_after_enter.set(1);
-            *tmux.panes.borrow_mut() = vec![pane("dev", 1, 100), pane("claude", 2, 200)];
-            let env = h.env(&tmux);
-            let done = deliver_return_text(&env, &row("dev"), text);
-            assert!(!tmux.keys.borrow().is_empty(), "{program}: {done:?}");
-        }
     }
 
     #[test]

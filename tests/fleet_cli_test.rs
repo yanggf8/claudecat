@@ -2450,12 +2450,10 @@ fn has(hay: &[Token], needle: &str) -> bool {
 }
 
 /// The functions that may name the binary, by file: one in each file that starts it.
-const LAUNCH_HELPERS: [(&str, &str); 6] = [
+const LAUNCH_HELPERS: [(&str, &str); 4] = [
     ("tests/fleet_cli_test.rs", "claudecat_command"),
     ("tests/gate_test.rs", "claudecat_command"),
     ("tests/gate_usage_test.rs", "cmd"),
-    ("tests/memory_eval_test.rs", "claudecat_command"),
-    ("tests/memory_test.rs", "claudecat_command"),
     ("tests/v3_cli_test.rs", "claudecat"),
 ];
 
@@ -2534,12 +2532,7 @@ fn launch_violations(path: &str, source: &str) -> Vec<String> {
                 bad("points CORT_BIN at the bare name \"cort\", back at the PATH");
             }
         }
-        // Only the external judge starts with an empty environment. It gets
-        // an allowlist so board and fleet credentials cannot leak into it.
-        if !token.string
-            && token.text == "env_clear"
-            && (path, name) != ("src/ilogpipe.rs", "command")
-        {
+        if !token.string && token.text == "env_clear" {
             bad("clears the environment, the push setting with it");
         }
         // the one reader of the path: an expected line of `gate install`, no launch
@@ -2645,7 +2638,7 @@ fn the_launch_scan_is_not_got_around_by_the_way_a_launch_is_written() {
             .map(|v| v.split(':').nth(1).unwrap().parse::<usize>().unwrap())
             .collect::<Vec<_>>()
     };
-    let file = "tests/memory_test.rs";
+    let file = "tests/gate_test.rs";
     let good = "fn claudecat_command() -> Command {\n\
         let mut c = Command::new(env!(\"@BIN@\"));\n\
         c.env(\"CORT_BIN\", x).env(\n\"@PUSH@\",\n\"0\",\n);\n c\n}\n";
@@ -3775,6 +3768,55 @@ fn pick_marks_a_host_with_no_route_and_lists_it_last() {
     assert!(lines[2].ends_with(" no-route"), "{lines:?}");
     let v = json_of(&db.stub, &["fleet", "pick", "--routable", "--json"]);
     assert_eq!(hosts(&v), [this_host().as_str(), "rowed"]);
+}
+
+/// A denied `gate check` or `gate run` names the machines that have room and can be reached, from
+/// what they last reported, and says it where that cannot be read. One that may start asks nothing.
+#[test]
+fn a_gate_denial_names_the_machines_with_room() {
+    let db = sqlited();
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    let room = |load: f64| Ok(new_status(load, 9000, 6.0, &[]));
+    put_row(&db, "roomy", 60, room(0.5));
+    put_row(&db, "no-route", 60, room(0.0));
+    put_row(&db, "silent", 7200, room(0.0));
+    put_row(&db, "busy", 60, Ok(new_status(6.5, 9000, 6.0, &["load"])));
+    put_row(&db, &this_host(), 60, room(0.0));
+    for host in ["roomy", "silent", "busy"] {
+        let o = run(&db.stub, &["fleet", "hosts", "set", host, "u@100.69.52.22"]);
+        assert_eq!(o.status.code(), Some(0), "{}", text(&o.stderr));
+    }
+    let gate = |db: &Sqlited, max_load: &str, args: &[&str]| {
+        run_vars(&db.stub, &[("CLAUDECAT_MAX_LOAD", Some(max_load))], args)
+    };
+    let check = ["gate", "check", "--kind", "test"];
+    for args in [&check[..], &["gate", "run", "--kind", "test", "--", "true"]] {
+        let o = gate(&db, "0.000001", args);
+        assert_eq!(o.status.code(), Some(75), "{}", text(&o.stderr));
+        let err = text(&o.stderr);
+        assert!(err.starts_with("gate denied (load"), "{err}");
+        let line = err.lines().last().unwrap();
+        assert!(
+            line.starts_with("gate: room elsewhere, as last reported: roomy (5.5 cores, 9000 MB, ")
+                && line.ends_with(" ago)"),
+            "{err}"
+        );
+    }
+
+    let o = gate(&db, "100000", &check);
+    assert_eq!((o.status.code(), text(&o.stderr).as_str()), (Some(0), ""));
+
+    let db = faulty(|_, sql| {
+        sql.contains("claudecat_fleet_hosts")
+            .then(|| "the table is locked".to_owned())
+    });
+    exec(&db, claudecat::fleet_store::CREATE_SQL);
+    let o = gate(&db, "0.000001", &check);
+    assert_eq!(o.status.code(), Some(75));
+    assert_eq!(
+        text(&o.stderr).lines().last(),
+        Some("gate: whether another machine has room cannot be read")
+    );
 }
 
 /// Where the hosts table cannot be read, no host's route is told: a plain pick keeps them all
@@ -15749,303 +15791,23 @@ fn coord_squad(db: &Sqlited) {
     assert_eq!(code, 0, "{err}");
 }
 
-fn coord_item(db: &Sqlited, source_ref: &str) -> (String, String, String) {
-    let conn = db.conn.lock().unwrap();
-    conn.query_row(
-        "SELECT owner, status, title FROM claudecat_fleet_coordinator_items \
-         WHERE squad = 'bsr' AND source = 'jira' AND source_ref = ?",
-        rusqlite::params![source_ref],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )
-    .unwrap()
-}
-
 #[test]
-fn coordinator_set_then_items_add_list_update_accept_round_trip() {
+fn coordinator_set_changes_the_backup_and_rejects_a_bad_one() {
     let db = sqlited();
     coord_squad(&db);
-    let dir = tempfile::tempdir().unwrap();
-    let runbook = dir.path().join("runbook.md");
-    std::fs::write(&runbook, "# 守則第一版\n先看 Jira。\n").unwrap();
-    let path = runbook.to_string_lossy().into_owned();
-    let (code, out, err) = coord(
-        &db,
-        &[
-            "set",
-            "--squad",
-            "bsr",
-            "--file",
-            &path,
-            "--backup",
-            "aib:board:gpu",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("bsr"), "{out}");
-    {
-        let conn = db.conn.lock().unwrap();
-        let (hash, backup): (String, String) = conn
-            .query_row(
-                "SELECT runbook_hash, backup FROM claudecat_fleet_coordinators WHERE squad = 'bsr'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(
-            hash,
-            claudecat::fleet_coordinator::runbook_hash("# 守則第一版\n先看 Jira。\n")
-        );
-        assert_eq!(backup, "aib:board:gpu");
-    }
-    let (code, out, err) = coord(
-        &db,
-        &[
-            "items",
-            "add",
-            "--squad",
-            "bsr",
-            "--source",
-            "jira",
-            "--ref",
-            "T-1",
-            "--title",
-            "Fix login",
-            "--next",
-            "look at the logs",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    assert!(
-        out.contains("gpu/main"),
-        "the default owner is the flagship: {out}"
-    );
-    let (code, out, err) = coord(&db, &["items", "list", "--squad", "bsr"]);
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("T-1"), "{out}");
-    let (code, _, err) = coord(
-        &db,
-        &[
-            "items", "update", "--squad", "bsr", "--source", "jira", "--ref", "T-1", "--status",
-            "read",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    assert_eq!(coord_item(&db, "T-1").1, "read");
-    // accepted without evidence is refused and changes nothing
-    let (code, _out, err) = coord(
-        &db,
-        &[
-            "items", "update", "--squad", "bsr", "--source", "jira", "--ref", "T-1", "--status",
-            "accepted",
-        ],
-    );
-    assert_eq!(code, 1);
-    assert!(err.contains("evidence"), "{err}");
-    assert_eq!(coord_item(&db, "T-1").1, "read");
-    let (code, _out, err) = coord(
-        &db,
-        &[
-            "items",
-            "accept",
-            "--squad",
-            "bsr",
-            "--source",
-            "jira",
-            "--ref",
-            "T-1",
-            "--evidence",
-            "tests pass",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    assert_eq!(coord_item(&db, "T-1").1, "accepted");
-    let (code, out, err) = coord(&db, &["items", "list", "--squad", "bsr"]);
-    assert_eq!(code, 0, "{err}");
-    assert!(!out.contains("T-1"), "accepted leaves the open list: {out}");
-    let (code, out, err) = coord(&db, &["items", "list", "--squad", "bsr", "--all"]);
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("T-1"), "{out}");
-    // waiting-evidence clears the evidence, so a later accept needs a fresh one
-    let (code, _out, err) = coord(
-        &db,
-        &[
-            "items",
-            "add",
-            "--squad",
-            "bsr",
-            "--source",
-            "jira",
-            "--ref",
-            "T-2",
-            "--title",
-            "GPU report",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let (code, _out, err) = coord(
-        &db,
-        &[
-            "items",
-            "update",
-            "--squad",
-            "bsr",
-            "--source",
-            "jira",
-            "--ref",
-            "T-2",
-            "--status",
-            "waiting-evidence",
-            "--next",
-            "CSV has only the header; ask for a resend",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let (code, _out, err) = coord(
-        &db,
-        &[
-            "items", "accept", "--squad", "bsr", "--source", "jira", "--ref", "T-2",
-        ],
-    );
-    assert_eq!(code, 1, "no evidence yet: {err}");
-    let (code, _out, err) = coord(
-        &db,
-        &[
-            "items",
-            "update",
-            "--squad",
-            "bsr",
-            "--source",
-            "jira",
-            "--ref",
-            "T-2",
-            "--evidence",
-            "resent csv: 100 rows",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let (code, _out, err) = coord(
-        &db,
-        &[
-            "items", "accept", "--squad", "bsr", "--source", "jira", "--ref", "T-2",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    assert_eq!(coord_item(&db, "T-2").1, "accepted");
-}
-
-#[test]
-fn items_add_is_deduped_by_source_and_ref() {
-    let db = sqlited();
-    coord_squad(&db);
-    let add = |title: &str, owner: &str| {
-        coord(
-            &db,
-            &[
-                "items",
-                "add",
-                "--squad",
-                "bsr",
-                "--source",
-                "jira",
-                "--ref",
-                "T-1",
-                "--title",
-                title,
-                "--owner",
-                owner,
-                "--next",
-                "first next",
-            ],
-        )
-    };
-    let (code, _out, err) = add("first title", "gpu/main");
-    assert_eq!(code, 0, "{err}");
-    let (code, out, err) = add("second title", "nuc/alt");
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("already existed"), "{out}");
-    let (owner, _status, title) = coord_item(&db, "T-1");
-    assert_eq!(title, "first title", "a duplicate add overwrites nothing");
-    assert_eq!(owner, "gpu/main");
-    let count: i64 = db
-        .conn
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT count(*) FROM claudecat_fleet_coordinator_items WHERE squad = 'bsr'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(count, 1, "one row for the natural key");
-}
-
-#[test]
-fn source_error_without_ok_is_shown_as_a_failed_source() {
-    let db = sqlited();
-    coord_squad(&db);
-    let (code, _out, err) = coord(
-        &db,
-        &[
-            "source",
-            "set",
-            "--squad",
-            "bsr",
-            "--source",
-            "jira",
-            "--error",
-            "login_expired",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let (code, out, err) = coord(&db, &["show", "--squad", "bsr"]);
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("查詢失敗"), "{out}");
-    assert!(out.contains("login_expired"), "{out}");
-    let (code, _out, err) = coord(
-        &db,
-        &[
-            "source", "set", "--squad", "bsr", "--source", "jira", "--ok",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let (code, out, err) = coord(&db, &["show", "--squad", "bsr"]);
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("最後成功"), "{out}");
-    assert!(!out.contains("查詢失敗"), "the ok cleared the error: {out}");
-    let (last_error_at,): (Option<i64>,) = db
-        .conn
-        .lock()
-        .unwrap()
-        .query_row(
-            "SELECT last_error_at FROM claudecat_fleet_coordinator_sources WHERE squad = 'bsr' AND source = 'jira'",
-            [],
-            |r| Ok((r.get(0)?,)),
-        )
-        .unwrap();
-    assert_eq!(last_error_at, None);
-}
-
-#[test]
-fn coordinator_set_rejects_an_empty_runbook_file_and_a_bad_backup() {
-    let db = sqlited();
-    coord_squad(&db);
-    let dir = tempfile::tempdir().unwrap();
-    let empty = dir.path().join("empty.md");
-    std::fs::write(&empty, "").unwrap();
-    let (code, _out, err) = coord(
-        &db,
-        &["set", "--squad", "bsr", "--file", &empty.to_string_lossy()],
-    );
-    assert_eq!(code, 1);
-    assert!(err.contains("空") || err.contains("empty"), "{err}");
     let (code, _out, err) = coord(&db, &["set", "--squad", "bsr", "--backup", "bogus"]);
     assert_eq!(code, 1);
     assert!(err.contains("backup"), "{err}");
     let (code, _out, err) = coord(&db, &["set", "--squad", "bsr"]);
-    assert_eq!(code, 1, "at least one field is required: {err}");
-    // an empty backup clears the stored one
-    let (code, _out, err) = coord(&db, &["set", "--squad", "bsr", "--backup", "aib:board:gpu"]);
+    assert_eq!(code, 2, "--backup is required: {err}");
+    assert!(err.contains("--backup"), "{err}");
+    let (code, out, err) = coord(&db, &["set", "--squad", "bsr", "--backup", "aib:board:gpu"]);
     assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "squad bsr coordinator updated\n");
+    let (code, out, err) = coord(&db, &["show", "--squad", "bsr"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("備援: aib:board:gpu"), "{out}");
+    // an empty backup clears the stored one
     let (code, _out, err) = coord(&db, &["set", "--squad", "bsr", "--backup", ""]);
     assert_eq!(code, 0, "{err}");
     let backup: Option<String> = db
@@ -16130,75 +15892,12 @@ fn coordinator_show_flags_a_launcher_actual_mismatch() {
     assert_eq!(v["mismatch"], true, "{v}");
     assert_eq!(v["flagship"]["actual_program"], "codex", "{v}");
     assert_eq!(v["flagship"]["launcher"], "claude", "{v}");
-    assert!(v["runbook"].get("runbook_text").is_none(), "{v}");
+    assert_eq!(v["backup"], Value::Null, "{v}");
+    assert_eq!(v["flagship"]["backup"], "aib:board:gpu", "{v}");
 }
 
 #[test]
-fn coordinator_return_preview_assembles_a_summary_and_writes_no_state() {
-    // #16: preview prints the facts-only summary (a source in error leads
-    // 需要人決定） and changes nothing: no return event is recorded, no
-    // status is marked, and acking a squad with no summary says so.
-    let db = sqlited();
-    coord_squad(&db);
-    let (code, _, err) = coord(
-        &db,
-        &[
-            "items",
-            "add",
-            "--squad",
-            "bsr",
-            "--source",
-            "jira",
-            "--ref",
-            "T-9",
-            "--title",
-            "回來前仍開著的事",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let (code, _, err) = coord(
-        &db,
-        &[
-            "source",
-            "set",
-            "--squad",
-            "bsr",
-            "--source",
-            "jira",
-            "--error",
-            "login_expired",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let (code, out, err) = coord(&db, &["return-preview", "--squad", "bsr"]);
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("監督回來摘要"), "{out}");
-    assert!(out.contains("需要人決定"), "the source error leads: {out}");
-    assert!(out.contains("login_expired"), "{out}");
-    assert!(out.contains("T-9"), "{out}");
-    assert!(
-        out.contains("fleet coordinator return-ack --squad bsr"),
-        "the ack instruction tails the summary: {out}"
-    );
-    // nothing was written: show's return block stays empty in text and JSON
-    let (code, out, err) = coord(&db, &["show", "--squad", "bsr"]);
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("監督回來:"), "{out}");
-    assert!(out.contains("（無回來事件摘要）"), "{out}");
-    let (code, out, err) = coord(&db, &["show", "--squad", "bsr", "--json"]);
-    assert_eq!(code, 0, "{err}");
-    let v: Value = serde_json::from_str(&out).unwrap();
-    assert!(
-        v["return"]["event_id"].is_null(),
-        "preview recorded no event: {v}"
-    );
-    let (code, out, err) = coord(&db, &["return-ack", "--squad", "bsr"]);
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains("無回來事件摘要"), "{out}");
-}
-
-#[test]
-fn coordinator_transfer_swaps_the_flagship_and_reassigns_open_items() {
+fn coordinator_transfer_swaps_the_flagship_alone() {
     let db = sqlited();
     coord_squad(&db);
     let (code, _out, err) = set_in(&db, "gpu", "off", &["--squad", "bsr", "--disable"]);
@@ -16214,31 +15913,6 @@ fn coordinator_transfer_swaps_the_flagship_and_reassigns_open_items() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .unwrap();
-    for (r, title) in [("T-1", "open one"), ("T-2", "open two"), ("T-3", "done")] {
-        let (code, _out, err) = coord(
-            &db,
-            &[
-                "items", "add", "--squad", "bsr", "--source", "jira", "--ref", r, "--title", title,
-            ],
-        );
-        assert_eq!(code, 0, "{err}");
-    }
-    let (code, _out, err) = coord(
-        &db,
-        &[
-            "items",
-            "accept",
-            "--squad",
-            "bsr",
-            "--source",
-            "jira",
-            "--ref",
-            "T-3",
-            "--evidence",
-            "done proof",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
     // a row outside the squad and a disabled row are both refused, changing nothing
     let (code, _out, _err) = coord(&db, &["transfer", "--squad", "bsr", "--to", "gpu/main"]);
     assert_eq!(
@@ -16260,7 +15934,10 @@ fn coordinator_transfer_swaps_the_flagship_and_reassigns_open_items() {
         ],
     );
     assert_eq!(code, 0, "{err}");
-    assert!(out.contains("reassigned 2"), "{out}");
+    assert!(
+        out.contains("transfer: flagship gpu/main -> nuc/alt\n"),
+        "{out}"
+    );
     assert!(out.contains("handover note"), "the note is echoed: {out}");
     let flagships: Vec<(String, String)> = {
         let conn = db.conn.lock().unwrap();
@@ -16289,18 +15966,10 @@ fn coordinator_transfer_swaps_the_flagship_and_reassigns_open_items() {
         )
         .unwrap();
     assert_eq!(after, before, "no other column of the target row moved");
-    assert_eq!(coord_item(&db, "T-1").0, "nuc/alt");
-    assert_eq!(coord_item(&db, "T-2").0, "nuc/alt");
-    assert_eq!(
-        coord_item(&db, "T-3").0,
-        "gpu/main",
-        "accepted items stay put"
-    );
-    assert_eq!(coord_item(&db, "T-3").1, "accepted");
-    // rerunning completes nothing and moves nothing
+    // rerunning moves nothing
     let (code, out, err) = coord(&db, &["transfer", "--squad", "bsr", "--to", "nuc/alt"]);
     assert_eq!(code, 0, "{err}");
-    assert!(out.contains("reassigned 0"), "{out}");
+    assert_eq!(out, "transfer: nuc/alt is already the flagship\n");
 }
 
 #[test]
@@ -16352,122 +16021,6 @@ fn cort_alone_is_known_and_keeps_both_skill_results() {
     assert_eq!(cort["claude"]["stamp_matches"], true);
     assert_eq!(cort["codex"]["stamp_matches"], false);
     assert_eq!(cort["codex"]["sha256"], "a".repeat(64));
-}
-
-#[test]
-fn coordinator_run_reports_once_and_never_sends_child_output() {
-    let db = sqlited();
-    coord_squad(&db);
-    let (code, _, err) = coord(
-        &db,
-        &[
-            "items",
-            "add",
-            "--squad",
-            "bsr",
-            "--source",
-            "aib:trial",
-            "--ref",
-            "42",
-            "--title",
-            "trial",
-        ],
-    );
-    assert_eq!(code, 0, "{err}");
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().to_str().unwrap();
-    let stub = tmp.path().join("aib");
-    let run_stage = |code: &str| {
-        run_vars(
-            &db.stub,
-            &[("PATH", Some(path))],
-            &[
-                "fleet",
-                "coordinator",
-                "items",
-                "run",
-                "--squad",
-                "bsr",
-                "--source",
-                "aib:trial",
-                "--ref",
-                "42",
-                "--to",
-                "NUC",
-                "--author",
-                "gpu",
-                "--stage",
-                "suite",
-                "--next",
-                "review",
-                "--",
-                "/bin/sh",
-                "-c",
-                code,
-            ],
-        )
-    };
-    write_program(
-        &stub,
-        &format!("#!/bin/sh\necho \"$*\" >> '{path}/posts'\necho '{{\"id\":123}}'\n"),
-    );
-    for code in [0, 1, 75] {
-        let o = run_stage(&format!("echo PRIVATE; exit {code}"));
-        assert_eq!(o.status.code(), Some(code), "{}", text(&o.stderr));
-        assert!(text(&o.stderr).contains("board_id=Some(123)"));
-    }
-    let body = std::fs::read_to_string(tmp.path().join("posts")).unwrap();
-    assert_eq!(body.lines().count(), 3);
-    assert!(!body.contains("PRIVATE"));
-    assert!(body.contains("coordinator_verified=true"));
-    let (_, list, _) = coord(&db, &["items", "list", "--squad", "bsr"]);
-    for code in [0, 1, 75] {
-        assert!(list.contains(&format!("exit={code}")), "{list}");
-    }
-    // The command only finishes once the coordinator has changed the row.
-    for (n, update, expected) in [
-        (1, "next_step='operator'", 0),
-        (2, "owner='other/one'", 74),
-        (3, "status='accepted'", 74),
-    ] {
-        std::thread::scope(|scope| {
-            let cmd=format!("echo start > '{path}/start{n}'; while [ ! -f '{path}/finish{n}' ]; do /bin/sleep 0.05; done");
-            let job = scope.spawn(move || run_stage(&cmd));
-            let start = tmp.path().join(format!("start{n}"));
-            for _ in 0..100 {
-                if start.exists() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            exec(
-                &db,
-                &format!(
-                    "UPDATE claudecat_fleet_coordinator_items SET {update} WHERE source_ref='42'"
-                ),
-            );
-            std::fs::write(tmp.path().join(format!("finish{n}")), "").unwrap();
-            let output = job.join().unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(expected),
-                "{}",
-                text(&output.stderr)
-            );
-            assert!(start.exists());
-        });
-        let (_, list, _) = coord(&db, &["items", "list", "--squad", "bsr", "--all"]);
-        assert!(list.contains("next=operator"), "{list}");
-        assert_eq!(list.matches("exit=").count(), 4, "{list}");
-    }
-    assert_eq!(run_stage("exit 0").status.code(), Some(2));
-    exec(
-        &db,
-        "UPDATE claudecat_fleet_coordinator_items SET status='working' WHERE source_ref='42'",
-    );
-    write_program(&stub, "#!/bin/sh\nexit 3\n");
-    assert_eq!(run_stage("exit 0").status.code(), Some(74));
-    assert_eq!(run_stage("exit 75").status.code(), Some(75));
 }
 
 /// A cort lease is one project's and a flagship one squad's: a live coordinator on another host
@@ -17780,61 +17333,6 @@ esac
     // no remote, nothing to compare
     git(&["remote", "remove", "origin"]);
     assert_eq!(code(&run(&["fleet", "project", "status"])), 1);
-}
-
-#[test]
-fn inbox_ilogpipe_is_explicit_sanitized_and_advisory() {
-    let rig = PatrolRig::new();
-    assert_eq!(
-        set_in(
-            &rig.db,
-            &this_host(),
-            "alpha",
-            &["--group", "project", "--wake-on", "aib:work:alpha"]
-        )
-        .0,
-        0
-    );
-    write_program(&rig.path_of("bin/tmux"), "#!/bin/sh\nexit 1\n");
-    write_program(
-        &rig.path_of("bin/llm4cc"),
-        "#!/bin/sh\necho 'permission denied PRIVATE' >&2\nexit 3\n",
-    );
-    write_program(
-        &rig.path_of("bin/ilogpipe"),
-        r#"#!/bin/sh
-[ "$1" = --json ] || exit 3
-cat > "$HOME/judged"
-echo '{"reason":"PRIVATE","verdict": "ATTENTION"}'
-[ ! -e "$HOME/fail" ]
-"#,
-    );
-    let run = |explain| {
-        let mut args = vec!["fleet", "inbox", "doctor", "--session", "alpha", "--json"];
-        if explain {
-            args.push("--explain");
-        }
-        let out = rig
-            .command(&rig.db.stub.url, &args)
-            .env("AIB_NAME", "unrelated")
-            .output()
-            .unwrap();
-        assert_eq!(code(&out), 0, "{}", text(&out.stderr));
-        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(report["session"], "alpha");
-        assert!(!text(&out.stderr).contains("PRIVATE"));
-        text(&out.stderr).contains("ilogpipe advisory ATTENTION")
-    };
-    assert!(!run(false));
-    assert!(!rig.path_of("judged").exists());
-    assert!(run(true));
-    let summary = std::fs::read_to_string(rig.path_of("judged")).unwrap();
-    assert_eq!(
-        summary,
-        "fleet NoTarget count=1\nfleet MissingAlias count=1\nfleet PermissionDenied count=1\n"
-    );
-    std::fs::write(rig.path_of("fail"), "").unwrap();
-    assert!(!run(true));
 }
 
 /// A fake `llm4cc board` for the inbox-watch stream tests: a small board kept in

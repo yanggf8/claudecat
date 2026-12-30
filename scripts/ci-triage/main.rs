@@ -1,5 +1,4 @@
 //! Independent manifest: a compile error in claudecat must not prevent triage.
-#[path = "../../src/ilogpipe.rs"]
 mod ilogpipe;
 use std::{
     fs::File,

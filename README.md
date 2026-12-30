@@ -147,7 +147,7 @@ agent 把重工跑得不擾民。
 
 | 指令 | 用途 | 回答 |
 |---|---|---|
-| `claudecat gate check [--kind build\|test\|e2e\|other]` | 腳本與 shell 問「現在能不能開工」 | exit 0 可以；**exit 75**（EX_TEMPFAIL）＝排隊，原因印在 stderr |
+| `claudecat gate check [--kind build\|test\|e2e\|other]` | 腳本與 shell 問「現在能不能開工」 | exit 0 可以；**exit 75**（EX_TEMPFAIL）＝現在不行，原因印在 stderr，後面接著怎麼在背景排隊（`gate run --wait`），以及最多三台有空的機器：依各台最後回報的資料（標明多舊），有同一專案的排前面，讀不到就說讀不到，沒設定艦隊連線就不印。`gate run` 被擋時也一樣 |
 | `claudecat gate run [--kind …] [--hold-load N] [--wait 10m] -- <cmd>` | 登記、判斷，以 `nice` 執行，結束時註銷；`--hold-load` 在整段存活期間保留 N 核；`--wait` 被擋時排隊等，等到能跑就跑 | 指令本身的 exit code；被擋回 75（帶 `--wait` 則是等到時間用完才回 75）；`--hold-load`、`--wait` 不合法回 2 |
 | `claudecat status [--json]` | 整台現況：負載、記憶體壓力（PSI、MemAvailable）、swap、容量（`capacity`）、`gate run` 持有者、編譯程序、孤兒 Codex broker | 只回報 |
 | `claudecat gate usage [--json] [--days N]` | 彙總 `gate run` 的實測用量，供校準預留記憶體與門檻 | 無記錄時輸出空表、exit 0 |
@@ -302,21 +302,6 @@ claudecat fleet inbox watch --session ccgpu --stop
 - **逾時**（`overdue`）：未接的標記派工超過 `CLAUDECAT_DISPATCH_TIMEOUT_SECS`（預設 1800），加上巡檢仍在追蹤、超時的文字派工。同一板同一訊息有標記時以標記為準。已接單沒有期限。環境值無效、派工清單或追蹤表讀不到時為 `null`。
 - **已升級**（`escalated`）：巡檢升級時寫入新表 `claudecat_fleet_dispatch_escalations`（無任何 constraint，只由巡檢建立和寫入），之後收件人回覆或原派工者取消即結案。只算未結案且沒人接單、完成或取消的紀錄。沒有小隊、表讀不到，或小隊監看的任一板在 `report_stale_min` 內沒有新版巡檢完成檢查的紀錄時為 `null`。寫表失敗不影響通知，下一輪補寫，補完前為 `null`。結案沒寫進去時仍會列為已升級，收件人再回覆一次即可。新版巡檢上線前已升級的派工沒有紀錄，不在內。
 - **`step`**：依序取第一個符合的 `disabled`、`asleep`、`no-snapshot`、`stale-snapshot`（後兩者限遠端列）、`read-failed`、`escalated`、`overdue`、`awaiting`、`in-progress`、`unread`、`no-receipt`、`not-watching`（限期內沒有成功的監聽或讀板）、`unknown`（任一數字未知）、`clear`。只有所有數字都是已知的 0 才是 `clear`。停用、睡眠或快照過期的列仍保留看板上查得到的派工數字。
-
-#### 用 ilogpipe 判讀異常
-
-先確認執行環境的 PATH 找得到 `ilogpipe`，且已設定判讀服務所需的憑證。服務端可能記錄輸入。手動查詢只在加上 `--explain` 且偵測到異常時才會呼叫服務，不寫去重紀錄。
-
-```sh
-claudecat fleet inbox doctor --session ccgpu --explain
-claudecat fleet inbox status --json --explain
-```
-
-巡檢與實際部署預設不呼叫服務。在執行巡檢或 `fleet rollout --apply` 的程序環境設定 `CLAUDECAT_ILOGPIPE=1` 即可啟用，移除或改成 `0` 即停用。每輪合併判讀一次。巡檢和部署各自在本機資料目錄的 `ilogpipe-*.json` 記錄主機與 session 的雜湊、故障類別及到期時間。連續出現的同一故障一小時內略過，判讀失敗則等五分鐘。故障類別改變（例如 SSH 連續三輪不通），或上一輪已消失又再發，下一輪即可判讀。分批部署只更新本批主機的紀錄。
-
-判讀器只收到固定的異常種類和數量，不含主機名、路徑、板文或終端內容。輸入上限 8 KiB，輸出上限 64 KiB，最多等十秒。建議只寫入 stderr，保留原始 JSON 和退出碼。判讀器缺失、逾時或回覆無效時，仍可看原診斷。建議不會觸發重啟、部署、發板、送鍵或更新回條。
-
-CI 的判讀獨立執行。只有檢查失敗才會將失敗項目、退出碼和錯誤統計交給判讀器，每份日誌最多統計前 8 MiB。只有 `RETRYABLE` 會讓失敗項目各重跑一次，重跑全部通過才轉綠。CI 摘要和看板通知不轉貼模型原文。
 
 #### 連線與歷史
 
@@ -519,7 +504,7 @@ WARM、RUN 在沒有 `capacity`、`holders` 的舊版列也是 `-`（舊版列�
 
 ### 監督在不在：claudecat 只讀 cort 的 AFK 狀態
 
-需要人按一次（UAC、對話框選項）的事，得先知道監督在不在。claudecat **只讀** `cort afk status --format json`（沿用 `CORT_BIN` 的找法：`CORT_BIN`，否則 PATH 上的 `cort`，否則 `~/.cargo/bin/cort`，否則舊的 `~/.local/share/cortexyoung/cort`；systemd／launchd 跑的 ensure 預設的 PATH 沒有 `~/.cargo/bin`，靠的就是第三個；`claudecat memory` 轉給 cort 時用同一個找法。5 秒限時），不另存一份（沒有表、沒有快存檔），也**絕不寫 cort**——`cort afk on/off` 與問題袋都由人或被叫醒的 agent 自己決定。cort 回的形狀是 `{"afk":true|false,"since":"RFC3339"|null,"until":"RFC3339"|null,"note":"…"|null,"maybe_back_at":"RFC3339"|null,"overdue":bool}`（`overdue` 不讀，照舊自己用 `until` 算；`maybe_back_at` 只當提示顯示，見下）；每一次讀只認三種結果：
+需要人按一次（UAC、對話框選項）的事，得先知道監督在不在。claudecat **只讀** `cort afk status --format json`（沿用 `CORT_BIN` 的找法：`CORT_BIN`，否則 PATH 上的 `cort`，否則 `~/.cargo/bin/cort`，否則舊的 `~/.local/share/cortexyoung/cort`；systemd／launchd 跑的 ensure 預設的 PATH 沒有 `~/.cargo/bin`，靠的就是第三個。5 秒限時），不另存一份（沒有表、沒有快存檔），也**絕不寫 cort**——`cort afk on/off` 與問題袋都由人或被叫醒的 agent 自己決定。cort 回的形狀是 `{"afk":true|false,"since":"RFC3339"|null,"until":"RFC3339"|null,"note":"…"|null,"maybe_back_at":"RFC3339"|null,"overdue":bool}`（`overdue` 不讀，照舊自己用 `until` 算；`maybe_back_at` 只當提示顯示，見下）；每一次讀只認三種結果：
 
 - **AFK**：`afk` 是 `true`，`since` 是可解析的時間（`until` 與 `maybe_back_at` 有給時也得可解析，否則算讀不到）。`until` 已過但監督還沒 `cort afk off`，照 cort 的回答算 AFK，只標「已過」，絕不自動 off。AFK 期間有非機器來的訊息時 cort 給 `maybe_back_at`：監督**可能**回來了，但只有監督本人 `cort afk off` 才算回來，所以這只是行上的提示，狀態、`is_afk`、通知尾巴、`wsl-keepalive install` 的拒絕與叫醒字句都不變。
 - **在**：`afk` 是 `false`（這時 `since`/`until` 不用看）。
@@ -561,7 +546,7 @@ wsl-keepalive install: 不知道監督在不在：<reason>，需要人按 UAC �
 | `claudecat fleet project show [--dir DIR] [--json]`、`fleet project register --squad S (--project KEY \| --dir DIR) (--as H/S \| --by supervisor --quote 原話) [--replace]`、`fleet project backfill [--apply]` | 專案由哪個小隊負責（Turso 表 `claudecat_fleet_projects`）。專案鍵是正規化的 git `origin`（`host/owner/repo`），沒有遠端時是 `dir:~/…` 或 `dir:/…`（`--project` 給遠端網址會正規化，`dir:` 開頭原樣使用）。`show` 印專案與小隊（未登記印 `未登記`；`--json` 是 `project`／`squad`／`source`）。`register` 先登記者有效；改掉別隊的登記要 `--replace`，且只限監督（`--by supervisor --quote`）。`backfill` 依本機的 session 列列出可寫入與衝突的專案，預覽每筆是 `將寫入：…`；加 `--apply` 才寫入，不覆蓋已登記的，每筆印結果（`已登記`／`未變更（已是同一小隊）`／`已屬其他小隊：<小隊>`／`失敗：<原因>`） | 專案已屬別隊、`backfill --apply` 有衝突或失敗 exit 1；`--replace` 沒有 `--by supervisor`、`--quote` 是空的、或 `--as` 格式不對，exit 2 不寫入 |
 | `claudecat fleet project status [--dir DIR] [--json]` | 目前目錄（或 `--dir`）的專案在每台的分支、提交、和 GitHub 差幾個、未提交的檔案。只讀，不 fetch、不改任何一台。同一專案以 git `origin` 認，找 `~/a`、`~/b`、`~/c` 的第一層，和這台同名的路徑；`git worktree` 只報個數。GitHub 的提交由執行的這台問一次；差幾個由這台已有的歷史算，或由那台上次抓到的算（和 GitHub 現在相同時）；算不出來就說不明，先在這台 `git fetch` 可以算得更全。連不到、讀不到的寫「不明」，不會說成一致。`--json` 的 `in_sync` 只有在每台都答全、每份都是 GitHub 同分支的提交、沒有修改（未追蹤的檔案和 `git worktree` 不算）時是 `true` | 目錄不是 git 專案、沒有 `origin`、讀不到主機表時 exit 1；答得出來就是 exit 0，不論是否一致 |
 | `claudecat fleet join [--dir DIR] --as H/S [--json]` | 把 session 列加進負責該目錄專案的小隊（只寫還沒有隊的列；`H` 寫 `.` 是本機）。`--json` 是 `project`、`outcome`（`joined`／`already-in`／`other-squad`／`no-row`／`no-squad`）、`squad` | 該列在別隊、或沒有該 session 列時 exit 1；沒有負責的小隊 exit 0；`--as` 格式不對 exit 2 |
-| `claudecat fleet captain take [--squad S] --as H/S (--reason 理由 \| --by supervisor --quote 原話)` | 當小隊的隊長（Turso 表 `claudecat_fleet_roles`，一隊一格，寫得進去的才是）。`--squad` 不給時用該 session 的小隊：列上的，否則本機目前目錄的專案所屬的。`--as` 要有已啟用的 session 列；列還沒有隊的，當上後加進該隊。被派工的 session（`CORT_WAKE_CLAIM=0`，或名稱是 `sdk-*`）不行；有事才開的列可以，但會提醒。監督指定（`--by supervisor`）一律取代現任並通知他；自己出來（`--reason`）只在沒有人帶、或現任不在滿 30 分鐘時成立。現任是監督指定的，接手的人是**代理**，記住原隊長，並告訴監督（貼給 `fleet patrol notify` 的收件人；監督不在、不知道在不在、或沒設收件人時，另開一筆監督回來要看的事項）；原隊長只在代理也不在時能直接收回。成立後依序移旗艦、記事件、公告：公告發到該隊總管列 `backup` 指定的板（沒有就是 `claude-code`），收件人是小隊名和被換下的 session。同一個指令再執行一次，或等下一輪巡檢，只補沒做完的 | 有人在帶、別人先一步、不能當、說不出小隊 exit 1，沒有任何更動；已當上但旗艦沒移成 exit 1，再執行一次會補；公告失敗 exit 0 並印原因，由巡檢補發；寫入結果不明且讀不回來 exit 1，先查 `fleet whoami`；參數不對、理由是空的 exit 2 |
+| `claudecat fleet captain take [--squad S] --as H/S (--reason 理由 \| --by supervisor --quote 原話)` | 當小隊的隊長（Turso 表 `claudecat_fleet_roles`，一隊一格，寫得進去的才是）。`--squad` 不給時用該 session 的小隊：列上的，否則本機目前目錄的專案所屬的。`--as` 要有已啟用的 session 列；列還沒有隊的，當上後加進該隊。被派工的 session（`CORT_WAKE_CLAIM=0`，或名稱是 `sdk-*`）不行；有事才開的列可以，但會提醒。監督指定（`--by supervisor`）一律取代現任並通知他；自己出來（`--reason`）只在沒有人帶、或現任不在滿 30 分鐘時成立。現任是監督指定的，接手的人是**代理**，記住原隊長，並告訴監督（貼給 `fleet patrol notify` 的收件人；沒設收件人時只告知小隊，並印出來）；原隊長只在代理也不在時能直接收回。成立後依序移旗艦、記事件、公告：公告發到該隊總管列 `backup` 指定的板（沒有就是 `claude-code`），收件人是小隊名和被換下的 session。同一個指令再執行一次，或等下一輪巡檢，只補沒做完的 | 有人在帶、別人先一步、不能當、說不出小隊 exit 1，沒有任何更動；已當上但旗艦沒移成 exit 1，再執行一次會補；公告失敗 exit 0 並印原因，由巡檢補發；寫入結果不明且讀不回來 exit 1，先查 `fleet whoami`；參數不對、理由是空的 exit 2 |
 | `claudecat fleet captain end [--squad S] --as H/S (--reason 理由 \| --by supervisor --quote 原話)` | 不再帶，或換掉隊長。隊長自己、監督都可以；隊員只能結束自己出來帶的隊長，監督指定的（和他的代理）要請監督。代理自己結束就是**交還**原隊長，`--reason` 寫進行中的事，會放進公告；原隊長看起來不在或查不到時照樣交還，但會警告。其他情況結束後沒有人帶，旗艦不動 | 沒有人在帶、不是隊員、要請監督、讀取後已被改過 exit 1，沒有任何更動；公告失敗 exit 0 並印原因，結束後的公告巡檢不會補；參數不對 exit 2 |
 | `claudecat fleet watch [--once] [--every 30]` | 總管視窗：一頁看完等監督決定的事（看板派工的 hold、停在詢問的 session）、進行中的工作（`llm4cc run status` 與看板派工；超時的在前，其次快到期的）和各小隊（隊長、在忙、閒著多久、哪裡不對）。工作列出模型版本，沒記就寫「版本不明」；小隊寫的是登記的 `--model`（多數那個寫在隊名後，不同的寫在 session 後），不是正在跑的。每 `--every` 秒（5–3600）讀一次、每秒重畫，`Ctrl-C` 結束；`--once` 印一次就結束。只讀，每個來源各自最多等 25 秒：讀不到就在原處寫「讀不到」和原因，不當成沒事，也不擋別的區塊。session 的忙閒來自各台最後一次回報，會晚幾分鐘。llm4cc 還不認得 `--everyone` 時，看板派工只查登記在 `fleet sessions` 的收件名 | 讀不到來源仍是 exit 0；沒有 `--once` 而輸出不是終端機 exit 1 |
 | `claudecat fleet captain show [--json]` | 每個小隊一行（隊長、旗艦、`啟用 N 台／共 M 台`：啟用列跨幾台、全部列跨幾台）。`--json` 是 `squads`（每隊 `hosts` 啟用台數、`all_hosts` 全部台數） | 讀不到 exit 1 |
@@ -569,7 +554,7 @@ wsl-keepalive install: 不知道監督在不在：<reason>，需要人按 UAC �
 | `claudecat fleet hosts [set <host> <user@addr[:port]> [--cap NAME]... \| rm <host>] [--json]` | 各台怎麼連（`claudecat_fleet_hosts`），給另一台機器跑指令用。只接受 `user@host[:port]`，不接受 `local` |
 | `claudecat fleet nick [set <host> <nick> \| rm <host>] [--json]` | 各台的小名（`claudecat_fleet_nicks`），顯示在 `fleet` 表的 NICK 欄與 `fleet --json` 的 `nick`。只是稱呼，主機名在其他地方都不變；1–16 字、不含空白、控制字元、雙向或零寬字元，也不能是 `-`（表上「沒有」的記號）；`.` 是本機。小名讀不到時 `fleet` 照樣列出各台，stderr 印一行警告；某台的小名列不合規（非文字、違反上述規則）時略過該列並每台印一行 stderr |
 | `claudecat fleet asleep [set <host> [--note TEXT] \| rm <host>] [--json]` | 標記哪台主機是期望睡眠的（Turso 表 `claudecat_fleet_host_meta`），存它的常駐性質而不是一次性觀察，`set` 整筆取代（`.` 是本機，沒有 `--note` 就是沒 note，note 至多 200 字、不能有控制字元、雙向或零寬字元，空白是句子裡的一部份）。`fleet` 表的 STATE 後帶 `(expected asleep)`、表下有 `ASLEEP` 行與 note；`fleet --json` 那列有 `asleep_expected: true` 與（有 note 時）`note`，即使該台 `STALE`／連不到也照樣顯示——這種主機的 stale／timeout 先讀作睡著，不再呈現為要現場處理的故障。不帶參數列出所有標記（`--json`：`[{"host", "note"}]`，沒 note 是 `null`）；讀不到這張表時 `fleet` 照樣列出各台（不帶標記），stderr 印一行警告；某台的列不合規（主機名不合法、非文字、note 違反上述規則）時略過該列並每台印一行 stderr |
-| `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字（見下面「有人在用」）。判斷有沒有 claude 在跑與打字目標：列有指定視窗時只看**該視窗**的 pane（整棵 process 樹）；登記的視窗不在、而 session 裡別的視窗有 claude：session 只剩一個視窗、或那個 claude 的目錄就是這列的目錄、或它的目錄讀不到，該列記 `running-elsewhere`（認不出那個 claude 是不是這一列的：不對它打字；單一視窗時補開只有「把該視窗換名收下」一條路，收走的正是它在跑的視窗），計入 MISS；有多個視窗且那些 claude 都在別的目錄，是別人的，照常另開登記的視窗補起（別的視窗一個字都不打）。登記的視窗**還在**但裡面沒有 claude、別的視窗有 claude 且它的目錄就是這列的目錄，同樣記 `running-elsewhere`（不在登記視窗開第二份；別的目錄的 claude 不算，登記視窗照常補起）。判斷之後、換名之前唯一的視窗裡冒出 claude，這次不換名也不打字；列沒指定視窗時照舊看整個 session。codex 判定（`busy — codex runs in the session`，列有指定視窗時寫 `codex runs in the row's window`；comm 是 `node` 的 codex 靠執行檔路徑與指令列認出）、remote control（`no-rc`）與補完後的檢查同樣只看本列的 pane；別的視窗裡的 codex 不算這一列的，登記的視窗不在而 session 唯一的視窗在跑 codex 時，不把它換名收下，另開登記的視窗。板子叫醒與 `watch --deliver` 沒有另行指定 pane 時只在登記視窗裡選候選（別的視窗的 claude／codex 不會被打字，也不會讓候選變成 `ambiguous`；自動記住的 pane 若不在登記視窗同樣不採用）；用 `fleet inbox target` 指定過的 pane 照指定。訊息附可照抄的修法：`tmux rename-window -t <session>:<實際視窗編號> <列的視窗名>`（同名視窗還在時先把它改名為 `<名>-old`），或用 `claudecat fleet sessions set . <session> …` 不帶 `--window` 重設該列（`set` 整列取代，其他選項要一併再給）。**升級注意**：列有 `--window`、但實際視窗名不同而 claude 在跑的舊列會變 `running-elsewhere`，照訊息改名即可。打字叫醒與監督回來摘要的投遞同樣只認登記視窗裡的 claude／codex（別的視窗才有時不打字，記 `skip:not-in-row-window`）。`fleet sessions restart <host> <session>`（`.` 是本機，只能在該 session 所在的機器上跑）同樣不拿別的視窗當目標：登記的視窗不見時，照上面同一個判斷：認不出是不是這一列的就拒絕、不打任何字，沒有 claude、或 session 有多個視窗且 claude 都在別的目錄，才照 ensure 補起（登記的視窗還在但沒有 claude、別的視窗有同目錄 claude 時也拒絕，附同一條修法）——「session 只剩一個名稱不同的視窗、裡面有閒置 claude」的舊情況以前會被當成這一列的、對它打 `/exit`，從此拒絕。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`4` 有列是 `no-rc`（Claude 在跑但列上要求的 remote control 沒開；不打字補開）；`5` 有列叫不醒（`cannot-wake`）或對話框一直在（`dialog-stuck`），見「叫醒卡住的 session」；`6` 補完後的檢查發現有啟用的列沒有照列上要求在跑的 Claude（見「開機的 ensure 與補完後的檢查」）；`1` 有錯誤（failed、flapping、invalid、讀不到清單、`--boot` 時 tmux 沒就緒），`1` 優先於 `6`，`6` 優先於 `3`／`4`／`5`。除 `--dry-run` 外每次補完都逐列重新檢查並印出結果。`--boot` 撞到別的 ensure 握著鎖時最多等 20 分鐘，等不到結束碼 `1`；不是 `--boot` 的直接結束（`0`）。macOS 直接結束 |
+| `claudecat fleet ensure [--boot] [--dry-run] [--include-disabled] [--hold \| --release \| --retry <session>]` | 在**本機**補起缺的 session。不關、不重啟任何在跑的東西；同一段對話不跑兩份；不在有人使用的 pane 打字（見下面「有人在用」）。判斷有沒有 claude 在跑與打字目標：列有指定視窗時只看**該視窗**的 pane（整棵 process 樹）；登記的視窗不在、而 session 裡別的視窗有 claude：session 只剩一個視窗、或那個 claude 的目錄就是這列的目錄、或它的目錄讀不到，該列記 `running-elsewhere`（認不出那個 claude 是不是這一列的：不對它打字；單一視窗時補開只有「把該視窗換名收下」一條路，收走的正是它在跑的視窗），計入 MISS；有多個視窗且那些 claude 都在別的目錄，是別人的，照常另開登記的視窗補起（別的視窗一個字都不打）。登記的視窗**還在**但裡面沒有 claude、別的視窗有 claude 且它的目錄就是這列的目錄，同樣記 `running-elsewhere`（不在登記視窗開第二份；別的目錄的 claude 不算，登記視窗照常補起）。判斷之後、換名之前唯一的視窗裡冒出 claude，這次不換名也不打字；列沒指定視窗時照舊看整個 session。codex 判定（`busy — codex runs in the session`，列有指定視窗時寫 `codex runs in the row's window`；comm 是 `node` 的 codex 靠執行檔路徑與指令列認出）、remote control（`no-rc`）與補完後的檢查同樣只看本列的 pane；別的視窗裡的 codex 不算這一列的，登記的視窗不在而 session 唯一的視窗在跑 codex 時，不把它換名收下，另開登記的視窗。板子叫醒與 `watch --deliver` 沒有另行指定 pane 時只在登記視窗裡選候選（別的視窗的 claude／codex 不會被打字，也不會讓候選變成 `ambiguous`；自動記住的 pane 若不在登記視窗同樣不採用）；用 `fleet inbox target` 指定過的 pane 照指定。訊息附可照抄的修法：`tmux rename-window -t <session>:<實際視窗編號> <列的視窗名>`（同名視窗還在時先把它改名為 `<名>-old`），或用 `claudecat fleet sessions set . <session> …` 不帶 `--window` 重設該列（`set` 整列取代，其他選項要一併再給）。**升級注意**：列有 `--window`、但實際視窗名不同而 claude 在跑的舊列會變 `running-elsewhere`，照訊息改名即可。打字叫醒同樣只認登記視窗裡的 claude／codex（別的視窗才有時不打字，記 `skip:not-in-row-window`）。`fleet sessions restart <host> <session>`（`.` 是本機，只能在該 session 所在的機器上跑）同樣不拿別的視窗當目標：登記的視窗不見時，照上面同一個判斷：認不出是不是這一列的就拒絕、不打任何字，沒有 claude、或 session 有多個視窗且 claude 都在別的目錄，才照 ensure 補起（登記的視窗還在但沒有 claude、別的視窗有同目錄 claude 時也拒絕，附同一條修法）——「session 只剩一個名稱不同的視窗、裡面有閒置 claude」的舊情況以前會被當成這一列的、對它打 `/exit`，從此拒絕。結束碼：`0` 全部正常；`3` 要人看但不算錯（busy、attended、running-elsewhere、indeterminate、untrusted）；`4` 有列是 `no-rc`（Claude 在跑但列上要求的 remote control 沒開；不打字補開）；`5` 有列叫不醒（`cannot-wake`）或對話框一直在（`dialog-stuck`），見「叫醒卡住的 session」；`6` 補完後的檢查發現有啟用的列沒有照列上要求在跑的 Claude（見「開機的 ensure 與補完後的檢查」）；`1` 有錯誤（failed、flapping、invalid、讀不到清單、`--boot` 時 tmux 沒就緒），`1` 優先於 `6`，`6` 優先於 `3`／`4`／`5`。除 `--dry-run` 外每次補完都逐列重新檢查並印出結果。`--boot` 撞到別的 ensure 握著鎖時最多等 20 分鐘，等不到結束碼 `1`；不是 `--boot` 的直接結束（`0`）。macOS 直接結束 |
 | `claudecat fleet patrol` | 跑一輪巡檢（只有主巡檢機與備援巡檢機會做事，見下）。結束碼 `0` 沒有錯誤、`1` 有錯誤（busy 不算）或這一輪是備援接手 |
 | `claudecat fleet patrol show [--json]` | 主巡檢／備援是誰、`heartbeat_at` 與 `effective_at` 各多久以前；超過 30 分鐘標 WARNING（primary 兩個都看；備援的 `heartbeat_at` 一律看，`effective_at` 只在 primary 停擺或沒有 primary 時才看——待命時它本來就不會動）。`claudecat fleet` 的表格上方也各有一行 |
 | `claudecat fleet patrol assign --primary <host> --backup <host> [--skip-check]` | 指定主備兩台（`assigned_by` 記本機名）。拒絕：同一台、不在 hosts 表、是 macOS、或 `patrol check` 不過（兩台**各自**都要能通知）。`--skip-check` 留給「下指令的機器 ssh 不到那兩台」的情形：檢查是從**本機**測的，不是從主巡檢機測的 |
@@ -682,52 +667,16 @@ claudecat fleet inbox --session bsrthink --codex -- resume
 - **一隊一旗艦**：把一列設成某隊旗艦時，若同隊已有**另一列**是旗艦，拒絕（exit 1、不寫入），訊息指出現有旗艦（`host/session`），先把那列以不帶 `--flagship` 的 `set` 改成隊員再設。同一列重設不算衝突。規則由資料庫的 partial unique index `claudecat_fleet_sessions_v2_one_flagship`（`ON claudecat_fleet_sessions_v2(squad) WHERE flagship = 1`）守住；寫入前的檢查只是為了給友善訊息。兩台同時 `set` 同隊旗艦時，後寫的那台被索引擋下（UNIQUE constraint），再查一次現有旗艦，用同樣的訊息拒絕。
 - **列表**：`fleet sessions` 表格第一欄是 `SQUAD`（旗艦 `bsr*`、隊員 `bsr`、無隊 `-`）；排序是有隊的依隊名、同隊旗艦在前、再依 host、session，無隊的排最後（都是逐位元組比，大寫排在小寫前）。`--squad NAME` 只列那一隊（可與 `--host` 併用）。`--json` 每列都有 `squad`（無隊為 `null`）與 `flagship`（bool）。
 - **總表**：`claudecat fleet` 表格上方、巡檢那幾行之後，每隊一行：`squad bsr: flagship NUC11i5/bsrnuc (enabled); members: Thinkpade15/bsrthink (disabled), …`（沒有旗艦寫 `flagship -`，沒有隊員寫 `members: -`，`enabled` 讀不出來寫 `unknown`）；沒有任何隊就不印。期望清單讀不到時表格照印，stderr 說一行。`fleet --json` 不變（仍是主機陣列），隊的資訊只在 `fleet sessions --json` 每列的 `squad`／`flagship`。
-- **儲存與遷移**：表多兩欄 `squad TEXT`（可 NULL）、`flagship INTEGER NOT NULL DEFAULT 0`，以及上述一隊一旗艦的索引。新建的表直接就有兩欄；舊表在 `fleet sessions`、`fleet sessions set` 或 `fleet` 時補上，分兩趟：先在同一個 pipeline 裡 `CREATE TABLE IF NOT EXISTS` 並讀 `pragma_table_info`，缺哪欄才各送一次 `ALTER TABLE … ADD COLUMN`（Hrana batch 的 condition 分不出錯誤種類，所以不用它）。ALTER 回 `duplicate column name` 視為成功（另一台剛好同時補上）；讀欄位或 ALTER 的其他任何錯誤都讓指令失敗並印出 Turso 的原話。欄位齊了才在下一個 pipeline 開頭 `CREATE UNIQUE INDEX IF NOT EXISTS` 索引。重跑不會再 ALTER。`fleet ensure` 只讀 `squad`（供 board wake 的 AIB 自動同步寫該隊的 coordinator 表）、不讀 `flagship`，也不做這兩欄的遷移；巡檢兩欄都不讀。
+- **儲存與遷移**：表多兩欄 `squad TEXT`（可 NULL）、`flagship INTEGER NOT NULL DEFAULT 0`，以及上述一隊一旗艦的索引。新建的表直接就有兩欄；舊表在 `fleet sessions`、`fleet sessions set` 或 `fleet` 時補上，分兩趟：先在同一個 pipeline 裡 `CREATE TABLE IF NOT EXISTS` 並讀 `pragma_table_info`，缺哪欄才各送一次 `ALTER TABLE … ADD COLUMN`（Hrana batch 的 condition 分不出錯誤種類，所以不用它）。ALTER 回 `duplicate column name` 視為成功（另一台剛好同時補上）；讀欄位或 ALTER 的其他任何錯誤都讓指令失敗並印出 Turso 的原話。欄位齊了才在下一個 pipeline 開頭 `CREATE UNIQUE INDEX IF NOT EXISTS` 索引。重跑不會再 ALTER。`fleet ensure` 只讀 `squad`（板子通不到該列時，用來找該通知誰）、不讀 `flagship`，也不做這兩欄的遷移；巡檢兩欄都不讀。
 - **與舊版共存**：舊版 binary 的 UPSERT 只 `SET` 它列出的欄位，在舊版機器上 `set` 一列**不會清掉**該列的隊；它新增的列是無隊、非旗艦。舊版 SELECT 列欄位名，加欄位不影響它。反過來，要改隊只能用新版。
 
-### 總管（coordinator）：守則、來源健康與未結事項
+### 總管（coordinator）：交接與備援
 
-一隊的總管是誰，事實來源仍是那列旗艦（見上節）；`fleet coordinator` 在它旁邊補三件事，全部存在 Turso 的 `claudecat_fleet_coordinator*` 三張表，任何機器查同一份：守則全文與版本、逐來源的健康、未結事項。接任者打一條 `show` 就看懂誰是總管、守則在哪、能不能叫醒、還欠什麼。
+一隊的總管是誰，事實來源是那列旗艦（見上節）；`fleet coordinator` 在它旁邊補一個備援通知對象，存在 Turso 的 `claudecat_fleet_coordinators`，任何機器查同一份。接任者打一條 `show` 就看懂誰是總管、能不能叫醒、叫不醒時通知誰。
 
-- **守則**：`fleet coordinator set --squad bsr --file RUNBOOK.md [--backup aib:BOARD:TO]`。至少給一個欄位；空檔或超過 1 MiB 的檔拒絕。`--file` 整份取代，存全文與其 sha256 前 12 碼的 hash、更新時間與更新者（本機 hostname）；repo 裡的守則檔仍是編輯來源，上傳動作即發布並釘住版本，漂移看 hash 就知道。`--backup` 格式同列上的 `notify`，空字串（`--backup ""`）清掉該欄。
-- **來源健康**：`fleet coordinator source set --squad bsr --source jira (--ok | --error KIND)`（自由字串）。`--ok` 記下成功時間並清掉錯誤；`--error` 只記失敗時間與種類（如 `login_expired`），成功時間不動。從沒回報過的來源不顯示。**只有失敗、沒有成功是「查詢失敗」，不會被讀成零筆待辦**。
-- **未結事項**：`items add --squad S --source SRC --ref REF --title T [--owner H/S] [--next T] [--due EPOCH]`。自然鍵是 `(squad, source, source_ref)`：重複 `add` 只刷新 `last_seen_at`、回報既有列，不重複派工、不覆寫 title／owner。owner 預設旗艦，明給時只驗 `HOST/SESSION` 的形狀（`.` 是本機）。`items list [--all]` 預設藏起 accepted。`items update … [--status S] [--next T] [--evidence T] [--due EPOCH] [--owner H/S]` 的狀態可任意互轉（`received`／`read`／`working`／`waiting-evidence`／`accepted`）；`items accept` 是轉 accepted 的簡寫。**轉 accepted 必須有非空 evidence**（本次給定或既有），否則拒絕、不寫入。進 `waiting-evidence` 會清掉 evidence（待補什麼寫在 `--next`），之後要先 `update --evidence` 補上新證據才能 accept。`update` 與 `source set` 都不動 `last_seen_at`。
-- **AIB 自動同步**：列設了 `wake_on` 且屬某個隊時，board wake 的讀板結果自動寫進該隊的來源健康與未結事項（不經這節上面的手動指令），來源名逐板分開、形如 `aib:<board>`。讀到給該列的新訊息 → 來源記 ok，每則訊息建一列 open item（`source` 同上、`ref` 是訊息 id、title 是內文第一行有意義的那行——跳過開頭的 `Re #…`／`To:` 頭與空白行、`printable` 跳脫後截斷 80 字、整則只有標頭時用 `aib:<board> #<id>`；owner 是該列的 `host/session`；status `received`；next_step 放看板叫醒的指引一句），同一訊息再讀到只刷新 `last_seen_at`。讀板失敗 → 來源記 error，種類粗分：llm4cc 起不來／等不到／逾時／非零結束屬傳輸類記 `unreachable`，有應答但形狀不對記 `read_failed`；錯誤原文不寫進表也不寫進這條新 log。安靜的一輪（讀到、但沒有給該列的新訊息，含第一次見到板子時的歷史）不寫、游標照舊。沒設 `wake_on` 的列不讀板，沒 squad 的列不寫入（不留無主資料）。寫入失敗（Turso 不通等）只記一條 `board-coordinator-failed` log，叫醒、游標與回執照常。自動建 item 不已讀：它不動該列在板子上的回執、`told` 判定與游標，該讀的仍由該列自己讀。
-**Jira 輪詢契約**：claudecat 不內建 Jira 用戶端、不讀也不存 Jira 憑證；Jira 的來源健康與事項由 patron 排程的外部腳本（如 cron 定期跑）以同樣的 `source set`／`items` 指令回報，照 #13 驗收案例 3、5 的形狀：登入失效是查詢失敗（`--error login_expired`）、查到零筆是成功（`--ok`、不建 item），兩者不混；查到的票以自然鍵 `(squad, jira, <票號>)` 建列（acli 查詢本身、JQL 與欄位形狀由 patron 那邊決定，下面只是形狀示範）；回報的附件 CSV 只有標頭就是待補件，把該列轉 `waiting-evidence`，缺什麼寫進 `--next`；補件抵達後先以 `--evidence` 補上新證據，才可 `accept`。
-
-```sh
-#!/bin/sh
-# Jira 輪詢（形狀示範）：由 patron 排程執行（如 cron 每 N 分鐘一輪），
-# claudecat 本身不跑這個、不碰 Jira 憑證。
-SQUAD=bsr
-CC=claudecat
-
-# 1) 登入失效／查不到：記 error、不建 item（「查詢失敗」不等於「零筆」）
-if ! acli jira workitem search --jql '<patron 的 JQL>' >/dev/null 2>&1; then
-  $CC fleet coordinator source set --squad "$SQUAD" --source jira --error login_expired
-  exit 0
-fi
-# 查到了（零筆也一樣）：記 ok、不建 item
-$CC fleet coordinator source set --squad "$SQUAD" --source jira --ok
-
-# 2) 每張票一列；自然鍵 (squad, source, ref) 去重，重跑同一票只刷新 last_seen
-$CC fleet coordinator items add --squad "$SQUAD" --source jira --ref PROJ-123 \
-  --title '<票的標題>' --next '<下一步>'
-
-# 3) 回報的 CSV 只有標頭：轉待補件，缺什麼寫在 --next（會清掉 evidence）
-$CC fleet coordinator items update --squad "$SQUAD" --source jira --ref PROJ-123 \
-  --status waiting-evidence --next 'CSV 只有標頭，缺資料列，請補件'
-
-# 4) 補件後：先用 --evidence 補新證據，再 accept
-$CC fleet coordinator items update --squad "$SQUAD" --source jira --ref PROJ-123 \
-  --evidence '已收到補件 CSV（資料列已齊），與原回報對上'
-$CC fleet coordinator items accept --squad "$SQUAD" --source jira --ref PROJ-123
-```
-
-- **交接**：`fleet coordinator transfer --squad bsr --to HOST/SESSION [--note T]`。目標列必須存在、屬於該隊且啟用，否則拒絕、不動任何資料。旗艦切換是手術式的單欄 UPDATE（先清該隊其他列的 `flagship`、再設目標）——不走整列取代，其他欄位與 `updated_at` 都不動。接著把未 accepted、owner 是舊旗艦的 items 全部改派給新旗艦並印出筆數（accepted 不改派）。中途失敗最多留下「旗艦已換、items 未改派」，**重跑同一指令會補完**；目標已是旗艦時切換部分是 no-op。`--note` 不落欄，只在輸出回顯。
-- **一次看完**：`fleet coordinator show --squad bsr [--full] [--json]`。印旗艦（host/session、下一行 `隊長：<稱號>`，讀不到角色時是 `-`、登記 launcher、實際前景程式、喚醒能力）、旗艦主機的工具登入（codex／turso／wrangler 的版本與 `logged_in`；登記 launcher 是 codex 而登入未確認時加警告）、守則 hash／時間／更新者（`--full` 印全文）、備援、來源健康逐來源、未結事項（未 accepted 者依狀態與期限排序；accepted 只顯示計數）。這隊沒有旗艦時明說「此隊無旗艦」並列隊員；沒有 coordinator 列時守則寫「未設定」。`--json` 是 script-facing 的最小契約：頂層與旗艦物件都有 `wake_capability`（`board-wake`／`notify-only`／`unknown`）與 `mismatch`，欄位名照資料模型的名稱，`runbook_text` 只在 `--full` 時出現；`captain_label` 是隊長稱號，讀不到角色時是 `null`。
-
-- **監督回來摘要**：`fleet coordinator return-watch [--squad S] [--simulate-return]`、`fleet coordinator return-preview --squad S`、`fleet coordinator return-ack --squad S`。偵測在被指定的監督工作站**本機**進行（先支援 Windows+WSL）：設定沿用 `fleet-allow.toml` 的先例，本機檔 `~/.config/claudecat/fleet-return.toml`（`enable`、`squad`、`idle_threshold_minutes` 預設 10、`poll_interval_secs` 預設 15、`resume_idle_secs` 預設 60），永不進 Turso；無檔案或 `enable=false` = 未啟用，行為完全不變，非 Windows/WSL 主機明確回報不支援而退出。watch 是獨立前台迴圈（Ctrl-C 離開，不進 patrol）：以 powershell.exe 的 `GetLastInputInfo` 取最後輸入 tick（32 位元繞回由取樣序列的純函數狀態機展開），idle 曾超過門檻（watcher 啟動時已超過也算）後回落到接近零才產生一次回來事件——解鎖本身即輸入、idle 歸零，同路徑；鍵盤內容、滑鼠位置、螢幕影像一概不收集，只讀 idle 秒數，排程醒機、SSH、背景測試與艦隊自動輸入不重置 tick、天然不算回來。`--simulate-return` 是人工注入事件的測試入口，不代表偵測結果。去重以「最後輸入時刻」為自然鍵（事件 id 即其 unix 秒）：本機 watcher state 檔（`fleet-return-state.json`，同機重啟不重報）與 coordinator 列的新欄位 `last_return_event_id`／`last_return_at`（跨總管交接不重報；加欄走既有冪等 ALTER 慣例，舊 binary 不受影響）。手動 AFK 以唯讀 `cort afk status --format json` 查詢（絕不寫入 cort）：AFK 中摘要排隊不交付，待明確解除後補送；AFK 無法確認時摘要明示「無法確認」。摘要由 claudecat 只組事實（優先序：需要人決定的事——逾期 due、waiting-evidence、來源 error——最前；其後離席期間新完成、未結依 status、進行中、來源健康變化、cort 未決事項唯讀 `cort question list --open`，查不到就明示未接入；來源逾舊或未接入明說「無資料（最後成功 …／未曾回報）」，不把缺資料寫成沒有工作；無變化時只有表頭與進行中項目），旗艦 pane 可安全打字時（idle 的 claude 或 codex，走既有打字路徑）把單行摘要打進 pane 並記 `delivered`（已通知），忙碌／程式不符／AFK 中存入 `last_return_summary` 等欄位並記 `pending`，之後每次 watcher tick 檢查補送；摘要尾附 `fleet coordinator return-ack --squad S` 一行，總管 agent 回報後執行記 `acked`（`show` 新增「監督回來」區塊，`--json` 帶 `return` 物件，三態分明）。`return-preview` 只組裝印出、不寫任何狀態。專案語意由 pane 裡的總管 agent 負責，claudecat 只做偵測、路由、交付與去重。
+- **備援**：`fleet coordinator set --squad bsr --backup aib:BOARD:TO`。格式同列上的 `notify`，空字串（`--backup ""`）清掉。隊長公告也發到這個板。
+- **交接**：`fleet coordinator transfer --squad bsr --to HOST/SESSION [--note T]`。目標列必須存在、屬於該隊且啟用，否則拒絕、不動任何資料。旗艦切換是手術式的單欄 UPDATE（先清該隊其他列的 `flagship`、再設目標）——不走整列取代，其他欄位與 `updated_at` 都不動。目標已是旗艦時不變。`--note` 不落欄，只在輸出回顯。
+- **一次看完**：`fleet coordinator show --squad bsr [--json]`。印旗艦（host/session、下一行 `隊長：<稱號>`，讀不到角色時是 `-`、登記 launcher、實際前景程式、喚醒能力）、旗艦主機的工具登入（codex／turso／wrangler 的版本與 `logged_in`；登記 launcher 是 codex 而登入未確認時加警告）、備援（沒設印 `-`）。這隊沒有旗艦時明說「此隊無旗艦」並列隊員。`--json` 是 script-facing 的最小契約：頂層與旗艦物件都有 `wake_capability`（`board-wake`／`notify-only`／`unknown`）與 `mismatch`，`backup` 是這隊設的備援（沒設是 `null`），旗艦物件的 `backup` 是實際會用的（沒設就是該列的 `notify`）；`captain_label` 是隊長稱號，讀不到角色時是 `null`。
 
 **喚醒能力**怎麼分（`show` 與 `--json` 共用）：實際程式是 claude 或 codex → 可喚醒（board wake 會打字進 pane；codex 的回執分級與備援見下面「板子訊息的叫醒」一節的 codex 一條）；實際是其他已知程式 → 僅通知、需人工喚醒，備援是 coordinator 的 `backup`、沒有就旗艦列的 `notify`；實際未知（沒程式、shell 在前景、或快照過舊）→ 尚無法確認，並附 snapshot 年齡。登記與實際同屬已知程式且不同就是「不符」（含登記 claude、實際 codex 與登記 codex、實際 claude 的反向情況；兩者都仍可喚醒，但照樣標不符——登記問題與喚醒能力是兩件事）。實際程式來自快照新增的平行欄位 `program`：`fleet push` 在回報主機上、只看該列 window 的 pane，把前景程序分類成 `claude`／`codex`／其他 comm（nvm 版 codex 的 comm 是 `node`，靠 exe/cmdline 含 `@openai/codex` 等標記認領；分類在本機完成、只存結果，不存原始 cmdline）。它不改變 `running` 的語意、主表與 sessions 列表的呈現；macOS 快照第一版判定不了時記 None。
 
@@ -735,7 +684,7 @@ $CC fleet coordinator items accept --squad "$SQUAD" --source jira --ref PROJ-123
 
 `fleet --json` 保留原有主機陣列。`coordinator show --json` 有警示時加 `flagship_warning`。
 
-**第一版不做**：Jira 不內建自動巡檢（見上「Jira 輪詢契約」，由 patron 排程以指令回報；AIB 已由 board wake 自動同步，見上「AIB 自動同步」）、守則不從 repo 自動同步（`set --file` 是人工發布點，hash 讓漂移可見）。codex 的板子叫醒（打字與回執）已做，見下面「板子訊息的叫醒」一節；卡住與開機叫醒仍只對 claude。
+卡住與開機叫醒只對 claude；codex 的板子叫醒（打字與回執）見下面「板子訊息的叫醒」一節。
 
 ### 實際狀態（程序層，`fleet sessions` 的 actual 欄）
 
@@ -1181,11 +1130,10 @@ WSL 只有在 **Windows 那邊**有 `wsl.exe` 在跑時才保住它的 VM；WSL 
 ## 不再提供的東西
 
 - **V2 導航地圖**（`scan`、`update`、`navigate`、`explore`、`track`、`cort-status`，與本機導覽統計
-  `claudecat usage`、`memory usage`）：做出來過，也寫進過 agent 的指示檔，但 30 天內 agent 呼叫 0 次
+  `claudecat usage`）：做出來過，也寫進過 agent 的指示檔，但 30 天內 agent 呼叫 0 次
   （當時的 `claudecat usage`），Claude Code 的 transcript 裡沒有任何一次呼叫；相關程式碼已隨 V3 移除
   （#5950）。最上層的這七個子命令（`scan`、`update`、`navigate`、`explore`、`track`、`cort-status`、
-  `usage`）現在一律被拒絕（`unrecognized subcommand`，exit 2）。`claudecat memory usage` 不再由
-  ClaudeCat 自己回答：它不是被拒絕，而是和其他 memory 子指令一樣原樣轉交給 cort。各機器上既有的 `usage.db`
+  `usage`）現在一律被拒絕（`unrecognized subcommand`，exit 2）。各機器上既有的 `usage.db`
   與 `projects/` 下的地圖檔是使用者資料，原樣留在原地：ClaudeCat 不再讀寫，也不會刪除。
   還留著舊指令的 skill 或指示檔，改掉即可。
 - **用量上傳與每日稽核**（`claudecat telemetry`、`cort-audit`、`findings`、`doctor`、`CORT-AUDIT.md`）：
@@ -1222,13 +1170,3 @@ claudecat fleet cort --target "$target" --skill "$skill" --apply "$repo"
 ```
 
 清單來自 fleet 快照，應與 `fleet hosts` 對照，未報過快照的主機要另查。預期睡眠的舊快照列為 pending-asleep，等醒來再做同一目標。`fleet cort` 的 exit 0 表示無醒著的主機未通過：pending-asleep 不算失敗，不會讓 exit code 變非零（嚴格模式不在此版，沒有把 pending-asleep 計為未完成的開關）。只有明確指定 --apply 才會在本機透過 build gate 跑該 checkout 的 install.sh。既有安裝由 cort_upgrade 處理。已符合時省略安裝。cort 版本只顯示八碼，因此另外核對來源完整 SHA 和兩份 skill。以有核准網路的環境在專案內執行，最後用 cort question list --open 唯讀驗證（要連得到共用資料）。ProbeFailed 僅代表本次探測未通過。結果與時間會寫入本機資料目錄的 cort-rollout.json，並用 fleet push 同步。若推送中斷，可重新 fleet push。已載入舊 skill 的 session 於下次重新載入時生效，不自動重啟。
-
-### 工單執行結束時自動回報
-
-```sh
-claudecat fleet coordinator items run --squad bsr --source aib:agent-portal-tpm \
-  --ref "$item" --to NUC --author bsrgpu --stage "$revision 後端測試" --next "交總管複審" \
-  -- claudecat gate run --kind test -- ./gradlew test
-```
-
-僅對已授權回報的開放工單使用。命令會在前景執行一次。請把 gate 放在雙橫線後，拒絕也能回報。階段、下一步、作者、工單編號及結束碼會送至指定看板，勿填敏感值。子命令參數和輸出不會自動上傳。會追加協調工單證據並讀回，保留原狀態與執行中被改過的下一步。已換人或已驗收時不追加。aib post --json 讀回相同內容才提供 id。任一回執失敗時，子命令成功則回 74，子命令失敗則保留其結束碼。先核對兩邊再單獨補回報，勿重跑工作。若工作程序連同本工具遭強制終止，須另查結果。這個命令不會替總管驗收。

@@ -2944,6 +2944,7 @@ pub fn check(kind: Kind) -> i32 {
             match deny_reason(&s, &cfg, kind, &Estimate::default(), is_timed(kind, &[])) {
                 Some(denial) => {
                     let _ = writeln!(io::stderr(), "{}", denial.message);
+                    say_what_next(kind, true);
                     record_path_deny("check", kind, &denial.reasons.join(","), denial.context(&s));
                     75
                 }
@@ -2959,6 +2960,20 @@ pub fn check(kind: Kind) -> i32 {
             warning(&e);
             0
         }
+    }
+}
+
+/// After a denial: how to queue here (`queue`), and which other machines have room.
+fn say_what_next(kind: Kind, queue: bool) {
+    if queue {
+        let _ = writeln!(
+            io::stderr(),
+            "gate: to queue it here, run it in the background as `claudecat gate run --kind {} --wait 10m -- <command>`; do not poll `gate check`",
+            kind.as_str()
+        );
+    }
+    if let Some(line) = crate::fleet_elsewhere::line(kind.checks_compilers()) {
+        let _ = writeln!(io::stderr(), "{line}");
     }
 }
 
@@ -3338,6 +3353,7 @@ pub fn run(kind: Kind, hold_load: Option<f64>, wait: Option<Duration>, command: 
                     wait.as_secs()
                 );
             }
+            say_what_next(kind, wait.is_none());
             return 75;
         }
         if !denied_before {

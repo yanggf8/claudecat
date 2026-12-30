@@ -38,6 +38,9 @@ impl Fixture {
             .env("CORT_BIN", self.temp.path().join("no-cort"))
             // no run pushes this machine's fleet row or leaves a `fleet push` behind
             .env("CLAUDECAT_FLEET_AUTOPUSH", "0")
+            .env_remove("CLAUDECAT_FLEET_URL")
+            .env_remove("CLAUDECAT_FLEET_TOKEN")
+            .env("CORT_MEMORY_DIR", "/nonexistent")
             .env("CLAUDECAT_PROC_ROOT", self.temp.path().join("proc"))
             .env("CLAUDECAT_GATE_DIR", self.temp.path().join("gate"))
             .env(

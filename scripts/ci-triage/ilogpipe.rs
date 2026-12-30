@@ -1,4 +1,4 @@
-//! Shared by the fleet CLI and the standalone CI driver. The caller constructs
+//! The judge of the CI triage. The caller constructs
 //! a closed vocabulary summary. Never forward arbitrary logs or judge prose.
 use serde::Deserialize;
 use std::{
