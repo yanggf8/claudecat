@@ -440,17 +440,70 @@ pub fn claude_files(
         return ClaudeFiles::default();
     };
     let cwd = cwd_of(&file, procs, pid);
+    files_say(&config, &file, cwd.as_deref(), now, stuck_secs)
+}
+
+/// The start of a process as macOS writes it in a pid file's `procStart`: `ps`'s `lstart` in
+/// UTC (`Thu Dec 24 09:42:03 2026`), with one space where that pads the day.
+fn start_date(secs: u64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = secs / 86400;
+    let (year, month, day) = crate::dates::civil_from_days(i64::try_from(days).unwrap_or(0));
+    let weekday = DAYS[usize::try_from(days % 7).unwrap_or(0)];
+    let month = MONTHS[usize::try_from(month - 1).unwrap_or(0).min(11)];
+    let (hh, mm, ss) = (secs % 86400 / 3600, secs % 3600 / 60, secs % 60);
+    format!("{weekday} {month} {day} {hh:02}:{mm:02}:{ss:02} {year}")
+}
+
+/// `claude_files` on macOS, where no process tree is read: of the claude `pid` that started at
+/// `start` (seconds since the epoch), from the files below `config`. A pid file whose
+/// `procStart` is not that very second is an earlier process's, or is written in a way this
+/// build does not know, and tells nothing.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn claude_files_by_date(
+    config: &Path,
+    pid: u32,
+    start: u64,
+    now: u64,
+    stuck_secs: u64,
+) -> ClaudeFiles {
+    let file = fs::read_to_string(config.join("sessions").join(format!("{pid}.json")))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(|file| {
+            let said = file.get("procStart").and_then(Value::as_str).unwrap_or("");
+            file.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
+                && said.split_whitespace().eq(start_date(start).split(' '))
+        });
+    let Some(file) = file else {
+        return ClaudeFiles::default();
+    };
+    let cwd = file.get("cwd").and_then(Value::as_str);
+    files_say(config, &file, cwd, now, stuck_secs)
+}
+
+/// What a claude's own pid file, and the transcript it names, say of it.
+fn files_say(
+    config: &Path,
+    file: &Value,
+    cwd: Option<&str>,
+    now: u64,
+    stuck_secs: u64,
+) -> ClaudeFiles {
     let transcript = file
         .get("sessionId")
         .and_then(Value::as_str)
-        .map(|id| transcript_path(&config, cwd.as_deref().unwrap_or_default(), id));
-    let told = health(cwd.as_deref(), &config, &file, now, stuck_secs);
+        .map(|id| transcript_path(config, cwd.unwrap_or_default(), id));
+    let told = health(cwd, config, file, now, stuck_secs);
     ClaudeFiles {
-        activity_at: activity_at(&file, transcript.as_deref()),
+        activity_at: activity_at(file, transcript.as_deref()),
         episode: told.as_ref().and_then(|h| h.episode.clone()),
         quota_resets_at: told.as_ref().and_then(|h| h.quota_resets_at),
         health: told.map(|h| h.name),
-        status: status_of(&file),
+        status: status_of(file),
     }
 }
 
@@ -692,6 +745,45 @@ pub fn undesired(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mac_claude_is_told_by_its_own_file_and_by_no_other() {
+        let start = 1_798_105_323; // Thu Dec 24 09:42:03 2026 UTC
+        assert_eq!(start_date(start), "Thu Dec 24 09:42:03 2026");
+        assert_eq!(start_date(1_796_808_065), "Wed Dec 9 09:21:05 2026");
+        let config = tempfile::tempdir().unwrap();
+        fs::create_dir_all(config.path().join("sessions")).unwrap();
+        let written = |date: &str, status: &str| {
+            let file = serde_json::json!({"pid": 7, "sessionId": "s", "cwd": "/w",
+                "procStart": date, "status": status, "statusUpdatedAt": 1_798_600_000_000_u64});
+            fs::write(config.path().join("sessions/7.json"), file.to_string()).unwrap();
+            claude_files_by_date(config.path(), 7, start, 1_798_600_100, 600)
+        };
+        let own = "Thu Dec 24 09:42:03 2026";
+        for (status, health) in [
+            ("busy", BUSY),
+            ("waiting", DIALOG),
+            ("idle", IDLE),
+            ("shell", IDLE_SHELLS),
+        ] {
+            let files = written(own, status);
+            assert_eq!(files.health.as_deref(), Some(health));
+            assert_eq!(files.activity_at, Some(rfc3339_utc(1_798_600_000)));
+        }
+        let new = written(own, "napping");
+        assert_eq!(unknown_status(&new), Some("napping".to_owned()));
+        // padded as `ps` pads it
+        assert_ne!(written("Thu Dec 24  09:42:03 2026", "busy").health, None);
+        // an earlier process of this pid, a start in another form, no file, half a file
+        for other in ["Thu Dec 24 09:42:04 2026", "12345", ""] {
+            assert_eq!(written(other, "busy"), ClaudeFiles::default());
+        }
+        let none = || claude_files_by_date(config.path(), 7, start, 0, 600);
+        fs::write(config.path().join("sessions/7.json"), "{\"pid\":7,").unwrap();
+        assert_eq!(none(), ClaudeFiles::default());
+        fs::remove_file(config.path().join("sessions/7.json")).unwrap();
+        assert_eq!(none(), ClaudeFiles::default());
+    }
     use crate::fleet_proc::{Fixed, Proc};
     use serde_json::json;
     use std::collections::BTreeMap;

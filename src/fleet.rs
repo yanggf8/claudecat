@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// One running `claude` process. Only these fields ever leave the machine.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Session {
     pub pid: u32,
     pub cwd: String,
@@ -21,6 +21,14 @@ pub struct Session {
     pub elapsed_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tmux: Option<String>,
+    /// What Claude Code's own files say of it (`fleet_actual::ClaudeFiles`), told on macOS alone
+    /// and there of a claude in a tmux pane: Linux tells it with the desired sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_unknown: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -439,6 +447,7 @@ fn scan_sessions_native_whole(uid: u32, sample_ms: u64) -> (Vec<Session>, bool) 
                 cpu_percent: (cpu * 10.0).round() / 10.0,
                 elapsed_secs: elapsed_secs(start, now),
                 tmux: None,
+                ..Session::default()
             }
         })
         .collect();
@@ -477,8 +486,62 @@ fn native_sessions_within(budget: &CollectBudget, tmux_program: &str) -> (Vec<Se
         let (ppids, map_whole) = mac::ppid_map_whole();
         let broken = tag_tmux_sessions(&mut sessions, &ppids, &panes);
         told = told && map_whole && !broken;
+        tell_health(&mut sessions, &ppids);
     }
     (sessions, told)
+}
+
+/// Whether `pid` runs below another of `claudes`: started by it as a tool, or its own helper.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn nested(pid: u32, claudes: &[u32], ppids: &BTreeMap<u32, u32>) -> bool {
+    let mut cur = pid;
+    // the cap ends a cycle in a corrupt table, as in `tmux_walk`
+    for _ in 0..64 {
+        match ppids.get(&cur) {
+            Some(&parent) if parent > 1 => cur = parent,
+            _ => return false,
+        }
+        if claudes.contains(&cur) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Put on each session in a tmux pane what Claude Code's own files say of it. No environment is
+/// read: a claude whose files are not below `~/.claude` is told nothing of. Nor is one that runs
+/// below another (`nested`): the outer one is the session's.
+#[cfg(target_os = "macos")]
+fn tell_health(sessions: &mut [Session], ppids: &BTreeMap<u32, u32>) {
+    let Some(home) = std::env::var_os("HOME").filter(|h| Path::new(h).is_absolute()) else {
+        return;
+    };
+    let config = Path::new(&home).join(".claude");
+    let stuck = crate::fleet_actual::stuck_compact_minutes(&|k| std::env::var(k).ok(), &|line| {
+        eprintln!("{line}")
+    });
+    let claudes: Vec<u32> = sessions.iter().map(|s| s.pid).collect();
+    for session in sessions
+        .iter_mut()
+        .filter(|s| s.tmux.is_some() && !nested(s.pid, &claudes, ppids))
+    {
+        // a process younger than the one the scan saw has taken its pid since
+        let Some(info) = crate::host_macos::proc_info(session.pid)
+            .filter(|p| elapsed_secs(p.start, unix_now_micros()) >= session.elapsed_secs)
+        else {
+            continue;
+        };
+        let files = crate::fleet_actual::claude_files_by_date(
+            &config,
+            session.pid,
+            info.start / 1_000_000,
+            crate::gate::unix_now(),
+            stuck.saturating_mul(60),
+        );
+        session.health_unknown = crate::fleet_actual::unknown_status(&files);
+        session.activity_at = files.activity_at;
+        session.health = files.health;
+    }
 }
 
 /// pid -> parent pid for every process under `root`.
@@ -566,6 +629,7 @@ pub fn scan_sessions(root: &Path, uid: u32, sample_ms: u64) -> Vec<Session> {
                 cpu_percent: (cpu * 10.0).round() / 10.0,
                 elapsed_secs: elapsed,
                 tmux: None,
+                ..Session::default()
             }
         })
         .collect()
@@ -1143,6 +1207,16 @@ mod tests {
         program
     }
 
+    #[test]
+    fn a_claude_below_another_is_nested_however_deep() {
+        let ppids = BTreeMap::from([(10, 1), (20, 10), (30, 20), (40, 30), (50, 60), (60, 50)]);
+        assert!(!nested(20, &[20, 40], &ppids));
+        assert!(nested(40, &[20, 40], &ppids));
+        // a parent that cannot be read, and a cycle
+        assert!(!nested(99, &[20], &ppids));
+        assert!(!nested(50, &[20], &ppids));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_hung_tmux_panes_is_killed_and_tells_no_panes() {
@@ -1390,6 +1464,7 @@ mod tests {
                 cpu_percent: 0.0,
                 elapsed_secs: 0,
                 tmux: None,
+                ..Session::default()
             },
             Session {
                 pid: 42,
@@ -1397,6 +1472,7 @@ mod tests {
                 cpu_percent: 0.0,
                 elapsed_secs: 0,
                 tmux: None,
+                ..Session::default()
             },
             Session {
                 pid: 44,
@@ -1404,6 +1480,7 @@ mod tests {
                 cpu_percent: 0.0,
                 elapsed_secs: 0,
                 tmux: None,
+                ..Session::default()
             },
         ];
         let all: BTreeMap<u32, u32> = [(30, 20), (20, 10), (42, 1)].into();

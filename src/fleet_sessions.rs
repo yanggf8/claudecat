@@ -2161,8 +2161,8 @@ fn cwd_matches_dir(cwd: &str, dir: &str) -> bool {
 /// a state that says nothing (`running: None`, as a snapshot that told of a session but not
 /// whether it runs does) where the pane list could not be read (`false`). `None` where the
 /// snapshot told no `panes_told` at all -- a build before it had the field, read as the
-/// platform that never tells, however its `sessions` read. HEALTH, ACTIVE, WAKE and FLAG stay
-/// untold: nothing here knows them.
+/// platform that never tells, however its `sessions` read. HEALTH and ACTIVE are the claude's
+/// own, where the build told them; WAKE and FLAG stay untold: nothing here knows them.
 fn mac_actual(
     snapshot: &crate::fleet::FleetSnapshot,
     session: &str,
@@ -2188,19 +2188,27 @@ fn mac_actual(
         .filter(|s| s.tmux.as_deref() == Some(session))
         .collect();
     // the one in the row's directory where one can be told, else the lowest pid
+    // of those, one whose own files were told before one of which nothing was: a claude below
+    // another, or its helper, is told nothing of
+    let first = |s: &&&crate::fleet::Session| {
+        (
+            s.health.is_none() && s.health_unknown.is_none() && s.activity_at.is_none(),
+            s.pid,
+        )
+    };
     let pick = below
         .iter()
         .filter(|s| dir.is_some_and(|d| cwd_matches_dir(&s.cwd, d)))
-        .min_by_key(|s| s.pid)
-        .or_else(|| below.iter().min_by_key(|s| s.pid));
+        .min_by_key(first)
+        .or_else(|| below.iter().min_by_key(first));
     if let Some(picked) = pick {
         return Some(ActualState {
             running: Some(true),
             pid: Some(picked.pid),
             pid_start: None,
-            activity_at: None,
-            health: None,
-            health_unknown: None,
+            activity_at: picked.activity_at.clone(),
+            health: picked.health.clone(),
+            health_unknown: picked.health_unknown.clone(),
             wake: None,
             flag: None,
             program: None,
@@ -5816,6 +5824,7 @@ mod tests {
             cpu_percent: 0.0,
             elapsed_secs: 0,
             tmux: tmux.map(str::to_owned),
+            ..Default::default()
         }
     }
 
@@ -6184,6 +6193,40 @@ mod tests {
     /// Several claudes below one Mac tmux session: the one in the row's directory is the row's,
     /// else the lowest pid -- and a matching claude is running even where the pane list is
     /// told not told (its `tmux` was told by a read list to be there at all).
+    /// What the picked claude's own files said is the row's, and a build that told none of it
+    /// leaves it untold.
+    #[test]
+    fn macos_tells_the_health_of_the_claude_it_picked() {
+        let mut busy = mac_session(200, "/Users/u/other", Some("bsr"));
+        busy.health = Some("busy".into());
+        let mut asked = mac_session(300, "/Users/u/work", Some("bsr"));
+        asked.health = Some("dialog".into());
+        asked.activity_at = Some("2026-12-30T05:00:00Z".into());
+        let row = a_mac_snapshot_told("mac", 5, Some(true), vec![busy, asked]);
+        let told = mac_actual(&row.snapshot, "bsr", Some("~/work"), "at").unwrap();
+        assert_eq!(told.pid, Some(300));
+        assert_eq!(told.health.as_deref(), Some("dialog"));
+        assert_eq!(told.activity_at.as_deref(), Some("2026-12-30T05:00:00Z"));
+
+        let helper = mac_session(100, "/Users/u/work", Some("bsr"));
+        let mut own = mac_session(300, "/Users/u/work", Some("bsr"));
+        own.health = Some("idle".into());
+        let row = a_mac_snapshot_told("mac", 5, Some(true), vec![helper, own]);
+        let told = mac_actual(&row.snapshot, "bsr", Some("~/work"), "at").unwrap();
+        assert_eq!(
+            (told.pid, told.health.as_deref()),
+            (Some(300), Some("idle"))
+        );
+
+        let old = r#"{"pid":7,"cwd":"/w","cpu_percent":0.0,"elapsed_secs":1,"tmux":"bsr"}"#;
+        let old: crate::fleet::Session = serde_json::from_str(old).unwrap();
+        // what is not told is not written: a Linux snapshot reads as it did
+        assert!(!serde_json::to_string(&old).unwrap().contains("health"));
+        let row = a_mac_snapshot_told("mac", 5, Some(true), vec![old]);
+        let told = mac_actual(&row.snapshot, "bsr", None, "at").unwrap();
+        assert_eq!((told.health, told.activity_at), (None, None));
+    }
+
     #[test]
     fn macos_picks_the_claude_in_the_rows_directory_else_the_lowest_pid() {
         // `a_row`'s directory as stored is `~/c/agent-portal-tpm`

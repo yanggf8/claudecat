@@ -4993,6 +4993,7 @@ fn sessions_listing_says_whether_a_mac_claude_runs_below_the_session() {
         cpu_percent: 0.0,
         elapsed_secs: 0,
         tmux: Some(tmux.to_owned()),
+        ..Session::default()
     };
     push_snapshot(&db, &mac("mac-in", Some(true), vec![session(777, "bsr")]));
     push_snapshot(&db, &mac("mac-out", Some(true), vec![]));

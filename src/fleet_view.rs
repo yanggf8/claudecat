@@ -1228,6 +1228,7 @@ mod tests {
             cpu_percent: cpu,
             elapsed_secs: 9,
             tmux: None,
+            ..Session::default()
         }
     }
 
