@@ -958,6 +958,10 @@ pub struct DesiredSession {
     /// `statusUpdatedAt` and its transcript's modification time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_at: Option<String>,
+    /// The id of that claude's conversation, from its pid file: what its notes in cort are kept
+    /// under. `None` where none runs, several run, or a build before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// busy, dialog, idle, compact-stuck or api-error, from Claude Code's own files of the
     /// claude there; `None` where none runs, several run, or it cannot be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1010,6 +1014,9 @@ pub struct UndesiredSession {
     pub running: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_at: Option<String>,
+    /// The conversation of this claude, as with `DesiredSession.session_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
     /// The claude's raw pid-file `status` where `health` cannot be told because the status is
@@ -3393,24 +3400,25 @@ pub fn desired_sessions(
                 };
                 crate::fleet_actual::pane_program(procs, &snapshot, &window_pids)
             });
-            let (running, pid, pid_start, activity_at, health, health_unknown, flag) = match actual
-            {
-                Some(told) => (
-                    Some(told.running),
-                    told.pid,
-                    told.pid_start,
-                    told.activity_at,
-                    told.health,
-                    told.health_unknown,
-                    match (&row, told.running) {
-                        (Some(_), false) if name == CLOSED => Some(CLOSED),
-                        (Some(row), false) if row.enabled => Some(DESIRED_NOT_RUNNING),
-                        (Some(row), true) if !row.enabled => Some(RUNNING_NOT_DESIRED),
-                        _ => None,
-                    },
-                ),
-                None => (None, None, None, None, None, None, None),
-            };
+            let (running, pid, pid_start, activity_at, session_id, health, health_unknown, flag) =
+                match actual {
+                    Some(told) => (
+                        Some(told.running),
+                        told.pid,
+                        told.pid_start,
+                        told.activity_at,
+                        told.session_id,
+                        told.health,
+                        told.health_unknown,
+                        match (&row, told.running) {
+                            (Some(_), false) if name == CLOSED => Some(CLOSED),
+                            (Some(row), false) if row.enabled => Some(DESIRED_NOT_RUNNING),
+                            (Some(row), true) if !row.enabled => Some(RUNNING_NOT_DESIRED),
+                            _ => None,
+                        },
+                    ),
+                    None => (None, None, None, None, None, None, None, None),
+                };
             // what the last ensure made of the stopped claude there, while its episode lasts
             let wake = row
                 .as_ref()
@@ -3444,6 +3452,7 @@ pub fn desired_sessions(
                 pid,
                 pid_start,
                 activity_at,
+                session_id,
                 health,
                 health_unknown,
                 wake,
@@ -8115,6 +8124,7 @@ mod tests {
                 cwd: Some(format!("{}/stray", h.home())),
                 running: true,
                 activity_at: Some(rfc3339_utc(h.now.get() - 90)),
+                session_id: None,
                 health: Some("dialog".to_owned()),
                 health_unknown: None,
                 flag: RUNNING_NOT_DESIRED.to_owned(),
@@ -8577,6 +8587,7 @@ mod tests {
             pid: None,
             pid_start: None,
             activity_at: None,
+            session_id: None,
             health: None,
             health_unknown: None,
             wake: None,
@@ -8988,6 +8999,7 @@ mod tests {
             pid: None,
             pid_start: None,
             activity_at: None,
+            session_id: None,
             health: None,
             health_unknown: None,
             wake: None,

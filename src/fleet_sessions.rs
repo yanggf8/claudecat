@@ -724,7 +724,7 @@ pub(crate) fn rows_of(result: &Value) -> &[Value] {
 /// the shape a local copy from before it has. `squad` and `flagship` (cells 13 and 14) are read when they are there
 /// and never make a row invalid: a squad that is not text is no squad, and a flagship that is
 /// not the integer 1 is none.
-fn read_session_row(row: &Value) -> Listed {
+pub(crate) fn read_session_row(row: &Value) -> Listed {
     const TEXT: [(usize, &str, bool); 9] = [
         (0, "host", false),
         (1, "session", false),
@@ -1989,6 +1989,9 @@ pub struct ActualState {
     pub pid_start: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_at: Option<String>,
+    /// The id of the conversation the claude there is in; `None` where several run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
     /// The raw pid-file `status` where `health` cannot be told because it is one the reporting
@@ -2012,6 +2015,11 @@ pub struct ActualState {
     /// The snapshot's `updated_at`: the moment everything above was told at.
     pub snapshot_at: String,
 }
+
+/// The `run_reason` of a line whose host never pushed a snapshot, and of one that snapshot has
+/// no word of: nothing is told, as against a report that could not be read.
+pub(crate) const NO_SNAPSHOT: &str = "no snapshot for this host";
+pub(crate) const NOT_IN_SNAPSHOT: &str = "no such session in the snapshot";
 
 /// What a line's host report says of whether its claude runs now. `running` and `not_running`
 /// are a fresh report's word; `stale` is an old report's, kept in `SessionsLine::last_seen`
@@ -2171,6 +2179,7 @@ fn mac_actual(
         pid: None,
         pid_start: None,
         activity_at: None,
+        session_id: None,
         health: None,
         health_unknown: None,
         wake: None,
@@ -2204,6 +2213,11 @@ fn mac_actual(
             pid: Some(picked.pid),
             pid_start: None,
             activity_at: picked.activity_at.clone(),
+            // of several conversations, which one is the session's cannot be told
+            session_id: match below.iter().filter(|s| s.session_id.is_some()).count() {
+                1 => picked.session_id.clone(),
+                _ => None,
+            },
             health: picked.health.clone(),
             health_unknown: picked.health_unknown.clone(),
             wake: None,
@@ -2254,6 +2268,7 @@ pub fn sessions_lines(
                 pid: d.pid,
                 pid_start: d.pid_start,
                 activity_at: d.activity_at.clone(),
+                session_id: d.session_id.clone(),
                 health: d.health.clone(),
                 health_unknown: d
                     .health_unknown
@@ -2268,7 +2283,7 @@ pub fn sessions_lines(
                 let reason = if snapshots.is_none() {
                     "snapshots unreadable"
                 } else {
-                    "no snapshot for this host"
+                    NO_SNAPSHOT
                 };
                 return SessionsLine::from_row(
                     r.clone(),
@@ -2360,7 +2375,7 @@ pub fn sessions_lines(
                 ) {
                     (None, Some(error)) => error.clone(),
                     (None, None) => "the snapshot told nothing of its desired sessions".to_owned(),
-                    _ => "no such session in the snapshot".to_owned(),
+                    _ => NOT_IN_SNAPSHOT.to_owned(),
                 };
                 return SessionsLine::from_row(
                     r.clone(),
@@ -2417,6 +2432,7 @@ pub fn sessions_lines(
                         pid: Some(u.pid),
                         pid_start: None,
                         activity_at: u.activity_at.clone(),
+                        session_id: u.session_id.clone(),
                         health: u.health.clone(),
                         health_unknown: u
                             .health_unknown
@@ -5127,6 +5143,7 @@ mod tests {
         let (lines, _) = sessions_lines(&[a_row("nuc", "bsr", None)], None, LISTING_NOW, 30 * 60);
         let actual = |line: &mut SessionsLine, health: &str, wake: Option<&str>, flag: &str| {
             line.actual = Some(ActualState {
+                session_id: None,
                 health: Some(health.into()),
                 wake: wake.map(str::to_owned),
                 flag: Some(flag.into()).filter(|f: &String| !f.is_empty()),
@@ -5352,6 +5369,7 @@ mod tests {
             activity_at: running
                 .filter(|r| *r)
                 .map(|_| "2026-11-20T10:10:02Z".to_owned()),
+            session_id: None,
             health: health.map(str::to_owned),
             health_unknown: None,
             wake: None,
@@ -5377,6 +5395,7 @@ mod tests {
             cwd: Some("/home/u/stray".to_owned()),
             running: true,
             activity_at: None,
+            session_id: None,
             health: None,
             health_unknown: None,
             flag: "running-not-desired".to_owned(),
@@ -5468,6 +5487,7 @@ mod tests {
                     cwd: Some("/home/u/stray".to_owned()),
                     running: true,
                     activity_at: Some("2026-11-20T10:00:00Z".to_owned()),
+                    session_id: None,
                     health: Some("idle".to_owned()),
                     health_unknown: None,
                     flag: "running-not-desired".to_owned(),
@@ -5518,6 +5538,7 @@ mod tests {
             pid: None,
             pid_start: None,
             activity_at: None,
+            session_id: None,
             health: None,
             health_unknown: None,
             wake: None,
@@ -5592,6 +5613,7 @@ mod tests {
             cwd: Some("/home/u/bsr".to_owned()),
             running: true,
             activity_at: Some("2026-11-20T10:00:00Z".to_owned()),
+            session_id: None,
             health: Some("idle".to_owned()),
             health_unknown: None,
             flag: "running-not-desired".to_owned(),
@@ -5655,6 +5677,7 @@ mod tests {
                     cwd: Some("/home/u/stray".to_owned()),
                     running: true,
                     activity_at: Some("2026-11-20T10:00:00Z".to_owned()),
+                    session_id: None,
                     health: Some("compact-stuck".to_owned()),
                     health_unknown: None,
                     flag: "running-not-desired".to_owned(),
@@ -5859,6 +5882,7 @@ mod tests {
                     cwd: None,
                     running: true,
                     activity_at: None,
+                    session_id: None,
                     health: None,
                     health_unknown: None,
                     flag: "running-not-desired".to_owned(),
@@ -6199,11 +6223,18 @@ mod tests {
         let mut asked = mac_session(300, "/Users/u/work", Some("bsr"));
         asked.health = Some("dialog".into());
         asked.activity_at = Some("2026-12-30T05:00:00Z".into());
+        asked.session_id = Some("one".into());
+        let mut both = vec![busy.clone(), asked.clone()];
+        both[0].session_id = Some("two".into());
         let row = a_mac_snapshot_told("mac", 5, Some(true), vec![busy, asked]);
         let told = mac_actual(&row.snapshot, "bsr", Some("~/work"), "at").unwrap();
         assert_eq!(told.pid, Some(300));
         assert_eq!(told.health.as_deref(), Some("dialog"));
         assert_eq!(told.activity_at.as_deref(), Some("2026-12-30T05:00:00Z"));
+        assert_eq!(told.session_id.as_deref(), Some("one"));
+        let row = a_mac_snapshot_told("mac", 5, Some(true), both);
+        let told = mac_actual(&row.snapshot, "bsr", Some("~/work"), "at").unwrap();
+        assert_eq!(told.session_id, None, "two conversations below the session");
 
         let helper = mac_session(100, "/Users/u/work", Some("bsr"));
         let mut own = mac_session(300, "/Users/u/work", Some("bsr"));
@@ -6501,6 +6532,7 @@ mod tests {
                 cwd: None,
                 running: true,
                 activity_at: None,
+                session_id: None,
                 health: None,
                 health_unknown: None,
                 flag: "running-not-desired".to_owned(),
@@ -6579,6 +6611,7 @@ mod tests {
             cwd: Some("/srv/stray".to_owned()),
             running: true,
             activity_at: None,
+            session_id: None,
             health: Some(crate::fleet_actual::IDLE_SHELLS.to_owned()),
             health_unknown: None,
             flag: "running-not-desired".to_owned(),
@@ -6611,6 +6644,7 @@ mod tests {
             cwd: Some("/srv/stray".to_owned()),
             running: true,
             activity_at: None,
+            session_id: None,
             health: None,
             health_unknown: Some("frobnicate".to_owned()),
             flag: "running-not-desired".to_owned(),
@@ -7233,6 +7267,7 @@ mod tests {
             cwd: Some("/srv/stray".to_owned()),
             running: true,
             activity_at: None,
+            session_id: None,
             health: None,
             health_unknown: None,
             flag: "running-not-desired".to_owned(),

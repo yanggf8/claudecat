@@ -13,7 +13,7 @@ use std::{
 };
 use work::Work;
 
-mod work;
+pub(crate) mod work;
 
 #[derive(clap::Subcommand)]
 pub(super) enum Action {

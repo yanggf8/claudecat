@@ -576,10 +576,15 @@ pub(crate) fn summaries(limit: fn() -> u64) -> Result<Vec<Summary>, String> {
 /// fails outright would prevent nothing. This is not `CLAUDECAT_FLEET_STALE_MIN`, which only
 /// `fleet pick` reads (there, a silent host is listed after the fresh ones).
 pub(crate) fn report_stale_limit_secs() -> u64 {
-    let default = crate::fleet_settings::DEFAULT_REPORT_STALE_MIN;
-    match with_store("report stale", |s| {
+    report_stale_secs(with_store("report stale", |s| {
         s.setting(crate::fleet_settings::REPORT_STALE_MIN)
-    }) {
+    }))
+}
+
+/// `report_stale_limit_secs` of the setting as it was read.
+pub(crate) fn report_stale_secs(setting: Result<Option<String>, String>) -> u64 {
+    let default = crate::fleet_settings::DEFAULT_REPORT_STALE_MIN;
+    match setting {
         Ok(Some(value)) => match crate::fleet_settings::parse_report_stale_min(&value) {
             Some(minutes) => minutes.saturating_mul(60),
             None => {

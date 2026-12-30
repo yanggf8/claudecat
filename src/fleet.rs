@@ -25,6 +25,9 @@ pub struct Session {
     /// and there of a claude in a tmux pane: Linux tells it with the desired sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_at: Option<String>,
+    /// The id of its conversation, told as `activity_at` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -540,6 +543,7 @@ fn tell_health(sessions: &mut [Session], ppids: &BTreeMap<u32, u32>) {
         );
         session.health_unknown = crate::fleet_actual::unknown_status(&files);
         session.activity_at = files.activity_at;
+        session.session_id = files.session_id;
         session.health = files.health;
     }
 }

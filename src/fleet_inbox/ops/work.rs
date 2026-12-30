@@ -1,6 +1,7 @@
 //! What `status` knows about the work of each row: the marked dispatches `llm4cc` lists, the text
 //! dispatches the patrol is waiting on and those it escalated. It only reads. A number whose
-//! source cannot be read is `None`, never 0, and no message text is read into anything.
+//! source cannot be read is `None`, never 0, and `status` shows no message text. `fleet peek` reads
+//! the marked dispatches here too.
 use super::{select, Scope};
 use crate::fleet_dispatch::{text_jobs, timeout, TextJob};
 use crate::fleet_sessions::{is_aib_name, parse_wake_on, Listed};
@@ -16,25 +17,33 @@ const CHUNK: usize = 32;
 /// Bound of all the `dispatch list` calls of one `status`.
 const DEADLINE: Duration = Duration::from_secs(20);
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Debug, Serialize)]
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum State {
+pub(crate) enum State {
     Open,
     Accepted,
     Done,
     Cancelled,
 }
-#[derive(Deserialize)]
-struct Item {
-    board: String,
-    id: u64,
+/// A marked dispatch. The moments are the board's, in milliseconds.
+#[derive(Deserialize, Serialize, Clone)]
+pub(crate) struct Item {
+    pub board: String,
+    pub id: u64,
     #[serde(rename = "for")]
     each: Option<String>,
     to: Vec<String>,
-    state: State,
+    pub state: State,
     assignee: Option<String>,
-    marked_at: u64,
-    accepted_at: Option<u64>,
+    pub marked_at: u64,
+    pub accepted_at: Option<u64>,
+    /// The fields from here on are for `fleet peek` alone: `status` shows no message text.
+    pub author: Option<String>,
+    pub title: Option<String>,
+    pub eta_due_at: Option<u64>,
+    /// Waits for the supervisor to approve this, since then.
+    pub held_for: Option<String>,
+    pub held_at: Option<u64>,
 }
 #[derive(Deserialize)]
 struct Reply {
@@ -67,8 +76,9 @@ impl Item {
     }
 }
 
-/// `llm4cc board dispatch list` over `names`; `Err` is the word of `dispatch` for why not.
-fn list(names: &[String], all: bool) -> Result<Vec<Item>, &'static str> {
+/// `llm4cc board dispatch list` over `names`, and whether a reply was cut; `Err` is the word of
+/// `dispatch` for why not.
+fn list(names: &[String], all: bool) -> Result<(Vec<Item>, bool), &'static str> {
     let llm = Scope::llm().map_err(|_| "unavailable")?;
     let limit = std::env::var("CLAUDECAT_DISPATCH_LIST_TIMEOUT_MS")
         .ok()
@@ -77,6 +87,7 @@ fn list(names: &[String], all: bool) -> Result<Vec<Item>, &'static str> {
         .map_or(DEADLINE, Duration::from_millis);
     let deadline = Instant::now() + limit;
     let mut items = BTreeMap::new();
+    let mut cut = false;
     for chunk in names.chunks(CHUNK) {
         let to = chunk.join(",");
         let mut args = vec!["board", "dispatch", "list", "--all-boards", "--to", &to];
@@ -99,9 +110,7 @@ fn list(names: &[String], all: bool) -> Result<Vec<Item>, &'static str> {
             _ => return Err("unavailable"),
         };
         let reply: Reply = serde_json::from_slice(&bytes).map_err(|_| "unavailable")?;
-        if reply.truncated {
-            return Err("truncated");
-        }
+        cut |= reply.truncated;
         for item in reply.dispatches {
             // names reach the output, so they are held to what the board takes as a name
             if [
@@ -118,7 +127,32 @@ fn list(names: &[String], all: bool) -> Result<Vec<Item>, &'static str> {
             items.insert((item.board.clone(), item.id, item.each.clone()), item);
         }
     }
-    Ok(items.into_values().collect())
+    Ok((items.into_values().collect(), cut))
+}
+
+/// The open and accepted dispatches of each session of `asked`, a session being the names it has
+/// on the board, and whether the list was cut; `everyone` is the names of every session.
+pub(crate) fn in_hand(
+    asked: &[Vec<String>],
+    everyone: &[String],
+) -> Result<(Vec<Vec<Item>>, bool), &'static str> {
+    let mut seen = BTreeSet::new();
+    let names: Vec<String> = asked
+        .iter()
+        .flatten()
+        .filter(|n| seen.insert(n.to_ascii_lowercase()))
+        .cloned()
+        .collect();
+    let (items, cut) = list(&names, false)?;
+    let of = |mine: &Vec<String>| {
+        items
+            .iter()
+            .filter(|i| matches!(i.state, State::Open | State::Accepted))
+            .filter(|i| i.belongs(mine, everyone))
+            .cloned()
+            .collect()
+    };
+    Ok((asked.iter().map(of).collect(), cut))
 }
 
 /// An escalation no reply has closed.
@@ -294,7 +328,15 @@ impl<'a> Work<'a> {
             unresolved,
             names,
             everyone,
-            items: list(&asked, all),
+            items: list(&asked, all).and_then(
+                |(items, cut)| {
+                    if cut {
+                        Err("truncated")
+                    } else {
+                        Ok(items)
+                    }
+                },
+            ),
             jobs,
             escalations,
             timeout,

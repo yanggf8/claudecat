@@ -14,7 +14,8 @@ use crate::fleet_store::{
 
 pub const CREATE_SETTINGS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)";
 const UPSERT_SETTING_SQL: &str = "INSERT INTO claudecat_fleet_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at";
-const SELECT_SETTING_SQL: &str = "SELECT value FROM claudecat_fleet_settings WHERE key = ?";
+pub(crate) const SELECT_SETTING_SQL: &str =
+    "SELECT value FROM claudecat_fleet_settings WHERE key = ?";
 const DELETE_SETTING_SQL: &str = "DELETE FROM claudecat_fleet_settings WHERE key = ?";
 /// Every scheduled-wake setting: one key per host, `wake_timer:<host>`. The row's
 /// `updated_at` rides along (the patrol's missed-start judgement reads when the setting

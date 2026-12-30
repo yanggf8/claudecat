@@ -4898,6 +4898,7 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
                 pid: Some(4242),
                 pid_start: None,
                 activity_at: Some(rfc3339_utc(at - 300)),
+                session_id: None,
                 health: Some("busy".to_owned()),
                 health_unknown: None,
                 wake: None,
@@ -4912,6 +4913,7 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
                 cwd: Some("/srv/stray".to_owned()),
                 running: true,
                 activity_at: Some(rfc3339_utc(at - 660)),
+                session_id: None,
                 health: Some("compact-stuck".to_owned()),
                 health_unknown: None,
                 flag: "running-not-desired".to_owned(),
@@ -4935,6 +4937,7 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
                 pid: None,
                 pid_start: None,
                 activity_at: None,
+                session_id: None,
                 health: None,
                 health_unknown: None,
                 wake: None,
@@ -5637,6 +5640,7 @@ fn a_silent_hosts_old_report_is_stale_until_the_limit_is_raised() {
                 pid: Some(4242),
                 pid_start: None,
                 activity_at: Some(rfc3339_utc(at - 10_900)),
+                session_id: None,
                 health: Some("busy".to_owned()),
                 health_unknown: None,
                 wake: None,
@@ -5651,6 +5655,7 @@ fn a_silent_hosts_old_report_is_stale_until_the_limit_is_raised() {
                 cwd: Some("/srv/stray".to_owned()),
                 running: true,
                 activity_at: None,
+                session_id: None,
                 health: Some("idle".to_owned()),
                 health_unknown: None,
                 flag: "running-not-desired".to_owned(),
@@ -5761,6 +5766,7 @@ fn an_unreadable_stale_limit_falls_back_to_the_default_with_one_line() {
                 pid: Some(4242),
                 pid_start: None,
                 activity_at: None,
+                session_id: None,
                 health: None,
                 health_unknown: None,
                 wake: None,
@@ -15530,6 +15536,7 @@ fn sessions_listing_marks_a_running_claude_that_needs_a_restart_for_its_aib_name
             pid: Some(*pid),
             pid_start: *pid_start,
             activity_at: None,
+            session_id: None,
             health: None,
             health_unknown: None,
             wake: None,
@@ -15843,6 +15850,7 @@ fn push_program_snapshot(db: &Sqlited, host: &str, program: &str, codex_logged_i
         pid: None,
         pid_start: None,
         activity_at: None,
+        session_id: None,
         health: None,
         health_unknown: None,
         wake: None,
@@ -22426,6 +22434,10 @@ fn bad_owner_is_usage_exit_2() {
     for args in [
         &["fleet", "join", "--as", "foo"][..],
         &["fleet", "whoami", "--as", "foo"],
+        &["fleet", "peek", "--as", "foo"],
+        // one session or one squad
+        &["fleet", "peek"],
+        &["fleet", "peek", "--as", "h/s", "--squad", "q"],
         &[
             "fleet",
             "project",
@@ -23169,4 +23181,251 @@ fn watch_prints_the_page_with_what_could_not_be_read() {
     );
     // not a terminal, and not asked for one page
     assert_eq!(watch(&[]).status.code(), Some(1));
+}
+
+// ---- `fleet peek` ---------------------------------------------------------------------------
+
+const DOER: &str = "3925cdfc-68cf-44b7-ad23-77d0764802f7";
+const QUIET: &str = "989b465e-8cfc-4901-a72c-d4daabf7d0a3";
+const FAR: &str = "cb8d97e3-e611-4542-8c08-82a292860a1e";
+
+/// Records how it was asked; answers `cort-reply` and ends with the code in `cort-exit`.
+const PEEK_CORT: &str = r#"#!/bin/sh
+echo "$*" >> "$HOME/cort-calls"
+cat "$HOME/cort-reply"
+exit "$(cat "$HOME/cort-exit" 2>/dev/null || echo 0)"
+"#;
+
+/// Squad `bsr`: `doer` runs, with a note and dispatches; `quiet` runs and wrote no note; `old` is
+/// told by a build without conversation ids; `far` is on a machine that went silent 3 hours ago.
+/// `other` is in no squad.
+fn peek_rig() -> PatrolRig {
+    let rig = list_rig();
+    write_program(&rig.path_of("bin/fake-cort-notes"), PEEK_CORT);
+    write_program(
+        &rig.path_of("bin/tmux"),
+        "#!/bin/sh\necho \"$*\" >> \"$HOME/tmux-calls\"\nexit 1\n",
+    );
+    for (host, session, extra) in [
+        ("gpu", "doer", &["--squad", "bsr", "--aib-alias", "Do"][..]),
+        ("gpu", "quiet", &["--squad", "bsr"]),
+        ("gpu", "old", &["--squad", "bsr"]),
+        ("far", "far", &["--squad", "bsr"]),
+        ("gpu", "other", &[]),
+    ] {
+        register(&rig, host, session, extra);
+    }
+    let at = now();
+    let running = |session: &str, id: Option<&str>| {
+        let mut told = json!({"session": session, "enabled": true, "state": "ok",
+            "running": true, "pid": 42, "health": "busy",
+            "activity_at": claudecat::fleet::rfc3339_utc(at - 300)});
+        if let Some(id) = id {
+            told["session_id"] = json!(id);
+        }
+        serde_json::from_value(told).unwrap()
+    };
+    let here = vec![
+        running("doer", Some(DOER)),
+        running("quiet", Some(QUIET)),
+        running("old", None),
+    ];
+    push_snapshot(&rig.db, &pushed_snapshot(at, "gpu", 120, here, vec![]));
+    let far = vec![running("far", Some(FAR))];
+    push_snapshot(&rig.db, &pushed_snapshot(at, "far", 3 * 3600, far, vec![]));
+    let note = |id: &str, doing: &str| {
+        json!({"session": id, "found": true, "doing": doing, "next": "run the tests",
+            "written_at": claudecat::fleet::rfc3339_utc(at - 1200), "waiting": ["the owner"]})
+    };
+    cort_says(
+        &rig,
+        &json!({"read_at": claudecat::fleet::rfc3339_utc(at), "notes": [
+            note(DOER, "peek\u{1b}[2J"), {"session": QUIET, "found": false}, note(FAR, "x")
+        ]}),
+        0,
+    );
+    let mut taken = marked(12, &["Do"], None, "accepted", Some("doer"));
+    taken["eta_due_at"] = json!((at + 600) * 1000);
+    let mut held = marked(13, &["doer"], None, "accepted", Some("doer"));
+    held["held_for"] = json!("the deploy");
+    held["held_at"] = json!((at - 60) * 1000);
+    reply(&rig, vec![taken, held]);
+    rig.db.ran.lock().unwrap().clear();
+    rig
+}
+
+fn cort_says(rig: &PatrolRig, answer: &Value, exit: i32) {
+    std::fs::write(rig.path_of("cort-reply"), answer.to_string()).unwrap();
+    std::fs::write(rig.path_of("cort-exit"), exit.to_string()).unwrap();
+}
+
+fn peek(rig: &PatrolRig, args: &[&str]) -> (i32, String, String) {
+    let o = rig
+        .command(&rig.db.stub.url, &[&["fleet", "peek"], args].concat())
+        .env("CORT_BIN", rig.path_of("bin/fake-cort-notes"))
+        .output()
+        .unwrap();
+    (code(&o), text(&o.stdout), text(&o.stderr))
+}
+
+fn peek_json(rig: &PatrolRig, args: &[&str]) -> Vec<Value> {
+    let (rc, out, err) = peek(rig, &[args, &["--json"]].concat());
+    assert_eq!(rc, 0, "{err}");
+    serde_json::from_str(&out).unwrap()
+}
+
+#[test]
+fn peek_tells_state_note_and_dispatches_and_only_reads() {
+    let rig = peek_rig();
+    let (rc, out, err) = peek(&rig, &["--as", "gpu/doer"]);
+    assert_eq!((rc, err.as_str()), (0, ""), "{out}");
+    for said in [
+        "gpu/doer（小隊 bsr）\n",
+        "狀態：在跑，busy，最後活動 ",
+        "自己寫的：在做 peek\\u{1b}[2J；下一步 run the tests；在等 the owner（",
+        "手上的派工：2 件\n",
+        "work #12 進行中 ",
+        "work #13 等核准 the deploy（已等 ",
+    ] {
+        assert!(out.contains(said), "no {said:?} in {out}");
+    }
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    let told = &peek_json(&rig, &["--as", "gpu/doer"])[0];
+    assert_eq!(told["state"]["actual"]["session_id"], DOER);
+    assert_eq!(told["note"]["session_id"], DOER);
+    for part in ["state", "note", "dispatches"] {
+        assert_eq!(told[part]["read"], "ok", "{told}");
+        assert!(told[part]["at"].is_string(), "{told}");
+    }
+    assert_eq!(told["dispatches"]["items"].as_array().unwrap().len(), 2);
+
+    // the squad: all its sessions and no other, each source asked once
+    std::fs::remove_file(rig.path_of("calls")).unwrap();
+    std::fs::remove_file(rig.path_of("cort-calls")).unwrap();
+    let squad = peek_json(&rig, &["--squad", "bsr"]);
+    assert_eq!(squad.len(), 4, "{squad:?}");
+    let read = |session: &str, part: &str| {
+        let host = if session == "far" { "far" } else { "gpu" };
+        row_of(&squad, host, session)[part]["read"].clone()
+    };
+    assert_eq!(read("quiet", "note"), "none");
+    assert_eq!(read("quiet", "dispatches"), "none");
+    assert_eq!(
+        read("old", "state"),
+        "ok",
+        "a snapshot without the id reads"
+    );
+    assert_eq!(read("old", "note"), "unreadable");
+    let calls = std::fs::read_to_string(rig.path_of("calls")).unwrap();
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+    let asked = calls
+        .trim()
+        .strip_prefix("board dispatch list --all-boards --to ")
+        .and_then(|rest| rest.strip_suffix(" --json"))
+        .unwrap_or_else(|| panic!("{calls}"));
+    let mut asked: Vec<&str> = asked.split(',').collect();
+    asked.sort_unstable();
+    assert_eq!(asked, ["Do", "doer", "far", "old", "quiet"]);
+    assert_eq!(
+        std::fs::read_to_string(rig.path_of("cort-calls")).unwrap(),
+        format!("handoff note --session {DOER} --session {QUIET} --session {FAR} -f json\n")
+    );
+
+    // nothing but SELECTs, and no pane or machine was gone to
+    let ran = rig.db.ran.lock().unwrap().clone();
+    assert!(!ran.is_empty());
+    assert!(ran.iter().all(|sql| sql.starts_with("SELECT ")), "{ran:?}");
+    assert!(!rig.path_of("tmux-calls").exists());
+    assert!(rig.ssh_calls().is_empty());
+}
+
+#[test]
+fn peek_says_a_stale_snapshot_is_stale() {
+    let rig = peek_rig();
+    let (rc, out, _) = peek(&rig, &["--as", "far/far"]);
+    assert_eq!(rc, 0);
+    assert!(out.contains("狀態：快照過舊（3 時"), "{out}");
+    assert!(out.contains("現在怎樣不知道；那時在跑"), "{out}");
+    assert!(out.contains("舊快照裡的那個對話"), "{out}");
+    let told = &peek_json(&rig, &["--as", "far/far"])[0];
+    assert_eq!(told["state"]["read"], "stale");
+    assert_eq!(told["state"]["actual"], Value::Null);
+    assert_eq!(told["state"]["last_seen"]["running"], true);
+    assert_eq!(told["note"]["read"], "stale");
+}
+
+#[test]
+fn peek_tells_no_answer_from_nothing_and_a_broken_source_hides_no_other() {
+    let rig = peek_rig();
+    let reads = |rig: &PatrolRig| {
+        let told = peek_json(rig, &["--as", "gpu/doer"]).remove(0);
+        let read = |part: &str| told[part]["read"].as_str().unwrap().to_owned();
+        (
+            read("state"),
+            read("note"),
+            told["note"]["reason"].as_str().unwrap_or("").to_owned(),
+            read("dispatches"),
+        )
+    };
+    let note = |read: &str, why: &str| {
+        (
+            "ok".to_owned(),
+            read.to_owned(),
+            why.to_owned(),
+            "ok".to_owned(),
+        )
+    };
+    cort_says(
+        &rig,
+        &json!({"notes": [{"session": DOER, "found": false}]}),
+        0,
+    );
+    assert_eq!(
+        reads(&rig),
+        note("none", "沒寫過、已清掉，或那個對話已正常結束")
+    );
+    cort_says(&rig, &json!({"error": "unknown_command"}), 1);
+    assert_eq!(
+        reads(&rig),
+        note("unreadable", "這台的 cort 還沒有這個指令")
+    );
+    cort_says(&rig, &json!({"error": "database"}), 1);
+    assert_eq!(reads(&rig), note("unreadable", "cort 失敗（結束碼 1）"));
+    // an answer that leaves the conversation out says nothing of it
+    cort_says(&rig, &json!({"notes": []}), 0);
+    assert_eq!(reads(&rig), note("unreadable", "cort 沒有回答這個對話"));
+
+    // a list that was cut is not the whole of it, even with nothing on it
+    std::fs::write(
+        rig.path_of("reply"),
+        json!({"truncated": true, "dispatches": []}).to_string(),
+    )
+    .unwrap();
+    let (rc, out, _) = peek(&rig, &["--as", "gpu/doer"]);
+    assert_eq!(rc, 0);
+    assert!(out.contains("0 件，看板只給了一部分"), "{out}");
+    std::fs::write(rig.path_of("exit"), "3").unwrap();
+    let (rc, out, _) = peek(&rig, &["--as", "gpu/doer"]);
+    assert_eq!(rc, 0);
+    assert!(out.contains("手上的派工：讀不到（"), "{out}");
+    assert!(out.contains("狀態：在跑，busy"), "{out}");
+}
+
+#[test]
+fn peek_of_no_session_or_no_database_exits_1() {
+    let rig = peek_rig();
+    for args in [["--as", "gpu/nobody"], ["--squad", "none"]] {
+        let (rc, out, err) = peek(&rig, &args);
+        assert_eq!((rc, out.as_str()), (1, ""), "{err}");
+        assert!(err.contains("沒有"), "{err}");
+    }
+    // the snapshots alone gone: the rest is told, and the exit code says it
+    exec(&rig.db, "DROP TABLE claudecat_fleet");
+    let (rc, out, err) = peek(&rig, &["--as", "gpu/doer"]);
+    assert_eq!(rc, 1, "{err}");
+    assert!(out.contains("狀態：讀不到（"), "{out}");
+    assert!(out.contains("手上的派工：2 件"), "{out}");
+    let down = stub(vec![], 500);
+    let o = run(&down, &["fleet", "peek", "--as", "gpu/doer"]);
+    assert_eq!((code(&o), text(&o.stdout).as_str()), (1, ""));
 }

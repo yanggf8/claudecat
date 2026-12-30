@@ -229,7 +229,7 @@ fn wrapped(head: &str, items: &[String], width: usize) -> Vec<Line> {
 }
 
 /// Seconds in words: minutes at least, as nobody plans by seconds.
-fn span(secs: u64) -> String {
+pub(crate) fn span(secs: u64) -> String {
     let minutes = secs.div_ceil(60);
     match (minutes / 60, minutes % 60) {
         (0, m) => format!("{m} 分"),

@@ -740,6 +740,32 @@ pub(crate) fn missing_column(error: &str) -> bool {
     error.contains("no such column") || error.contains("has no column named")
 }
 
+/// The snapshots in the result of `SELECT_SQL`.
+pub(crate) fn snapshot_rows(result: &Value) -> Vec<Row> {
+    let rows = result["response"]["result"]["rows"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let cell = |row: &Value, i: usize| row[i]["value"].as_str().map(str::to_owned);
+    let mut out = Vec::new();
+    for row in &rows {
+        let (Some(host), Some(updated_at), Some(payload)) =
+            (cell(row, 0), cell(row, 1), cell(row, 2))
+        else {
+            continue;
+        };
+        // A row this version cannot read (older or newer schema) is skipped, not fatal.
+        if let Ok(snapshot) = serde_json::from_str::<FleetSnapshot>(&payload) {
+            out.push(Row {
+                host,
+                updated_at,
+                snapshot,
+            });
+        }
+    }
+    out
+}
+
 impl<H: Http> Store<'_, H> {
     /// Send `statements` (plus a close) in one pipeline call; returns one result per statement.
     pub(crate) fn pipeline(&self, statements: Vec<Value>) -> Result<Vec<Value>, String> {
@@ -863,28 +889,7 @@ impl<H: Http> Store<'_, H> {
 
     pub fn list(&self) -> Result<Vec<Row>, String> {
         let results = self.pipeline(vec![execute(CREATE_SQL), select_request()])?;
-        let rows = results[1]["response"]["result"]["rows"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let cell = |row: &Value, i: usize| row[i]["value"].as_str().map(str::to_owned);
-        let mut out = Vec::new();
-        for row in &rows {
-            let (Some(host), Some(updated_at), Some(payload)) =
-                (cell(row, 0), cell(row, 1), cell(row, 2))
-            else {
-                continue;
-            };
-            // A row this version cannot read (older or newer schema) is skipped, not fatal.
-            if let Ok(snapshot) = serde_json::from_str::<FleetSnapshot>(&payload) {
-                out.push(Row {
-                    host,
-                    updated_at,
-                    snapshot,
-                });
-            }
-        }
-        Ok(out)
+        Ok(snapshot_rows(&results[1]))
     }
 
     /// Send `statements` (a `CREATE` and the one statement that needs the new columns of

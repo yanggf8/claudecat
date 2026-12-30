@@ -9,7 +9,7 @@ use std::time::Duration;
 
 mod ops;
 pub use ops::Pulse;
-pub(crate) use ops::{board_check, snapshot};
+pub(crate) use ops::{board_check, snapshot, work};
 pub(crate) mod route;
 
 #[derive(clap::Args)]
@@ -117,7 +117,7 @@ fn merge(names: &mut Vec<String>, csv: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn names(row: &Listed) -> Result<Vec<String>, String> {
+pub(crate) fn names(row: &Listed) -> Result<Vec<String>, String> {
     let mut result = Vec::new();
     merge(&mut result, &row.session)?;
     if let Some(g) = &row.group {

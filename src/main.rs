@@ -238,6 +238,22 @@ enum FleetAction {
         #[arg(long)]
         json: bool,
     },
+    /// What a session is doing, without touching it: its state, its own note in cort, its dispatches
+    Peek {
+        /// The session looked at (`.` as HOST is this machine)
+        #[arg(
+            long = "as",
+            value_name = "HOST/SESSION",
+            required_unless_present = "squad",
+            conflicts_with = "squad"
+        )]
+        owner: Option<String>,
+        /// Every session of this squad
+        #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
+        squad: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// The cort, codex, turso, wrangler, claude (Claude Code) and agy versions each machine reports,
     /// and whether codex, turso and wrangler are logged in
     #[command(args_conflicts_with_subcommands = true)]
@@ -1029,6 +1045,9 @@ fn main() {
             },
             Some(FleetAction::Whoami { owner, json }) => {
                 claudecat::fleet_role_cmd::whoami_cmd(owner, json)
+            }
+            Some(FleetAction::Peek { owner, squad, json }) => {
+                claudecat::fleet_peek::peek_cmd(owner, squad, json)
             }
             Some(FleetAction::Join { dir, owner, json }) => {
                 claudecat::fleet_role_cmd::join_cmd(dir, owner, json)

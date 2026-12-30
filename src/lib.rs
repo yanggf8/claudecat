@@ -20,6 +20,7 @@ pub mod fleet_keys;
 pub mod fleet_nicks;
 pub mod fleet_ops;
 pub mod fleet_patrol;
+pub mod fleet_peek;
 pub mod fleet_proc;
 pub mod fleet_project;
 pub mod fleet_project_status;

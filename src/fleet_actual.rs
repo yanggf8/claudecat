@@ -390,6 +390,8 @@ impl Health {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClaudeFiles {
     pub activity_at: Option<String>,
+    /// The id of its conversation (`conversation_id`).
+    pub session_id: Option<String>,
     pub health: Option<String>,
     /// The episode of a `compact-stuck` or `api-error` health (`Health::episode`).
     pub episode: Option<String>,
@@ -485,6 +487,23 @@ pub(crate) fn claude_files_by_date(
     files_say(config, &file, cwd, now, stuck_secs)
 }
 
+/// Whether `id` has the shape of a Claude Code conversation id: 36 characters, hex in groups of
+/// 8-4-4-4-12 with dashes between. Asked again of an id another machine wrote, before it is given
+/// to a command.
+pub fn is_conversation_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// The conversation a pid file names, where it is an id.
+fn conversation_id(file: &Value) -> Option<String> {
+    let id = file.get("sessionId").and_then(Value::as_str)?;
+    is_conversation_id(id).then(|| id.to_owned())
+}
+
 /// What a claude's own pid file, and the transcript it names, say of it.
 fn files_say(
     config: &Path,
@@ -500,6 +519,7 @@ fn files_say(
     let told = health(cwd, config, file, now, stuck_secs);
     ClaudeFiles {
         activity_at: activity_at(file, transcript.as_deref()),
+        session_id: conversation_id(file),
         episode: told.as_ref().and_then(|h| h.episode.clone()),
         quota_resets_at: told.as_ref().and_then(|h| h.quota_resets_at),
         health: told.map(|h| h.name),
@@ -622,6 +642,8 @@ pub struct Actual {
     pub pid_start: Option<u64>,
     /// When the claude there was last active — the latest moment, where several run.
     pub activity_at: Option<String>,
+    /// The conversation of the claude there; `None` where several run, as for `health`.
+    pub session_id: Option<String>,
     /// The health of the claude there. `None` where none runs, where several run (which one's
     /// health is the session's cannot be told), or where it cannot be told.
     pub health: Option<String>,
@@ -660,6 +682,7 @@ pub fn actual(
                 pid: Some(*one),
                 pid_start: procs.procs.get(one).and_then(|p| p.start),
                 activity_at: files.activity_at,
+                session_id: files.session_id,
                 health: files.health,
                 health_unknown,
                 program,
@@ -683,6 +706,7 @@ pub fn actual(
                 pid: Some(many[0]),
                 pid_start: procs.procs.get(&many[0]).and_then(|p| p.start),
                 activity_at,
+                session_id: None,
                 health: None,
                 // which claude's unknown status would be the session's cannot be told either
                 health_unknown: None,
@@ -728,6 +752,7 @@ pub fn undesired(
                 cwd: (cwd != "?").then_some(cwd),
                 running: true,
                 activity_at: files.activity_at,
+                session_id: files.session_id,
                 health: files.health,
                 health_unknown,
                 flag: RUNNING_NOT_DESIRED.to_owned(),
@@ -913,6 +938,24 @@ mod tests {
                 "{bad:?}: {lines:?}"
             );
         }
+    }
+
+    const ID: &str = "3925cdfc-68cf-44b7-ad23-77d0764802f7";
+
+    #[test]
+    fn only_a_conversation_id_is_told_as_one() {
+        let told = |id: Value| conversation_id(&json!({"sessionId": id}));
+        assert_eq!(told(json!(ID)).as_deref(), Some(ID));
+        for bad in [
+            json!("s1"),
+            json!(7),
+            json!("-".repeat(36)),
+            json!(ID.replace('3', "g")),
+            json!(format!("{ID}0")),
+        ] {
+            assert_eq!(told(bad.clone()), None, "{bad}");
+        }
+        assert_eq!(conversation_id(&json!({})), None);
     }
 
     #[test]
@@ -1632,12 +1675,14 @@ mod tests {
         pid_file(
             &home,
             30,
-            json!({"pid": 30, "status": "busy", "statusUpdatedAt": 1_795_169_400_000_u64}),
+            json!({"pid": 30, "status": "busy", "statusUpdatedAt": 1_795_169_400_000_u64,
+                "sessionId": ID}),
         );
         pid_file(
             &home,
             31,
-            json!({"pid": 31, "status": "waiting", "statusUpdatedAt": 1_795_160_000_000_u64}),
+            json!({"pid": 31, "status": "waiting", "statusUpdatedAt": 1_795_160_000_000_u64,
+                "sessionId": ID}),
         );
         // a claude the session's Claude started (a `claude -p` it runs as a tool) is not the
         // session's: the outer one's health is told
@@ -1648,8 +1693,8 @@ mod tests {
         ]);
         let told = actual(&plain(nested.clone()), &nested, &home, &[10], NOW, STUCK);
         assert_eq!(
-            (told.pid, told.health.as_deref()),
-            (Some(30), Some(BUSY)),
+            (told.pid, told.health.as_deref(), told.session_id.as_deref()),
+            (Some(30), Some(BUSY), Some(ID)),
             "the outer claude is the session's"
         );
         // two claudes below one pane: running, the lowest pid, the latest activity, no health
@@ -1661,6 +1706,7 @@ mod tests {
             told.health.is_none(),
             "which claude's health is the session's cannot be told"
         );
+        assert_eq!(told.session_id, None, "nor which conversation");
         // the pane's own process is the claude: still found, and alone its health is told
         let alone = world(&[(40, 1, "claude", Some("/c"))]);
         pid_file(
@@ -1745,6 +1791,7 @@ mod tests {
                     cwd: Some("/stray".to_owned()),
                     running: true,
                     activity_at: Some("2026-11-20T10:10:00Z".to_owned()),
+                    session_id: None,
                     health: Some(BUSY.to_owned()),
                     health_unknown: None,
                     flag: RUNNING_NOT_DESIRED.to_owned(),
@@ -1757,6 +1804,7 @@ mod tests {
                     cwd: None,
                     running: true,
                     activity_at: None,
+                    session_id: None,
                     health: None,
                     health_unknown: Some("frobnicate".to_owned()),
                     flag: RUNNING_NOT_DESIRED.to_owned(),
