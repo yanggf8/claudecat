@@ -139,7 +139,7 @@ impl Rollout {
         if let Err(reason) = self.matches(&c) {
             return reason;
         }
-        if matches!(run_bounded(c.path.as_deref().unwrap(),&["role","who"],Duration::from_secs(20)), BoundedOutcome::Ran(status,_) if status.success())
+        if matches!(run_bounded(c.path.as_deref().unwrap(),&["question","list","--open"],Duration::from_secs(20)), BoundedOutcome::Ran(status,_) if status.success())
         {
             ResultKind::Verified
         } else {

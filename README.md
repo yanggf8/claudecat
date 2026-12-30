@@ -689,7 +689,7 @@ claudecat fleet inbox --session bsrthink --codex -- resume
 
 一隊的總管是誰，事實來源仍是那列旗艦（見上節）；`fleet coordinator` 在它旁邊補三件事，全部存在 Turso 的 `claudecat_fleet_coordinator*` 三張表，任何機器查同一份：守則全文與版本、逐來源的健康、未結事項。接任者打一條 `show` 就看懂誰是總管、守則在哪、能不能叫醒、還欠什麼。
 
-- **守則**：`fleet coordinator set --squad bsr --file RUNBOOK.md [--backup aib:BOARD:TO] [--role NAME]`。至少給一個欄位；空檔或超過 1 MiB 的檔拒絕。`--file` 整份取代，存全文與其 sha256 前 12 碼的 hash、更新時間與更新者（本機 hostname）；repo 裡的守則檔仍是編輯來源，上傳動作即發布並釘住版本，漂移看 hash 就知道。`--backup` 格式同列上的 `notify`，空字串（`--backup ""`）清掉該欄；`--role` 是 cort 角色名，**僅顯示**。
+- **守則**：`fleet coordinator set --squad bsr --file RUNBOOK.md [--backup aib:BOARD:TO]`。至少給一個欄位；空檔或超過 1 MiB 的檔拒絕。`--file` 整份取代，存全文與其 sha256 前 12 碼的 hash、更新時間與更新者（本機 hostname）；repo 裡的守則檔仍是編輯來源，上傳動作即發布並釘住版本，漂移看 hash 就知道。`--backup` 格式同列上的 `notify`，空字串（`--backup ""`）清掉該欄。
 - **來源健康**：`fleet coordinator source set --squad bsr --source jira (--ok | --error KIND)`（自由字串）。`--ok` 記下成功時間並清掉錯誤；`--error` 只記失敗時間與種類（如 `login_expired`），成功時間不動。從沒回報過的來源不顯示。**只有失敗、沒有成功是「查詢失敗」，不會被讀成零筆待辦**。
 - **未結事項**：`items add --squad S --source SRC --ref REF --title T [--owner H/S] [--next T] [--due EPOCH]`。自然鍵是 `(squad, source, source_ref)`：重複 `add` 只刷新 `last_seen_at`、回報既有列，不重複派工、不覆寫 title／owner。owner 預設旗艦，明給時只驗 `HOST/SESSION` 的形狀（`.` 是本機）。`items list [--all]` 預設藏起 accepted。`items update … [--status S] [--next T] [--evidence T] [--due EPOCH] [--owner H/S]` 的狀態可任意互轉（`received`／`read`／`working`／`waiting-evidence`／`accepted`）；`items accept` 是轉 accepted 的簡寫。**轉 accepted 必須有非空 evidence**（本次給定或既有），否則拒絕、不寫入。進 `waiting-evidence` 會清掉 evidence（待補什麼寫在 `--next`），之後要先 `update --evidence` 補上新證據才能 accept。`update` 與 `source set` 都不動 `last_seen_at`。
 - **AIB 自動同步**：列設了 `wake_on` 且屬某個隊時，board wake 的讀板結果自動寫進該隊的來源健康與未結事項（不經這節上面的手動指令），來源名逐板分開、形如 `aib:<board>`。讀到給該列的新訊息 → 來源記 ok，每則訊息建一列 open item（`source` 同上、`ref` 是訊息 id、title 是內文第一行有意義的那行——跳過開頭的 `Re #…`／`To:` 頭與空白行、`printable` 跳脫後截斷 80 字、整則只有標頭時用 `aib:<board> #<id>`；owner 是該列的 `host/session`；status `received`；next_step 放看板叫醒的指引一句），同一訊息再讀到只刷新 `last_seen_at`。讀板失敗 → 來源記 error，種類粗分：llm4cc 起不來／等不到／逾時／非零結束屬傳輸類記 `unreachable`，有應答但形狀不對記 `read_failed`；錯誤原文不寫進表也不寫進這條新 log。安靜的一輪（讀到、但沒有給該列的新訊息，含第一次見到板子時的歷史）不寫、游標照舊。沒設 `wake_on` 的列不讀板，沒 squad 的列不寫入（不留無主資料）。寫入失敗（Turso 不通等）只記一條 `board-coordinator-failed` log，叫醒、游標與回執照常。自動建 item 不已讀：它不動該列在板子上的回執、`told` 判定與游標，該讀的仍由該列自己讀。
@@ -1221,7 +1221,7 @@ claudecat gate check --kind build
 claudecat fleet cort --target "$target" --skill "$skill" --apply "$repo"
 ```
 
-清單來自 fleet 快照，應與 `fleet hosts` 對照，未報過快照的主機要另查。預期睡眠的舊快照列為 pending-asleep，等醒來再做同一目標。`fleet cort` 的 exit 0 表示無醒著的主機未通過：pending-asleep 不算失敗，不會讓 exit code 變非零（嚴格模式不在此版，沒有把 pending-asleep 計為未完成的開關）。只有明確指定 --apply 才會在本機透過 build gate 跑該 checkout 的 install.sh。既有安裝由 cort_upgrade 處理。已符合時省略安裝。cort 版本只顯示八碼，因此另外核對來源完整 SHA 和兩份 skill。以有核准網路的環境在專案內執行，最後用 cort role who 唯讀驗證。ProbeFailed 僅代表本次探測未通過。結果與時間會寫入本機資料目錄的 cort-rollout.json，並用 fleet push 同步。若推送中斷，可重新 fleet push。已載入舊 skill 的 session 於下次重新載入時生效，不自動重啟。
+清單來自 fleet 快照，應與 `fleet hosts` 對照，未報過快照的主機要另查。預期睡眠的舊快照列為 pending-asleep，等醒來再做同一目標。`fleet cort` 的 exit 0 表示無醒著的主機未通過：pending-asleep 不算失敗，不會讓 exit code 變非零（嚴格模式不在此版，沒有把 pending-asleep 計為未完成的開關）。只有明確指定 --apply 才會在本機透過 build gate 跑該 checkout 的 install.sh。既有安裝由 cort_upgrade 處理。已符合時省略安裝。cort 版本只顯示八碼，因此另外核對來源完整 SHA 和兩份 skill。以有核准網路的環境在專案內執行，最後用 cort question list --open 唯讀驗證（要連得到共用資料）。ProbeFailed 僅代表本次探測未通過。結果與時間會寫入本機資料目錄的 cort-rollout.json，並用 fleet push 同步。若推送中斷，可重新 fleet push。已載入舊 skill 的 session 於下次重新載入時生效，不自動重啟。
 
 ### 工單執行結束時自動回報
 

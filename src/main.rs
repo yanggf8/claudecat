@@ -460,7 +460,7 @@ enum CaptainAction {
 
 #[derive(Subcommand)]
 enum CoordinatorAction {
-    /// Publish or change a squad's runbook, backup or cort role name (at least one field; an empty --backup/--role clears it)
+    /// Publish or change a squad's runbook or backup (at least one field; an empty --backup clears it)
     Set {
         /// The squad (1-32 of a-z 0-9 -)
         #[arg(long, value_parser = claudecat::fleet_sessions::parse_squad)]
@@ -471,9 +471,6 @@ enum CoordinatorAction {
         /// The backup notice target, `aib:BOARD:TO`; empty clears it
         #[arg(long, value_name = "aib:BOARD:TO")]
         backup: Option<String>,
-        /// The cort role name (display only); empty clears it
-        #[arg(long)]
-        role: Option<String>,
     },
     /// Flagship, wake capability, tools login, runbook, source health and open items of a squad, in one view
     Show {
@@ -1246,8 +1243,7 @@ fn main() {
                     squad,
                     file,
                     backup,
-                    role,
-                } => claudecat::fleet_cmd::coordinator_set(squad, file, backup, role),
+                } => claudecat::fleet_cmd::coordinator_set(squad, file, backup),
                 CoordinatorAction::Show { squad, full, json } => {
                     claudecat::fleet_cmd::coordinator_show(squad, full, json)
                 }

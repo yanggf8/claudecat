@@ -2202,15 +2202,9 @@ fn coordinator_item_line(item: &crate::fleet_coordinator::CoordinatorItem) -> St
     )
 }
 
-/// `fleet coordinator set`: publish a runbook file and/or change the backup and
-/// role name of a squad. At least one field must be given; an empty
-/// `--backup`/`--role` clears that field.
-pub fn coordinator_set(
-    squad: String,
-    file: Option<PathBuf>,
-    backup: Option<String>,
-    role: Option<String>,
-) -> i32 {
+/// `fleet coordinator set`: publish a runbook file and/or change the backup of a squad. At
+/// least one field must be given; an empty `--backup` clears that field.
+pub fn coordinator_set(squad: String, file: Option<PathBuf>, backup: Option<String>) -> i32 {
     let what = "coordinator set";
     if let Some(backup) = backup.as_deref().filter(|b| !b.is_empty()) {
         if crate::fleet_sessions::parse_notify(backup).is_err() {
@@ -2257,11 +2251,10 @@ pub fn coordinator_set(
     let patch = crate::fleet_coordinator::CoordinatorPatch {
         runbook_text: runbook.clone().map(Some),
         backup: clearable(backup),
-        role: clearable(role),
     };
-    if patch.runbook_text.is_none() && patch.backup.is_none() && patch.role.is_none() {
+    if patch.runbook_text.is_none() && patch.backup.is_none() {
         return fail(&format!(
-            "fleet {what}: give at least one of --file, --backup or --role"
+            "fleet {what}: give at least one of --file or --backup"
         ));
     }
     let by_host = crate::host::resolve_host().unwrap_or_else(|| "unknown".to_owned());

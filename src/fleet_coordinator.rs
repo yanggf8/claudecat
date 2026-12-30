@@ -1,7 +1,7 @@
 //! Fleet coordinator state in Turso: the runbook, per-source health and the
 //! open items of a squad (`claudecat_fleet_coordinator_*`). The flagship row
 //! of `claudecat_fleet_sessions_v2` stays the fact of who holds a squad; these
-//! tables only add the runbook, the backup and role names, source health and
+//! tables only add the runbook, the backup name, source health and
 //! items to it.
 
 use crate::fleet_sessions::{affected_rows, cell, rows_of, Cell};
@@ -9,6 +9,8 @@ use crate::fleet_store::{execute, int_arg, text_arg, Http, Store};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+/// `role` held a cort role's name for display; nothing reads or writes it any more, and it stays
+/// for the older builds that do.
 pub const CREATE_COORDINATORS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_coordinators (squad TEXT PRIMARY KEY, runbook_text TEXT, runbook_hash TEXT, runbook_updated_at INTEGER, runbook_updated_by TEXT, backup TEXT, role TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_return_event_id TEXT, last_return_at INTEGER, last_return_summary TEXT, last_return_summary_at INTEGER, last_return_status TEXT)";
 /// The `claudecat_fleet_coordinators` columns added after the table was first made, each with
 /// what `ADD COLUMN` adds (the supervisor-return state, #16): a table made before them has
@@ -34,12 +36,12 @@ pub const CREATE_ITEMS_SQL: &str = "CREATE TABLE IF NOT EXISTS claudecat_fleet_c
 /// The runbook as the caller hands it over in a patch: the longest text that is stored.
 pub const RUNBOOK_MAX_BYTES: usize = 1_048_576;
 
-const SELECT_COORDINATOR_SQL: &str = "SELECT squad, runbook_text, runbook_hash, runbook_updated_at, runbook_updated_by, backup, role, created_at, updated_at FROM claudecat_fleet_coordinators WHERE squad = ?";
+const SELECT_COORDINATOR_SQL: &str = "SELECT squad, runbook_text, runbook_hash, runbook_updated_at, runbook_updated_by, backup, created_at, updated_at FROM claudecat_fleet_coordinators WHERE squad = ?";
 /// Partial update in one upsert: a field moves only where its flag is 1, so an
 /// untouched field keeps its stored value and a cleared one (`Some(None)` in the
 /// patch, bound NULL) is written NULL. The runbook flag repeats for its four
 /// columns (text, hash, updated_at, updated_by).
-const UPSERT_COORDINATOR_SQL: &str = "INSERT INTO claudecat_fleet_coordinators (squad, runbook_text, runbook_hash, runbook_updated_at, runbook_updated_by, backup, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(squad) DO UPDATE SET runbook_text = CASE WHEN ? = 1 THEN excluded.runbook_text ELSE runbook_text END, runbook_hash = CASE WHEN ? = 1 THEN excluded.runbook_hash ELSE runbook_hash END, runbook_updated_at = CASE WHEN ? = 1 THEN excluded.runbook_updated_at ELSE runbook_updated_at END, runbook_updated_by = CASE WHEN ? = 1 THEN excluded.runbook_updated_by ELSE runbook_updated_by END, backup = CASE WHEN ? = 1 THEN excluded.backup ELSE backup END, role = CASE WHEN ? = 1 THEN excluded.role ELSE role END, updated_at = excluded.updated_at";
+const UPSERT_COORDINATOR_SQL: &str = "INSERT INTO claudecat_fleet_coordinators (squad, runbook_text, runbook_hash, runbook_updated_at, runbook_updated_by, backup, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(squad) DO UPDATE SET runbook_text = CASE WHEN ? = 1 THEN excluded.runbook_text ELSE runbook_text END, runbook_hash = CASE WHEN ? = 1 THEN excluded.runbook_hash ELSE runbook_hash END, runbook_updated_at = CASE WHEN ? = 1 THEN excluded.runbook_updated_at ELSE runbook_updated_at END, runbook_updated_by = CASE WHEN ? = 1 THEN excluded.runbook_updated_by ELSE runbook_updated_by END, backup = CASE WHEN ? = 1 THEN excluded.backup ELSE backup END, updated_at = excluded.updated_at";
 const SELECT_SOURCES_SQL: &str = "SELECT source, last_ok_at, last_error_at, last_error_kind FROM claudecat_fleet_coordinator_sources WHERE squad = ? ORDER BY source";
 const UPSERT_SOURCE_OK_SQL: &str = "INSERT INTO claudecat_fleet_coordinator_sources (squad, source, last_ok_at, last_error_at, last_error_kind) VALUES (?, ?, ?, NULL, NULL) ON CONFLICT(squad, source) DO UPDATE SET last_ok_at = excluded.last_ok_at, last_error_at = NULL, last_error_kind = NULL";
 const UPSERT_SOURCE_ERROR_SQL: &str = "INSERT INTO claudecat_fleet_coordinator_sources (squad, source, last_ok_at, last_error_at, last_error_kind) VALUES (?, ?, NULL, ?, ?) ON CONFLICT(squad, source) DO UPDATE SET last_error_at = excluded.last_error_at, last_error_kind = excluded.last_error_kind";
@@ -108,9 +110,8 @@ fn parse_coordinator(row: &Value) -> Option<Coordinator> {
         runbook_updated_at: cell_int(row, 3),
         runbook_updated_by: cell_text(row, 4),
         backup: cell_text(row, 5),
-        role: cell_text(row, 6),
-        created_at: cell_int(row, 7)?,
-        updated_at: cell_int(row, 8)?,
+        created_at: cell_int(row, 6)?,
+        updated_at: cell_int(row, 7)?,
         last_return_event_id: None,
         last_return_at: None,
         last_return_summary: None,
@@ -171,7 +172,6 @@ pub fn ensure_tables<H: Http>(store: &Store<'_, H>) -> Result<(), String> {
 pub struct CoordinatorPatch {
     pub runbook_text: Option<Option<String>>,
     pub backup: Option<Option<String>>,
-    pub role: Option<Option<String>>,
 }
 
 pub fn get_coordinator<H: Http>(
@@ -209,12 +209,10 @@ pub fn put_coordinator<H: Http>(
             opt_int_arg(if runbook.is_some() { Some(now) } else { None }),
             opt_text_arg(&runbook.map(|_| by_host.to_owned())),
             opt_text_arg(&patch.backup.clone().flatten()),
-            opt_text_arg(&patch.role.clone().flatten()),
             int_arg(now),
             int_arg(now),
             flag(runbook_given), flag(runbook_given), flag(runbook_given), flag(runbook_given),
             flag(patch.backup.is_some()),
-            flag(patch.role.is_some()),
         ],
     }});
     let mut statements = creates();
@@ -511,7 +509,6 @@ pub struct Coordinator {
     pub runbook_updated_at: Option<i64>,
     pub runbook_updated_by: Option<String>,
     pub backup: Option<String>,
-    pub role: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     /// The supervisor-return state (#16), read by `get_return_state` and merged
@@ -1008,10 +1005,6 @@ pub fn render_show(
                 "備援: {}\n",
                 coordinator.backup.as_deref().unwrap_or("-")
             ));
-            out.push_str(&format!(
-                "cort 角色: {}\n",
-                coordinator.role.as_deref().unwrap_or("-")
-            ));
         }
         None => out.push_str("守則: 未設定\n"),
     }
@@ -1147,7 +1140,6 @@ pub fn render_show_json(
         "updated_at": coordinator.and_then(|c| c.runbook_updated_at),
         "updated_by": coordinator.and_then(|c| c.runbook_updated_by.as_deref()),
         "backup": coordinator.and_then(|c| c.backup.as_deref()),
-        "role": coordinator.and_then(|c| c.role.as_deref()),
     });
     if full {
         runbook["runbook_text"] = json!(coordinator.and_then(|c| c.runbook_text.as_deref()));
@@ -1811,7 +1803,6 @@ mod tests {
             runbook_updated_at: Some(1_700_000_000),
             runbook_updated_by: Some("gpu".into()),
             backup: Some("aib:board:backup".into()),
-            role: Some("coordinator".into()),
             created_at: 1_700_000_000,
             updated_at: 1_700_000_000,
             last_return_event_id: None,
@@ -1951,7 +1942,6 @@ mod tests {
             runbook_updated_at: Some(1_700_000_000),
             runbook_updated_by: Some("gpu".into()),
             backup: None,
-            role: None,
             created_at: 1_700_000_000,
             updated_at: 1_700_000_000,
             last_return_event_id: None,
@@ -2102,7 +2092,6 @@ mod tests {
             runbook_updated_at: None,
             runbook_updated_by: None,
             backup: None,
-            role: None,
             created_at: 1,
             updated_at: 1,
             last_return_event_id: Some("1700000000".into()),
