@@ -248,8 +248,8 @@ enum FleetAction {
         #[arg(long)]
         json: bool,
     },
-    /// The cort, codex, turso, wrangler and agy versions each machine reports, and whether codex,
-    /// turso and wrangler are logged in
+    /// The cort, codex, turso, wrangler, claude (Claude Code) and agy versions each machine reports,
+    /// and whether codex, turso and wrangler are logged in
     #[command(args_conflicts_with_subcommands = true)]
     Tools {
         #[command(subcommand)]

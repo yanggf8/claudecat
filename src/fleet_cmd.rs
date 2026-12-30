@@ -1979,6 +1979,7 @@ fn tools_row_is_red(row: &Summary, filtered: bool) -> bool {
                 && !told(&tools.turso)
                 && !told(&tools.wrangler)
                 && !matches!(&tools.agy, Some(Some(info)) if info.version.is_some())
+                && !matches!(&tools.claude, Some(Some(info)) if info.version.is_some())
         }
     };
     stale_red || all_unknown
@@ -2024,8 +2025,8 @@ fn show_tools(rows: &[Summary], json: bool, filtered: bool) -> i32 {
     }
 }
 
-/// Every machine's codex, turso, wrangler and agy versions and login states (agy's login is
-/// never probed), or only one host's: a table, or JSON.
+/// Every machine's codex, turso, wrangler, claude and agy versions and login states (claude's
+/// and agy's logins are never probed), or only one host's: a table, or JSON.
 ///
 /// `--host .` collects this machine now -- the same collect `fleet push` runs
 /// (`fleet::collect_within`, under push's own deadline), summarized as a pushed row is -- so it

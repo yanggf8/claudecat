@@ -848,7 +848,7 @@ struct ToolColumn {
     get: fn(&crate::fleet_tools::Tools) -> Option<Option<&crate::fleet_tools::ToolInfo>>,
 }
 
-const TOOL_COLUMNS: [ToolColumn; 4] = [
+const TOOL_COLUMNS: [ToolColumn; 5] = [
     ToolColumn {
         header: "CODEX",
         prefix: "codex-cli ",
@@ -866,6 +866,13 @@ const TOOL_COLUMNS: [ToolColumn; 4] = [
         prefix: "",
         show_login: true,
         get: |tools| Some(tools.wrangler.as_ref()),
+    },
+    // Claude Code: the version alone, its login not asked.
+    ToolColumn {
+        header: "CLAUDE",
+        prefix: "",
+        show_login: false,
+        get: |tools| tools.claude.as_ref().map(|claude| claude.as_ref()),
     },
     // agy: no prefix to strip, and no login shown -- none is probed, so its cell is the version
     // alone, with no ` ?` for a login that was never asked.
@@ -1491,6 +1498,7 @@ mod tests {
             wrangler,
             cort: None,
             agy,
+            claude: Some(Some(tool_info(Some("2.1.358"), None, None))),
         })
     }
 
@@ -1541,11 +1549,11 @@ mod tests {
         );
         assert_eq!(
             lines[0].split_whitespace().collect::<Vec<_>>(),
-            ["HOST", "AGE", "CODEX", "TURSO", "WRANGLER", "AGY"]
+            ["HOST", "AGE", "CODEX", "TURSO", "WRANGLER", "CLAUDE", "AGY"]
         );
         assert_eq!(
             lines[1].split_whitespace().collect::<Vec<_>>(),
-            ["a-old", "0s", "-", "-", "-", "-"],
+            ["a-old", "0s", "-", "-", "-", "-", "-"],
             "{out}"
         );
         assert!(lines[2].contains("0.174.0 in"), "{}", lines[2]);
@@ -1558,6 +1566,8 @@ mod tests {
         // agy shows its version alone: no ` ?` for a login that is never probed
         assert!(lines[2].contains("1.5.28"), "{}", lines[2]);
         assert!(!lines[2].contains("1.5.28 ?"), "{}", lines[2]);
+        // Claude Code's too
+        assert!(lines[2].contains("  2.1.358  "), "{}", lines[2]);
         assert!(lines[3].contains('?'), "{}", lines[3]);
         assert!(lines[3].contains("v1.0.32 ?"), "{}", lines[3]);
         assert!(lines[3].contains("absent"), "{}", lines[3]);
@@ -1565,7 +1575,7 @@ mod tests {
         assert!(!out.contains('*'), "{out}");
         assert_eq!(
             render_tools_table(&[]),
-            "HOST  AGE  CODEX  TURSO  WRANGLER  AGY\n"
+            "HOST  AGE  CODEX  TURSO  WRANGLER  CLAUDE  AGY\n"
         );
     }
 
@@ -1721,6 +1731,7 @@ mod tests {
                 Some("codex-cli 9.0.0"),
                 Some("turso version 8.0.0"),
                 Some("7.0.0"),
+                Some("2.1.358"),
                 Some("1.5.28")
             ]
             .to_vec()
@@ -1824,7 +1835,7 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(
             lines[0].split_whitespace().collect::<Vec<_>>(),
-            ["HOST", "AGE", "CODEX", "TURSO", "WRANGLER", "AGY"],
+            ["HOST", "AGE", "CODEX", "TURSO", "WRANGLER", "CLAUDE", "AGY"],
             "{out}"
         );
         let fresh_cells: Vec<&str> = lines[1].split_whitespace().collect();

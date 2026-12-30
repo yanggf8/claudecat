@@ -991,6 +991,7 @@ fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
             wrangler: None,
             cort: None,
             agy: Some(Some(tool_info(Some("1.5.28"), None, None))),
+            claude: Some(Some(tool_info(Some("2.1.358"), None, None))),
         }),
     );
     // a row of a build before agy was told: tools present, no `agy` key in them
@@ -1004,6 +1005,7 @@ fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
             wrangler: None,
             cort: None,
             agy: None,
+            claude: None,
         }),
     );
     let silent = db_row("bbb-tools", 5, Ok(new_status(0.5, 9000, 6.0, &[])));
@@ -1021,6 +1023,8 @@ fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
     assert!(out.contains("v1.0.32 out exp 2026-01-02"), "{out}");
     assert!(out.contains("1.5.28"), "agy's version alone: {out}");
     assert!(!out.contains("1.5.28 ?"), "no login suffix for agy: {out}");
+    assert!(out.contains("CLAUDE"), "{out}");
+    assert!(out.contains("  2.1.358  "), "its version alone: {out}");
     assert!(out.contains("bbb-tools"), "{out}");
     // a build before agy was told: a dash in its AGY column, as in every column of a silent row
     let ccc_line = out
@@ -1054,6 +1058,7 @@ fn fleet_tools_shows_versions_and_logins_in_text_and_json() {
     let bbb = v.iter().find(|r| r["host"] == "bbb-tools").unwrap();
     assert!(bbb.get("tools").is_none(), "a row that told nothing: {bbb}");
     let ccc = v.iter().find(|r| r["host"] == "ccc-tools").unwrap();
+    assert!(ccc["tools"].get("claude").is_none(), "nor claude: {ccc}");
     assert!(
         ccc["tools"].get("agy").is_none(),
         "a row before agy was told has no agy key, written back the same: {ccc}"
@@ -1072,6 +1077,7 @@ fn fleet_tools_host_filter_hits_and_an_unknown_host_exits_1() {
             wrangler: None,
             cort: None,
             agy: Some(None),
+            claude: None,
         }),
     );
     let other = db_row("bbb-tools", 5, Ok(new_status(0.5, 9000, 6.0, &[])));
@@ -1421,6 +1427,7 @@ fn known_tools() -> claudecat::fleet_tools::Tools {
         wrangler: None,
         cort: None,
         agy: Some(None),
+        claude: None,
     }
 }
 
@@ -1494,6 +1501,7 @@ fn fleet_tools_exits_nonzero_when_the_shown_host_is_stale_or_all_unknown() {
             wrangler: Some(tool_info(None, None, None)),
             cort: None,
             agy: Some(Some(tool_info(None, None, None))),
+            claude: None,
         }),
     );
     let o = run(&db.stub, &["fleet", "tools", "--host", "aaa-tools"]);
@@ -16087,6 +16095,7 @@ fn push_program_snapshot(db: &Sqlited, host: &str, program: &str, codex_logged_i
         wrangler: None,
         cort: None,
         agy: None,
+        claude: None,
     });
     let payload = serde_json::to_string(&snap).unwrap();
     db.conn
@@ -16315,6 +16324,7 @@ fn cort_alone_is_known_and_keeps_both_skill_results() {
             turso: None,
             wrangler: None,
             agy: None,
+            claude: None,
             cort: Some(Cort {
                 rollout: None,
                 path: Some("/bin/cort".into()),

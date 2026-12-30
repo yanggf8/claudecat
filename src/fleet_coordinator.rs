@@ -1905,6 +1905,7 @@ mod tests {
             wrangler: None,
             cort: None,
             agy: None,
+            claude: None,
         };
         let text = render_show("bsr", None, Some(&view), &[], &[], &[], Some(&tools), false);
         assert!(text.contains("codex"), "{text}");

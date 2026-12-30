@@ -77,8 +77,8 @@ pub struct FleetSnapshot {
     /// Why `desired_sessions` is None.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_sessions_error: Option<String>,
-    /// The tools this machine depends on (codex, turso, wrangler, agy): their version
-    /// first-lines and -- where probed, never for agy -- login bool/expiry dates, never
+    /// The tools this machine depends on (codex, turso, wrangler, claude, agy): their version
+    /// first-lines and -- where probed, never for claude or agy -- login bool/expiry dates, never
     /// credential values. None in a row of a build before it told. Within them `agy` is `None`
     /// in a row of a build before agy was told, apart from `Some(None)`, not installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1561,6 +1561,7 @@ mod tests {
                     login_expires_at: None,
                     login_probe: None,
                 })),
+                claude: None,
             }),
             ..snap
         };

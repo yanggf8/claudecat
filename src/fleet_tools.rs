@@ -1,7 +1,11 @@
-//! Per-machine tool reporting: the version first line of `codex`, `turso`, `wrangler` and `agy`,
-//! and whether the first three are logged in. Report-only: drift and login problems are detected
+//! Per-machine tool reporting: the version first line of `codex`, `turso`, `wrangler`, `claude`
+//! (Claude Code) and `agy`, and whether the first three are logged in. Report-only: drift and login problems are detected
 //! and shown, never repaired from here. `agy` has no login probe at all -- there is no known one
-//! that costs no quota (`agy -p` runs a model), so its `logged_in` is never told.
+//! that costs no quota (`agy -p` runs a model), so its `logged_in` is never told. `claude` is not
+//! asked either: the machine's sessions tell that sooner. Its version is that of the installed
+//! program; a session started before an update goes on with the older one. It is read from where
+//! the program is installed, and `claude` is never run for it: `fleet ensure` tells a session's
+//! claude by its process, and one run here could be taken for it.
 //!
 //! The triple state is the point. At the snapshot level `tools: None` is a row of a build that told
 //! nothing. At the tool level `codex: None` is the binary not being found on that host. Below that,
@@ -13,6 +17,7 @@
 //! was told, which is not the same as `agy: Some(None)`, the binary not being found. The key is
 //! absent for the first and `null` for the second, so a row of either kind reads back the same
 //! through `fleet --json` and `fleet tools --json`; a build before `agy` ignores the key.
+//! `claude`, told later still (#58), has the same three states.
 //!
 //! Nothing secret leaves this module: the version probes keep a first line of stdout only, the
 //! codex login probe discards all output and keeps only whether it succeeded, and the turso and
@@ -112,7 +117,7 @@ impl Platform {
 /// `agy` is one level deeper: the outer `None` is a row of a build before `agy` was told (the
 /// key is absent), `Some(None)` the binary not being found (the key is `null`), and
 /// `Some(Some(..))` what its version probe told. A row of a build before this one has no `agy`
-/// key at all, and reading one back writes none.
+/// key at all, and reading one back writes none. `claude` is told the same way.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Tools {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,16 +127,23 @@ pub struct Tools {
     pub wrangler: Option<ToolInfo>,
     #[serde(
         default,
-        deserialize_with = "deserialize_agy_field",
-        serialize_with = "serialize_agy_field",
+        deserialize_with = "deserialize_told_field",
+        serialize_with = "serialize_told_field",
         skip_serializing_if = "Option::is_none"
     )]
     pub agy: Option<Option<ToolInfo>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_told_field",
+        serialize_with = "serialize_told_field",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub claude: Option<Option<ToolInfo>>,
 }
 
-/// Writes the `agy` field as its three states are told: an untold agy is skipped by the field's
+/// Writes the `agy` or `claude` field as its three states are told: an untold one is skipped by the field's
 /// `skip_serializing_if`, an absent one is `null`, and a present one is its `ToolInfo` object.
-fn serialize_agy_field<S>(
+fn serialize_told_field<S>(
     field: &Option<Option<ToolInfo>>,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
@@ -145,20 +157,20 @@ where
     }
 }
 
-/// Reads the `agy` field as its three states are told. A plain `Option<Option<ToolInfo>>` cannot:
+/// Reads the `agy` or `claude` field as its three states are told. A plain `Option<Option<ToolInfo>>` cannot:
 /// serde_json answers both a missing key (the field's default) and an explicit `null` with the
 /// outer `None`, so absent would read back as untold. Here a missing key still defaults to the
 /// outer `None`, an explicit `null` is `Some(None)`, and an object is `Some(Some(..))`.
-fn deserialize_agy_field<'de, D>(deserializer: D) -> Result<Option<Option<ToolInfo>>, D::Error>
+fn deserialize_told_field<'de, D>(deserializer: D) -> Result<Option<Option<ToolInfo>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    struct AgyField;
-    impl<'de> serde::de::Visitor<'de> for AgyField {
+    struct ToldField;
+    impl<'de> serde::de::Visitor<'de> for ToldField {
         type Value = Option<Option<ToolInfo>>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("null, or an agy report object")
+            f.write_str("null, or a tool report object")
         }
 
         fn visit_none<E>(self) -> Result<Self::Value, E>
@@ -182,7 +194,7 @@ where
             Ok(Some(Some(ToolInfo::deserialize(deserializer)?)))
         }
     }
-    deserializer.deserialize_option(AgyField)
+    deserializer.deserialize_option(ToldField)
 }
 
 /// The whole of the subprocess probes together: the codex, turso and wrangler version probes,
@@ -291,7 +303,7 @@ fn agy_program(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> String {
     "agy".to_owned()
 }
 
-/// Where one of `codex`, `turso` or `wrangler` is run from, given the `PATH` in effect and this
+/// Where one of `codex`, `turso`, `wrangler` or `claude` is run from, given the `PATH` in effect and this
 /// machine's home: the executable named `name` on that `PATH` first, else a file under home in
 /// this order -- `~/.local/bin/<name>`, `~/.cargo/bin/<name>`, `~/.turso/turso` (turso's own
 /// installer, for turso only), an nvm install's
@@ -483,6 +495,8 @@ pub(crate) fn collect_tools_with_program_path(
     } else {
         None
     };
+    let claude_program = tool_program("claude", path.as_deref(), home);
+    let claude_path = resolved_path(&claude_program);
     let agy_program = agy_program(path.as_deref(), home);
     let agy_version = version_of(runner, &agy_program, remaining());
 
@@ -521,6 +535,13 @@ pub(crate) fn collect_tools_with_program_path(
             login_probe: None,
         }
     });
+    let claude = claude_path.map(|path| ToolInfo {
+        version: installed_claude_version(Path::new(&path)),
+        path: Some(path),
+        logged_in: None,
+        login_expires_at: None,
+        login_probe: None,
+    });
     // `agy` has no login probe to ask after its version: `logged_in` stays untold, never a guess.
     let agy = agy_version.map(|version| ToolInfo {
         version,
@@ -535,7 +556,19 @@ pub(crate) fn collect_tools_with_program_path(
         wrangler,
         cort: None,
         agy: Some(agy),
+        claude: Some(claude),
     }
+}
+
+/// The version of the Claude Code installed at `path`: its installer keeps each version as a file
+/// `claude/versions/<version>` and `path` a link to one of them. Another kind of install is
+/// unknown.
+fn installed_claude_version(path: &Path) -> Option<String> {
+    let file = std::fs::canonicalize(path).ok()?;
+    let version = file.file_name()?.to_str()?;
+    (file.parent()?.ends_with("claude/versions")
+        && version.starts_with(|c: char| c.is_ascii_digit()))
+    .then(|| printable(version).chars().take(MAX_VERSION_CHARS).collect())
 }
 
 /// `<program> --version`, bounded: the outer `None` is the binary not being found, `Some(None)` a
@@ -1282,6 +1315,7 @@ mod tests {
             Some(None),
             "agy told, and not there: the inner None, where a build before it told nothing"
         );
+        assert_eq!(tools.claude, Some(None), "claude too");
 
         let mut map = HashMap::new();
         map.insert("codex --version", Fake::Failed);
@@ -1617,8 +1651,10 @@ mod tests {
             }),
             cort: None,
             agy: Some(None),
+            claude: Some(None),
         };
         let v = serde_json::to_value(&tools).unwrap();
+        assert!(v["claude"].is_null() && v.get("claude").is_some(), "{v}");
         assert_eq!(v["codex"], serde_json::json!({}));
         assert!(v["turso"].is_null(), "{v}");
         assert_eq!(v["wrangler"]["version"], "4.131.2");
@@ -1631,10 +1667,12 @@ mod tests {
         let untold = Tools {
             cort: None,
             agy: None,
+            claude: None,
             ..tools.clone()
         };
         let v = serde_json::to_value(&untold).unwrap();
         assert!(v.get("agy").is_none(), "{v}");
+        assert!(v.get("claude").is_none(), "{v}");
         assert_eq!(serde_json::from_value::<Tools>(v.clone()).unwrap(), untold);
         // a row a build before `agy` wrote reads with agy untold, and writes back untold
         let old: Tools =
@@ -1738,6 +1776,39 @@ mod tests {
         assert!(!serde_json::to_string(&tools)
             .unwrap()
             .contains("SECRET-OUTPUT"));
+    }
+
+    #[test]
+    fn the_claude_version_is_read_from_its_install_and_claude_is_never_run() {
+        let home = tempfile::tempdir().unwrap();
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let collect = || {
+            collect_tools_with(
+                &recording_runner(HashMap::new(), std::rc::Rc::clone(&calls)),
+                Some(home.path()),
+                NOW,
+                Duration::from_secs(4),
+            )
+            .claude
+            .expect("told by this build")
+        };
+        assert_eq!(collect(), None, "not installed");
+
+        let installed = home.path().join(".local/share/claude/versions/2.1.358");
+        executable(&installed, "#!/bin/sh\n");
+        let link = home.path().join(".local/bin/claude");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&installed, &link).unwrap();
+        let claude = collect().expect("installed");
+        assert_eq!(claude.version.as_deref(), Some("2.1.358"));
+        assert_eq!(claude.path.as_deref(), link.to_str());
+        assert_eq!(claude.logged_in, None);
+
+        // another kind of install is there, its version unknown
+        fs::remove_file(&link).unwrap();
+        executable(&link, "#!/bin/sh\n");
+        assert_eq!(collect().expect("installed").version, None);
+        assert!(!calls.borrow().iter().any(|c| c.contains("claude")));
     }
 
     #[test]
