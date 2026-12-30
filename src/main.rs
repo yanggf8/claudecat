@@ -220,6 +220,15 @@ enum FleetAction {
         #[command(subcommand)]
         action: CaptainAction,
     },
+    /// One page, drawn again and again: what waits for the supervisor, what is being worked on, how each squad stands
+    Watch {
+        /// Print the page once and end
+        #[arg(long)]
+        once: bool,
+        /// Seconds between two readings
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(5..=3600))]
+        every: u64,
+    },
     /// Put a session in the squad that looks after its project
     Join {
         /// The project's directory; the current one when not given
@@ -1214,6 +1223,9 @@ fn main() {
                 }
                 ProjectAction::Backfill { apply } => claudecat::fleet_role_cmd::backfill_cmd(apply),
             },
+            Some(FleetAction::Watch { once, every }) => {
+                claudecat::fleet_watch::watch_cmd(once, every)
+            }
             Some(FleetAction::Captain { action }) => match action {
                 CaptainAction::Take(ask) => {
                     claudecat::fleet_role_cmd::take_cmd(ask.squad, ask.owner, ask.reason, ask.quote)

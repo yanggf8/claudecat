@@ -23607,3 +23607,57 @@ fn ssh_dial_ends_soon_after_its_input_does() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
+
+/// `fleet watch --once` with the fleet's own table out of reach and llm4cc answering: the page is
+/// printed, says what it could not read, and still tells the jobs.
+#[test]
+fn watch_prints_the_page_with_what_could_not_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("llm4cc");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\n[ \"$*\" = 'board dispatch list --all-boards --json --everyone' ] && exec echo '{\"to\":[],\"truncated\":false,\"dispatches\":[{\"id\":7,\"state\":\"accepted\",\"assignee\":\"eve\",\"author\":\"bob\",\"title\":\"t\"}]}'\n[ \"$*\" = 'run status --json' ] || exit 2\necho '{\"fleet_available\":true,\"unreachable\":[],\"hosts\":[{\"label\":\"boxa\",\"runs\":[{\"agent\":\"codex\",\"name\":\"job1\",\"state\":\"running\",\"finished_at\":null,\"eta_remaining_s\":600,\"from\":{\"name\":\"\",\"window\":\"amy\"}}]}]}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stub = stub(vec![], 500);
+    let watch = |args: &[&str]| {
+        claudecat_command(home.path())
+            .args(["fleet", "watch"])
+            .args(args)
+            .env("CLAUDECAT_FLEET_URL", &stub.url)
+            .env("CLAUDECAT_FLEET_TOKEN", "TOPSECRET-TOKEN")
+            .env("CLAUDECAT_DATA_DIR", home.path().join("data"))
+            .env("HOME", home.path())
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap()
+    };
+    let o = watch(&["--once"]);
+    let page = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{page}");
+    assert!(page.contains("■ 等你決定：不確定，有資料讀不到"), "{page}");
+    assert!(
+        page.contains("codex 版本不明@boxa  job1（amy 派）"),
+        "{page}"
+    );
+    // asked of everyone, so the sessions need not be known
+    assert!(page.contains("#7 t（bob 派）"), "{page}");
+    assert!(page.contains("讀不到視窗："), "{page}");
+    assert!(!page.contains("TOPSECRET"), "{page}");
+    // a list of everyone that fails is not covered up by a shorter one
+    let broken = std::fs::read_to_string(&fake)
+        .unwrap()
+        .replace("&& exec echo '{\"to\"", "&& exit 1; : '{\"to\"");
+    std::fs::write(&fake, broken).unwrap();
+    let page = String::from_utf8_lossy(&watch(&["--once"]).stdout).into_owned();
+    assert!(
+        page.contains("讀不到看板派工：指令失敗（結束碼 1）"),
+        "{page}"
+    );
+    // not a terminal, and not asked for one page
+    assert_eq!(watch(&[]).status.code(), Some(1));
+}
