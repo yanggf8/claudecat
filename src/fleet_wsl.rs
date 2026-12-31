@@ -108,6 +108,8 @@ pub struct Ctx<'a> {
     /// The uid this runs as: whose `sleep infinity` the keepalive's is.
     pub uid: u32,
     pub win: &'a dyn Windows,
+    /// The log of WSLg.
+    pub wslg_log: PathBuf,
     pub clock: &'a dyn Clock,
     /// The output of `last -x --time-format iso reboot`, given the time it may take.
     pub reboots: &'a dyn Fn(Duration) -> Result<String, String>,
@@ -299,8 +301,11 @@ $others = @(Get-ScheduledTask | Where-Object {
     } | ForEach-Object { @{ name = $_.TaskPath + $_.TaskName; state = [string]$_.State; logon_type = [string]$_.Principal.LogonType } })
 $processes = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'wsl.exe' } |
     ForEach-Object { @{ session = $_.SessionId; command = $_.CommandLine } })
+$displays = $null
+try { $displays = @(Get-Process -Name msrdc -ErrorAction SilentlyContinue | ForEach-Object { $_.SessionId }) } catch { }
 $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue; $booted = $null; if ($os -and $os.LastBootUpTime) { $booted = ([DateTimeOffset]$os.LastBootUpTime).ToUnixTimeSeconds() }
 $answer = @{
+    displays = $displays
     profile = $env:USERPROFILE
     me = $env:USERDOMAIN + '\' + $env:USERNAME
     windows_booted_at = $booted
@@ -321,6 +326,9 @@ struct Machine {
     task: Option<Task>,
     others: Vec<OtherTask>,
     processes: Vec<Process>,
+    /// The sessions the `msrdc.exe` run in.
+    #[serde(default)]
+    displays: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1113,6 +1121,10 @@ struct Status {
     windows_booted_at: Option<u64>,
     wsl_booted_at: Option<u64>,
     wsl_boots: Option<u32>,
+    /// Whether WSLg's weston crashes over and over, and the sessions its clients run in. Told
+    /// only: WSL is kept all the same.
+    weston: Option<crate::fleet_wslg::Crashes>,
+    msrdc_sessions: Option<Vec<u32>>,
     needs_person: Vec<String>,
     cannot_tell: Vec<String>,
 }
@@ -1247,6 +1259,10 @@ fn read_status(ctx: &Ctx, mut machine: Machine) -> Status {
         windows_booted_at: machine.windows_booted_at,
         wsl_booted_at: ctx.wsl_booted_at,
         wsl_boots,
+        weston: crate::fleet_wslg::crashes(&ctx.wslg_log, ctx.clock.now()),
+        msrdc_sessions: machine
+            .displays
+            .and_then(|v| serde_json::from_value(v).ok()),
         needs_person: needs,
         cannot_tell,
     }
@@ -1314,6 +1330,30 @@ fn say_status(ctx: &Ctx, s: &Status) {
         BOOTS_WINDOW.as_secs() / 60,
         or_dash(s.wsl_boots.map(|n| n.to_string()))
     ));
+    let weston = s.weston.as_ref().map(|w| {
+        let total = match &w.last {
+            Some(last) => format!("{} times since WSL started, last at {last}", w.total),
+            None => "never since WSL started".to_owned(),
+        };
+        if w.looping {
+            format!(
+                "crashing over and over, {} times in the last 10 min ({total}); claudecat fleet wsl-keepalive display install mends it",
+                w.recent
+            )
+        } else {
+            format!("not crashing over and over ({total})")
+        }
+    });
+    say(format!("WSLg's weston: {}", or_dash(weston)));
+    let sessions = s.msrdc_sessions.as_ref().map(|all| {
+        let all: Vec<String> = all.iter().map(u32::to_string).collect();
+        if all.is_empty() {
+            "not running".to_owned()
+        } else {
+            format!("in session {}", all.join(", "))
+        }
+    });
+    say(format!("WSLg's msrdc.exe: {}", or_dash(sessions)));
     match &s.log {
         None => say("log: -".to_owned()),
         Some(lines) => {
@@ -1498,6 +1538,18 @@ pub fn boot_facts() -> Option<BootFacts> {
     })
 }
 
+/// Whether this is a WSL, its distro and user, and Windows: what `fleet_wslg` goes by.
+pub(crate) fn with_host<T>(
+    f: impl FnOnce(bool, Option<String>, Option<String>, &dyn Windows) -> T,
+) -> T {
+    let mut said = None;
+    with_ctx(|ctx| {
+        said = Some(f(ctx.wsl, this_distro(ctx), ctx.user.clone(), ctx.win));
+        0
+    });
+    said.expect("with_ctx calls it once")
+}
+
 fn with_ctx(f: impl FnOnce(&Ctx) -> i32) -> i32 {
     let clock = crate::fleet_ensure::SystemClock::starting_at(None);
     f(&Ctx {
@@ -1510,6 +1562,7 @@ fn with_ctx(f: impl FnOnce(&Ctx) -> i32) -> i32 {
         // SAFETY: `geteuid` has no preconditions.
         uid: unsafe { libc::geteuid() },
         win: &Interop,
+        wslg_log: PathBuf::from(crate::fleet_wslg::LOG),
         clock: &clock,
         reboots: &last_reboots,
         wsl_booted_at: distro_started_at(),
@@ -1673,6 +1726,7 @@ mod tests {
                 proc_root: self.proc.borrow().clone(),
                 uid: self.uid.get(),
                 win: &self.win,
+                wslg_log: self.tmp.path().join("wslg.log"),
                 clock: &self.clock,
                 reboots: &|_budget: Duration| self.reboots.borrow().clone(),
                 wsl_booted_at: self.booted.get(),
@@ -3218,6 +3272,39 @@ mod tests {
                 .unwrap()
                 .contains("cannot tell whose the task is (a SID)")),
             "{v}"
+        );
+    }
+
+    #[test]
+    fn status_tells_of_a_weston_that_crashes_and_stays_healthy() {
+        let h = H::new();
+        let mut m = machine();
+        // no more than told: what cannot be read of it fails nothing
+        m["displays"] = json!([null]);
+        h.reply(&m);
+        assert_eq!(h.run(|c| status(c, false)), 0);
+        assert!(h.said().contains("WSLg's msrdc.exe: -"), "{}", h.said());
+        m["displays"] = json!([0]);
+        h.reply(&m);
+        assert_eq!(h.run(|c| status(c, false)), 0);
+        assert!(h.said().contains("WSLg's weston: -"), "{}", h.said());
+        assert!(h.said().contains("WSLg's msrdc.exe: in session 0"));
+        let line = "[10:00:00.000] terminated with signal 11, /usr/bin/weston --x\n";
+        let log = h.tmp.path().join("wslg.log");
+        fs::write(&log, line.repeat(3)).unwrap();
+        let at = std::time::UNIX_EPOCH + Duration::from_secs(NOW - 5);
+        fs::File::options()
+            .write(true)
+            .open(&log)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        h.reply(&m);
+        assert_eq!(h.run(|c| status(c, false)), 0);
+        let said = h.said();
+        assert!(
+            said.contains("crashing over and over, 3 times in the last 10 min (3 times since WSL started, last at 10:00:00)"),
+            "{said}"
         );
     }
 }

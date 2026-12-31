@@ -592,12 +592,31 @@ enum WslKeepaliveAction {
         #[arg(long)]
         json: bool,
     },
+    /// WSLg's display where weston crashes over and over: a client of it in the desktop session
+    Display {
+        #[command(subcommand)]
+        action: WslDisplayAction,
+    },
     /// Unregister the task (and the probe task); one UAC prompt
     Rm {
         /// Print the script and the elevation command; write nothing, start nothing
         #[arg(long)]
         print: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum WslDisplayAction {
+    /// Register the task that looks every 5 minutes while the user is logged on; no UAC prompt
+    Install {
+        /// Print the script; register nothing
+        #[arg(long)]
+        print: bool,
+    },
+    /// Remove that task
+    Uninstall,
+    /// What the task runs: start a client where all there are, are stuck in session 0
+    Round,
 }
 
 #[derive(Subcommand)]
@@ -1029,6 +1048,14 @@ fn main() {
                     claudecat::fleet_wsl::cmd_install(distro, print)
                 }
                 WslKeepaliveAction::Status { json } => claudecat::fleet_wsl::cmd_status(json),
+                WslKeepaliveAction::Display { action } => {
+                    use claudecat::fleet_wslg::{cmd, Action};
+                    cmd(match action {
+                        WslDisplayAction::Install { print } => Action::Install { print },
+                        WslDisplayAction::Uninstall => Action::Uninstall,
+                        WslDisplayAction::Round => Action::Round,
+                    })
+                }
                 WslKeepaliveAction::Rm { print } => claudecat::fleet_wsl::cmd_rm(print),
             },
             Some(FleetAction::WakeTimer { action }) => match action {

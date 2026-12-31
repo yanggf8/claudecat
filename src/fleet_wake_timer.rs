@@ -475,7 +475,7 @@ pub fn action_arguments(distro: &str, user: &str, program: &str) -> String {
 
 /// Whether `program` may be written into the task: an absolute path of nothing but
 /// `[A-Za-z0-9._/-]`.
-fn check_program(program: &str) -> Result<(), String> {
+pub(crate) fn check_program(program: &str) -> Result<(), String> {
     let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-');
     if !program.starts_with('/') || program.is_empty() || !program.bytes().all(plain) {
         return Err(format!(
