@@ -109,10 +109,12 @@ fn target(log: &str) -> Option<Target<'_>> {
     })
 }
 
-/// The session this runs in, and those of the WSLg clients.
+/// The session this runs in, and those of the WSLg clients. From the desktop, without elevation,
+/// the path of a process of session 0 cannot be read: an msrdc there is WSLg's, a person's own
+/// Remote Desktop runs in the person's session.
 const CLIENTS: &str = r"$me = (Get-Process -Id $PID).SessionId
 $dir = $env:ProgramFiles + '\WSL'
-$clients = @(Get-Process -Name msrdc -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ($dir + '\msrdc.exe') } | ForEach-Object { $_.SessionId })
+$clients = @(Get-Process -Name msrdc -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ($dir + '\msrdc.exe') -or ($_.SessionId -eq 0 -and -not $_.Path) } | ForEach-Object { $_.SessionId })
 $stuck = $me -ne 0 -and $clients.Count -gt 0 -and @($clients | Where-Object { $_ -ne 0 }).Count -eq 0
 $answer = @{ me = $me; stuck = $stuck; session = $null }
 ";
@@ -400,6 +402,8 @@ mod tests {
         if let [script] = start[..] {
             let words = format!("/v:{VM} /hvsocketserviceid:00000002-FACB-");
             assert!(script.contains(&words), "{script}");
+            // from the desktop the path of session 0's client reads as nothing
+            assert!(script.contains("-or ($_.SessionId -eq 0 -and -not $_.Path)"));
             // it looks once more itself
             assert!(script.contains("$stuck = ") && script.contains("if ($stuck)"));
             // the next one waits for it
