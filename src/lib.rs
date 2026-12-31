@@ -13,6 +13,7 @@ mod fleet_dispatch;
 mod fleet_elsewhere;
 pub mod fleet_ensure;
 mod fleet_flagship;
+pub mod fleet_github;
 pub mod fleet_history;
 pub mod fleet_host_meta;
 pub mod fleet_inbox;

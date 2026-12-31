@@ -17347,6 +17347,211 @@ esac
     assert_eq!(code(&run(&["fleet", "project", "status"])), 1);
 }
 
+/// `fleet project account` (#65): a checkout goes by the account registered for it, whichever
+/// one `gh` has active, and by git's own way of logging in.
+#[test]
+fn a_checkout_is_connected_to_its_registered_github_account() {
+    let rig = PatrolRig::new();
+    let real = on_path("git");
+    // GitHub gives `amy/*` to amy alone and `bob/*` to bob alone; `bob` is the active account
+    write_program(
+        &rig.path_of("bin/git"),
+        &format!(
+            r#"#!/bin/sh
+case "$*" in *ls-remote*) ;; *) exec {real} "$@" ;; esac
+owner=$({real} -C "$2" remote get-url origin | cut -d/ -f4)
+# a public one answers anybody
+[ "$owner" = zoe ] && exit 0
+# all that stands before `ls-remote --quiet origin HEAD`
+n=$(($# - 4))
+while [ $n -gt 0 ]; do a=$1; shift; set -- "$@" "$a"; n=$((n - 1)); done
+shift 4
+got=$(printf 'protocol=https\nhost=github.com\n\n' | {real} "$@" credential fill 2>/dev/null | sed -n 's/^password=//p')
+[ "$got" = "S3CR3T-$owner" ]
+"#
+        ),
+    );
+    write_program(
+        &rig.path_of("bin/gh"),
+        r#"#!/bin/sh
+echo "$*" >> "$HOME/gh-calls"
+case "$*" in *git-credential*) ;; *) [ -z "$GH_CONFIG_DIR$GH_TOKEN" ] || exit 1 ;; esac
+case "$*" in
+"auth status --json hosts") echo '{"hosts":{"github.com":[{"state":"success","active":true,"login":"bob"},{"state":"success","active":false,"login":"Amy"},{"state":"error","error":"HTTP 401: Bad credentials","active":false,"login":"eve"}]}}' ;;
+"auth token --hostname github.com --user Amy") echo S3CR3T-amy ;;
+"auth token --hostname github.com --user bob") echo S3CR3T-bob ;;
+"auth git-credential get") printf 'username=bob\npassword=S3CR3T-bob\n' ;;
+*) exit 1 ;;
+esac
+"#,
+    );
+    let git = |dir: &str, args: &[&str]| {
+        let out = Command::new(&real)
+            .arg("-C")
+            .arg(rig.path_of(dir))
+            .args(args)
+            .env("HOME", rig.home.path())
+            .output()
+            .unwrap();
+        text(&out.stdout).trim().to_owned()
+    };
+    let global = "[credential \"https://github.com\"]\n\thelper = !gh auth git-credential\n";
+    std::fs::write(rig.path_of(".gitconfig"), global).unwrap();
+    for (dir, url) in [
+        ("a/one", "https://github.com/amy/one.git"),
+        ("a/two", "https://github.com/bob/two.git"),
+        ("a/hand", "https://github.com/amy/hand.git"),
+        ("a/wrong", "https://github.com/bob/wrong.git"),
+        ("a/lost", "https://github.com/eve/lost.git"),
+        ("a/ssh", "git@github.com:amy/ssh.git"),
+        ("a/free", "https://github.com/zoe/free.git"),
+        ("a/lab", "https://gitlab.com/amy/lab.git"),
+        (".tool", "https://github.com/bob/tool.git"),
+        ("a/plain", "https://github.com/amy/plain.git"),
+        (
+            "a/inline",
+            "https://amy:S3CR3T-amy@github.com/amy/inline.git",
+        ),
+        ("a/public", "https://github.com/zoe/public.git"),
+    ] {
+        std::fs::create_dir_all(rig.path_of(dir)).unwrap();
+        git(dir, &["init", "-q"]);
+        git(dir, &["remote", "add", "origin", url]);
+    }
+    // outside the workspace directories, known by the session that works there
+    let tool = rig.path_of(".tool").to_str().unwrap().to_owned();
+    let row = [
+        "fleet", "sessions", "set", ".", "tool", "--dir", &tool, "--name", "tool",
+    ];
+    let set = rig.command(&rig.db.stub.url, &row).output().unwrap();
+    assert_eq!(code(&set), 0, "{}", text(&set.stderr));
+    let key = "credential.https://github.com.helper";
+    git("a/hand", &["config", "--add", key, "store"]);
+    git("a/plain", &["config", "credential.helper", "store"]);
+    let run = |args: &[&str]| {
+        let out = rig
+            .command(&rig.db.stub.url, &["fleet", "project", "account"])
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            // neither of them is asked for the account's login
+            .env("GH_TOKEN", "S3CR3T-other")
+            .env("GH_CONFIG_DIR", rig.path_of("elsewhere"))
+            .output()
+            .unwrap();
+        let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        assert!(!said.contains("S3CR3T"), "{said}");
+        (code(&out), said)
+    };
+    for (scope, account) in [
+        ("amy", "amy"),
+        ("Bob", "bob"),
+        ("bob/wrong", "amy"),
+        ("eve", "eve"),
+        ("zoe/public", "eve"),
+    ] {
+        assert_eq!(run(&["set", scope, account]).0, 0);
+    }
+    assert_eq!(run(&["set", "amy", "a;b"]).0, 2);
+    let states = || {
+        let (code, said) = run(&["status", "--json"]);
+        assert_eq!(code, 0, "{said}");
+        let told: Value = serde_json::from_str(&said).unwrap();
+        let repos = told["hosts"][0]["repos"].as_array().unwrap();
+        let of = |r: &Value| {
+            let state = r["state"].as_str().unwrap().to_owned();
+            (r["dir"].as_str().unwrap().to_owned(), state)
+        };
+        repos
+            .iter()
+            .map(of)
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = states();
+    assert_eq!(before.len(), 11, "{before:?}");
+    assert_eq!(before["~/.tool"], "not-connected");
+    for (dir, state) in [
+        ("~/a/one", "not-connected"),
+        ("~/a/hand", "other"),
+        ("~/a/plain", "other"),
+        ("~/a/inline", "other"),
+        ("~/a/ssh", "unreadable"),
+        ("~/a/free", "unregistered"),
+    ] {
+        assert_eq!(before[dir], state, "{dir}");
+    }
+    // a preview writes nothing
+    let (rc, said) = run(&["connect"]);
+    assert_eq!(rc, 1, "{said}");
+    assert!(said.contains("會接到 amy"), "{said}");
+    assert_eq!(states(), before);
+    let (rc, said) = run(&["connect", "--apply"]);
+    assert_eq!(rc, 1, "{said}");
+    assert!(
+        said.contains("~/a/one（github.com/amy/one）：接好了，用 amy"),
+        "{said}"
+    );
+    assert!(said.contains("用 Amy 讀不到這個 repo"), "{said}");
+    assert!(said.contains("eve 在這台沒有可用的登入，沒有動"), "{said}");
+    assert!(
+        said.contains("--web && gh auth switch --hostname github.com --user "),
+        "{said}"
+    );
+    let after = states();
+    assert_eq!(after["~/a/one"], "ok");
+    assert_eq!(after["~/a/two"], "ok");
+    // what cannot be read by its account is put back; what others set is left
+    assert_eq!(after["~/a/wrong"], "not-connected");
+    assert_eq!(after["~/a/lost"], "no-login");
+    assert_eq!(after["~/a/public"], "no-login");
+    assert_eq!(after["~/a/plain"], "other");
+    // without a login git stops there: the active account does not step in
+    let one = rig.path_of("a/one/.git/config");
+    let good = std::fs::read_to_string(&one).unwrap();
+    let filled = || {
+        let ask = r#"printf 'url=https://github.com/amy/one\n\n' | "$1" -C "$2" credential fill"#;
+        let out = Command::new("/bin/sh")
+            .args(["-c", ask, "sh", &real])
+            .arg(rig.path_of("a/one"))
+            .env("HOME", rig.home.path())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "false")
+            .output()
+            .unwrap();
+        text(&out.stdout).to_owned()
+    };
+    assert!(filled().contains("username=Amy"));
+    assert!(good.contains("--user Amy"), "{good}");
+    std::fs::write(&one, good.replace("--user Amy", "--user eve")).unwrap();
+    assert!(!filled().contains("username"));
+    std::fs::write(&one, good).unwrap();
+    assert_eq!(
+        git("a/hand", &["config", "--local", "--get-all", key]),
+        "store"
+    );
+    assert_eq!(
+        std::fs::read_to_string(rig.path_of(".gitconfig")).unwrap(),
+        global
+    );
+    // no token is kept, and no account was switched
+    let kept = std::fs::read_to_string(rig.path_of("a/one/.git/config")).unwrap();
+    assert!(!kept.contains("S3CR3T"), "{kept}");
+    // again, by one directory: nothing left to do
+    let (rc, said) = run(&[
+        "connect",
+        "--apply",
+        "--dir",
+        rig.path_of("a/one").to_str().unwrap(),
+    ]);
+    assert_eq!(rc, 0, "{said}");
+    assert_eq!(said.trim(), "另有 1 個本來就沒有問題");
+    // the registration changed: what this connected is moved along
+    run(&["clear", "bob/wrong"]);
+    assert!(run(&["connect", "--apply"]).1.contains("~/a/wrong"));
+    assert_eq!(states()["~/a/wrong"], "ok");
+    let calls = std::fs::read_to_string(rig.path_of("gh-calls")).unwrap();
+    assert!(!calls.contains("switch") && !calls.contains("login"));
+}
+
 /// A fake `llm4cc board` for the inbox-watch stream tests: a small board kept in
 /// files under `$HOME/fakeboard`, implementing `pending` (latest 50 with no
 /// receipt, 1000 with one) and `wait --no-receipt --cursor-file` (baseline on a

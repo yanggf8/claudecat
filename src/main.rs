@@ -427,6 +427,50 @@ enum ProjectAction {
         #[arg(long)]
         apply: bool,
     },
+    /// Which GitHub account a repository is used with, whichever account `gh` has active
+    Account {
+        #[command(subcommand)]
+        action: AccountAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccountAction {
+    /// Each machine's GitHub checkouts against their registered accounts; nothing is changed
+    Status {
+        /// Those without a problem too
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+        /// Only what this machine has, as JSON: what the asking machine runs here
+        #[arg(long, hide = true, conflicts_with_all = ["all", "json"])]
+        local: bool,
+        #[arg(long, hide = true, requires = "local")]
+        also: Vec<String>,
+    },
+    /// Register the account of an owner or of one repository, for every machine
+    Set {
+        /// OWNER, OWNER/REPO or the repository's address; a repository goes before its owner
+        #[arg(value_name = "OWNER[/REPO]", value_parser = claudecat::fleet_github::parse_scope)]
+        scope: String,
+        #[arg(value_parser = claudecat::fleet_github::parse_account)]
+        account: String,
+    },
+    /// Take a registration away; the checkouts stay as they are
+    Clear {
+        #[arg(value_name = "OWNER[/REPO]", value_parser = claudecat::fleet_github::parse_scope)]
+        scope: String,
+    },
+    /// Connect this machine's checkouts to their accounts in their own git settings: a preview
+    /// unless --apply
+    Connect {
+        /// Only the checkout at this directory
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 /// Who asks for a change of captain, and why.
@@ -1030,6 +1074,23 @@ fn main() {
                     claudecat::fleet_role_cmd::register(squad, project, dir, owner, quote, replace)
                 }
                 ProjectAction::Backfill { apply } => claudecat::fleet_role_cmd::backfill_cmd(apply),
+                ProjectAction::Account { action } => match action {
+                    AccountAction::Status {
+                        local: true, also, ..
+                    } => claudecat::fleet_github::local_cmd(&also),
+                    AccountAction::Status { all, json, .. } => {
+                        claudecat::fleet_github::status_cmd(json, all)
+                    }
+                    AccountAction::Set { scope, account } => {
+                        claudecat::fleet_github::register_cmd(&scope, Some(&account))
+                    }
+                    AccountAction::Clear { scope } => {
+                        claudecat::fleet_github::register_cmd(&scope, None)
+                    }
+                    AccountAction::Connect { dir, apply } => {
+                        claudecat::fleet_github::connect_cmd(dir, apply)
+                    }
+                },
             },
             Some(FleetAction::Watch { once, every }) => {
                 claudecat::fleet_watch::watch_cmd(once, every)

@@ -240,7 +240,8 @@ mod tests {
         };
         assert_eq!(reached(Some(lan_at)), lan_at);
         assert_eq!(reached(None), at);
-        drop(lan);
-        assert_eq!(reached(Some(lan_at)), at);
+        // not the port of a listener that was closed: another test may have been given it since
+        let refuses = SocketAddr::from(([127, 0, 0, 1], 1));
+        assert_eq!(reached(Some(refuses)), at);
     }
 }
