@@ -13614,6 +13614,22 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_claude_whose_file_says_idle_but_whose_screen_works_gets_no_key() {
+        let h = H::new();
+        stuck_session(&h, "bsr", "idle", &[]);
+        board_reply(&h, vec![board_msg(100, "a@b", "other")]);
+        let row = || board_cells("bsr", "aib:claude-code:catgpu");
+        wake_run(&h, row());
+        h.w.working.set(true);
+        board_reply(&h, vec![board_msg(101, "a@b", "catgpu")]);
+        let (code, said) = wake_run(&h, row());
+        assert_eq!(code, 0, "{said:?}");
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty(), "{said:?}");
+        assert_eq!(board_state(&h).unwrap().cursor, 100);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_stuck_row_with_a_wake_on_gets_only_the_stuck_wake() {
         let h = H::new();
         let (_, _, pane_id) = stuck_session(&h, "bsr", "idle", &[compact_line(&h, "c-1", 60)]);

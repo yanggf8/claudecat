@@ -360,8 +360,7 @@ pub fn is_claude_executable(name: &str, exe: &str) -> bool {
 /// by a version (`2.1.334`), as a native install is. macOS cannot tell the path of a file that
 /// was deleted under a running process, which an update does to the old version. Any other name
 /// is not one, so a process that is never readable does not keep every answer open.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn named_like_a_version(name: &str) -> bool {
+pub fn named_like_a_version(name: &str) -> bool {
     let mut parts = 0;
     for part in name.split('.') {
         if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {

@@ -4577,8 +4577,10 @@ fn submit_nudge_inner(
     match held {
         None => return Err(stop("skip:input-unreadable", went)),
         Some(Held::Draft) if boot_text.is_none() => return Err(stop("skip:input-has-draft", went)),
-        // a dialog came up between the reading before the keys and this one: no key has gone
-        _ if !at_prompt(first_status.as_deref()) || first.dialog => {
+        // a dialog came up between the reading before the keys and this one, or the screen says
+        // it works whatever the file tells (a parked window's tells of its background session):
+        // no key has gone
+        _ if !at_prompt(first_status.as_deref()) || first.dialog || first.working => {
             return Err(stop(CHANGED_MID_WAKE, went))
         }
         Some(Held::Nudges(1)) => {}
@@ -6216,7 +6218,7 @@ mod tests {
         fs::write(
             sessions.join("4343.json"),
             json!({"pid": 4343, "procStart": 888, "status": "idle", "kind": "bg",
-                "jobId": "j1"})
+                "jobId": "j1", "sessionId": "s1", "cwd": "/w"})
             .to_string(),
         )
         .unwrap();

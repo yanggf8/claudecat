@@ -1296,6 +1296,7 @@ mod tests {
             "    在忙：fay",
             "    沒動靜：bob 31 分",
             "    閒著：amy 10 分",
+            "    閒著：zed 2 分",
             "    在跑，忙閒不明：cal",
         ] {
             assert!(all.contains(line), "{line}: {all}");

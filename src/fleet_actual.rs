@@ -176,6 +176,7 @@ fn told_by(config: &Path, own: Value, alive: &dyn Fn(&Value) -> bool) -> Result<
         .filter(|file| {
             file.get("kind").and_then(Value::as_str) == Some("bg")
                 && file.get("jobId").and_then(Value::as_str) == Some(job)
+                && file.get("cwd").is_some_and(Value::is_string)
                 && alive(file)
         });
     match (found.next(), found.next()) {
@@ -193,8 +194,12 @@ fn file_pid(file: &Value) -> Option<u32> {
 /// `told_by` of a claude's own pid file, the live process told by the process snapshot.
 fn told_in(config: &Path, own: Value, procs: &ProcSnapshot) -> Result<Value, Value> {
     told_by(config, own, &|file| {
-        file_pid(file)
-            .is_some_and(|pid| procs.procs.contains_key(&pid) && is_own_pid_file(file, procs, pid))
+        // a pid used again is another program, or a claude of another start
+        file_pid(file).is_some_and(|pid| {
+            procs.procs.get(&pid).is_some_and(|p| p.start.is_some())
+                && file.get("procStart").is_some()
+                && is_own_pid_file(file, procs, pid)
+        })
     })
 }
 
@@ -2128,6 +2133,12 @@ mod tests {
         // the pid is another process's now
         let (_t, home, procs) = parked(&[8]);
         bg_file(&home, 8, 81);
+        assert_eq!(files_of_7(&home, &procs), lost);
+        // or another program's, of which no start is told
+        let (_t, home, mut procs) = parked(&[8]);
+        bg_file(&home, 8, 80);
+        let other = procs.procs.get_mut(&8).unwrap();
+        (other.comm, other.start) = ("bash".to_owned(), None);
         assert_eq!(files_of_7(&home, &procs), lost);
         // two say they are it
         let (_t, home, procs) = parked(&[8, 9]);
