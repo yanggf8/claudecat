@@ -3950,16 +3950,19 @@ fn menu_line(line: &str) -> bool {
 /// The top rule of the input box whose bottom rule is line `bottom` of `lines`: `found`, the rule
 /// found above it, where the prompt is right below it. Else a long title may have left the top
 /// rule of a narrow pane too few `─` to be found as one: the first line of the screen that starts
-/// and ends with a `─` and has the prompt right below it. The first, be it above `found`: a draft
+/// and ends with a `─`, is as wide as the bottom rule (measured on a pane of 2027-01-01; a cell or
+/// two are left to how wide an emoji is) and has the prompt right below it. The first, be it above `found`: a draft
 /// may quote rules and boxes, and is to be read whole.
 fn box_top(lines: &[String], bottom: usize, found: Option<usize>) -> Option<usize> {
     let prompt = |i: usize| i < bottom && lines[i].chars().take(PROMPT.len()).eq(PROMPT);
     if found.is_some_and(|i| prompt(i + 1)) {
         return found;
     }
+    let width = |i: usize| crate::fleet_nicks::display_width(lines[i].trim_end());
     (0..bottom)
         .find(|&i| {
             prompt(i + 1)
+                && width(i).abs_diff(width(bottom)) <= 2
                 && lines[i].starts_with('\u{2500}')
                 && lines[i].trim_end().ends_with('\u{2500}')
         })
@@ -6078,7 +6081,8 @@ mod tests {
     }
 
     /// The top rule of a pane of 60 columns under a long title: one `─` before it and one after.
-    const TITLED: &str = "\u{2500} 這是一個很長的對話標題用來測試窄視窗上框線只剩一條 \u{2500}";
+    const TITLED: &str =
+        "\u{2500} 這是一個很長的對話標題用來測試窄視窗上框線只剩一條測試測 \u{2500}";
 
     #[test]
     fn a_box_whose_long_title_hides_its_top_rule_reads() {
@@ -6110,6 +6114,9 @@ mod tests {
             "{bottom}\n\u{276f}\u{a0}my draft\n{rule}\nquoted\n\u{2500} q \u{2500}\n\u{276f}\u{a0}\n{bottom}\n"
         );
         assert_eq!(parse_screen(&draft).input.unwrap()[0], "my draft");
+        // the draft's beginning is above the screen: a quoted box is not as wide as the real one
+        let cut = format!("draft\n\u{2500} quoted \u{2500}\n\u{276f}\u{a0}\n{bottom}\n");
+        assert_eq!(parse_screen(&cut).input, None);
         // and under a full rule further up: still no box
         let quoted = format!("{bottom}\n{quoted}");
         assert_eq!(parse_screen(&quoted).input, None);
