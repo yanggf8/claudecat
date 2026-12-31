@@ -26,7 +26,8 @@ pub struct Proc {
     /// or a client of one.
     pub default_socket_tmux: bool,
     /// `stat` field 22, the start time in clock ticks after boot: what tells this process from an
-    /// earlier one that had its pid. Only read for `claude`.
+    /// earlier one that had its pid. Only read for `claude`, and for what is named by a version
+    /// (`2.1.334`), as a background session of Claude Code is.
     pub start: Option<u64>,
 }
 
@@ -310,7 +311,7 @@ fn read_process(p: &impl ProcRead, uid: u32) -> Option<Proc> {
     let tpgid = u32::try_from(fields.get(5)?.parse::<i64>().ok()?).ok();
     let default_socket_tmux = comm == "tmux" && p.cmdline().is_some_and(|c| !names_own_socket(&c));
     // field 22 is the 20th after `(comm)`
-    let start = claude
+    let start = (claude || crate::fleet::named_like_a_version(&comm))
         .then(|| fields.get(19).and_then(|s| s.parse::<u64>().ok()))
         .flatten();
     Some(Proc {
@@ -1337,7 +1338,11 @@ mod tests {
         );
         // a live one is seen as before, in the same tree
         entry_of(23, "claude", "S", 20, Some(&work));
+        // a background session's process is named by its version: no claude, but its start is told
+        entry_of(24, "2.1.358", "S", 1, None);
+        entry_of(25, "bash", "S", 1, None);
         let s = ProcFs { root, uid }.snapshot();
+        assert!(s.procs[&24].start.is_some() && s.procs[&25].start.is_none());
         assert!(s.has_claude_below(20));
         assert_eq!(s.claudes(), vec![(23, work.to_string_lossy().into_owned())]);
         assert!(s.claudes_unreadable().is_empty());

@@ -1856,6 +1856,7 @@ mod tests {
     #[test]
     fn norc_counts_the_reported_rows_in_no_rc() {
         let desired = |session: &str, state: &str| crate::fleet_ensure::DesiredSession {
+            question: None,
             session: session.to_owned(),
             window: None,
             enabled: true,
@@ -1886,6 +1887,7 @@ mod tests {
     #[test]
     fn variants_are_counted_from_the_reported_rows_and_omitted_when_none_told() {
         let told = |session: &str, variant: Option<&str>| crate::fleet_ensure::DesiredSession {
+            question: None,
             session: session.to_owned(),
             window: None,
             enabled: true,

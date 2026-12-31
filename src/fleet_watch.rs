@@ -24,6 +24,8 @@ const BUDGET: Duration = Duration::from_secs(25);
 const ANSWER_CAP: usize = 8 * 1024 * 1024;
 /// The width drawn where the terminal does not tell its own.
 const WIDTH: usize = 80;
+/// How long a busy session may show no activity before it is no longer said to be working.
+const BUSY_QUIET_SECS: u64 = 30 * 60;
 
 /// What a source said, or why it cannot be told.
 type Read = Result<Value, String>;
@@ -229,6 +231,24 @@ fn wrapped(head: &str, items: &[String], width: usize) -> Vec<Line> {
     lines
 }
 
+/// `text` on as many lines as it needs, each `indent` columns in.
+fn folded(text: &str, indent: usize, width: usize) -> Vec<String> {
+    let room = width.saturating_sub(indent).max(2);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for c in text.chars() {
+        line.push(c);
+        // of the whole line: a mark can widen the character before it
+        if display_width(&line) > room {
+            line.pop();
+            lines.push(std::mem::replace(&mut line, c.to_string()));
+        }
+    }
+    lines.push(line);
+    let margin = " ".repeat(indent);
+    lines.iter().map(|l| format!("{margin}{l}")).collect()
+}
+
 /// Seconds in words: minutes at least, as nobody plans by seconds.
 pub(crate) fn span(secs: u64) -> String {
     let minutes = secs.div_ceil(60);
@@ -294,11 +314,12 @@ fn told(health: &str) -> bool {
 }
 
 /// What waits for the supervisor.
-fn waiting(round: &Round, now: u64) -> Vec<Line> {
+fn waiting(round: &Round, now: u64, width: usize) -> Vec<Line> {
     // the sessions of which it cannot be told, as every one on a Mac
     let mut blind = 0;
     let mut trouble = Vec::new();
     let mut lines = Vec::new();
+    let mut count = 0;
     match round
         .dispatches
         .as_ref()
@@ -320,6 +341,7 @@ fn waiting(round: &Round, now: u64) -> Vec<Line> {
                     whom(d),
                     printable(what)
                 )));
+                count += 1;
             }
         }
     }
@@ -338,22 +360,27 @@ fn waiting(round: &Round, now: u64) -> Vec<Line> {
                     _ => r["enabled"] == Value::Bool(true),
                 })
                 .count();
-            for row in rows {
+            for row in rows.iter().filter(|r| text(r, "run_state") == "running") {
                 let actual = &row["actual"];
-                if text(row, "run_state") == "running"
-                    && text(actual, "health") == crate::fleet_actual::DIALOG
-                {
-                    let waited = since(text(actual, "activity_at"), now)
-                        .map_or(String::new(), |w| format!("（已等 {w}）"));
-                    lines.push(alert(format!(
-                        "  {} 停在詢問，等人選{waited}",
-                        printable(text(row, "session"))
-                    )));
+                let question = printable(text(actual, "question"));
+                let what = match text(actual, "health") {
+                    crate::fleet_actual::DIALOG => "停在詢問，等人選",
+                    _ if question.is_empty() => continue,
+                    _ => "等你回答",
+                };
+                let waited = since(text(actual, "activity_at"), now)
+                    .map_or(String::new(), |w| format!("（已等 {w}）"));
+                lines.push(alert(format!(
+                    "  {} {what}{waited}",
+                    printable(text(row, "session"))
+                )));
+                count += 1;
+                if !question.is_empty() {
+                    lines.extend(folded(&question, 4, width).into_iter().map(plain));
                 }
             }
         }
     }
-    let count = lines.len();
     let mut title = match (count, trouble.is_empty(), blind) {
         (0, true, 0) => "■ 等你決定：沒有".to_owned(),
         (0, true, _) => "■ 等你決定：沒看到".to_owned(),
@@ -712,7 +739,8 @@ fn squads(round: &Round, now: u64, width: usize) -> Vec<Line> {
             Some(model) => format!("{title}　登記 {model}"),
             None => title,
         }));
-        let (mut busy, mut quiet, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut busy, mut silent, mut quiet, mut unknown) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for row in rows.iter().filter(|r| text(r, "squad") == squad) {
             let name = printable(text(row, "session"));
             if let Some(what) = wrong(row) {
@@ -731,21 +759,35 @@ fn squads(round: &Round, now: u64, width: usize) -> Vec<Line> {
                 false => format!("{name}（{model}）"),
             };
             let actual = &row["actual"];
+            let at = parse_rfc3339(text(actual, "activity_at"));
             match text(actual, "health") {
-                crate::fleet_actual::BUSY => busy.push(name),
+                crate::fleet_actual::BUSY => match at.map(|at| now.saturating_sub(at)) {
+                    Some(age) if age > BUSY_QUIET_SECS => {
+                        silent.push(format!("{name} {}", span(age)))
+                    }
+                    Some(_) => busy.push(name),
+                    None => unknown.push(name),
+                },
                 // told above, as what waits for the supervisor
                 crate::fleet_actual::DIALOG => {}
-                crate::fleet_actual::IDLE | crate::fleet_actual::IDLE_SHELLS => {
-                    quiet.push(match since(text(actual, "activity_at"), now) {
-                        Some(age) => format!("{name} {age}"),
+                health @ (crate::fleet_actual::IDLE | crate::fleet_actual::IDLE_SHELLS) => {
+                    let mut item = match at {
+                        Some(at) => format!("{name} {}", span(now.saturating_sub(at))),
                         None => name,
-                    })
+                    };
+                    if health == crate::fleet_actual::IDLE_SHELLS {
+                        item.push_str("（背景有工作）");
+                    }
+                    quiet.push(item);
                 }
                 _ => unknown.push(name),
             }
         }
         if !busy.is_empty() {
             out.extend(wrapped("    在忙：", &busy, width));
+        }
+        if !silent.is_empty() {
+            out.extend(wrapped("    沒動靜：", &silent, width));
         }
         if !quiet.is_empty() {
             out.extend(wrapped("    閒著：", &quiet, width));
@@ -768,7 +810,7 @@ fn page(round: &Round, now: u64, width: usize, height: Option<usize>) -> Vec<Lin
         },
     })];
     for section in [
-        waiting(round, now),
+        waiting(round, now, width),
         working(round, now, width),
         squads(round, now, width),
     ] {
@@ -1093,7 +1135,7 @@ mod tests {
             all[at + 1..],
             [
                 "  other　沒有隊長　登記 Opus 5.6",
-                "    閒著：dora 10 分",
+                "    閒著：dora 10 分（背景有工作）",
                 "    在跑，忙閒不明：eve",
                 "  tools　隊長 amy　登記 Opus 5.6",
                 "    bob（boxa）：沒在跑",
@@ -1237,5 +1279,58 @@ mod tests {
             {"session": "bob", "aib_name": null},
         ]);
         assert_eq!(board_names(&sessions), ["amy", "Amy", "bob"]);
+    }
+
+    #[test]
+    fn a_stopped_session_is_not_busy_and_one_that_asked_waits() {
+        let mut r = quiet();
+        let at = |name: &str, health: &str, ago: u64| {
+            let mut s = session(name, json!("tools"), "running", health);
+            s["actual"]["activity_at"] = json!(stamp(ago));
+            s
+        };
+        let mut lost = at("cal", "busy", 0);
+        lost["actual"]["activity_at"] = Value::Null;
+        let mut asks = at("amy", "idle", 600);
+        asks["actual"]["question"] = json!("要部署嗎？");
+        // one nobody registered
+        let stray = json!({"host": "boxa", "session": "zed", "run_state": "running",
+            "actual": {"health": "idle", "activity_at": stamp(120), "question": "go?"}});
+        r.sessions = Ok(json!([
+            asks,
+            at("bob", "busy", 31 * 60),
+            at("fay", "busy", 5 * 60),
+            lost,
+            stray,
+        ]));
+        let all = shown(&r, 80);
+        assert_eq!(
+            all[2..7],
+            [
+                "■ 等你決定：2 件",
+                "  amy 等你回答（已等 10 分）",
+                "    要部署嗎？",
+                "  zed 等你回答（已等 2 分）",
+                "    go?",
+            ]
+        );
+        // a long one is told whole
+        assert_eq!(
+            folded("要部署嗎？ok?", 4, 12),
+            ["    要部署嗎", "    ？ok?"]
+        );
+        let hearts = folded("123456❤️?", 4, 12);
+        assert!(hearts.iter().all(|l| display_width(l) <= 12), "{hearts:?}");
+        assert_eq!(hearts.concat().replace(' ', ""), "123456❤️?");
+        let all = all.join("\n");
+        for line in [
+            "    在忙：fay",
+            "    沒動靜：bob 31 分",
+            "    閒著：amy 10 分",
+            "    閒著：zed 2 分",
+            "    在跑，忙閒不明：cal",
+        ] {
+            assert!(all.contains(line), "{line}: {all}");
+        }
     }
 }

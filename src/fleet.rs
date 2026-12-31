@@ -32,6 +32,8 @@ pub struct Session {
     pub health: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_unknown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -358,8 +360,7 @@ pub fn is_claude_executable(name: &str, exe: &str) -> bool {
 /// by a version (`2.1.334`), as a native install is. macOS cannot tell the path of a file that
 /// was deleted under a running process, which an update does to the old version. Any other name
 /// is not one, so a process that is never readable does not keep every answer open.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn named_like_a_version(name: &str) -> bool {
+pub fn named_like_a_version(name: &str) -> bool {
     let mut parts = 0;
     for part in name.split('.') {
         if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
@@ -538,6 +539,7 @@ fn tell_health(sessions: &mut [Session], ppids: &BTreeMap<u32, u32>) {
             &config,
             session.pid,
             info.start / 1_000_000,
+            &|pid| crate::host_macos::proc_info(pid).map(|p| p.start / 1_000_000),
             crate::gate::unix_now(),
             stuck.saturating_mul(60),
         );
@@ -545,6 +547,7 @@ fn tell_health(sessions: &mut [Session], ppids: &BTreeMap<u32, u32>) {
         session.activity_at = files.activity_at;
         session.session_id = files.session_id;
         session.health = files.health;
+        session.question = files.question;
     }
 }
 

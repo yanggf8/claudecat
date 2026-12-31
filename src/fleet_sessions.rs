@@ -1998,6 +1998,9 @@ pub struct ActualState {
     /// build did not know (capped, as written); shown as `?<status>` in the HEALTH cell.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub health_unknown: Option<String>,
+    /// The question an idle claude there stopped on, as the snapshot told it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
     /// What the last wake of the session came to, while its episode lasts: `woken`,
     /// `cannot-wake` or `dialog-stuck`; `None` where none lasts or the snapshot is from a build
     /// before the wake.
@@ -2182,6 +2185,7 @@ fn mac_actual(
         session_id: None,
         health: None,
         health_unknown: None,
+        question: None,
         wake: None,
         flag: None,
         program: None,
@@ -2220,6 +2224,7 @@ fn mac_actual(
             },
             health: picked.health.clone(),
             health_unknown: picked.health_unknown.clone(),
+            question: picked.question.clone(),
             wake: None,
             flag: None,
             program: None,
@@ -2274,6 +2279,7 @@ pub fn sessions_lines(
                     .health_unknown
                     .as_deref()
                     .map(crate::fleet_actual::cap_unknown_status),
+                question: d.question.clone(),
                 wake: d.wake.clone(),
                 flag: d.flag.clone(),
                 program: d.program.clone(),
@@ -2438,6 +2444,7 @@ pub fn sessions_lines(
                             .health_unknown
                             .as_deref()
                             .map(crate::fleet_actual::cap_unknown_status),
+                        question: u.question.clone(),
                         wake: None,
                         flag: Some(u.flag.clone()),
                         program: None,
@@ -5143,6 +5150,7 @@ mod tests {
         let (lines, _) = sessions_lines(&[a_row("nuc", "bsr", None)], None, LISTING_NOW, 30 * 60);
         let actual = |line: &mut SessionsLine, health: &str, wake: Option<&str>, flag: &str| {
             line.actual = Some(ActualState {
+                question: None,
                 session_id: None,
                 health: Some(health.into()),
                 wake: wake.map(str::to_owned),
@@ -5359,6 +5367,7 @@ mod tests {
         flag: Option<&str>,
     ) -> DesiredSession {
         DesiredSession {
+            question: None,
             session: session.to_owned(),
             window: window.map(str::to_owned),
             enabled: true,
@@ -5390,6 +5399,7 @@ mod tests {
         stale.variant = Some("subscription".to_owned());
         stale.model = Some("some-model".to_owned());
         let stray = UndesiredSession {
+            question: None,
             tmux: "stray".to_owned(),
             pid: 9,
             cwd: Some("/home/u/stray".to_owned()),
@@ -5482,6 +5492,7 @@ mod tests {
                 3600,
                 vec![],
                 vec![UndesiredSession {
+                    question: None,
                     tmux: "stray".to_owned(),
                     pid: 9,
                     cwd: Some("/home/u/stray".to_owned()),
@@ -5530,6 +5541,7 @@ mod tests {
         assert!(told[0].actual.is_none());
         // a snapshot of a build before the fields: told, but each field not
         let old = DesiredSession {
+            question: None,
             session: "bsr".to_owned(),
             window: None,
             enabled: true,
@@ -5608,6 +5620,7 @@ mod tests {
     #[test]
     fn an_undesired_entry_a_desired_row_now_names_is_not_a_second_line() {
         let stray = |pid: u32| UndesiredSession {
+            question: None,
             tmux: "bsr".to_owned(),
             pid,
             cwd: Some("/home/u/bsr".to_owned()),
@@ -5672,6 +5685,7 @@ mod tests {
                 60,
                 vec![desired("bsr", None, Some(true), Some("busy"), None)],
                 vec![UndesiredSession {
+                    question: None,
                     tmux: "stray".to_owned(),
                     pid: 9,
                     cwd: Some("/home/u/stray".to_owned()),
@@ -5877,6 +5891,7 @@ mod tests {
                 10_800,
                 vec![desired("bsr", None, Some(true), Some("busy"), None)],
                 vec![UndesiredSession {
+                    question: None,
                     tmux: "stray".to_owned(),
                     pid: 9,
                     cwd: None,
@@ -6527,6 +6542,7 @@ mod tests {
             60,
             vec![desired("bsr", None, Some(true), Some("api-error"), None)],
             vec![UndesiredSession {
+                question: None,
                 tmux: "stray".to_owned(),
                 pid: 9,
                 cwd: None,
@@ -6606,6 +6622,7 @@ mod tests {
         // whoever restarts or closes a session reads HEALTH: one at its prompt with shells
         // still running (`shell` in its pid file) is told `idle-shells`, never plain `idle`
         let stray = UndesiredSession {
+            question: None,
             tmux: "stray".to_owned(),
             pid: 9,
             cwd: Some("/srv/stray".to_owned()),
@@ -6639,6 +6656,7 @@ mod tests {
         // the undesired path: no row names this claude, its snapshot carries an unknown status,
         // and the listing shows it — `?<status>` in the table, `health_unknown` in the JSON
         let stray = UndesiredSession {
+            question: None,
             tmux: "stray".to_owned(),
             pid: 9,
             cwd: Some("/srv/stray".to_owned()),
@@ -7262,6 +7280,7 @@ mod tests {
         );
 
         let stray = UndesiredSession {
+            question: None,
             tmux: "stray".to_owned(),
             pid: 9,
             cwd: Some("/srv/stray".to_owned()),

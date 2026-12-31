@@ -109,10 +109,12 @@ fn target(log: &str) -> Option<Target<'_>> {
     })
 }
 
-/// The session this runs in, and those of the WSLg clients.
+/// The session this runs in, and those of the WSLg clients. From the desktop, without elevation,
+/// the path of a process of session 0 cannot be read: an msrdc there is WSLg's, a person's own
+/// Remote Desktop runs in the person's session.
 const CLIENTS: &str = r"$me = (Get-Process -Id $PID).SessionId
 $dir = $env:ProgramFiles + '\WSL'
-$clients = @(Get-Process -Name msrdc -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ($dir + '\msrdc.exe') } | ForEach-Object { $_.SessionId })
+$clients = @(Get-Process -Name msrdc -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq ($dir + '\msrdc.exe') -or ($_.SessionId -eq 0 -and -not $_.Path) } | ForEach-Object { $_.SessionId })
 $stuck = $me -ne 0 -and $clients.Count -gt 0 -and @($clients | Where-Object { $_ -ne 0 }).Count -eq 0
 $answer = @{ me = $me; stuck = $stuck; session = $null }
 ";
@@ -141,6 +143,7 @@ try {
 const UNREGISTER: &str = r"$answer = @{ error = $null; removed = $false }
 try {
     if (Get-ScheduledTask | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq '@TASK@' }) {
+        Stop-ScheduledTask -TaskName '@TASK@' -TaskPath '\'
         Unregister-ScheduledTask -TaskName '@TASK@' -TaskPath '\' -Confirm:$false
         $answer.removed = $true
     }
@@ -214,9 +217,9 @@ fn round(host: &Host) -> Result<String, String> {
     // one round at a time, from what was started before to starting the next
     fs::create_dir_all(&host.data).map_err(say)?;
     let lock = fs::File::create(path.with_extension("lock")).map_err(say)?;
-    if lock.try_lock().is_err() {
+    let Some(_held) = crate::fleet_ensure::Lock::of(lock).map_err(say)? else {
         return Ok("another round is at it".to_owned());
-    }
+    };
     let mut state: State = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|e| format!("{} cannot be read: {e}", path.display()))?,
@@ -399,6 +402,8 @@ mod tests {
         if let [script] = start[..] {
             let words = format!("/v:{VM} /hvsocketserviceid:00000002-FACB-");
             assert!(script.contains(&words), "{script}");
+            // from the desktop the path of session 0's client reads as nothing
+            assert!(script.contains("-or ($_.SessionId -eq 0 -and -not $_.Path)"));
             // it looks once more itself
             assert!(script.contains("$stuck = ") && script.contains("if ($stuck)"));
             // the next one waits for it
@@ -492,6 +497,13 @@ mod tests {
         assert!(run(&host, Action::Uninstall)
             .unwrap()
             .starts_with("removed"));
+        let removal = win.calls.borrow().last().unwrap().clone();
+        let place = |words: &str| removal.find(words).expect(words);
+        assert!(
+            place("Stop-ScheduledTask -TaskName 'claudecat-wslg-display'")
+                < place("Unregister-ScheduledTask"),
+            "{removal}"
+        );
         host.distro = Some("a'b".to_owned());
         assert!(run(&host, Action::Install { print: true }).is_err());
         host.wsl = false;
