@@ -913,7 +913,40 @@ impl Watch {
     }
 }
 
+/// The program file this process was started from. An install puts another file in its place,
+/// while a process that runs goes on with the old one.
+struct Program {
+    path: PathBuf,
+    file: (u64, u64),
+}
+impl Program {
+    fn running() -> Option<Self> {
+        let path = std::env::current_exe().ok()?;
+        let file = Self::file(&path)?;
+        Some(Self { path, file })
+    }
+    fn file(path: &Path) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some((meta.dev(), meta.ino()))
+    }
+    /// Goes on as the program that was installed since, with the same arguments and pid. Returns
+    /// where there is none, or where it cannot be run: the next round tries again.
+    fn renew(&self) {
+        use std::os::unix::process::CommandExt;
+        if Self::file(&self.path).is_none_or(|now| now == self.file) {
+            return;
+        }
+        eprintln!("claudecat was replaced, going on as the installed one");
+        let e = std::process::Command::new(&self.path)
+            .args(std::env::args_os().skip(1))
+            .exec();
+        eprintln!("cannot run the installed claudecat, going on as before: {e}");
+    }
+}
+
 fn watch(host: &str, args: &Watch) -> Result<(), String> {
+    let program = Program::running();
     let session = args.session.as_str();
     let (once, interval, max_backoff) = (args.once, args.interval, args.max_backoff);
     let path = cache(session);
@@ -931,6 +964,11 @@ fn watch(host: &str, args: &Watch) -> Result<(), String> {
             }
         }
         last_start = Some(Instant::now());
+        // between two rounds all is stored and nothing is being typed; the lock is given up by
+        // the exec and taken again
+        if let Some(program) = &program {
+            program.renew();
+        }
         let rows = match rows() {
             Ok(v) => v,
             Err(_) if !once => {

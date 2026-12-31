@@ -2535,14 +2535,18 @@ fn launch_violations(path: &str, source: &str) -> Vec<String> {
         if !token.string && token.text == "env_clear" {
             bad("clears the environment, the push setting with it");
         }
-        // the one reader of the path: an expected line of `gate install`, no launch
+        // the two readers of the path: an expected line of `gate install`, no launch, and the
+        // launch of a copy, which has every setting of the helper's own command
         if !token.string
             && token.text == "get_program"
-            && (path, name)
-                != (
+            && ![
+                (
                     "tests/gate_test.rs",
                     "install_and_uninstall_forward_to_cort",
-                )
+                ),
+                ("tests/fleet_cli_test.rs", "command_of_a_copy"),
+            ]
+            .contains(&(path, name))
         {
             bad("takes the binary's path from a command, to start it without the helper");
         }
@@ -18012,6 +18016,86 @@ fn inbox_watch_drops_the_ids_of_a_board_read_to_its_end() {
     assert_eq!(boards.len(), 1, "{obs}");
     assert_eq!(boards[0]["board"], "other");
     assert_eq!(boards[0]["truncated"], false);
+}
+
+/// The command of a launch helper, on a copy of the binary at `copy`: for a test that replaces
+/// the file. The arguments and every environment setting are those of `base`.
+fn command_of_a_copy(base: &Command, copy: &std::path::Path) -> Command {
+    // by `cp`: a file this process wrote itself may be busy when it is run
+    let made = Command::new("cp")
+        .arg(base.get_program())
+        .arg(copy)
+        .status();
+    assert!(made.unwrap().success());
+    let mut command = Command::new(copy);
+    command.args(base.get_args());
+    for (key, value) in base.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    command
+}
+
+/// An install replaces the file; the watcher that runs goes on as the new one (#62).
+#[test]
+fn inbox_watch_goes_on_as_the_claudecat_installed_since() {
+    use std::os::unix::process::CommandExt;
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    stream_register(&rig, true);
+    stream_receipt(&rig, "alpha", "work", Some(0));
+    let wanted = "fleet inbox watch --session alpha --interval 5";
+    let args: Vec<&str> = wanted.split(' ').collect();
+    let installed = rig.path_of("bin/installed-claudecat");
+    let mut command = command_of_a_copy(&rig.command(&rig.db.stub.url, &args), &installed);
+    let watcher = KillChild(Some(
+        command
+            .env("CLAUDECAT_LLM4CC", rig.path_of("bin/llm4cc"))
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    ));
+    let pid = watcher.0.as_ref().unwrap().id();
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "never {what}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let polls = || {
+        stream_calls(&rig)
+            .lines()
+            .filter(|l| l.starts_with("board pending work"))
+            .count()
+    };
+    let renewed = rig.path_of("renewed");
+    // a second round with the file as it was: nothing to go on as
+    until("polled twice", &|| polls() >= 2);
+    let next = rig.path_of("bin/next");
+    // one that cannot be run leaves the old one at work
+    std::fs::write(&next, "not a program").unwrap();
+    std::fs::rename(&next, &installed).unwrap();
+    let before = polls();
+    until("went on as before", &|| polls() >= before + 2);
+    write_program(
+        &next,
+        "#!/bin/sh\necho \"$$ $*\" > \"$HOME/renewed.part\"\nmv \"$HOME/renewed.part\" \"$HOME/renewed\"\nexec sleep 60\n",
+    );
+    std::fs::rename(&next, &installed).unwrap();
+    until("renewed", &|| renewed.exists());
+    assert_eq!(
+        std::fs::read_to_string(&renewed).unwrap().trim(),
+        format!("{pid} {wanted}")
+    );
+    // the new one is not kept out by the lock of the old one
+    let lock = claudecat::fleet_ensure::take_lock(&rig.path_of("data/inbox-watch-alpha.lock"));
+    assert!(lock.unwrap().is_some());
 }
 
 #[test]

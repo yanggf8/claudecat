@@ -266,7 +266,7 @@ claudecat fleet inbox status --squad bsr --json
 - **監聽位置**存在資料目錄的 `inbox-watch-<session>-<範圍>.cursor`。收件名或板改變時從新的起點開始，舊檔會刪除。
 - **`stream` 欄位**（`watch --once`、`doctor`、`status --json`）：`ok` 正常，`unsupported` 是 llm4cc 太舊、不支援這種監聽，`unavailable` 是連線或檔案失敗。後兩者仍照間隔查 `pending`，下一輪再試。
 
-Linux 有 systemd 使用者管理員時，可改成背景執行。下面三條依序示範啟動、查狀態、停止。背景服務以使用者管理員的環境執行，程序失敗自動重試，停止後保留待辦。服務只維持到使用者管理員停止，重開機後要重新啟動。沒有 systemd 的機器（Mac 都是）不支援：`--start`、`--stop` 直接說明並 exit 1，`--status` 的 `service` 是 `unsupported`。這時用前景模式，Linux 原有的巡檢照常進行。
+Linux 有 systemd 使用者管理員時，可改成背景執行。下面三條依序示範啟動、查狀態、停止。背景服務以使用者管理員的環境執行，程序失敗自動重試，停止後保留待辦。claudecat 部署新版後不用重開：監看（背景和前景都是）每輪開始前發現程式檔換掉了，就用同樣的參數和 PID 換成新版；換不成就照舊跑，下一輪再試。服務只維持到使用者管理員停止，重開機後要重新啟動。沒有 systemd 的機器（Mac 都是）不支援：`--start`、`--stop` 直接說明並 exit 1，`--status` 的 `service` 是 `unsupported`。這時用前景模式，Linux 原有的巡檢照常進行。
 
 ```sh
 claudecat fleet inbox watch --session ccgpu --board claude-code --start
