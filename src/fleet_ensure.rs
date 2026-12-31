@@ -561,6 +561,17 @@ pub fn write_cache(path: &Path, cache: &Cache) -> io::Result<()> {
 /// only this end would leave the lock with it for that long.
 pub struct Lock(File);
 
+impl Lock {
+    /// The lock of an open file; `None` when another holds it.
+    pub fn of(file: File) -> io::Result<Option<Lock>> {
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Lock(file))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
 impl Drop for Lock {
     fn drop(&mut self) {
         let _ = self.0.unlock();
@@ -584,12 +595,7 @@ fn lock_file(path: &Path, create: bool) -> io::Result<Option<Lock>> {
     if create {
         options.create(true).mode(0o600);
     }
-    let file = options.open(path)?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(Lock(file))),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => Err(e),
-    }
+    Lock::of(options.open(path)?)
 }
 
 /// claudecat's directory of the user's state: `$XDG_STATE_HOME/claudecat` where that is an

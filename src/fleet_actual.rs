@@ -114,6 +114,14 @@ pub fn stuck_compact_minutes(get: &dyn Fn(&str) -> Option<String>, warn: &dyn Fn
     }
 }
 
+/// The process's start as its pid file says it, on Linux.
+fn said_start(file: &Value) -> Option<u64> {
+    file.get("procStart").and_then(|v| match v {
+        Value::String(s) => s.parse::<u64>().ok(),
+        other => other.as_u64(),
+    })
+}
+
 /// Whether `file` — the JSON of a `<pid>.json` — is really the claude `pid`'s own: its `pid` is
 /// that pid and, where both its `procStart` and the process's start (the 22nd field of its
 /// `/proc/<pid>/stat`) are known, they are equal. A file an earlier process of the same pid
@@ -122,10 +130,7 @@ pub fn is_own_pid_file(file: &Value, procs: &ProcSnapshot, pid: u32) -> bool {
     if file.get("pid").and_then(Value::as_u64) != Some(u64::from(pid)) {
         return false;
     }
-    let said_start = file.get("procStart").and_then(|v| match v {
-        Value::String(s) => s.parse::<u64>().ok(),
-        other => other.as_u64(),
-    });
+    let said_start = said_start(file);
     let start = procs.procs.get(&pid).and_then(|p| p.start);
     !matches!((said_start, start), (Some(said), Some(start)) if said != start)
 }
@@ -176,7 +181,10 @@ fn told_by(config: &Path, own: Value, alive: &dyn Fn(&Value) -> bool) -> Result<
         .filter(|file| {
             file.get("kind").and_then(Value::as_str) == Some("bg")
                 && file.get("jobId").and_then(Value::as_str) == Some(job)
-                && file.get("cwd").is_some_and(Value::is_string)
+                && file
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cwd| cwd.starts_with('/'))
                 && alive(file)
         });
     match (found.next(), found.next()) {
@@ -196,9 +204,8 @@ fn told_in(config: &Path, own: Value, procs: &ProcSnapshot) -> Result<Value, Val
     told_by(config, own, &|file| {
         // a pid used again is another program, or a claude of another start
         file_pid(file).is_some_and(|pid| {
-            procs.procs.get(&pid).is_some_and(|p| p.start.is_some())
-                && file.get("procStart").is_some()
-                && is_own_pid_file(file, procs, pid)
+            said_start(file)
+                .is_some_and(|said| procs.procs.get(&pid).and_then(|p| p.start) == Some(said))
         })
     })
 }
@@ -2134,6 +2141,16 @@ mod tests {
         let (_t, home, procs) = parked(&[8]);
         bg_file(&home, 8, 81);
         assert_eq!(files_of_7(&home, &procs), lost);
+        // a start or a directory it does not say
+        for (start, cwd) in [(json!(null), "/w"), (json!("abc"), "/w"), (json!(80), "")] {
+            pid_file(
+                &home,
+                8,
+                json!({"procStart": start, "kind": "bg", "jobId": "e39795b1",
+                    "sessionId": BG_ID, "cwd": cwd, "status": "idle"}),
+            );
+            assert_eq!(files_of_7(&home, &procs), lost);
+        }
         // or another program's, of which no start is told
         let (_t, home, mut procs) = parked(&[8]);
         bg_file(&home, 8, 80);

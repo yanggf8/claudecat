@@ -4593,6 +4593,9 @@ fn submit_nudge_inner(
                     press(Keys::ClearLine, &mut went, status_before)?;
                     env.clock.sleep(SETTLE_KEY);
                     let (screen, status) = read()?;
+                    if screen.working {
+                        return Err(stop(CHANGED_MID_WAKE, went));
+                    }
                     let part = boot_text.is_some() && screen.begins(ours);
                     match screen.held(ours) {
                         None => return Err(stop("skip:input-unreadable", went)),

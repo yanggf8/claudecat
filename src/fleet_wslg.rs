@@ -217,9 +217,9 @@ fn round(host: &Host) -> Result<String, String> {
     // one round at a time, from what was started before to starting the next
     fs::create_dir_all(&host.data).map_err(say)?;
     let lock = fs::File::create(path.with_extension("lock")).map_err(say)?;
-    if lock.try_lock().is_err() {
+    let Some(_held) = crate::fleet_ensure::Lock::of(lock).map_err(say)? else {
         return Ok("another round is at it".to_owned());
-    }
+    };
     let mut state: State = match fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|e| format!("{} cannot be read: {e}", path.display()))?,

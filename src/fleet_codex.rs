@@ -202,9 +202,13 @@ fn change(dir: &Path, uid: u32, action: Action) -> ResultOf<Outcome> {
     if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
         return Err(Outcome::ConcurrentChange);
     }
-    if action != Action::Status {
-        lock.try_lock().map_err(|_| Outcome::Busy)?;
-    }
+    let _held = match action {
+        Action::Status => None,
+        _ => match crate::fleet_ensure::Lock::of(lock) {
+            Ok(Some(held)) => Some(held),
+            _ => return Err(Outcome::Busy),
+        },
+    };
     let path = dir.join("config.toml");
     let before = read(&path, uid)?;
     let (result, after) = plan(before.as_deref(), action)?;
@@ -458,7 +462,7 @@ mod tests {
         let lock = fs::File::open(dir).unwrap();
         lock.try_lock().unwrap();
         assert_eq!(change(dir, uid, Action::Restore), Err(Outcome::Busy));
-        drop(lock);
+        lock.unlock().unwrap();
         assert_eq!(change(dir, uid, Action::Restore), Ok(Outcome::Restored));
         assert!(!file.exists());
         let target = dir.join("untouched");

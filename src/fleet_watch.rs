@@ -234,17 +234,17 @@ fn wrapped(head: &str, items: &[String], width: usize) -> Vec<Line> {
 /// `text` on as many lines as it needs, each `indent` columns in.
 fn folded(text: &str, indent: usize, width: usize) -> Vec<String> {
     let room = width.saturating_sub(indent).max(2);
-    let mut lines = vec![String::new()];
-    let mut used = 0;
+    let mut lines = Vec::new();
+    let mut line = String::new();
     for c in text.chars() {
-        let wide = display_width(c.encode_utf8(&mut [0; 4]));
-        if used + wide > room {
-            lines.push(String::new());
-            used = 0;
+        line.push(c);
+        // of the whole line: a mark can widen the character before it
+        if display_width(&line) > room {
+            line.pop();
+            lines.push(std::mem::replace(&mut line, c.to_string()));
         }
-        lines.last_mut().expect("one line at least").push(c);
-        used += wide;
     }
+    lines.push(line);
     let margin = " ".repeat(indent);
     lines.iter().map(|l| format!("{margin}{l}")).collect()
 }
@@ -1319,6 +1319,9 @@ mod tests {
             folded("要部署嗎？ok?", 4, 12),
             ["    要部署嗎", "    ？ok?"]
         );
+        let hearts = folded("123456❤️?", 4, 12);
+        assert!(hearts.iter().all(|l| display_width(l) <= 12), "{hearts:?}");
+        assert_eq!(hearts.concat().replace(' ', ""), "123456❤️?");
         let all = all.join("\n");
         for line in [
             "    在忙：fay",
