@@ -80,7 +80,8 @@ pub const WAKE_RETRY_MIN_DEFAULT: u64 = 15;
 /// A dialog on the screen this many minutes in a row is `dialog-stuck`.
 pub const DIALOG_STUCK_MIN_ENV: &str = "CLAUDECAT_DIALOG_STUCK_MIN";
 pub const DIALOG_STUCK_MIN_DEFAULT: u64 = 10;
-/// Words left in the box that kept every wake away this many minutes in a row are `draft-stuck`.
+/// Words left in the box that kept every wake away this many minutes in a row are `draft-stuck`;
+/// a box that could not be read for as long is told of too.
 pub const DRAFT_STUCK_MIN: u64 = 30;
 /// It is told of again after this many hours: it often stands through a night.
 pub const DRAFT_REPEAT_HOURS: u64 = 24;
@@ -158,8 +159,11 @@ pub const WOKEN: &str = "woken";
 pub const CANNOT_WAKE: &str = "cannot-wake";
 pub const DIALOG_STUCK: &str = "dialog-stuck";
 pub const DRAFT_STUCK: &str = "draft-stuck";
+pub const BOX_UNREADABLE: &str = "box-unreadable";
 /// A wake was due and words nobody sent are in the box: nothing was typed.
 const SKIP_DRAFT: &str = "skip:input-has-draft";
+/// A wake was due and the box could not be read: nothing was typed.
+const SKIP_UNREADABLE: &str = "skip:input-unreadable";
 /// The nudge was typed and Enter pressed 1 + `ENTER_RETRIES` times, and it is still in the input
 /// box. It counts as a wake; the next round finds one copy there and presses Enter only.
 pub const NOT_SUBMITTED: &str = "not-submitted";
@@ -374,6 +378,9 @@ pub struct Draft {
     pub stuck: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notified_at: Option<u64>,
+    /// Rounds in a row that found it so.
+    #[serde(default)]
+    pub rounds: u32,
 }
 
 /// What the wake keeps of one row in the ensure state file. A file written before the wake has
@@ -386,6 +393,9 @@ pub struct WakeState {
     pub dialog: Option<Dialog>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<Draft>,
+    /// The same of a box that could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<Draft>,
 }
 
 /// A board wake that was tried and not confirmed: the first id of the batch it is of, and how
@@ -455,12 +465,16 @@ pub struct BoardState {
 
 impl WakeState {
     pub fn is_empty(&self) -> bool {
-        self.episode.is_none() && self.dialog.is_none() && self.draft.is_none()
+        self.episode.is_none()
+            && self.dialog.is_none()
+            && self.draft.is_none()
+            && self.unreadable.is_none()
     }
 
     /// What the row's wake is as of now, while an episode lasts: `dialog-stuck`, `cannot-wake`,
     /// `not-submitted` (the last wake was typed and not taken), `woken` (a wake was typed and the
-    /// episode is not over), `draft-stuck`, or none.
+    /// episode is not over), `draft-stuck`, `box-unreadable` (from the second round in a row), or
+    /// none.
     pub fn label(&self) -> Option<&'static str> {
         if self.dialog.as_ref().is_some_and(|d| d.stuck) {
             Some(DIALOG_STUCK)
@@ -474,7 +488,10 @@ impl WakeState {
             Some(if not_submitted { NOT_SUBMITTED } else { WOKEN })
         } else {
             let stuck = self.draft.as_ref().is_some_and(|d| d.stuck);
-            stuck.then_some(DRAFT_STUCK)
+            let unreadable = self.unreadable.as_ref().is_some_and(|u| u.rounds >= 2);
+            stuck
+                .then_some(DRAFT_STUCK)
+                .or(unreadable.then_some(BOX_UNREADABLE))
         }
     }
 }
@@ -859,25 +876,27 @@ fn dialog(
     DIALOG_STUCK.to_owned()
 }
 
-/// One round in which a wake was due and words in the box kept it away: once that has lasted
+/// One round in which a wake was due and the box kept it away — words left in it, or it could not
+/// be read; `what` says which, and `kept` is the state of that one. Once that has lasted
 /// `DRAFT_STUCK_MIN` minutes it is told of as a dialog is, and again every `DRAFT_REPEAT_HOURS`.
-fn draft(
+fn kept_from_box(
     env: &Env,
-    state: &mut StateFile,
-    key: &str,
+    kept: &mut Option<Draft>,
     row: &SessionRow,
     claude: ClaudeId,
     log: &Log,
     now: u64,
+    what: &str,
 ) {
-    let wake = &mut state.rows.entry(key.to_owned()).or_default().wake;
-    wake.draft.take_if(|d| d.claude != claude);
-    let draft = wake.draft.get_or_insert(Draft {
+    kept.take_if(|d| d.claude != claude);
+    let draft = kept.get_or_insert(Draft {
         since: now,
         claude,
         stuck: false,
         notified_at: None,
+        rounds: 0,
     });
+    draft.rounds = draft.rounds.saturating_add(1);
     let minutes = now.saturating_sub(draft.since) / 60;
     if minutes < DRAFT_STUCK_MIN {
         return;
@@ -885,7 +904,7 @@ fn draft(
     draft.stuck = true;
     let told = |at| now.saturating_sub(at) < DRAFT_REPEAT_HOURS * 3600;
     if !draft.notified_at.is_some_and(told) {
-        let text = format!("輸入框有沒送出的字，已 {minutes} 分鐘叫不醒它");
+        let text = format!("{what}，已 {minutes} 分鐘叫不醒它");
         tell(env, log, row, text, &mut draft.notified_at, now);
     }
 }
@@ -1507,7 +1526,7 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
         // same line
         Some(BUSY) => {
             let wake = &mut state.rows.entry(key.clone()).or_default().wake;
-            (wake.dialog, wake.draft) = (None, None);
+            (wake.dialog, wake.draft, wake.unreadable) = (None, None, None);
         }
         // cannot be told: nothing is changed (an unknown status is still said in the detail)
         _ => {}
@@ -1519,12 +1538,22 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             .any(|action| is(action))
     };
     let kept_away = any_said(&|action| action == SKIP_DRAFT);
+    let unreadable = any_said(&|action| action == SKIP_UNREADABLE);
     let skipped = any_said(&|action| action.starts_with("skip:"));
     if kept_away {
-        draft(env, state, &key, row, claude, &log, now);
+        let wake = &mut state.rows.entry(key.clone()).or_default().wake;
+        // a box with words in it was read
+        wake.unreadable = None;
+        let what = "輸入框有沒送出的字";
+        kept_from_box(env, &mut wake.draft, row, claude, &log, now, what);
+    } else if unreadable {
+        let wake = &mut state.rows.entry(key.clone()).or_default().wake;
+        let what = "輸入框讀不出來";
+        kept_from_box(env, &mut wake.unreadable, row, claude, &log, now, what);
     } else if health.is_some() && !skipped {
         // nothing is kept away any more; a wake skipped for another reason tells nothing of it
-        state.rows.entry(key.clone()).or_default().wake.draft = None;
+        let wake = &mut state.rows.entry(key.clone()).or_default().wake;
+        (wake.draft, wake.unreadable) = (None, None);
     }
     if let Some(unknown) = unknown_status(&files) {
         outcome.detail.push_str(&printable(&format!(
@@ -3903,6 +3932,19 @@ fn menu_line(line: &str) -> bool {
         || t.contains("Esc to cancel")
 }
 
+/// The top rule of the input box whose bottom rule is line `bottom` of `lines`: `found`, the rule
+/// found above it, or, where nearer to the bottom, the line right above the last line that starts
+/// with the prompt. A long title leaves the top rule of a narrow pane too few `─` to be found as a
+/// rule, but that line still starts and ends with one.
+fn box_top(lines: &[String], bottom: usize, found: Option<usize>) -> Option<usize> {
+    let titled = lines[..bottom]
+        .iter()
+        .rposition(|l| l.chars().take(PROMPT.len()).eq(PROMPT))
+        .and_then(|prompt| prompt.checked_sub(1))
+        .filter(|&i| lines[i].starts_with('\u{2500}') && lines[i].trim_end().ends_with('\u{2500}'));
+    found.max(titled)
+}
+
 /// Whether Claude Code asks `Run anyway?` of a command that auto mode blocked. The question is a
 /// box of its own right above the input box, from `╭ Run anyway?` to a line `╰` that names the
 /// key to deny it, every line at column 0; what a conversation quotes of it is indented.
@@ -3916,7 +3958,7 @@ pub(crate) fn asks_to_run(capture: &str) -> bool {
     let Some(bottom) = lines.iter().rposition(is_rule) else {
         return false;
     };
-    let Some(top) = lines[..bottom].iter().rposition(is_rule) else {
+    let Some(top) = box_top(&lines, bottom, lines[..bottom].iter().rposition(is_rule)) else {
         return false;
     };
     let mut above = lines[..top]
@@ -3931,9 +3973,9 @@ pub(crate) fn asks_to_run(capture: &str) -> bool {
             .is_some_and(|l| l.starts_with("\u{256d} Run anyway?"))
 }
 
-/// The screen as `Screen`: the input box is between the last two rules of `─` of the capture,
-/// its first line at column 0 (after the escape sequences) `❯` and a no-break space and the
-/// others as they are. A screen with a menu in the box or just below it is a dialog, not a box:
+/// The screen as `Screen`: the input box is between the last two rules of `─` of the capture (the
+/// top one as `box_top` finds it), its first line at column 0 (after the escape sequences) `❯` and
+/// a no-break space and the others as they are. A screen with a menu in the box or just below it is a dialog, not a box:
 /// unreadable, whatever its active item's colour makes of it.
 pub(crate) fn parse_screen(capture: &str) -> Screen {
     let lines: Vec<Vec<(char, bool)>> = capture.lines().map(styled).collect();
@@ -3950,10 +3992,12 @@ pub(crate) fn parse_screen(capture: &str) -> Screen {
         working: false,
         dialog: false,
     };
-    let [.., top, bottom] = rules.as_slice() else {
+    let Some((&bottom, above)) = rules.split_last() else {
         return none;
     };
-    let (top, bottom) = (*top, *bottom);
+    let Some(top) = box_top(&plain, bottom, above.last().copied()) else {
+        return none;
+    };
     let inside = &lines[top + 1..bottom];
     // `bottom` is a rule after `top`, so the box may have no line at all
     let prompt_at_column_0 = inside
@@ -5996,6 +6040,39 @@ mod tests {
         assert_eq!(newer_half(b"abcdefghij"), b"");
         assert_eq!(newer_half(b"a\nbcdefghij"), b"");
         assert_eq!(newer_half(b""), b"");
+    }
+
+    /// The top rule of a pane of 60 columns under a long title: one `─` before it and one after.
+    const TITLED: &str = "\u{2500} 這是一個很長的對話標題用來測試窄視窗上框線只剩一條 \u{2500}";
+
+    #[test]
+    fn a_box_whose_long_title_hides_its_top_rule_reads() {
+        let bottom = "\u{2500}".repeat(60);
+        let screen =
+            |inside: &str| format!("\u{273b} Worked for 4s\n\n{TITLED}  \n{inside}\n{bottom}\n");
+        let typed = parse_screen(&screen("\u{276f}\u{a0}hello"));
+        assert_eq!(typed.input, Some(vec!["hello".to_owned()]));
+        let dim = parse_screen(&screen(
+            "\u{276f}\u{a0}\u{1b}[7mT\u{1b}[0m\u{1b}[2mry \"fix lint errors\"\u{1b}[0m",
+        ));
+        assert_eq!(dim.input, Some(vec![]));
+        let menu = parse_screen(&screen("\u{276f}\u{a0}1. Yes\n  2. No"));
+        assert!(menu.dialog);
+        // quoted in the conversation, under a line that is no rule
+        let quoted = format!("said\n\u{276f}\u{a0}text\nmore\n{bottom}\n");
+        assert_eq!(parse_screen(&quoted).input, None);
+        // and under a full rule further up: still no box
+        let quoted = format!("{bottom}\n{quoted}");
+        assert_eq!(parse_screen(&quoted).input, None);
+    }
+
+    #[test]
+    fn a_question_above_a_box_with_a_long_title_is_seen() {
+        let bottom = "\u{2500}".repeat(60);
+        let screen = format!(
+            "\u{256d} Run anyway? Auto mode blocked it\n\u{2570} ctrl+x d deny\n{TITLED}\n\u{276f}\u{a0}\n{bottom}\n"
+        );
+        assert!(asks_to_run(&screen));
     }
 
     #[test]

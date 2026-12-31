@@ -11395,6 +11395,55 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_box_that_cannot_be_read_and_keeps_a_wake_away_is_told_of() {
+        let h = H::new();
+        idle_on_board(&h);
+        *h.watcher.borrow_mut() = Ok(Some("aib:claude-code:NUC,cat".to_owned()));
+        let row = || board_cells_with_to_in_aib_name("bsr", "aib:claude-code:cat");
+        server_board(&h, 100, vec![board_msg(100, "a@b", "other")]);
+        let unreadable = || *h.w.screen.borrow_mut() = Some("just some text\n".to_owned());
+        unreadable();
+        let round = |after: u64| {
+            minutes(&h, after);
+            assert_eq!(wake_run(&h, row()).0, 0);
+        };
+        // nothing to wake for: an unreadable screen is nobody's business
+        round(0);
+        round(60);
+        assert_eq!(wake_state(&h).unreadable, None);
+        assert_eq!(reported(&h).wake, None);
+        // a message for it, kept away: once says nothing
+        server_add(&h, 101, "a@b", "cat");
+        round(1);
+        assert_eq!(reported(&h).wake, None);
+        round(1);
+        assert_eq!(
+            reported(&h).wake.as_deref(),
+            Some(crate::fleet_wake::BOX_UNREADABLE)
+        );
+        round(28);
+        assert!(h.posts.borrow().is_empty());
+        round(1);
+        let posts = h.posts.borrow().clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(
+            posts[0].3,
+            "me/bsr: 輸入框讀不出來，已 30 分鐘叫不醒它。請轉告監督，不要代按"
+        );
+        round(23 * 60);
+        assert_eq!(h.posts.borrow().len(), 1);
+        round(61);
+        assert_eq!(h.posts.borrow().len(), 2);
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
+        *h.w.screen.borrow_mut() = None;
+        round(1);
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(wake_state(&h).unreadable, None);
+        assert_eq!(reported(&h).wake, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_quoted_question_is_none_and_a_rows_own_notify_is_told_alone() {
         let h = H::new();
         stuck_session(&h, "bsr", "idle", &[]);
@@ -15595,6 +15644,17 @@ mod tests {
                 },
                 stuck: true,
                 notified_at: Some(4),
+                rounds: 0,
+            }),
+            unreadable: Some(crate::fleet_wake::Draft {
+                since: 3,
+                claude: crate::fleet_wake::ClaudeId {
+                    pid: 5,
+                    start: Some(6),
+                },
+                stuck: false,
+                notified_at: None,
+                rounds: 2,
             }),
         };
         let back: StateFile =
