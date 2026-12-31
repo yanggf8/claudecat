@@ -18038,6 +18038,10 @@ fn command_of_a_copy(base: &Command, copy: &std::path::Path) -> Command {
     command
 }
 
+/// Stands in for the claudecat installed next: `~/renewed` gets its pid and arguments. The
+/// page also asks it for its data, which it does not have.
+const SAYS_IT_RUNS: &str = "#!/bin/sh\ncase $* in *--json*) exit 1;; esac\necho \"$$ $*\" > \"$HOME/renewed.part\"\nmv \"$HOME/renewed.part\" \"$HOME/renewed\"\nexec sleep 60\n";
+
 /// An install replaces the file; the watcher that runs goes on as the new one (#62).
 #[test]
 fn inbox_watch_goes_on_as_the_claudecat_installed_since() {
@@ -18083,10 +18087,7 @@ fn inbox_watch_goes_on_as_the_claudecat_installed_since() {
     std::fs::rename(&next, &installed).unwrap();
     let before = polls();
     until("went on as before", &|| polls() >= before + 2);
-    write_program(
-        &next,
-        "#!/bin/sh\necho \"$$ $*\" > \"$HOME/renewed.part\"\nmv \"$HOME/renewed.part\" \"$HOME/renewed\"\nexec sleep 60\n",
-    );
+    write_program(&next, SAYS_IT_RUNS);
     std::fs::rename(&next, &installed).unwrap();
     until("renewed", &|| renewed.exists());
     assert_eq!(
@@ -23265,6 +23266,89 @@ fn watch_prints_the_page_with_what_could_not_be_read() {
     );
     // not a terminal, and not asked for one page
     assert_eq!(watch(&[]).status.code(), Some(1));
+}
+
+/// The page on a terminal goes on as the claudecat installed since, and stays whole while that
+/// one cannot be run (#63).
+#[test]
+fn watch_on_a_terminal_goes_on_as_the_claudecat_installed_since() {
+    use std::io::Read as _;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+    let rig = PatrolRig::new();
+    stream_install(&rig);
+    let wanted = "fleet watch --every 5";
+    let args: Vec<&str> = wanted.split(' ').collect();
+    let installed = rig.path_of("bin/installed-claudecat");
+    let mut command = command_of_a_copy(&rig.command(&rig.db.stub.url, &args), &installed);
+    let (mut ours, mut theirs) = (-1, -1);
+    // SAFETY: both numbers are written by the call, and the three null pointers ask for the
+    // defaults; each descriptor is then owned by one `File` alone.
+    let (mut screen, terminal) = unsafe {
+        let made = libc::openpty(
+            &raw mut ours,
+            &raw mut theirs,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(made, 0);
+        libc::fcntl(ours, libc::F_SETFD, libc::FD_CLOEXEC);
+        (
+            std::fs::File::from_raw_fd(ours),
+            std::fs::File::from_raw_fd(theirs),
+        )
+    };
+    let watcher = KillChild(Some(
+        command
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stderr(terminal.try_clone().unwrap())
+            .stdout(terminal)
+            .spawn()
+            .unwrap(),
+    ));
+    drop(command);
+    let pid = watcher.0.as_ref().unwrap().id();
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = std::sync::Arc::clone(&shown);
+    std::thread::spawn(move || {
+        let mut part = [0; 4096];
+        while let Ok(n @ 1..) = screen.read(&mut part) {
+            kept.lock().unwrap().extend_from_slice(&part[..n]);
+        }
+    });
+    let text_shown = || String::from_utf8_lossy(&shown.lock().unwrap()).into_owned();
+    // each drawing begins at the top left
+    let drawings = || text_shown().matches("\x1b[H").count();
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !done() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never {what}: {}",
+                text_shown()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    until("drawn", &|| drawings() >= 2);
+    let next = rig.path_of("bin/next");
+    std::fs::write(&next, "not a program").unwrap();
+    std::fs::rename(&next, &installed).unwrap();
+    let before = drawings();
+    until("went on as before", &|| drawings() >= before + 8);
+    // cleared once, by the one process, and nothing of the failure is on the page
+    assert_eq!(text_shown().matches("\x1b[2J").count(), 1);
+    assert!(!text_shown().contains("cannot run"), "{}", text_shown());
+    write_program(&next, SAYS_IT_RUNS);
+    std::fs::rename(&next, &installed).unwrap();
+    let renewed = rig.path_of("renewed");
+    until("renewed", &|| renewed.exists());
+    assert_eq!(
+        std::fs::read_to_string(&renewed).unwrap().trim(),
+        format!("{pid} {wanted}")
+    );
 }
 
 // ---- `fleet peek` ---------------------------------------------------------------------------

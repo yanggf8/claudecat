@@ -51,6 +51,7 @@ pub mod gate_stats;
 pub mod host;
 #[cfg(target_os = "macos")]
 pub mod host_macos;
+mod installed;
 
 /// The commit this binary was built from, as build.rs read it: 40 hex, then `-dirty` when what it
 /// is built from differed from that commit, or `unknown` where git could not tell.

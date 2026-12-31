@@ -4,7 +4,7 @@
 //! place and holds back no other.
 
 use std::io::{IsTerminal, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -13,6 +13,7 @@ use crate::fleet_afk::parse_rfc3339;
 use crate::fleet_nicks::{display_width, pad};
 use crate::fleet_sessions::printable;
 use crate::fleet_tmux::{run_bounded_capped, BoundedOutcome};
+use crate::installed::Installed;
 
 const LLM4CC: &str = "llm4cc";
 /// The tmux session llm4cc runs its jobs in: they are told as jobs, not as sessions.
@@ -809,6 +810,7 @@ fn drawn(lines: &[Line]) -> String {
 }
 
 pub fn watch_cmd(once: bool, every: u64) -> i32 {
+    let program = Installed::running();
     let me = match std::env::current_exe() {
         Ok(path) => path.to_string_lossy().into_owned(),
         Err(e) => {
@@ -817,11 +819,16 @@ pub fn watch_cmd(once: bool, every: u64) -> i32 {
         }
     };
     let latest = Arc::new(Mutex::new(Round::awaited()));
+    // held by each reader while its command runs
+    let asking = Arc::new(RwLock::new(()));
     let reader = |source: usize, every: Option<Duration>| {
-        let (me, shared) = (me.clone(), Arc::clone(&latest));
+        let (me, shared, asking) = (me.clone(), Arc::clone(&latest), Arc::clone(&asking));
         std::thread::spawn(move || loop {
             let began = Instant::now();
-            let answer = read(&me, source);
+            let answer = {
+                let _asking = asking.read();
+                read(&me, source)
+            };
             shared.lock().unwrap().put(source, answer, now());
             match every {
                 Some(every) => std::thread::sleep(every.saturating_sub(began.elapsed())),
@@ -864,6 +871,13 @@ pub fn watch_cmd(once: bool, every: u64) -> i32 {
             .is_err()
         {
             return 0;
+        }
+        // with no command running, so none is left behind; where it cannot be run, the page
+        // goes on as it is and the next second tries again
+        if let Some(program) = program.as_ref().filter(|p| p.replaced()) {
+            if let Ok(_idle) = asking.try_write() {
+                let _ = program.run();
+            }
         }
         std::thread::sleep(Duration::from_secs(1));
     }
