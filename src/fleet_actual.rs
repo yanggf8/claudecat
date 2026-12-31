@@ -151,6 +151,67 @@ pub(crate) fn own_pid_file(
     is_own_pid_file(&file, procs, pid).then_some((config, file))
 }
 
+/// The pid file that tells of the claude whose own pid file is `own`. That is `own`, unless it
+/// says the conversation moved to a background session (`parkedJobId`): the window's file then
+/// keeps `busy` for ever, and the file in the same `sessions` directory with that `jobId` and
+/// `kind` `bg` tells, of a process `alive` vouches for. `Err(own)` where no such file or more
+/// than one is there.
+fn told_by(config: &Path, own: Value, alive: &dyn Fn(&Value) -> bool) -> Result<Value, Value> {
+    let Some(job) = own
+        .get("parkedJobId")
+        .and_then(Value::as_str)
+        .filter(|job| !job.is_empty())
+    else {
+        return Ok(own);
+    };
+    let Ok(entries) = fs::read_dir(config.join("sessions")) else {
+        return Err(own);
+    };
+    let mut found = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(|file| {
+            file.get("kind").and_then(Value::as_str) == Some("bg")
+                && file.get("jobId").and_then(Value::as_str) == Some(job)
+                && alive(file)
+        });
+    match (found.next(), found.next()) {
+        (Some(one), None) => Ok(one),
+        _ => Err(own),
+    }
+}
+
+/// The pid a pid file names.
+fn file_pid(file: &Value) -> Option<u32> {
+    let pid = file.get("pid").and_then(Value::as_u64)?;
+    u32::try_from(pid).ok()
+}
+
+/// `told_by` of a claude's own pid file, the live process told by the process snapshot.
+fn told_in(config: &Path, own: Value, procs: &ProcSnapshot) -> Result<Value, Value> {
+    told_by(config, own, &|file| {
+        file_pid(file)
+            .is_some_and(|pid| procs.procs.contains_key(&pid) && is_own_pid_file(file, procs, pid))
+    })
+}
+
+/// The pid file that tells of the claude `pid` (`own_pid_file`, a parked conversation followed)
+/// with its config directory: the one reading of status and transcript. `None` also where the
+/// conversation is parked and its background session cannot be told.
+pub(crate) fn telling_pid_file(
+    tree: &dyn ProcTree,
+    procs: &ProcSnapshot,
+    home: &str,
+    pid: u32,
+) -> Option<(PathBuf, Value)> {
+    let (config, own) = own_pid_file(tree, procs, home, pid)?;
+    let file = told_in(&config, own, procs).ok()?;
+    Some((config, file))
+}
+
 /// The transcript of the conversation a claude runs:
 /// `<config>/projects/<slug>/<sessionId>.jsonl`, where `slug` is its cwd with every character
 /// that is not ASCII alphanumeric replaced by `-` (`/home/yanggf/a/claudecat` is
@@ -286,6 +347,13 @@ fn health(
     let session_id = file.get("sessionId").and_then(Value::as_str)?;
     let cwd = cwd?;
     let tail = transcript_tail(&transcript_path(config, cwd, session_id))?;
+    // at its prompt with nothing wrong: what it asked, if it did
+    let settled = || {
+        Some(Health {
+            question: asked(&tail),
+            ..Health::of(idle)
+        })
+    };
     // the last compaction and the last assistant message of the tail, each by its place in it;
     // a line that is not JSON (half a line, or worse) is skipped, and so is a sidechain's
     let mut compact: Option<(usize, Option<u64>, bool, Option<String>)> = None;
@@ -336,7 +404,7 @@ fn health(
     if let Some((at, moment, manual, key)) = compact {
         if assistant.as_ref().is_none_or(|(place, ..)| *place < at) {
             if manual {
-                return plain(idle);
+                return settled();
             }
             // a compaction whose moment cannot be read cannot be told old: nothing is said
             let told = moment?;
@@ -345,20 +413,100 @@ fn health(
                     name: COMPACT_STUCK.to_owned(),
                     episode: key,
                     quota_resets_at: None,
+                    question: None,
                 });
             }
             // a failed call before the compaction is behind it: not this session's state now
-            return plain(idle);
+            return settled();
         }
     }
-    Some(match assistant {
-        Some((_, true, key, quota_resets_at)) => Health {
+    match assistant {
+        Some((_, true, key, quota_resets_at)) => Some(Health {
             name: API_ERROR.to_owned(),
             episode: key,
             quota_resets_at,
-        },
-        _ => Health::of(idle),
-    })
+            question: None,
+        }),
+        _ => settled(),
+    }
+}
+
+/// How many characters of a question are told.
+const QUESTION_MAX_CHARS: usize = 120;
+
+/// The question a claude stopped on: of the last main-chain assistant message of `tail` that has
+/// text, where it is no API error and no person's prompt came after it, the last sentence of the
+/// last of its 3 last non-empty lines that ends in a question mark. From the assistant's own
+/// words alone.
+fn asked(tail: &[String]) -> Option<String> {
+    let mut said: Option<String> = None;
+    for line in tail {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("isSidechain") == Some(&Value::Bool(true)) {
+            continue;
+        }
+        let content = value.get("message").and_then(|m| m.get("content"));
+        let texts: Vec<&str> = content
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect();
+        match value.get("type").and_then(Value::as_str) {
+            Some("assistant") if !texts.is_empty() => {
+                let failed = value.get("isApiErrorMessage") == Some(&Value::Bool(true));
+                said = (!failed).then(|| texts.join("\n"));
+            }
+            Some("user")
+                if value.get("isMeta") != Some(&Value::Bool(true))
+                    && (!texts.is_empty() || content.is_some_and(Value::is_string)) =>
+            {
+                said = None;
+            }
+            _ => {}
+        }
+    }
+    question_in(&said?)
+}
+
+/// The question of one message, as it is told: see `asked`.
+fn question_in(text: &str) -> Option<String> {
+    let line = text
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(3)
+        .find(|line| {
+            line.trim_end_matches(|c: char| c.is_whitespace() || "*_`)）」".contains(c))
+                .ends_with(['?', '？'])
+        })?;
+    let sentence: String = line
+        .rsplit(['。', '！', '；'])
+        .next()?
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '*' | '`'))
+        .collect();
+    let mut rest = sentence.trim();
+    loop {
+        let numbered = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let next = match numbered.strip_prefix('.') {
+            Some(after) if numbered.len() < rest.len() && after.starts_with(' ') => after,
+            _ => rest.trim_start_matches(['-', '#']),
+        }
+        .trim_start();
+        if next == rest {
+            break;
+        }
+        rest = next;
+    }
+    let mut out: String = rest.chars().take(QUESTION_MAX_CHARS).collect();
+    if out.len() < rest.len() {
+        out.push('…');
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// The health of one claude, and which episode it is in.
@@ -374,6 +522,8 @@ pub struct Health {
     /// wait for it instead of spending its tries. `None` for any other health or error, and
     /// where no usable time came.
     pub quota_resets_at: Option<u64>,
+    /// For an idle health, the question it stopped on (`asked`).
+    pub question: Option<String>,
 }
 
 impl Health {
@@ -382,6 +532,7 @@ impl Health {
             name: name.to_owned(),
             episode: None,
             quota_resets_at: None,
+            question: None,
         }
     }
 }
@@ -400,6 +551,8 @@ pub struct ClaudeFiles {
     /// The claude's status in its own pid file, as it is written (`idle`, `busy`, `waiting`,
     /// `shell`, or whatever a future build writes).
     pub status: Option<String>,
+    /// The question an idle claude stopped on (`Health::question`).
+    pub question: Option<String>,
 }
 
 /// A raw pid-file `status` as it is carried where its health cannot be told: at most
@@ -438,11 +591,31 @@ pub fn claude_files(
     now: u64,
     stuck_secs: u64,
 ) -> ClaudeFiles {
-    let Some((config, file)) = own_pid_file(tree, procs, home, pid) else {
+    let Some((config, own)) = own_pid_file(tree, procs, home, pid) else {
         return ClaudeFiles::default();
     };
-    let cwd = cwd_of(&file, procs, pid);
-    files_say(&config, &file, cwd.as_deref(), now, stuck_secs)
+    match told_in(&config, own, procs) {
+        Ok(file) => {
+            let cwd = cwd_of(&file, procs, file_pid(&file).unwrap_or(pid));
+            files_say(&config, &file, cwd.as_deref(), now, stuck_secs)
+        }
+        Err(own) => parked_and_lost(&own),
+    }
+}
+
+/// What is told of a claude whose conversation is parked and cannot be found: its own file's
+/// last moment, and never its `busy`.
+fn parked_and_lost(own: &Value) -> ClaudeFiles {
+    ClaudeFiles {
+        activity_at: activity_at(own, None),
+        ..ClaudeFiles::default()
+    }
+}
+
+/// Whether `file` is of the process `pid` that started at `start`, as macOS writes it.
+fn is_own_by_date(file: &Value, pid: u32, start: u64) -> bool {
+    let said = file.get("procStart").and_then(Value::as_str).unwrap_or("");
+    file_pid(file) == Some(pid) && said.split_whitespace().eq(start_date(start).split(' '))
 }
 
 /// The start of a process as macOS writes it in a pid file's `procStart`: `ps`'s `lstart` in
@@ -463,25 +636,31 @@ fn start_date(secs: u64) -> String {
 /// `claude_files` on macOS, where no process tree is read: of the claude `pid` that started at
 /// `start` (seconds since the epoch), from the files below `config`. A pid file whose
 /// `procStart` is not that very second is an earlier process's, or is written in a way this
-/// build does not know, and tells nothing.
+/// build does not know, and tells nothing. `start_of` is the start of another process: that of
+/// the background session a parked conversation moved to.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn claude_files_by_date(
     config: &Path,
     pid: u32,
     start: u64,
+    start_of: &dyn Fn(u32) -> Option<u64>,
     now: u64,
     stuck_secs: u64,
 ) -> ClaudeFiles {
     let file = fs::read_to_string(config.join("sessions").join(format!("{pid}.json")))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .filter(|file| {
-            let said = file.get("procStart").and_then(Value::as_str).unwrap_or("");
-            file.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
-                && said.split_whitespace().eq(start_date(start).split(' '))
-        });
-    let Some(file) = file else {
+        .filter(|file| is_own_by_date(file, pid, start));
+    let Some(own) = file else {
         return ClaudeFiles::default();
+    };
+    let alive = |file: &Value| {
+        file_pid(file)
+            .is_some_and(|pid| start_of(pid).is_some_and(|start| is_own_by_date(file, pid, start)))
+    };
+    let file = match told_by(config, own, &alive) {
+        Ok(file) => file,
+        Err(own) => return parked_and_lost(&own),
     };
     let cwd = file.get("cwd").and_then(Value::as_str);
     files_say(config, &file, cwd, now, stuck_secs)
@@ -522,6 +701,7 @@ fn files_say(
         session_id: conversation_id(file),
         episode: told.as_ref().and_then(|h| h.episode.clone()),
         quota_resets_at: told.as_ref().and_then(|h| h.quota_resets_at),
+        question: told.as_ref().and_then(|h| h.question.clone()),
         health: told.map(|h| h.name),
         status: status_of(file),
     }
@@ -650,6 +830,8 @@ pub struct Actual {
     /// The claude's raw pid-file `status` where its health cannot be told because the status
     /// is one this build does not know (`unknown_status`), capped; `None` otherwise.
     pub health_unknown: Option<String>,
+    /// The question the claude there stopped on (`ClaudeFiles::question`).
+    pub question: Option<String>,
     /// The classified program in front of the panes (`pane_program`): `claude`,
     /// `codex`, another program's comm, or `None` where a shell is in front (or
     /// nothing can be told). Told whether or not a claude runs there: a codex in
@@ -685,6 +867,7 @@ pub fn actual(
                 session_id: files.session_id,
                 health: files.health,
                 health_unknown,
+                question: files.question,
                 program,
             }
         }
@@ -710,6 +893,7 @@ pub fn actual(
                 health: None,
                 // which claude's unknown status would be the session's cannot be told either
                 health_unknown: None,
+                question: None,
                 program,
             }
         }
@@ -755,6 +939,7 @@ pub fn undesired(
                 session_id: files.session_id,
                 health: files.health,
                 health_unknown,
+                question: files.question,
                 flag: RUNNING_NOT_DESIRED.to_owned(),
                 // the same classification a desired row's claude gets, from the same tree
                 // reading this snapshot is built on: cheap, and told by the reporting host
@@ -782,7 +967,7 @@ mod tests {
             let file = serde_json::json!({"pid": 7, "sessionId": "s", "cwd": "/w",
                 "procStart": date, "status": status, "statusUpdatedAt": 1_798_600_000_000_u64});
             fs::write(config.path().join("sessions/7.json"), file.to_string()).unwrap();
-            claude_files_by_date(config.path(), 7, start, 1_798_600_100, 600)
+            claude_files_by_date(config.path(), 7, start, &|_| None, 1_798_600_100, 600)
         };
         let own = "Thu Dec 24 09:42:03 2026";
         for (status, health) in [
@@ -803,7 +988,7 @@ mod tests {
         for other in ["Thu Dec 24 09:42:04 2026", "12345", ""] {
             assert_eq!(written(other, "busy"), ClaudeFiles::default());
         }
-        let none = || claude_files_by_date(config.path(), 7, start, 0, 600);
+        let none = || claude_files_by_date(config.path(), 7, start, &|_| None, 0, 600);
         fs::write(config.path().join("sessions/7.json"), "{\"pid\":7,").unwrap();
         assert_eq!(none(), ClaudeFiles::default());
         fs::remove_file(config.path().join("sessions/7.json")).unwrap();
@@ -1786,6 +1971,7 @@ mod tests {
             found,
             vec![
                 UndesiredSession {
+                    question: None,
                     tmux: "stray".to_owned(),
                     pid: 11,
                     cwd: Some("/stray".to_owned()),
@@ -1799,6 +1985,7 @@ mod tests {
                     model: None,
                 },
                 UndesiredSession {
+                    question: None,
                     tmux: "dark".to_owned(),
                     pid: 16,
                     cwd: None,
@@ -1883,5 +2070,167 @@ mod tests {
         let told = actual(&plain(front.clone()), &front, &home, &[60], NOW, STUCK);
         assert_eq!(told.program.as_deref(), Some("claude"));
         drop(t);
+    }
+
+    const BG_ID: &str = "7d1f0c52-1111-4222-8333-944445555666";
+
+    /// A window's claude 7 whose conversation is parked, and the processes `pids` beside it.
+    fn parked(pids: &[u32]) -> (tempfile::TempDir, String, ProcSnapshot) {
+        let (t, home) = home();
+        let mut procs = one_claude(7, "/w", Some(100));
+        for pid in pids {
+            let mut bg = one_claude(*pid, "/w", Some(u64::from(*pid) * 10));
+            procs.procs.append(&mut bg.procs);
+        }
+        pid_file(
+            &home,
+            7,
+            json!({"procStart": 100, "sessionId": ID, "cwd": "/w", "status": "busy",
+                "parkedJobId": "e39795b1", "statusUpdatedAt": (NOW - 9000) * 1000}),
+        );
+        (t, home, procs)
+    }
+
+    fn bg_file(home: &str, pid: u32, start: u64) {
+        pid_file(
+            home,
+            pid,
+            json!({"procStart": start, "kind": "bg", "jobId": "e39795b1", "sessionId": BG_ID,
+                "cwd": "/w", "status": "idle", "statusUpdatedAt": (NOW - 60) * 1000}),
+        );
+    }
+
+    fn files_of_7(home: &str, procs: &ProcSnapshot) -> ClaudeFiles {
+        claude_files(&plain(procs.clone()), procs, home, 7, NOW, STUCK)
+    }
+
+    #[test]
+    fn a_parked_conversation_is_told_by_its_background_session() {
+        let (_t, home, procs) = parked(&[8]);
+        bg_file(&home, 8, 80);
+        let told = actual(&plain(procs.clone()), &procs, &home, &[7], NOW, STUCK);
+        assert_eq!(told.health.as_deref(), Some(IDLE));
+        assert_eq!(told.activity_at, Some(rfc3339_utc(NOW - 60)));
+        assert_eq!(told.session_id.as_deref(), Some(BG_ID));
+        assert_eq!((told.pid, told.pid_start), (Some(7), Some(100)));
+    }
+
+    #[test]
+    fn a_parked_conversation_that_cannot_be_found_is_never_told_busy() {
+        let lost = ClaudeFiles {
+            activity_at: Some(rfc3339_utc(NOW - 9000)),
+            ..ClaudeFiles::default()
+        };
+        // its process is gone
+        let (_t, home, procs) = parked(&[]);
+        bg_file(&home, 8, 80);
+        assert_eq!(files_of_7(&home, &procs), lost);
+        // the pid is another process's now
+        let (_t, home, procs) = parked(&[8]);
+        bg_file(&home, 8, 81);
+        assert_eq!(files_of_7(&home, &procs), lost);
+        // two say they are it
+        let (_t, home, procs) = parked(&[8, 9]);
+        bg_file(&home, 8, 80);
+        bg_file(&home, 9, 90);
+        assert_eq!(files_of_7(&home, &procs), lost);
+    }
+
+    #[test]
+    fn a_mac_parked_conversation_is_told_as_on_linux() {
+        let (t, home, _) = parked(&[]);
+        let config = t.path().join(".claude");
+        let start = 1_798_105_323;
+        let date = "Thu Dec 24 09:42:03 2026";
+        let window = json!({"procStart": date, "cwd": "/w", "status": "busy",
+            "parkedJobId": "e39795b1", "statusUpdatedAt": (NOW - 9000) * 1000});
+        pid_file(&home, 7, window);
+        let bg = |pid: u32| {
+            pid_file(
+                &home,
+                pid,
+                json!({"procStart": date, "kind": "bg", "jobId": "e39795b1",
+                    "sessionId": BG_ID, "cwd": "/w", "status": "idle",
+                    "statusUpdatedAt": (NOW - 60) * 1000}),
+            )
+        };
+        bg(8);
+        let told = |start_of: &dyn Fn(u32) -> Option<u64>| {
+            claude_files_by_date(&config, 7, start, start_of, NOW, STUCK)
+        };
+        let found = told(&|_| Some(start));
+        assert_eq!(found.health.as_deref(), Some(IDLE));
+        assert_eq!(found.session_id.as_deref(), Some(BG_ID));
+        assert_eq!(found.activity_at, Some(rfc3339_utc(NOW - 60)));
+        assert_eq!(told(&|_| None).health, None);
+        assert_eq!(told(&|_| Some(start + 1)).health, None);
+        bg(9);
+        assert_eq!(told(&|_| Some(start)).health, None);
+    }
+
+    fn assistant(text: &str) -> String {
+        said(json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}))
+    }
+
+    fn asked_of(status: &str, lines: &[String]) -> Option<String> {
+        let (_t, home) = home();
+        let procs = one_claude(7, "/w", None);
+        pid_file(
+            &home,
+            7,
+            json!({"sessionId": ID, "cwd": "/w", "status": status}),
+        );
+        transcript(&home, "/w", ID, lines, NOW - 60);
+        files_of_7(&home, &procs).question
+    }
+
+    #[test]
+    fn the_question_an_idle_claude_stopped_on_is_told() {
+        let ask = assistant("做完了。\n\n1. 測試都過；**要現在部署嗎？**\n\n我等你回覆。");
+        for status in ["idle", "shell"] {
+            assert_eq!(
+                asked_of(status, std::slice::from_ref(&ask)).as_deref(),
+                Some("要現在部署嗎？")
+            );
+        }
+        // a tool's result, a meta line and a later turn with no text change nothing
+        let after = [
+            ask.clone(),
+            said(json!({"type": "assistant", "message": {"content": [{"type": "tool_use"}]}})),
+            said(json!({"type": "user", "message": {"content": [{"type": "tool_result"}]}})),
+            said(json!({"type": "user", "isMeta": true, "message": {"content": "meta"}})),
+        ];
+        assert_eq!(asked_of("idle", &after).as_deref(), Some("要現在部署嗎？"));
+        assert_eq!(
+            asked_of("idle", &[assistant("- ## Ship `it` (now?)")]).as_deref(),
+            Some("Ship it (now?)")
+        );
+    }
+
+    #[test]
+    fn no_question_is_told_where_none_waits() {
+        let ask = assistant("要部署嗎？");
+        let one = std::slice::from_ref(&ask);
+        assert_eq!(asked_of("busy", one), None);
+        for content in [json!("好"), json!([{"type": "text", "text": "好"}])] {
+            let prompt = said(json!({"type": "user", "message": {"content": content}}));
+            assert_eq!(asked_of("idle", &[ask.clone(), prompt]), None);
+        }
+        let error = said(json!({"type": "assistant", "isApiErrorMessage": true,
+            "message": {"content": [{"type": "text", "text": "retry?"}]}}));
+        assert_eq!(asked_of("idle", &[ask.clone(), error]), None);
+        let side = said(json!({"type": "assistant", "isSidechain": true,
+            "message": {"content": [{"type": "text", "text": "要部署嗎？"}]}}));
+        assert_eq!(asked_of("idle", &[side]), None);
+        assert_eq!(asked_of("idle", &[assistant("做完了。")]), None);
+        // a question further up than the 3 last lines
+        assert_eq!(asked_of("idle", &[assistant("好嗎？\na\nb\nc")]), None);
+    }
+
+    #[test]
+    fn a_long_question_is_cut() {
+        let long = format!("{}？", "問".repeat(200));
+        let told = asked_of("idle", &[assistant(&long)]).unwrap();
+        assert_eq!(told, format!("{}…", "問".repeat(120)));
     }
 }

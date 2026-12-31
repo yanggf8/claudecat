@@ -47,9 +47,9 @@
 use crate::fleet::rfc3339_utc;
 use crate::fleet_actual::{
     at_prompt, cap_unknown_status, classify_program, claude_files, claudes_below, cwd_of,
-    outermost, own_pid_file, quota_resets_at, status_of, stuck_compact_minutes, transcript_path,
-    unknown_status, wakeable_idle, ClaudeFiles, API_ERROR, BUSY, COMPACT_STUCK, DIALOG, IDLE,
-    IDLE_SHELLS, STATUS_BUSY,
+    outermost, quota_resets_at, status_of, stuck_compact_minutes, telling_pid_file,
+    transcript_path, unknown_status, wakeable_idle, ClaudeFiles, API_ERROR, BUSY, COMPACT_STUCK,
+    DIALOG, IDLE, IDLE_SHELLS, STATUS_BUSY,
 };
 use crate::fleet_afk::Supervisor;
 use crate::fleet_ensure::{append_log, write_private, Env, RowOutcome, StateFile};
@@ -2015,7 +2015,7 @@ impl Transcript {
     fn end_of(env: &Env, pid: u32) -> Option<Transcript> {
         use std::os::unix::fs::MetadataExt;
         let procs = env.procs.snapshot();
-        let (config, file) = own_pid_file(env.procs, &procs, &env.home, pid)?;
+        let (config, file) = telling_pid_file(env.procs, &procs, &env.home, pid)?;
         let cwd = cwd_of(&file, &procs, pid)?;
         let path = transcript_path(&config, &cwd, file["sessionId"].as_str()?);
         let (offset, id) = match std::fs::metadata(&path) {
@@ -3671,7 +3671,8 @@ fn type_nudge(
 /// pid) is not `claude`, whatever the pid file of the pid now says, so no key of `submit_nudge`
 /// is pressed for it. This is the reading on the key path, in this order: the process snapshot
 /// and the identity in it, then the pid file, accepted only where it is the process's own
-/// (`fleet_actual::own_pid_file`), and its status (`fleet_actual::status_of`). The pid file
+/// (`fleet_actual::telling_pid_file`: a parked conversation is followed to its background
+/// session's file), and its status (`fleet_actual::status_of`). The pid file
 /// is the last thing read: no transcript, nothing else.
 fn same_claude_status(env: &Env, claude: &ClaudeId) -> Option<String> {
     let procs = env.procs.snapshot();
@@ -3685,7 +3686,8 @@ fn same_claude_status(env: &Env, claude: &ClaudeId) -> Option<String> {
     {
         return None;
     }
-    own_pid_file(env.procs, &procs, &env.home, claude.pid).and_then(|(_, file)| status_of(&file))
+    telling_pid_file(env.procs, &procs, &env.home, claude.pid)
+        .and_then(|(_, file)| status_of(&file))
 }
 
 /// `submit_nudge` for a wake that comes after the boot wake's: the boot text the state file keeps
@@ -6199,6 +6201,41 @@ mod tests {
     }
 
     fn no_say(_: &str) {}
+
+    #[test]
+    fn a_parked_window_has_the_status_of_its_background_session_read_without_a_transcript() {
+        use crate::fleet_actual::TRANSCRIPT_READS;
+        let mut h = WatchHarness::new("busy");
+        let sessions = h.paths.claude_sessions.clone();
+        fs::write(
+            sessions.join("4242.json"),
+            json!({"pid": 4242, "procStart": 777, "status": "busy", "parkedJobId": "j1"})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            sessions.join("4343.json"),
+            json!({"pid": 4343, "procStart": 888, "status": "idle", "kind": "bg",
+                "jobId": "j1"})
+            .to_string(),
+        )
+        .unwrap();
+        let mut bg = h.procs.0.procs[&4242].clone();
+        bg.start = Some(888);
+        h.procs.0.procs.insert(4343, bg);
+        let claude = ClaudeId {
+            pid: 4242,
+            start: Some(777),
+        };
+        let before = TRANSCRIPT_READS.get();
+        assert_eq!(
+            same_claude_status(&h.env(), &claude).as_deref(),
+            Some("idle")
+        );
+        assert_eq!(TRANSCRIPT_READS.get(), before);
+        fs::remove_file(sessions.join("4343.json")).unwrap();
+        assert_eq!(same_claude_status(&h.env(), &claude), None);
+    }
 
     /// The least `Env` a `Watch` test needs: one claude (pid 4242, started at 777) whose
     /// own pid file says `status`, and nothing else of the world.

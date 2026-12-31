@@ -141,6 +141,7 @@ try {
 const UNREGISTER: &str = r"$answer = @{ error = $null; removed = $false }
 try {
     if (Get-ScheduledTask | Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq '@TASK@' }) {
+        Stop-ScheduledTask -TaskName '@TASK@' -TaskPath '\'
         Unregister-ScheduledTask -TaskName '@TASK@' -TaskPath '\' -Confirm:$false
         $answer.removed = $true
     }
@@ -492,6 +493,13 @@ mod tests {
         assert!(run(&host, Action::Uninstall)
             .unwrap()
             .starts_with("removed"));
+        let removal = win.calls.borrow().last().unwrap().clone();
+        let place = |words: &str| removal.find(words).expect(words);
+        assert!(
+            place("Stop-ScheduledTask -TaskName 'claudecat-wslg-display'")
+                < place("Unregister-ScheduledTask"),
+            "{removal}"
+        );
         host.distro = Some("a'b".to_owned());
         assert!(run(&host, Action::Install { print: true }).is_err());
         host.wsl = false;

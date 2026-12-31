@@ -32,6 +32,8 @@ pub struct Session {
     pub health: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_unknown: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -538,6 +540,7 @@ fn tell_health(sessions: &mut [Session], ppids: &BTreeMap<u32, u32>) {
             &config,
             session.pid,
             info.start / 1_000_000,
+            &|pid| crate::host_macos::proc_info(pid).map(|p| p.start / 1_000_000),
             crate::gate::unix_now(),
             stuck.saturating_mul(60),
         );
@@ -545,6 +548,7 @@ fn tell_health(sessions: &mut [Session], ppids: &BTreeMap<u32, u32>) {
         session.activity_at = files.activity_at;
         session.session_id = files.session_id;
         session.health = files.health;
+        session.question = files.question;
     }
 }
 

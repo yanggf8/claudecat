@@ -971,6 +971,10 @@ pub struct DesiredSession {
     /// build before this field has none either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_unknown: Option<String>,
+    /// The question an idle claude there stopped on (`fleet_actual::ClaudeFiles::question`);
+    /// `None` where there is none, or a build before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
     /// What the wake of the claude there has come to while its episode lasts: `woken`,
     /// `cannot-wake` or `dialog-stuck`; `None` where none lasts (or a build before the wake).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1023,6 +1027,10 @@ pub struct UndesiredSession {
     /// one this build does not know (capped, as written); `None` otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health_unknown: Option<String>,
+    /// The question an idle claude there stopped on (`fleet_actual::ClaudeFiles::question`);
+    /// `None` where there is none, or a build before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
     /// Always `running-not-desired`.
     pub flag: String,
     /// `subscription` or `gateway`: which kind of login this claude runs under
@@ -3400,6 +3408,7 @@ pub fn desired_sessions(
                 };
                 crate::fleet_actual::pane_program(procs, &snapshot, &window_pids)
             });
+            let question = actual.as_ref().and_then(|told| told.question.clone());
             let (running, pid, pid_start, activity_at, session_id, health, health_unknown, flag) =
                 match actual {
                     Some(told) => (
@@ -3455,6 +3464,7 @@ pub fn desired_sessions(
                 session_id,
                 health,
                 health_unknown,
+                question,
                 wake,
                 flag: flag.map(str::to_owned),
                 variant,
@@ -8119,6 +8129,7 @@ mod tests {
         assert_eq!(
             undesired,
             vec![UndesiredSession {
+                question: None,
                 tmux: "stray".to_owned(),
                 pid: stray_pid,
                 cwd: Some(format!("{}/stray", h.home())),
@@ -8579,6 +8590,7 @@ mod tests {
             [("bsr".to_owned(), INDETERMINATE.to_owned())]
         );
         let row = |state: &'static str| DesiredSession {
+            question: None,
             session: "bsr".to_owned(),
             window: None,
             enabled: true,
@@ -8991,6 +9003,7 @@ mod tests {
         );
         assert_eq!(exit_code(&[outcome(NO_RC, false), outcome(BUSY, true)]), 1);
         let row = |state: &str| DesiredSession {
+            question: None,
             session: "bsr".to_owned(),
             window: None,
             enabled: true,
@@ -9010,6 +9023,18 @@ mod tests {
         };
         let rows = [row(NO_RC), row(OK), row("missing"), row(NO_RC)];
         assert_eq!((no_rc_count(&rows), miss_count(&rows)), (2, 1));
+    }
+
+    #[test]
+    fn a_snapshot_without_a_question_reads_as_none() {
+        let old = json!({"session": "bsr", "enabled": true, "state": "ok"});
+        let told: DesiredSession = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(told.question, None);
+        assert_eq!(serde_json::to_value(&told).unwrap().get("question"), None);
+        let mut new = old;
+        new["question"] = json!("要部署嗎？");
+        let told: DesiredSession = serde_json::from_value(new).unwrap();
+        assert_eq!(told.question.as_deref(), Some("要部署嗎？"));
     }
 
     #[test]

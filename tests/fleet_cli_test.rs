@@ -4894,6 +4894,7 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
             "gpu",
             120,
             vec![DesiredSession {
+                question: None,
                 session: "bsrgpu".to_owned(),
                 window: None,
                 enabled: true,
@@ -4912,6 +4913,7 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
                 program: None,
             }],
             vec![UndesiredSession {
+                question: None,
                 tmux: "stray".to_owned(),
                 pid: 9,
                 cwd: Some("/srv/stray".to_owned()),
@@ -4933,6 +4935,7 @@ fn sessions_listing_joins_the_hosts_snapshots_and_appends_what_runs_beyond_the_l
             "nuc",
             120,
             vec![DesiredSession {
+                question: None,
                 session: "bsrnuc".to_owned(),
                 window: None,
                 enabled: true,
@@ -5636,6 +5639,7 @@ fn a_silent_hosts_old_report_is_stale_until_the_limit_is_raised() {
             "nuc",
             10_800,
             vec![DesiredSession {
+                question: None,
                 session: "bsrnuc".to_owned(),
                 window: None,
                 enabled: true,
@@ -5654,6 +5658,7 @@ fn a_silent_hosts_old_report_is_stale_until_the_limit_is_raised() {
                 program: None,
             }],
             vec![UndesiredSession {
+                question: None,
                 tmux: "stray".to_owned(),
                 pid: 9,
                 cwd: Some("/srv/stray".to_owned()),
@@ -5762,6 +5767,7 @@ fn an_unreadable_stale_limit_falls_back_to_the_default_with_one_line() {
             "nuc",
             3_600,
             vec![DesiredSession {
+                question: None,
                 session: "bsrnuc".to_owned(),
                 window: None,
                 enabled: true,
@@ -15532,6 +15538,7 @@ fn sessions_listing_marks_a_running_claude_that_needs_a_restart_for_its_aib_name
     let desired = sessions
         .iter()
         .map(|(session, pid, pid_start)| DesiredSession {
+            question: None,
             session: (*session).to_owned(),
             window: None,
             enabled: true,
@@ -15846,6 +15853,7 @@ fn push_program_snapshot(db: &Sqlited, host: &str, program: &str, codex_logged_i
         Some(vec![]),
     );
     snap.desired_sessions = Some(vec![claudecat::fleet_ensure::DesiredSession {
+        question: None,
         session: "main".to_owned(),
         window: None,
         enabled: true,
