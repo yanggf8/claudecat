@@ -17575,6 +17575,110 @@ esac
     assert!(!calls.contains("switch") && !calls.contains("login"));
 }
 
+/// #67: `gh` asks the keyring first, and without a session bus runs a `dbus-launch` that waits
+/// for an X server that does not answer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_connected_checkout_does_not_wait_for_a_bus_that_is_not_there() {
+    let rig = PatrolRig::new();
+    let real = on_path("git");
+    write_program(
+        &rig.path_of("bin/git"),
+        &format!("#!/bin/sh\ncase \"$*\" in *ls-remote*) exit 0 ;; esac\nexec {real} \"$@\"\n"),
+    );
+    // of a user who has no `/run/user/UID`
+    write_program(&rig.path_of("bin/id"), "#!/bin/sh\necho 4000000000\n");
+    write_program(
+        &rig.path_of("bin/dbus-launch"),
+        "#!/bin/sh\necho x >> \"$HOME/launched\"\nexec sleep 60\n",
+    );
+    write_program(
+        &rig.path_of("bin/gh"),
+        r#"#!/bin/sh
+[ -z "$DBUS_SESSION_BUS_ADDRESS" ] && dbus-launch
+case "$DBUS_SESSION_BUS_ADDRESS $*" in
+*" auth status --json hosts") echo '{"hosts":{"github.com":[{"state":"success","active":true,"login":"amy"}]}}' ;;
+"unix:path=/keyring auth token"*) echo of-the-keyring ;;
+*" auth token"*) echo of-the-file ;;
+esac
+"#,
+    );
+    let git = |args: &[&str]| {
+        let mut run = Command::new(&real);
+        run.arg("-C").arg(rig.path_of("a/one")).args(args);
+        run.env("HOME", rig.home.path());
+        assert!(run.output().unwrap().status.success(), "{args:?}");
+    };
+    std::fs::create_dir_all(rig.path_of("a/one")).unwrap();
+    git(&["init", "-q"]);
+    git(&["remote", "add", "origin", "https://github.com/amy/one.git"]);
+    let run = |args: &[&str]| {
+        let mut run = rig.command(&rig.db.stub.url, &["fleet", "project", "account"]);
+        run.args(args).env("GIT_CONFIG_NOSYSTEM", "1");
+        run.env_remove("DBUS_SESSION_BUS_ADDRESS");
+        let out = run.output().unwrap();
+        let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        (code(&out), said)
+    };
+    assert_eq!(run(&["set", "amy", "amy"]).0, 0);
+    let (rc, said) = run(&["connect", "--apply"]);
+    assert_eq!(rc, 0, "{said}");
+    let path = format!(
+        "{}:{}",
+        rig.path_of("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let ask = |bus: Option<&str>| {
+        let words = r#"printf 'url=https://github.com/amy/one\n\n' | "$1" -C "$2" credential fill"#;
+        let mut fill = Command::new("/bin/sh");
+        fill.args(["-c", words, "sh", &real])
+            .arg(rig.path_of("a/one"))
+            .env("HOME", rig.home.path())
+            .env("PATH", &path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "false")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .envs(bus.map(|b| ("DBUS_SESSION_BUS_ADDRESS", b)));
+        let out = fill.output().unwrap();
+        (text(&out.stdout).to_owned(), text(&out.stderr).to_owned())
+    };
+    assert!(ask(None).0.contains("password=of-the-file"));
+    assert!(ask(Some("unix:path=/keyring"))
+        .0
+        .contains("password=of-the-keyring"));
+    assert!(!rig.path_of("launched").exists());
+
+    // one connected before is told of, and renewed even though git waits on it in vain
+    let config = rig.path_of("a/one/.git/config");
+    let gh = rig.path_of("bin/gh");
+    let old = format!("!f() {{ test \"$1\" = get || return 0; t=$(env -u GH_CONFIG_DIR -u GH_TOKEN -u GITHUB_TOKEN '{}' auth token --hostname github.com --user amy) && test -n \"$t\" || {{ echo quit=1; return 0; }}; printf 'username=%s\\npassword=%s\\n' amy \"$t\"; }}; f", gh.display());
+    let key = "credential.https://github.com.helper";
+    git(&["config", "--replace-all", key, ""]);
+    git(&["config", "--add", key, &old]);
+    let was = std::fs::read(&config).unwrap();
+    assert!(run(&["status"]).1.contains("有 1 個 repo 是舊版接的"));
+    let (rc, said) = run(&["connect"]);
+    assert_eq!(rc, 0, "{said}");
+    assert!(said.contains("會更新成新的寫法，照舊用 amy"), "{said}");
+    assert_eq!(std::fs::read(&config).unwrap(), was);
+    assert!(rig.path_of("launched").exists());
+    let (rc, said) = run(&["connect", "--apply"]);
+    assert_eq!(rc, 0, "{said}");
+    std::fs::remove_file(rig.path_of("launched")).unwrap();
+    let (rc, said) = run(&["status"]);
+    assert_eq!(rc, 0, "{said}");
+    assert!(!said.contains("舊版接的"), "{said}");
+    assert!(!rig.path_of("launched").exists());
+
+    // a `gh` that never answers does not hold git, and the reason is told
+    write_program(&gh, "#!/bin/sh\nexec sleep 60\n");
+    let begun = std::time::Instant::now();
+    let (out, err) = ask(None);
+    assert!(begun.elapsed().as_secs() < 30);
+    assert!(!out.contains("password"), "{out}");
+    assert!(err.contains("gh did not answer in 8 seconds"), "{err}");
+}
+
 /// A fake `llm4cc board` for the inbox-watch stream tests: a small board kept in
 /// files under `$HOME/fakeboard`, implementing `pending` (latest 50 with no
 /// receipt, 1000 with one) and `wait --no-receipt --cursor-file` (baseline on a

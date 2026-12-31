@@ -71,6 +71,9 @@ struct Repo {
     /// GitHub no longer takes the login in the `gh` directory it goes by.
     #[serde(default)]
     stale: bool,
+    /// Connected by an earlier claudecat, in words `helper` no longer writes here.
+    #[serde(default)]
+    outdated: bool,
 }
 
 /// An account `gh` knows on a machine.
@@ -286,14 +289,18 @@ fn gh() -> Option<PathBuf> {
 /// there.
 fn known_accounts(gh: &Path, dir: Option<&Path>) -> Option<Vec<(Known, Kept)>> {
     // the logins `helper` will find, not those of the session that asks
-    let mut args = USUAL_LOGINS.to_vec();
+    let mut args = Vec::new();
     let set = match dir {
         Some(dir) => Some(format!("GH_CONFIG_DIR={}", dir.to_str()?)),
         None => None,
     };
+    let words = format!("{}exec env \"$@\"", bus_words(cfg!(target_os = "linux")));
+    args.extend(["-c", &words, "sh"]);
+    args.extend(USUAL_LOGINS);
     args.extend(set.as_deref());
     args.extend([gh.to_str()?, "auth", "status", "--json", "hosts"]);
-    let BoundedOutcome::Ran(_, out) = run_bounded_capped("env", &args, REMOTE_BUDGET, LONG) else {
+    let BoundedOutcome::Ran(_, out) = run_bounded_capped("/bin/sh", &args, REMOTE_BUDGET, LONG)
+    else {
         return None;
     };
     let told: Value = serde_json::from_str(out.trim()).ok()?;
@@ -376,18 +383,45 @@ const USUAL_LOGINS: [&str; 6] = [
     "GITHUB_TOKEN",
 ];
 
+/// Before `gh` on Linux (#67): it asks the keyring first, by the session bus. Where there is
+/// none it runs `dbus-launch`, which waits for as long as the X server does not answer. The bus
+/// is looked for where `gh` looks; only where it would start one is it told there is none.
+const NO_BUS_LAUNCH: &str = r#"case "$DBUS_SESSION_BUS_ADDRESS" in ""|autolaunch:) r=/run/user/$(id -u); test -e "$r/bus" || { test -f "$r/dbus-session" && grep -qs "^DBUS_SESSION_BUS_ADDRESS=." "$r/dbus-session"; } || export DBUS_SESSION_BUS_ADDRESS=disabled: ;; esac; "#;
+
+fn bus_words(linux: bool) -> &'static str {
+    if linux {
+        NO_BUS_LAUNCH
+    } else {
+        ""
+    }
+}
+
 /// The words git runs to log in as `account`. `gh auth token --user` reads the login `gh` keeps
 /// for it: the active account is not asked. Without one git is told to stop, or it would go on
 /// to another way of logging in.
 fn helper(gh: &str, account: &str) -> String {
+    helper_on(cfg!(target_os = "linux"), gh, account)
+}
+
+/// On Linux `gh` has 8 seconds, less than `GIT_BUDGET`. macOS has no `timeout`, and its words
+/// are those every machine had before #67.
+fn helper_on(linux: bool, gh: &str, account: &str) -> String {
     let gh = quote(gh);
     let usual = USUAL_LOGINS.join(" ");
+    let ask = format!("env {usual} {gh} auth token --hostname github.com --user {account}");
+    let bus = bus_words(linux);
+    let ask = if linux {
+        format!("{bus}t=$(timeout -k 1 8 {ask}); rc=$?; case $rc in 124|137) echo \"claudecat: gh did not answer in 8 seconds, no GitHub login for {account}\" >&2 ;; esac; test $rc = 0")
+    } else {
+        format!("t=$({ask})")
+    };
     format!(
-        "!f() {{ test \"$1\" = get || return 0; t=$(env {usual} {gh} auth token --hostname github.com --user {account}) && test -n \"$t\" || {{ echo quit=1; return 0; }}; printf 'username=%s\\npassword=%s\\n' {account} \"$t\"; }}; f"
+        "!f() {{ test \"$1\" = get || return 0; {ask} && test -n \"$t\" || {{ echo quit=1; return 0; }}; printf 'username=%s\\npassword=%s\\n' {account} \"$t\"; }}; f"
     )
 }
 
-/// The account of a helper that is, to the letter, one `helper` writes.
+/// The account of a helper that is, to the letter, one `helper` writes on some machine, or
+/// wrote before #67.
 fn account_of(line: &str) -> Option<String> {
     let account = named_after(line, " --user ")?;
     let before = format!("{} '", USUAL_LOGINS.join(" "));
@@ -398,7 +432,8 @@ fn account_of(line: &str) -> Option<String> {
         .0;
     // one path, not words that put more between
     let path = gh.starts_with('/') && !gh.contains('\'');
-    (path && helper(gh, &account) == line).then_some(account)
+    let ours = [true, false].map(|linux| helper_on(linux, gh, &account));
+    (path && ours.iter().any(|h| h == line)).then_some(account)
 }
 
 /// The name that follows `mark` in a helper.
@@ -451,8 +486,13 @@ fn parts(out: &str) -> Result<Vec<String>, String> {
     Ok(whole.split('\0').map(str::to_owned).collect())
 }
 
-/// Who logs in by the checkout's own settings.
-fn own_login(at: &Path) -> Result<Login, String> {
+/// Whether a helper of ours is in the words of another time or system.
+fn outdated(helpers: &[String]) -> bool {
+    helpers.iter().any(|h| h.contains(NO_BUS_LAUNCH)) != cfg!(target_os = "linux")
+}
+
+/// Who logs in by the checkout's own settings, and whether that is `outdated`.
+fn own_login(at: &Path) -> Result<(Login, bool), String> {
     let helpers = match git(at, &["config", "--local", "-z", "--get-all", HELPER_KEY])? {
         (Some(0), out) => parts(&out)?,
         (Some(1), _) => Vec::new(),
@@ -478,11 +518,11 @@ fn own_login(at: &Path) -> Result<Login, String> {
         .filter_map(|c| c.get(1))
         .collect();
     if own.len() != helpers.len() || own.iter().any(|name| *name != HELPER_KEY) {
-        return Ok(Login::Other);
+        return Ok((Login::Other, false));
     }
-    Ok(login_of(
-        &helpers.iter().map(String::as_str).collect::<Vec<_>>(),
-    ))
+    let login = login_of(&helpers.iter().map(String::as_str).collect::<Vec<_>>());
+    let old = matches!(login, Login::Account(_)) && outdated(&helpers);
+    Ok((login, old))
 }
 
 /// The account git logs in with for `project`. The password goes to `sed`, which drops it.
@@ -532,9 +572,9 @@ fn readable(at: &Path) -> bool {
     matches!(run_bounded("env", &args, REMOTE_BUDGET), BoundedOutcome::Ran(s, _) if s.success())
 }
 
-/// The project of the checkout at `at` and who logs in for it; `Ok(None)` where its `origin` is
-/// not on GitHub.
-fn origin(at: &Path) -> Result<Option<(String, Login)>, String> {
+/// The project of the checkout at `at`, who logs in for it and whether that is `outdated`;
+/// `Ok(None)` where its `origin` is not on GitHub.
+fn origin(at: &Path) -> Result<Option<(String, Login, bool)>, String> {
     let (Some(0), url) = git(at, &["remote", "get-url", "origin"])? else {
         return Ok(None);
     };
@@ -545,17 +585,17 @@ fn origin(at: &Path) -> Result<Option<(String, Login)>, String> {
     if parse_scope(&project).is_err() || project.matches('/').count() != 2 {
         return Err("not the address of a repository".to_owned());
     }
-    let login = match url.split_once("://") {
-        None => Login::Ssh,
-        Some((scheme, _)) if same(scheme, "ssh") => Login::Ssh,
+    let (login, old) = match url.split_once("://") {
+        None => (Login::Ssh, false),
+        Some((scheme, _)) if same(scheme, "ssh") => (Login::Ssh, false),
         Some((scheme, _)) if !same(scheme, "https") => {
             return Err("neither https nor ssh".to_owned());
         }
         // one with a login in it goes by that login
-        Some((_, rest)) if rest.contains('@') => Login::Other,
+        Some((_, rest)) if rest.contains('@') => (Login::Other, false),
         Some(_) => own_login(at)?,
     };
-    Ok(Some((project, login)))
+    Ok(Some((project, login, old)))
 }
 
 /// The checkout at `dir`; `Ok(None)` where its `origin` is not on GitHub.
@@ -564,7 +604,7 @@ fn read_repo(at: &Path, dir: &str) -> Result<Option<Repo>, String> {
     if git(at, &["rev-parse", "--show-prefix"])? != (Some(0), String::new()) {
         return Err("git cannot read it".to_owned());
     }
-    let Some((project, login)) = origin(at)? else {
+    let Some((project, login, outdated)) = origin(at)? else {
         return Ok(None);
     };
     let used = match &login {
@@ -579,6 +619,7 @@ fn read_repo(at: &Path, dir: &str) -> Result<Option<Repo>, String> {
         used,
         // told once the logins are read
         stale: false,
+        outdated,
     }))
 }
 
@@ -821,6 +862,12 @@ fn render(accounts: &Accounts, answers: &[Answer], all: bool) -> String {
             let dirs = printable(&local.unreadable.join("、"));
             notes.push(format!("{host} 有讀不到的目錄：{dirs}"));
         }
+        let old = local.repos.iter().filter(|r| r.outdated).count();
+        if old > 0 {
+            notes.push(format!(
+                "{host} 有 {old} 個 repo 是舊版接的，git 可能卡住或登入不了：在那台執行 claudecat fleet project account connect，看過再加 --apply 更新"
+            ));
+        }
         for repo in &local.repos {
             let want = account_for(accounts, &repo.project);
             let verdict = judge(repo, want, known);
@@ -878,7 +925,7 @@ fn to_json(accounts: &Accounts, answers: &[Answer]) -> Value {
                     .map(|r| {
                         let want = account_for(accounts, &r.project);
                         json!({"dir": r.dir, "project": r.project, "account": want,
-                            "login": r.login, "readable": r.readable,
+                            "login": r.login, "outdated": r.outdated, "readable": r.readable,
                             "state": judge(r, want, local.accounts.as_deref())})
                     })
                     .collect();
@@ -974,7 +1021,7 @@ fn connect_one(at: &Path, repo: &Repo, gh: &Path, account: &str) -> Result<(), S
     let after = swap(&config, &before, |file| {
         // it was looked at some time ago; from here on nobody else writes it
         let now = origin(at)?;
-        if !now.is_some_and(|(project, login)| project == repo.project && login == repo.login) {
+        if !now.is_some_and(|(project, login, _)| project == repo.project && login == repo.login) {
             return Err("這個 repo 的設定剛被改過，請再執行一次".to_owned());
         }
         let file = file.to_str().ok_or("the path is not UTF-8")?;
@@ -1044,13 +1091,20 @@ fn connect(dir: Option<PathBuf>, apply: bool, move_over: bool) -> Result<bool, S
             );
         };
         let by_dir = matches!(repo.login, Login::Directory(_));
-        let ours = !by_dir;
+        // one that git waits on in vain is mended this way too: how it does is judged afterwards
+        let renews = repo.outdated;
+        let connects = !by_dir && matches!(verdict, Verdict::NotConnected | Verdict::Elsewhere);
         let moves = by_dir && move_over && matches!(verdict, Verdict::Ok | Verdict::Movable);
         match (&verdict, want) {
             (
-                Verdict::Ok | Verdict::Movable | Verdict::NotConnected | Verdict::Elsewhere,
+                Verdict::Ok
+                | Verdict::Movable
+                | Verdict::NotConnected
+                | Verdict::Elsewhere
+                | Verdict::Overruled
+                | Verdict::Unreadable,
                 Some(want),
-            ) if moves || (ours && verdict != Verdict::Ok) => {
+            ) if moves || connects || renews => {
                 let login = has_login(known, want);
                 if login != Some(true) {
                     all_well = false;
@@ -1074,7 +1128,11 @@ fn connect(dir: Option<PathBuf>, apply: bool, move_over: bool) -> Result<bool, S
                     }
                 } else {
                     would += 1;
-                    line(&format!("會接到 {want}"));
+                    line(&if connects || moves {
+                        format!("會接到 {want}")
+                    } else {
+                        format!("會更新成新的寫法，照舊用 {want}")
+                    });
                 }
             }
             (Verdict::Ok | Verdict::Ssh, _) => fine += 1,
@@ -1175,6 +1233,7 @@ mod tests {
             login,
             readable,
             stale: false,
+            outdated: false,
         }
     }
 
@@ -1302,6 +1361,49 @@ mod tests {
         ] {
             assert_eq!(login_of(&helpers), login, "{helpers:?}");
         }
+    }
+
+    #[test]
+    fn a_helper_of_before_or_of_another_system_is_known() {
+        let before = "!f() { test \"$1\" = get || return 0; t=$(env -u GH_CONFIG_DIR -u GH_TOKEN -u GITHUB_TOKEN '/usr/bin/gh' auth token --hostname github.com --user amy) && test -n \"$t\" || { echo quit=1; return 0; }; printf 'username=%s\\npassword=%s\\n' amy \"$t\"; }; f";
+        // macOS goes on writing it, to the letter
+        assert_eq!(helper_on(false, "/usr/bin/gh", "amy"), before);
+        for linux in [true, false] {
+            let line = helper_on(linux, "/usr/bin/gh", "amy");
+            assert_eq!(account_of(&line).as_deref(), Some("amy"));
+            assert_eq!(outdated(&[line]), cfg!(target_os = "linux") != linux);
+        }
+    }
+
+    #[test]
+    fn gh_is_kept_from_the_bus_only_where_it_would_start_one() {
+        let run = tempfile::tempdir().unwrap();
+        let place = run.path().to_str().unwrap();
+        let words = NO_BUS_LAUNCH.replace("/run/user/$(id -u)", place);
+        assert!(words.contains(place));
+        let given = |address: Option<&str>| {
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.args(["-c", &format!("{words}env")]);
+            sh.env_remove("DBUS_SESSION_BUS_ADDRESS");
+            sh.envs(address.map(|a| ("DBUS_SESSION_BUS_ADDRESS", a)));
+            let out = String::from_utf8(sh.output().unwrap().stdout).unwrap();
+            out.lines()
+                .find_map(|l| l.strip_prefix("DBUS_SESSION_BUS_ADDRESS="))
+                .map(str::to_owned)
+        };
+        let off = Some("disabled:".to_owned());
+        assert_eq!(given(None), off);
+        assert_eq!(given(Some("autolaunch:")), off);
+        // one that is named, or found by `gh` itself, may have the login
+        assert_eq!(given(Some("unix:path=/x")), Some("unix:path=/x".to_owned()));
+        let session = run.path().join("dbus-session");
+        std::fs::write(&session, "").unwrap();
+        assert_eq!(given(None), off);
+        std::fs::write(&session, "DBUS_SESSION_BUS_ADDRESS=unix:path=/y\n").unwrap();
+        assert_eq!(given(None), None);
+        std::fs::remove_file(&session).unwrap();
+        std::fs::write(run.path().join("bus"), "").unwrap();
+        assert_eq!(given(None), None);
     }
 
     #[test]
