@@ -11306,6 +11306,64 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn words_left_in_the_box_that_keep_a_wake_away_are_told_of() {
+        let h = H::new();
+        idle_on_board(&h);
+        *h.watcher.borrow_mut() = Ok(Some("aib:claude-code:NUC,cat".to_owned()));
+        let row = || board_cells_with_to_in_aib_name("bsr", "aib:claude-code:cat");
+        server_board(&h, 100, vec![board_msg(100, "a@b", "other")]);
+        h.w.input.replace(vec!["SECRET-DRAFT".to_owned()]);
+        let round = |after: u64| {
+            minutes(&h, after);
+            assert_eq!(wake_run(&h, row()).0, 0);
+        };
+        // nothing to wake for: the words are nobody's business
+        round(0);
+        round(60);
+        assert_eq!(wake_state(&h).draft, None);
+        // a message for it, kept away
+        server_add(&h, 101, "a@b", "cat");
+        round(1);
+        round(29);
+        assert!(h.posts.borrow().is_empty());
+        assert_eq!(reported(&h).wake, None);
+        round(1);
+        let posts = h.posts.borrow().clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(
+            (posts[0].1.as_str(), posts[0].2.as_str()),
+            ("NUC", "fleet-dispatch")
+        );
+        assert_eq!(
+            posts[0].3,
+            "me/bsr: 輸入框有沒送出的字，已 30 分鐘叫不醒它。請轉告監督，不要代按"
+        );
+        assert_eq!(
+            reported(&h).wake.as_deref(),
+            Some(crate::fleet_wake::DRAFT_STUCK)
+        );
+        // a day on, not before, and then waking nobody
+        round(23 * 60);
+        assert_eq!(h.posts.borrow().len(), 1);
+        round(61);
+        assert_eq!(h.posts.borrow().len(), 2);
+        assert_eq!(h.posts.borrow()[1].2, "claudecat@me");
+        // never touched, and written down nowhere
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
+        let paths = h.paths(&Opts::default());
+        for file in [paths.log(), paths.state()] {
+            assert!(!fs::read_to_string(&file).unwrap().contains("SECRET-DRAFT"));
+        }
+        // sent or taken away: it is woken, and the next one is counted from its start
+        h.w.input.replace(vec![]);
+        round(1);
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(wake_state(&h).draft, None);
+        assert_eq!(reported(&h).wake, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_quoted_question_is_none_and_a_rows_own_notify_is_told_alone() {
         let h = H::new();
         stuck_session(&h, "bsr", "idle", &[]);
@@ -15458,7 +15516,7 @@ mod tests {
         assert_eq!((row.failures, row.wake.is_empty()), (1, true));
         // and a row with no wake does not write one
         assert!(!serde_json::to_string(&state).unwrap().contains("wake"));
-        // an episode and a dialog survive the file
+        // an episode, a dialog and a draft survive the file
         let mut state = state;
         state.rows.get_mut("k").unwrap().wake = crate::fleet_wake::WakeState {
             episode: Some(crate::fleet_wake::Episode {
@@ -15481,6 +15539,15 @@ mod tests {
                 stuck: true,
                 notified_at: Some(4),
                 asks: false,
+            }),
+            draft: Some(crate::fleet_wake::Draft {
+                since: 3,
+                claude: crate::fleet_wake::ClaudeId {
+                    pid: 5,
+                    start: Some(6),
+                },
+                stuck: true,
+                notified_at: Some(4),
             }),
         };
         let back: StateFile =

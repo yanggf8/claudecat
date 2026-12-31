@@ -697,7 +697,7 @@ claudecat fleet inbox --session bsrthink --codex -- resume
 - `session_id`：該 claude 目前對話的 id（pid 檔的 `sessionId`，36 字的 UUID 形狀才算），`fleet peek` 用它向 cort 查筆記。同時跑好幾個 claude、或舊版快照就省略。
 - `health`：busy／dialog／idle／idle-shells／compact-stuck／api-error（來源見下）；說不上來就是 None。status 是回報那台的 claudecat 不認得的值時 health 照樣 None（不猜），但同列另帶 `health_unknown`：那個 status 的原文（至多 32 字），供顯示與除錯；它只在這個情況出現，舊版快照沒有這一欄。
 - `health_unknown`：見上一點——pid 檔裡不認得的 `status` 原文（封頂 32 字、印出時跳脫控制字元）；其餘情況省略。
-- `wake`：叫醒的結果（`woken`／`not-submitted`／`cannot-wake`／`dialog-stuck`），來自 `fleet ensure` 寫在狀態檔的紀錄；沒有進行中的卡住或對話框就是 None。見「叫醒卡住的 session」。
+- `wake`：叫醒的結果（`woken`／`not-submitted`／`cannot-wake`／`dialog-stuck`／`draft-stuck`），來自 `fleet ensure` 寫在狀態檔的紀錄；沒有進行中的卡住或對話框就是 None。見「叫醒卡住的 session」。
 - `flag`：`desired-not-running`（列啟用、有效、卻沒有 claude）、`closed`（有事才開的列，正常關著）或 `running-not-desired`（列停用、claude 卻在那裡跑）；其餘 None。
 
 另有快照欄位 `undesired_sessions`：本機每個**在 tmux session 裡**、但沒有任何列以該 session 名的 claude（在純終端機裡跑的不算 fleet session；pane 說不出來的不列）。每項帶 tmux session 名、pid、cwd、activity_at、session_id、health（不認得的 status 時改帶 `health_unknown`，同上一點）與 `flag: running-not-desired`。這些計算都在 `fleet push` 既有的 2 秒時限內完成（超過就整個不回報，不給半套猜測），不多連任何網路。**在 tmux 之外的 claude 不是 fleet 完全看不到**：`RUN` 與 `run_state` 只說該列 tmux session 的 pane，所以該份工作的一個 tmux 外 claude（例如 `claude --bg` 的背景工作，不在任何 pane 底下）不會出現在該列的 actual 或 `undesired_sessions` 裡，該列顯示 `RUN no`／`not_running`——那只說 pane 裡沒有 claude，不證明沒有人在做那份工作。只是 `fleet` 表的 `SESS`／`sessions_busy` 數的是那台機器上該使用者每個 claude 程序（tmux 內外都算；`IDLE`、`STALE` 列的 `sessions_busy` 當 0，`SESS` 仍是最後回報的總數），而本機 `fleet ensure` 對到同一 `dir` 的 tmux 外 claude 會報 `running-elsewhere`（目錄讀不到時 `indeterminate`）、計入 MISS，也不會再起第二份。
@@ -718,7 +718,7 @@ claudecat fleet inbox --session bsrthink --codex -- resume
 | PID | claude 的 pid（多個取最低）；`-`＝沒有或說不上來 |
 | ACTIVE | `activity_at` 的年齡（`format_age`：`12s`/`5m`/`3h`/`2d`）；`-`＝說不上來 |
 | HEALTH | busy／dialog／idle／idle-shells（在提示字元、背景還有 shell：可叫醒，但重啟會殺掉背景工作）／compact-stuck／api-error；`?<status>`＝health 說不上來、但那台回報的 claude 的 pid 檔 status 是該版不認得的值（原文，封頂 32 字、已跳脫）；`-`＝說不上來 |
-| WAKE | 叫醒的結果，卡住那一段（episode）持續期間才有：`woken`（已打過叫醒字句）／`not-submitted`（最後一次打了字句、沒被收下，框裡還留著一份）／`cannot-wake`／`dialog-stuck`；`-`＝沒有（或那台的 binary 還沒有這個欄位） |
+| WAKE | 叫醒的結果，卡住那一段（episode）持續期間才有：`woken`（已打過叫醒字句）／`not-submitted`（最後一次打了字句、沒被收下，框裡還留著一份）／`cannot-wake`／`dialog-stuck`／`draft-stuck`（輸入框有沒送出的字，擋住叫醒滿 30 分鐘）；`-`＝沒有（或那台的 binary 還沒有這個欄位） |
 | FLAG | `desired-not-running`／`running-not-desired`（快照的），後面可再接 `restart-to-apply`（在跑的 claude 的 `AIB_NAME` 不是這列會匯出的值，見「每個 session 自己的 aib 名稱」一節）；`-`＝無。停用列（`EN 0`）不會在表格顯示成缺席警報：快照若帶 `desired-not-running`（例如停用之前推的、停用後還沒再推一份），表格改顯示 `disabled`（`--json` 仍是快照原本的 flag，不變） |
 | SNAP | 那台主機快照（`claudecat_fleet`，與 `fleet` 同一次讀取）的年齡；該台有快照就填（即使快照沒有這個 session 的字），沒有快照才是 `-` |
 
@@ -783,7 +783,9 @@ llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<se
 llm4cc board post <board> --to <to> --author claudecat@<host> --body "<host>/<session>: dialog for N min"
 ```
 
-列上**沒有** `notify` 時，只有對話框和「Run anyway?」會通知，發給 `fleet patrol notify` 設的收件人，句尾加「請轉告監督，不要代按」。第一則的作者是 `fleet-dispatch`，會叫醒收件的 session；之後每 60 分鐘那則是 `claudecat@<host>`，只貼不叫醒；收件人有 `all` 時第一則也是，免得叫醒該列自己。該列自己 `wake_on` 的名字不列為收件人，免得叫醒它把詢問蓋掉。沒設 `fleet patrol notify`、或扣掉後沒有人，就不發。「Run anyway?」的句子是 `<host>/<session>: 停在「Run anyway?」已 N 分鐘，等監督回答`。
+**輸入框有字**：有事要叫醒、卻因為輸入框有沒送出的字被擋（`skip:input-has-draft`），連續 30 分鐘就通知，之後還卡著就每 24 小時一則：`<host>/<session>: 輸入框有沒送出的字，已 N 分鐘叫不醒它`。字送出或清掉就重新計時。沒事要叫醒時不通知，結束碼不變，通知裡沒有那行字。
+
+列上**沒有** `notify` 時，只有對話框、「Run anyway?」和輸入框有字會通知，發給 `fleet patrol notify` 設的收件人，句尾加「請轉告監督，不要代按」。第一則的作者是 `fleet-dispatch`，會叫醒收件的 session；之後重發的是 `claudecat@<host>`，只貼不叫醒；收件人有 `all` 時第一則也是，免得叫醒該列自己。該列自己 `wake_on` 的名字不列為收件人，免得叫醒它把詢問蓋掉。沒設 `fleet patrol notify`、或扣掉後沒有人，就不發。「Run anyway?」的句子是 `<host>/<session>: 停在「Run anyway?」已 N 分鐘，等監督回答`。
 
 句子只有主機、session、health、次數與分鐘；絕不含 transcript 或 pane 的內容。`llm4cc` 找不到、結束碼不是 0、或 30 秒沒結束：log `notify-failed`、下一輪再試，ensure 不因此失敗。systemd user unit 的 PATH 沒有 `~/.local/bin`，所以呼叫前先把 `~/.local/bin` 與 `~/.cargo/bin` 放到 PATH 前面。
 

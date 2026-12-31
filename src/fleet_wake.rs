@@ -80,6 +80,10 @@ pub const WAKE_RETRY_MIN_DEFAULT: u64 = 15;
 /// A dialog on the screen this many minutes in a row is `dialog-stuck`.
 pub const DIALOG_STUCK_MIN_ENV: &str = "CLAUDECAT_DIALOG_STUCK_MIN";
 pub const DIALOG_STUCK_MIN_DEFAULT: u64 = 10;
+/// Words left in the box that kept every wake away this many minutes in a row are `draft-stuck`.
+pub const DRAFT_STUCK_MIN: u64 = 30;
+/// It is told of again after this many hours: it often stands through a night.
+pub const DRAFT_REPEAT_HOURS: u64 = 24;
 /// A notice that is still true is told again after this many minutes, not before.
 pub const NOTIFY_REPEAT_MIN: u64 = 60;
 /// A `--boot` run that started more than this many minutes after the machine booted types no
@@ -153,6 +157,9 @@ pub fn wake_text(base: &str, supervisor: &Supervisor) -> String {
 pub const WOKEN: &str = "woken";
 pub const CANNOT_WAKE: &str = "cannot-wake";
 pub const DIALOG_STUCK: &str = "dialog-stuck";
+pub const DRAFT_STUCK: &str = "draft-stuck";
+/// A wake was due and words nobody sent are in the box: nothing was typed.
+const SKIP_DRAFT: &str = "skip:input-has-draft";
 /// The nudge was typed and Enter pressed 1 + `ENTER_RETRIES` times, and it is still in the input
 /// box. It counts as a wake; the next round finds one copy there and presses Enter only.
 pub const NOT_SUBMITTED: &str = "not-submitted";
@@ -357,6 +364,18 @@ pub struct Dialog {
     pub asks: bool,
 }
 
+/// Words in the box that keep the wakes of a claude away, since when. Never the words.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    pub since: u64,
+    pub claude: ClaudeId,
+    /// It lasted `DRAFT_STUCK_MIN` minutes.
+    #[serde(default)]
+    pub stuck: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notified_at: Option<u64>,
+}
+
 /// What the wake keeps of one row in the ensure state file. A file written before the wake has
 /// none of it and reads as empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +384,8 @@ pub struct WakeState {
     pub episode: Option<Episode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog: Option<Dialog>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Draft>,
 }
 
 /// A board wake that was tried and not confirmed: the first id of the batch it is of, and how
@@ -434,12 +455,12 @@ pub struct BoardState {
 
 impl WakeState {
     pub fn is_empty(&self) -> bool {
-        self.episode.is_none() && self.dialog.is_none()
+        self.episode.is_none() && self.dialog.is_none() && self.draft.is_none()
     }
 
     /// What the row's wake is as of now, while an episode lasts: `dialog-stuck`, `cannot-wake`,
     /// `not-submitted` (the last wake was typed and not taken), `woken` (a wake was typed and the
-    /// episode is not over), or none.
+    /// episode is not over), `draft-stuck`, or none.
     pub fn label(&self) -> Option<&'static str> {
         if self.dialog.as_ref().is_some_and(|d| d.stuck) {
             Some(DIALOG_STUCK)
@@ -452,7 +473,8 @@ impl WakeState {
                 .is_some_and(|e| e.last.as_deref() == Some(NOT_SUBMITTED));
             Some(if not_submitted { NOT_SUBMITTED } else { WOKEN })
         } else {
-            None
+            let stuck = self.draft.as_ref().is_some_and(|d| d.stuck);
+            stuck.then_some(DRAFT_STUCK)
         }
     }
 }
@@ -829,13 +851,58 @@ fn dialog(
     }
     dialog.stuck = true;
     log.line(None, DIALOG_STUCK);
-    let mut text = match asks {
+    let text = match asks {
         true => format!("停在「Run anyway?」已 {minutes} 分鐘，等監督回答"),
         false => format!("dialog for {minutes} min"),
     };
+    tell(env, log, row, text, &mut dialog.notified_at, now);
+    DIALOG_STUCK.to_owned()
+}
+
+/// One round in which a wake was due and words in the box kept it away: once that has lasted
+/// `DRAFT_STUCK_MIN` minutes it is told of as a dialog is, and again every `DRAFT_REPEAT_HOURS`.
+fn draft(
+    env: &Env,
+    state: &mut StateFile,
+    key: &str,
+    row: &SessionRow,
+    claude: ClaudeId,
+    log: &Log,
+    now: u64,
+) {
+    let wake = &mut state.rows.entry(key.to_owned()).or_default().wake;
+    wake.draft.take_if(|d| d.claude != claude);
+    let draft = wake.draft.get_or_insert(Draft {
+        since: now,
+        claude,
+        stuck: false,
+        notified_at: None,
+    });
+    let minutes = now.saturating_sub(draft.since) / 60;
+    if minutes < DRAFT_STUCK_MIN {
+        return;
+    }
+    draft.stuck = true;
+    let told = |at| now.saturating_sub(at) < DRAFT_REPEAT_HOURS * 3600;
+    if !draft.notified_at.is_some_and(told) {
+        let text = format!("輸入框有沒送出的字，已 {minutes} 分鐘叫不醒它");
+        tell(env, log, row, text, &mut draft.notified_at, now);
+    }
+}
+
+/// Tell of what a person has to answer or clear at the screen of `row`: the row's `notify`, or
+/// the fleet's `patrol_notify` where the row has none.
+fn tell(
+    env: &Env,
+    log: &Log,
+    row: &SessionRow,
+    mut text: String,
+    notified_at: &mut Option<u64>,
+    now: u64,
+) {
     if row.notify.is_some() {
-        notify(env, log, row, None, &text, &mut dialog.notified_at);
-    } else if notice_due(dialog.notified_at, now) {
+        notify(env, log, row, None, &text, notified_at);
+    } else if notice_due(*notified_at, now) {
         match default_recipients(env, row) {
             Ok(Some((board, to))) => {
                 text.push_str("。請轉告監督，不要代按");
@@ -844,19 +911,18 @@ fn dialog(
                 let all = to
                     .split(',')
                     .any(|n| n == "*" || n.eq_ignore_ascii_case("all"));
-                let author = if dialog.notified_at.is_none() && !all {
+                let author = if notified_at.is_none() && !all {
                     crate::fleet_dispatch::AUTHOR.to_owned()
                 } else {
                     notice_author(env)
                 };
-                let at = &mut dialog.notified_at;
-                post_notice(env, log, row, None, (&board, &to), &author, &text, at);
+                let to = (board.as_str(), to.as_str());
+                post_notice(env, log, row, None, to, &author, &text, notified_at);
             }
             Ok(None) => {}
             Err(e) => log.line(None, &format!("notify-failed: {e}")),
         }
     }
-    DIALOG_STUCK.to_owned()
 }
 
 /// The fleet's `patrol_notify` without the names `row` itself is woken for: a wake typed into it
@@ -1440,10 +1506,25 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
         // a claude at work: any dialog is gone; the episode stays, for it may stop again at the
         // same line
         Some(BUSY) => {
-            state.rows.entry(key.clone()).or_default().wake.dialog = None;
+            let wake = &mut state.rows.entry(key.clone()).or_default().wake;
+            (wake.dialog, wake.draft) = (None, None);
         }
         // cannot be told: nothing is changed (an unknown status is still said in the detail)
         _ => {}
+    }
+    let any_said = |is: &dyn Fn(&str) -> bool| {
+        [&said, &board_said, &remind_said, &resume_said]
+            .into_iter()
+            .flatten()
+            .any(|action| is(action))
+    };
+    let kept_away = any_said(&|action| action == SKIP_DRAFT);
+    let skipped = any_said(&|action| action.starts_with("skip:"));
+    if kept_away {
+        draft(env, state, &key, row, claude, &log, now);
+    } else if health.is_some() && !skipped {
+        // nothing is kept away any more; a wake skipped for another reason tells nothing of it
+        state.rows.entry(key.clone()).or_default().wake.draft = None;
     }
     if let Some(unknown) = unknown_status(&files) {
         outcome.detail.push_str(&printable(&format!(
