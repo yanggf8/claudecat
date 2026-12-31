@@ -468,6 +468,9 @@ enum AccountAction {
         /// Only the checkout at this directory
         #[arg(long)]
         dir: Option<PathBuf>,
+        /// Those that go by a `~/.config/gh-ACCOUNT` of the right account too; the directory stays
+        #[arg(long = "move")]
+        move_over: bool,
         #[arg(long)]
         apply: bool,
     },
@@ -1087,9 +1090,11 @@ fn main() {
                     AccountAction::Clear { scope } => {
                         claudecat::fleet_github::register_cmd(&scope, None)
                     }
-                    AccountAction::Connect { dir, apply } => {
-                        claudecat::fleet_github::connect_cmd(dir, apply)
-                    }
+                    AccountAction::Connect {
+                        dir,
+                        move_over,
+                        apply,
+                    } => claudecat::fleet_github::connect_cmd(dir, apply, move_over),
                 },
             },
             Some(FleetAction::Watch { once, every }) => {

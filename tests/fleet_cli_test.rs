@@ -17375,7 +17375,11 @@ got=$(printf 'protocol=https\nhost=github.com\n\n' | {real} "$@" credential fill
         &rig.path_of("bin/gh"),
         r#"#!/bin/sh
 echo "$*" >> "$HOME/gh-calls"
-case "$*" in *git-credential*) ;; *) [ -z "$GH_CONFIG_DIR$GH_TOKEN" ] || exit 1 ;; esac
+case "$*" in *git-credential*) ;; *) [ -z "${GH_CONFIG_DIR%%*/gh-amy}$GH_TOKEN" ] || exit 1 ;; esac
+# the login of its own directory is dead
+case "$GH_CONFIG_DIR $*" in
+*"/gh-amy auth status --json hosts") echo '{"hosts":{"github.com":[{"state":"error","error":"HTTP 401: Bad credentials","active":true,"login":"Amy"}]}}'; exit ;;
+esac
 case "$*" in
 "auth status --json hosts") echo '{"hosts":{"github.com":[{"state":"success","active":true,"login":"bob"},{"state":"success","active":false,"login":"Amy"},{"state":"error","error":"HTTP 401: Bad credentials","active":false,"login":"eve"}]}}' ;;
 "auth token --hostname github.com --user Amy") echo S3CR3T-amy ;;
@@ -17544,6 +17548,25 @@ esac
     ]);
     assert_eq!(rc, 0, "{said}");
     assert_eq!(said.trim(), "另有 1 個本來就沒有問題");
+    // one that goes by a directory of its own is moved to the usual login only when asked
+    std::fs::create_dir_all(rig.path_of(".config/gh-amy")).unwrap();
+    std::fs::write(rig.path_of(".config/gh-amy/hosts.yml"), "").unwrap();
+    let by_dir = format!(
+        "!GH_CONFIG_DIR=\"$HOME/.config/gh-amy\" {} auth git-credential",
+        rig.path_of("bin/gh").display()
+    );
+    git("a/hand", &["config", "--unset-all", key]);
+    git("a/hand", &["config", "--add", key, ""]);
+    git("a/hand", &["config", "--add", key, &by_dir]);
+    assert_eq!(states()["~/a/hand"], "movable");
+    let hand = rig.path_of("a/hand/.git/config");
+    let was = std::fs::read(&hand).unwrap();
+    assert!(run(&["connect", "--apply"]).1.contains("可改接"));
+    run(&["connect", "--move"]);
+    assert_eq!(std::fs::read(&hand).unwrap(), was);
+    run(&["connect", "--move", "--apply"]);
+    assert_eq!(states()["~/a/hand"], "ok");
+    assert!(rig.path_of(".config/gh-amy/hosts.yml").exists());
     // the registration changed: what this connected is moved along
     run(&["clear", "bob/wrong"]);
     assert!(run(&["connect", "--apply"]).1.contains("~/a/wrong"));

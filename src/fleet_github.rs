@@ -68,6 +68,9 @@ struct Repo {
     readable: bool,
     /// The account git really logs in with, where one is connected.
     used: Option<String>,
+    /// GitHub no longer takes the login in the `gh` directory it goes by.
+    #[serde(default)]
+    stale: bool,
 }
 
 /// An account `gh` knows on a machine.
@@ -79,11 +82,26 @@ struct Known {
     active: bool,
 }
 
+/// A login `gh` keeps on a machine, in the usual directory or in a `~/.config/gh-ACCOUNT`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Kept {
+    name: String,
+    works: Option<bool>,
+    /// What it may do: GitHub counts the logins of each such set apart.
+    scopes: String,
+    /// Where `gh` has it. Two directories may share one, in the keychain.
+    source: String,
+    /// The name of its directory; `None`: the usual one.
+    dir: Option<String>,
+}
+
 /// What one machine has.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Local {
     /// `None`: `gh` is not there or did not tell.
     accounts: Option<Vec<Known>>,
+    #[serde(default)]
+    logins: Vec<Kept>,
     repos: Vec<Repo>,
     unreadable: Vec<String>,
 }
@@ -107,6 +125,8 @@ enum Verdict {
     LoginUnknown,
     /// Connected, and still git logs in some other way.
     Overruled,
+    /// The login of its own directory is dead, and the usual one of the same account works.
+    Movable,
     /// All is as it should be, and still GitHub did not answer.
     Unreadable,
 }
@@ -150,6 +170,11 @@ fn judge(repo: &Repo, want: Option<&str>, known: Option<&[Known]>) -> Verdict {
             }
             Some(true) if !repo.readable => Verdict::Unreadable,
             Some(true) => Verdict::Ok,
+        },
+        Login::Directory(_) if repo.stale => match has_login(known, want) {
+            Some(true) => Verdict::Movable,
+            Some(false) => Verdict::NoLogin,
+            None => Verdict::LoginUnknown,
         },
         // whose login the directory has, not what it is called
         Login::Directory(_) if !repo.used.as_deref().is_some_and(|u| same(u, want)) => {
@@ -257,9 +282,16 @@ fn gh() -> Option<PathBuf> {
     })
 }
 
-fn known_accounts(gh: &Path) -> Option<Vec<Known>> {
+/// The accounts `gh` has in `dir` (its usual directory without one), and the logins they have
+/// there.
+fn known_accounts(gh: &Path, dir: Option<&Path>) -> Option<Vec<(Known, Kept)>> {
     // the logins `helper` will find, not those of the session that asks
     let mut args = USUAL_LOGINS.to_vec();
+    let set = match dir {
+        Some(dir) => Some(format!("GH_CONFIG_DIR={}", dir.to_str()?)),
+        None => None,
+    };
+    args.extend(set.as_deref());
     args.extend([gh.to_str()?, "auth", "status", "--json", "hosts"]);
     let BoundedOutcome::Ran(_, out) = run_bounded_capped("env", &args, REMOTE_BUDGET, LONG) else {
         return None;
@@ -270,24 +302,68 @@ fn known_accounts(gh: &Path) -> Option<Vec<Known>> {
     let Some(accounts) = hosts.get("github.com") else {
         return Some(Vec::new());
     };
+    let named = dir.and_then(|d| Some(d.file_name()?.to_str()?.to_owned()));
     accounts
         .as_array()?
         .iter()
         .map(|a| {
-            Some(Known {
-                name: a["login"].as_str()?.to_owned(),
-                works: match a["state"].as_str() {
-                    Some("success") => Some(true),
-                    // GitHub refused it; any other error says nothing about the login
-                    Some("error") if a["error"].as_str().is_some_and(|e| e.contains("401")) => {
-                        Some(false)
-                    }
-                    _ => None,
+            let name = a["login"].as_str()?.to_owned();
+            let works = match a["state"].as_str() {
+                Some("success") => Some(true),
+                // GitHub refused it; any other error says nothing about the login
+                Some("error") if a["error"].as_str().is_some_and(|e| e.contains("401")) => {
+                    Some(false)
+                }
+                _ => None,
+            };
+            let text = |key: &str| a[key].as_str().unwrap_or_default().to_owned();
+            let kept = Kept {
+                name: name.clone(),
+                works,
+                scopes: text("scopes"),
+                source: text("tokenSource"),
+                dir: named.clone(),
+            };
+            let active = a["active"] == true;
+            Some((
+                Known {
+                    name,
+                    works,
+                    active,
                 },
-                active: a["active"] == true,
-            })
+                kept,
+            ))
         })
         .collect()
+}
+
+/// The accounts of the usual directory, and the logins of that one and of every
+/// `~/.config/gh-…`.
+fn all_logins(gh: &Path, home: &str) -> (Option<Vec<Known>>, Vec<Kept>) {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(Path::new(home).join(".config"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str());
+            name.is_some_and(|n| n.starts_with("gh-")) && p.join("hosts.yml").is_file()
+        })
+        .collect();
+    dirs.sort();
+    std::thread::scope(|scope| {
+        let others: Vec<_> = dirs
+            .iter()
+            .map(|dir| scope.spawn(|| known_accounts(gh, Some(dir))))
+            .collect();
+        let usual = known_accounts(gh, None);
+        let mut logins: Vec<Kept> = usual.iter().flatten().map(|(_, k)| k.clone()).collect();
+        for other in others {
+            let found = other.join().ok().flatten().unwrap_or_default();
+            logins.extend(found.into_iter().map(|(_, kept)| kept));
+        }
+        let accounts = usual.map(|all| all.into_iter().map(|(known, _)| known).collect());
+        (accounts, logins)
+    })
 }
 
 /// For `env`: `gh` goes by the logins it keeps in the usual place, whatever the caller has set.
@@ -346,14 +422,21 @@ fn login_of(helpers: &[&str]) -> Login {
             return Login::Account(account);
         }
     }
-    let Some(reset) = helpers.iter().rposition(|h| h.is_empty()) else {
+    // of any other set it is not known what it is for
+    let ["", only] = helpers else {
         return Login::Other;
     };
-    let [only] = helpers[reset + 1..] else {
-        return Login::Other;
+    let whole = |account: &String| {
+        let dir = format!("/.config/gh-{account}");
+        let after = only
+            .split_once(&dir)
+            .and_then(|(_, rest)| rest.chars().next());
+        after.is_some_and(|c| c == ' ' || c == '"' || c == '\'')
     };
     if only.contains("GH_CONFIG_DIR=") && only.contains("auth git-credential") {
-        named_after(only, "/.config/gh-").map_or(Login::Other, Login::Directory)
+        named_after(only, "/.config/gh-")
+            .filter(whole)
+            .map_or(Login::Other, Login::Directory)
     } else {
         Login::Other
     }
@@ -494,6 +577,8 @@ fn read_repo(at: &Path, dir: &str) -> Result<Option<Repo>, String> {
         login,
         readable: readable(at),
         used,
+        // told once the logins are read
+        stale: false,
     }))
 }
 
@@ -531,7 +616,7 @@ fn read_local(home: &str, only: Option<&str>, also: &[String]) -> Result<Local, 
     let begun = std::time::Instant::now();
     let left = Mutex::new(dirs.iter());
     let found = Mutex::new((Vec::new(), Vec::new()));
-    let accounts = std::thread::scope(|scope| {
+    let (accounts, logins) = std::thread::scope(|scope| {
         for _ in 0..AT_ONCE.min(dirs.len()) {
             scope.spawn(|| loop {
                 let Some(dir) = left.lock().unwrap().next() else {
@@ -550,13 +635,22 @@ fn read_local(home: &str, only: Option<&str>, also: &[String]) -> Result<Local, 
                 }
             });
         }
-        gh().and_then(|gh| known_accounts(&gh))
+        gh().map_or((None, Vec::new()), |gh| all_logins(&gh, home))
     });
     let (mut repos, mut unreadable) = found.into_inner().unwrap();
+    for repo in &mut repos {
+        if let Login::Directory(account) = &repo.login {
+            let dir = format!("gh-{account}");
+            repo.stale = logins.iter().any(|k| {
+                k.dir.as_deref() == Some(&dir) && same(&k.name, account) && k.works == Some(false)
+            });
+        }
+    }
     repos.sort_by(|a, b| a.dir.cmp(&b.dir));
     unreadable.sort();
     Ok(Local {
         accounts,
+        logins,
         repos,
         unreadable,
     })
@@ -587,6 +681,62 @@ fn ask_ssh(row: &HostRow, also: &[String]) -> Result<Local, String> {
 /// GitHub keeps ten logins of one account through `gh`, on all machines together; one more takes
 /// an old one away, and the machine that had it is logged out.
 const LOGIN_LIMIT: &str = "登入前先看：同一帳號經 gh 最多 10 份登入，所有機器合計；超過時 GitHub 會撤掉舊的一份，那台就登出";
+
+const MOST_LOGINS: usize = 10;
+/// From here on a new login is likely to take another away.
+const MANY_LOGINS: usize = 8;
+
+/// How many working logins of each account the machines told of, by what they may do. One the
+/// machine's keychain holds for several directories is one.
+fn count_logins(answers: &[Answer]) -> BTreeMap<(String, String), usize> {
+    let mut seen = BTreeSet::new();
+    let mut counts = BTreeMap::new();
+    for (host, answer) in answers {
+        for k in answer.iter().flat_map(|local| &local.logins) {
+            let name = k.name.to_lowercase();
+            if k.works == Some(true) && seen.insert((host, name.clone(), &k.source)) {
+                *counts.entry((name, k.scopes.clone())).or_default() += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// The page's lines on the logins: the most any one set of an account has.
+fn login_lines(answers: &[Answer]) -> Vec<String> {
+    // by account: all of them, and the most that may do the same
+    let mut most: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for ((name, _), n) in count_logins(answers) {
+        let (all, group) = most.entry(name).or_default();
+        *all += n;
+        *group = n.max(*group);
+    }
+    if most.is_empty() {
+        return Vec::new();
+    }
+    let all: Vec<String> = most
+        .iter()
+        .map(|(name, (all, group))| {
+            let name = printable(name);
+            if all == group {
+                format!("{name} {all} 份")
+            } else {
+                format!("{name} {all} 份（權限相同的最多 {group} 份）")
+            }
+        })
+        .collect();
+    let mut lines = vec![format!(
+        "有效登入（各台回報的，權限相同的上限 {MOST_LOGINS} 份）：{}",
+        all.join("、")
+    )];
+    for (name, _) in most.iter().filter(|(_, (_, n))| *n >= MANY_LOGINS) {
+        lines.push(format!(
+            "{} 接近上限：再登入一份，可能會讓別台登出",
+            printable(name)
+        ));
+    }
+    lines
+}
 
 /// What the supervisor runs where `account` has no login. A login makes its account the active
 /// one, so the one that was is made active again.
@@ -621,6 +771,9 @@ fn verdict_text(repo: &Repo, verdict: &Verdict, want: Option<&str>) -> String {
         Verdict::Elsewhere => format!("接到 {to}，該用 {want}"),
         Verdict::Other => "有別的登入設定，不是這個工具接的".to_owned(),
         Verdict::NoLogin => format!("{want} 在這台沒有可用的登入"),
+        Verdict::Movable => {
+            format!("~/.config/gh-{to} 的登入已失效，這台平常的 {want} 還有效，可改接（connect --move）")
+        }
         Verdict::LoginUnknown => format!("接到 {want}，但這台的登入狀態查不到"),
         Verdict::Overruled => format!("接到 {want}，但 git 實際沒有用它登入"),
         Verdict::Unreadable if repo.login == Login::Ssh => {
@@ -705,6 +858,7 @@ fn render(accounts: &Accounts, answers: &[Answer], all: bool) -> String {
     if warn {
         lines.push(LOGIN_LIMIT.to_owned());
     }
+    lines.extend(login_lines(answers));
     lines.extend(notes);
     if lines.is_empty() {
         lines.push("沒有 GitHub 的 repo".to_owned());
@@ -728,12 +882,16 @@ fn to_json(accounts: &Accounts, answers: &[Answer]) -> Value {
                             "state": judge(r, want, local.accounts.as_deref())})
                     })
                     .collect();
-                json!({"host": host, "gh_accounts": local.accounts, "repos": repos,
+                json!({"host": host, "gh_accounts": local.accounts, "logins": local.logins, "repos": repos,
                     "unreadable": local.unreadable})
             }
         })
         .collect();
-    json!({"accounts": accounts, "hosts": hosts})
+    let logins: Vec<Value> = count_logins(answers)
+        .into_iter()
+        .map(|((account, scopes), n)| json!({"account": account, "scopes": scopes, "logins": n}))
+        .collect();
+    json!({"accounts": accounts, "logins": logins, "hosts": hosts})
 }
 
 fn status(as_json: bool, all: bool) -> Result<String, String> {
@@ -849,7 +1007,8 @@ fn connect_one(at: &Path, repo: &Repo, gh: &Path, account: &str) -> Result<(), S
     })
 }
 
-fn connect(dir: Option<PathBuf>, apply: bool) -> Result<bool, String> {
+/// `move_over`: those that go by a `~/.config/gh-ACCOUNT` of the right account as well.
+fn connect(dir: Option<PathBuf>, apply: bool, move_over: bool) -> Result<bool, String> {
     let home = home()?;
     let only = match dir {
         Some(dir) => {
@@ -884,10 +1043,14 @@ fn connect(dir: Option<PathBuf>, apply: bool) -> Result<bool, String> {
                 printable(&repo.project)
             );
         };
-        let ours = !matches!(repo.login, Login::Directory(_));
+        let by_dir = matches!(repo.login, Login::Directory(_));
+        let ours = !by_dir;
+        let moves = by_dir && move_over && matches!(verdict, Verdict::Ok | Verdict::Movable);
         match (&verdict, want) {
-            (Verdict::Ok | Verdict::Ssh, _) => fine += 1,
-            (Verdict::NotConnected | Verdict::Elsewhere, Some(want)) if ours => {
+            (
+                Verdict::Ok | Verdict::Movable | Verdict::NotConnected | Verdict::Elsewhere,
+                Some(want),
+            ) if moves || (ours && verdict != Verdict::Ok) => {
                 let login = has_login(known, want);
                 if login != Some(true) {
                     all_well = false;
@@ -914,6 +1077,7 @@ fn connect(dir: Option<PathBuf>, apply: bool) -> Result<bool, String> {
                     line(&format!("會接到 {want}"));
                 }
             }
+            (Verdict::Ok | Verdict::Ssh, _) => fine += 1,
             _ => {
                 if verdict == Verdict::NoLogin {
                     missing.insert(login_line(want.unwrap_or_default(), known));
@@ -969,8 +1133,8 @@ fn print(said: Result<String, String>) -> i32 {
 }
 
 /// Exit code 0: every checkout with a registered account is connected, or would be.
-pub fn connect_cmd(dir: Option<PathBuf>, apply: bool) -> i32 {
-    finish(connect(dir, apply).map(|well| i32::from(!well)))
+pub fn connect_cmd(dir: Option<PathBuf>, apply: bool, move_over: bool) -> i32 {
+    finish(connect(dir, apply, move_over).map(|well| i32::from(!well)))
 }
 
 /// `account` for `scope`, or none any more.
@@ -1010,7 +1174,61 @@ mod tests {
             },
             login,
             readable,
+            stale: false,
         }
+    }
+
+    fn kept(name: &str, source: &str, dir: Option<&str>) -> Kept {
+        Kept {
+            name: name.to_owned(),
+            works: Some(true),
+            scopes: "repo".to_owned(),
+            source: source.to_owned(),
+            dir: dir.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn the_logins_of_an_account_are_counted_over_the_machines() {
+        let local = |logins: Vec<Kept>| Local {
+            accounts: Some(vec![]),
+            logins,
+            repos: vec![],
+            unreadable: vec![],
+        };
+        let two = || vec![kept("Amy", "/a", None), kept("amy", "/b", Some("gh-amy"))];
+        let mut one = two();
+        // the keychain's, for both directories; a dead one; one that may do something else
+        one[0].source = "default".to_owned();
+        one[1].source = "default".to_owned();
+        one.push(Kept {
+            works: Some(false),
+            ..kept("amy", "/dead", None)
+        });
+        one.push(Kept {
+            scopes: "gist".to_owned(),
+            ..kept("amy", "/other", None)
+        });
+        let mut answers: Vec<Answer> = (0..3)
+            .map(|i| (format!("h{i}"), Ok(local(two()))))
+            .collect();
+        answers.push(("h3".to_owned(), Ok(local(one))));
+        answers.push(("gone".to_owned(), Err("連不到".to_owned())));
+        let of = |scopes: &str| ("amy".to_owned(), scopes.to_owned());
+        let counts = count_logins(&answers);
+        assert_eq!(counts, BTreeMap::from([(of("repo"), 7), (of("gist"), 1)]));
+        assert_eq!(login_lines(&answers).len(), 1);
+        answers.push(("h4".to_owned(), Ok(local(two()))));
+        let lines = login_lines(&answers);
+        assert!(
+            lines[0].contains("amy 10 份（權限相同的最多 9 份）"),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("接近上限"), "{lines:?}");
+        assert_eq!(
+            to_json(&Accounts::new(), &answers)["logins"][1]["logins"],
+            9
+        );
     }
 
     #[test]
@@ -1067,6 +1285,14 @@ mod tests {
             // to be written over it has to be ours to the letter, and alone
             (vec!["x", "", &ours], Login::Other),
             (vec!["", &alike], Login::Other),
+            (
+                vec![
+                    "",
+                    "!GH_CONFIG_DIR=$HOME/.config/gh-bob.old gh auth git-credential",
+                ],
+                Login::Other,
+            ),
+            (vec!["x", "", by_hand], Login::Other),
             (vec!["", &wrapped], Login::Other),
             // the user's are asked first, and answer for the active account
             (vec![&ours], Login::Other),
@@ -1110,6 +1336,18 @@ mod tests {
         // a directory of its own has its own login, which `gh` does not list
         assert_eq!(judged(dir("bob"), true, Some("bob")), Verdict::Ok);
         assert_eq!(judged(dir("bob"), true, Some("amy")), Verdict::Elsewhere);
+        let dead = |a: &str| Repo {
+            stale: true,
+            ..repo(dir(a), true)
+        };
+        assert_eq!(
+            judge(&dead("amy"), Some("amy"), Some(&here)),
+            Verdict::Movable
+        );
+        assert_eq!(
+            judge(&dead("bob"), Some("bob"), Some(&here)),
+            Verdict::NoLogin
+        );
         // that it can be read now says nothing of tomorrow's active account
         assert_eq!(
             judged(Login::Active, true, Some("amy")),
@@ -1145,6 +1383,7 @@ mod tests {
         let accounts = Accounts::from([("github.com/o".to_owned(), "bob".to_owned())]);
         let local = Local {
             accounts: Some(vec![known("amy", true, true)]),
+            logins: vec![],
             repos: vec![
                 repo(Login::Account("bob".into()), false),
                 repo(Login::Directory("bob".into()), true),
