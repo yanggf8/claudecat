@@ -11476,6 +11476,14 @@ mod tests {
         h.w.clients.borrow_mut().clear();
         assert_eq!(round(Some("text\n")), None);
         assert_eq!(round(Some("text\n")).as_deref(), Some(unreadable));
+        // nor is a round in a row whose claude says no status that is known
+        let pid = h.w.claude_pids()[0];
+        let status = |s: &str| claude_files(&h, pid, s, &format!("{}/bsr", h.home()), &[]);
+        status("strange");
+        assert_eq!(round(Some("text\n")), None);
+        status("idle");
+        assert_eq!(round(Some("text\n")), None);
+        assert_eq!(round(Some("text\n")).as_deref(), Some(unreadable));
     }
 
     #[cfg(target_os = "linux")]

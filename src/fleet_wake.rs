@@ -476,6 +476,7 @@ impl WakeState {
     /// episode is not over), `draft-stuck`, `box-unreadable` (from the second round in a row), or
     /// none.
     pub fn label(&self) -> Option<&'static str> {
+        let unreadable = self.unreadable.as_ref().is_some_and(|u| u.rounds >= 2);
         if self.dialog.as_ref().is_some_and(|d| d.stuck) {
             Some(DIALOG_STUCK)
         } else if self.episode.as_ref().is_some_and(|e| e.gave_up) {
@@ -485,10 +486,14 @@ impl WakeState {
                 .episode
                 .as_ref()
                 .is_some_and(|e| e.last.as_deref() == Some(NOT_SUBMITTED));
-            Some(if not_submitted { NOT_SUBMITTED } else { WOKEN })
+            // woken before, and now it cannot be
+            Some(match (not_submitted, unreadable) {
+                (true, _) => NOT_SUBMITTED,
+                (_, true) => BOX_UNREADABLE,
+                _ => WOKEN,
+            })
         } else {
             let stuck = self.draft.as_ref().is_some_and(|d| d.stuck);
-            let unreadable = self.unreadable.as_ref().is_some_and(|u| u.rounds >= 2);
             stuck
                 .then_some(DRAFT_STUCK)
                 .or(unreadable.then_some(BOX_UNREADABLE))
@@ -1546,10 +1551,12 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
     let kept_away = any_said(&|action| action == SKIP_DRAFT);
     let unreadable = any_said(&|action| action == SKIP_UNREADABLE);
     let skipped = any_said(&|action| action.starts_with("skip:"));
+    if !unreadable {
+        // read, or not looked at: the rounds that could not read it are not in a row
+        state.rows.entry(key.clone()).or_default().wake.unreadable = None;
+    }
     if kept_away {
         let wake = &mut state.rows.entry(key.clone()).or_default().wake;
-        // a box with words in it was read
-        wake.unreadable = None;
         let what = "輸入框有沒送出的字";
         kept_from_box(env, &mut wake.draft, row, claude, &log, now, what);
     } else if unreadable {
@@ -1561,11 +1568,7 @@ pub fn wake_row(env: &Env, state: &mut StateFile, row: &SessionRow, outcome: &mu
             .take_if(|_| wake.unreadable.as_ref().is_some_and(|u| u.rounds >= 2));
     } else if health.is_some() && !skipped {
         // nothing is kept away any more; a wake skipped for another reason tells nothing of it
-        let wake = &mut state.rows.entry(key.clone()).or_default().wake;
-        (wake.draft, wake.unreadable) = (None, None);
-    } else if skipped {
-        // the box was not looked at: the rounds that could not read it are not in a row
-        state.rows.entry(key.clone()).or_default().wake.unreadable = None;
+        state.rows.entry(key.clone()).or_default().wake.draft = None;
     }
     if let Some(unknown) = unknown_status(&files) {
         outcome.detail.push_str(&printable(&format!(
@@ -3946,15 +3949,15 @@ fn menu_line(line: &str) -> bool {
 
 /// The top rule of the input box whose bottom rule is line `bottom` of `lines`: `found`, the rule
 /// found above it, where the prompt is right below it. Else a long title may have left the top
-/// rule of a narrow pane too few `─` to be found as one: the first line below `found` that starts
-/// and ends with a `─` and has the prompt right below it. The first, not the last: a draft may
-/// quote such lines, and is to be read whole.
+/// rule of a narrow pane too few `─` to be found as one: the first line of the screen that starts
+/// and ends with a `─` and has the prompt right below it. The first, be it above `found`: a draft
+/// may quote rules and boxes, and is to be read whole.
 fn box_top(lines: &[String], bottom: usize, found: Option<usize>) -> Option<usize> {
     let prompt = |i: usize| i < bottom && lines[i].chars().take(PROMPT.len()).eq(PROMPT);
     if found.is_some_and(|i| prompt(i + 1)) {
         return found;
     }
-    (found.map_or(0, |i| i + 1)..bottom)
+    (0..bottom)
         .find(|&i| {
             prompt(i + 1)
                 && lines[i].starts_with('\u{2500}')
@@ -5198,6 +5201,20 @@ mod tests {
         assert_eq!(w.label(), Some(NOT_SUBMITTED));
         w.episode.as_mut().unwrap().last = Some(WOKEN.to_owned());
         assert_eq!(w.label(), Some(WOKEN));
+        // woken before, and now its box cannot be read
+        w.unreadable = Some(Draft {
+            since: 1,
+            claude: ClaudeId {
+                pid: 1,
+                start: None,
+            },
+            stuck: false,
+            notified_at: None,
+            rounds: 1,
+        });
+        assert_eq!(w.label(), Some(WOKEN));
+        w.unreadable.as_mut().unwrap().rounds = 2;
+        assert_eq!(w.label(), Some(BOX_UNREADABLE));
         w.episode.as_mut().unwrap().gave_up = true;
         assert_eq!(w.label(), Some(CANNOT_WAKE));
         w.dialog = Some(Dialog {
@@ -6087,6 +6104,12 @@ mod tests {
             let read = parse_screen(&draft).input.unwrap();
             assert_eq!((read[0].as_str(), read.len()), ("my draft", 3), "{read:?}");
         }
+        // with a rule of its own before the box it quotes, too
+        let rule = "\u{2500}".repeat(12);
+        let draft = format!(
+            "{bottom}\n\u{276f}\u{a0}my draft\n{rule}\nquoted\n\u{2500} q \u{2500}\n\u{276f}\u{a0}\n{bottom}\n"
+        );
+        assert_eq!(parse_screen(&draft).input.unwrap()[0], "my draft");
         // and under a full rule further up: still no box
         let quoted = format!("{bottom}\n{quoted}");
         assert_eq!(parse_screen(&quoted).input, None);
