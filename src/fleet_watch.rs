@@ -231,6 +231,24 @@ fn wrapped(head: &str, items: &[String], width: usize) -> Vec<Line> {
     lines
 }
 
+/// `text` on as many lines as it needs, each `indent` columns in.
+fn folded(text: &str, indent: usize, width: usize) -> Vec<String> {
+    let room = width.saturating_sub(indent).max(2);
+    let mut lines = vec![String::new()];
+    let mut used = 0;
+    for c in text.chars() {
+        let wide = display_width(c.encode_utf8(&mut [0; 4]));
+        if used + wide > room {
+            lines.push(String::new());
+            used = 0;
+        }
+        lines.last_mut().expect("one line at least").push(c);
+        used += wide;
+    }
+    let margin = " ".repeat(indent);
+    lines.iter().map(|l| format!("{margin}{l}")).collect()
+}
+
 /// Seconds in words: minutes at least, as nobody plans by seconds.
 pub(crate) fn span(secs: u64) -> String {
     let minutes = secs.div_ceil(60);
@@ -296,11 +314,12 @@ fn told(health: &str) -> bool {
 }
 
 /// What waits for the supervisor.
-fn waiting(round: &Round, now: u64) -> Vec<Line> {
+fn waiting(round: &Round, now: u64, width: usize) -> Vec<Line> {
     // the sessions of which it cannot be told, as every one on a Mac
     let mut blind = 0;
     let mut trouble = Vec::new();
     let mut lines = Vec::new();
+    let mut count = 0;
     match round
         .dispatches
         .as_ref()
@@ -322,6 +341,7 @@ fn waiting(round: &Round, now: u64) -> Vec<Line> {
                     whom(d),
                     printable(what)
                 )));
+                count += 1;
             }
         }
     }
@@ -342,13 +362,11 @@ fn waiting(round: &Round, now: u64) -> Vec<Line> {
                 .count();
             for row in rows.iter().filter(|r| text(r, "run_state") == "running") {
                 let actual = &row["actual"];
-                let what = if text(actual, "health") == crate::fleet_actual::DIALOG {
-                    "停在詢問，等人選".to_owned()
-                } else {
-                    match text(actual, "question") {
-                        "" => continue,
-                        question => format!("等你回答：{}", printable(question)),
-                    }
+                let question = printable(text(actual, "question"));
+                let what = match text(actual, "health") {
+                    crate::fleet_actual::DIALOG => "停在詢問，等人選",
+                    _ if question.is_empty() => continue,
+                    _ => "等你回答",
                 };
                 let waited = since(text(actual, "activity_at"), now)
                     .map_or(String::new(), |w| format!("（已等 {w}）"));
@@ -356,10 +374,13 @@ fn waiting(round: &Round, now: u64) -> Vec<Line> {
                     "  {} {what}{waited}",
                     printable(text(row, "session"))
                 )));
+                count += 1;
+                if !question.is_empty() {
+                    lines.extend(folded(&question, 4, width).into_iter().map(plain));
+                }
             }
         }
     }
-    let count = lines.len();
     let mut title = match (count, trouble.is_empty(), blind) {
         (0, true, 0) => "■ 等你決定：沒有".to_owned(),
         (0, true, _) => "■ 等你決定：沒看到".to_owned(),
@@ -789,7 +810,7 @@ fn page(round: &Round, now: u64, width: usize, height: Option<usize>) -> Vec<Lin
         },
     })];
     for section in [
-        waiting(round, now),
+        waiting(round, now, width),
         working(round, now, width),
         squads(round, now, width),
     ] {
@@ -1284,12 +1305,19 @@ mod tests {
         ]));
         let all = shown(&r, 80);
         assert_eq!(
-            all[2..5],
+            all[2..7],
             [
                 "■ 等你決定：2 件",
-                "  amy 等你回答：要部署嗎？（已等 10 分）",
-                "  zed 等你回答：go?（已等 2 分）",
+                "  amy 等你回答（已等 10 分）",
+                "    要部署嗎？",
+                "  zed 等你回答（已等 2 分）",
+                "    go?",
             ]
+        );
+        // a long one is told whole
+        assert_eq!(
+            folded("要部署嗎？ok?", 4, 12),
+            ["    要部署嗎", "    ？ok?"]
         );
         let all = all.join("\n");
         for line in [
