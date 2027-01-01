@@ -11395,6 +11395,122 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_box_that_cannot_be_read_and_keeps_a_wake_away_is_told_of() {
+        let h = H::new();
+        idle_on_board(&h);
+        *h.watcher.borrow_mut() = Ok(Some("aib:claude-code:NUC,cat".to_owned()));
+        let row = || board_cells_with_to_in_aib_name("bsr", "aib:claude-code:cat");
+        server_board(&h, 100, vec![board_msg(100, "a@b", "other")]);
+        let unreadable = || *h.w.screen.borrow_mut() = Some("just some text\n".to_owned());
+        unreadable();
+        let round = |after: u64| {
+            minutes(&h, after);
+            assert_eq!(wake_run(&h, row()).0, 0);
+        };
+        // nothing to wake for: an unreadable screen is nobody's business
+        round(0);
+        round(60);
+        assert_eq!(wake_state(&h).unreadable, None);
+        assert_eq!(reported(&h).wake, None);
+        // a message for it, kept away: once says nothing
+        server_add(&h, 101, "a@b", "cat");
+        round(1);
+        assert_eq!(reported(&h).wake, None);
+        round(1);
+        assert_eq!(
+            reported(&h).wake.as_deref(),
+            Some(crate::fleet_wake::BOX_UNREADABLE)
+        );
+        round(28);
+        assert!(h.posts.borrow().is_empty());
+        round(1);
+        let posts = h.posts.borrow().clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(
+            posts[0].3,
+            "me/bsr: 輸入框讀不出來，已 30 分鐘叫不醒它。請轉告監督，不要代按"
+        );
+        round(23 * 60);
+        assert_eq!(h.posts.borrow().len(), 1);
+        round(61);
+        assert_eq!(h.posts.borrow().len(), 2);
+        assert!(h.w.keys().is_empty() && h.w.sent().is_empty());
+        *h.w.screen.borrow_mut() = None;
+        round(1);
+        assert_eq!(h.w.sent().len(), 1);
+        assert_eq!(wake_state(&h).unreadable, None);
+        assert_eq!(reported(&h).wake, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rounds_that_could_not_read_the_box_count_in_a_row_and_apart_from_a_draft() {
+        let h = H::new();
+        idle_on_board(&h);
+        let row = || board_cells_with_to_in_aib_name("bsr", "aib:claude-code:cat");
+        server_board(&h, 100, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        server_add(&h, 101, "a@b", "cat");
+        let round = |screen: Option<&str>| {
+            *h.w.screen.borrow_mut() = screen.map(str::to_owned);
+            minutes(&h, 20);
+            wake_run(&h, row());
+            reported(&h).wake
+        };
+        // words in the box for 40 minutes, then a screen that cannot be read
+        h.w.input.replace(vec!["a draft".to_owned()]);
+        for _ in 0..2 {
+            assert_eq!(round(None), None);
+        }
+        let draft = crate::fleet_wake::DRAFT_STUCK;
+        assert_eq!(round(None).as_deref(), Some(draft));
+        assert_eq!(round(Some("text\n")).as_deref(), Some(draft));
+        let unreadable = crate::fleet_wake::BOX_UNREADABLE;
+        assert_eq!(round(Some("text\n")).as_deref(), Some(unreadable));
+        // words again: counted from now
+        assert_eq!(round(None), None);
+        // somebody is there between two such rounds
+        assert_eq!(round(Some("text\n")), None);
+        h.w.client("bsr", h.now.get() + 20 * 60);
+        assert_eq!(round(Some("text\n")), None);
+        h.w.clients.borrow_mut().clear();
+        assert_eq!(round(Some("text\n")), None);
+        assert_eq!(round(Some("text\n")).as_deref(), Some(unreadable));
+        // nor is a round in a row whose claude says no status that is known
+        let pid = h.w.claude_pids()[0];
+        let status = |s: &str| claude_files(&h, pid, s, &format!("{}/bsr", h.home()), &[]);
+        status("strange");
+        assert_eq!(round(Some("text\n")), None);
+        status("idle");
+        assert_eq!(round(Some("text\n")), None);
+        assert_eq!(round(Some("text\n")).as_deref(), Some(unreadable));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_box_that_cannot_be_read_beside_another_claude_is_told_of_too() {
+        let h = H::new();
+        two_claude_windows(&h, "idle", &[]);
+        let row = || {
+            with(
+                board_cells("bsr", "aib:claude-code:catgpu"),
+                2,
+                text("claude"),
+            )
+        };
+        server_board(&h, 100, vec![board_msg(100, "a@b", "other")]);
+        wake_run(&h, row());
+        server_add(&h, 101, "a@b", "catgpu");
+        *h.w.screen.borrow_mut() = Some("text\n".to_owned());
+        for wake in [None, Some(crate::fleet_wake::BOX_UNREADABLE)] {
+            minutes(&h, 10);
+            let (_, said) = wake_run(&h, row());
+            assert_eq!(reported(&h).wake.as_deref(), wake, "{said:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn a_quoted_question_is_none_and_a_rows_own_notify_is_told_alone() {
         let h = H::new();
         stuck_session(&h, "bsr", "idle", &[]);
@@ -15595,6 +15711,17 @@ mod tests {
                 },
                 stuck: true,
                 notified_at: Some(4),
+                rounds: 0,
+            }),
+            unreadable: Some(crate::fleet_wake::Draft {
+                since: 3,
+                claude: crate::fleet_wake::ClaudeId {
+                    pid: 5,
+                    start: Some(6),
+                },
+                stuck: false,
+                notified_at: None,
+                rounds: 2,
             }),
         };
         let back: StateFile =

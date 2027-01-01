@@ -665,6 +665,21 @@ fn wrong(row: &Value) -> Option<String> {
     }
 }
 
+/// Why a running session cannot be woken, if its last report says so.
+fn unwoken(row: &Value) -> Option<&'static str> {
+    use crate::fleet_wake::{BOX_UNREADABLE, CANNOT_WAKE, DRAFT_STUCK, NOT_SUBMITTED};
+    if text(row, "run_state") != "running" {
+        return None;
+    }
+    match text(&row["actual"], "wake") {
+        DRAFT_STUCK => Some("輸入框有沒送出的字"),
+        BOX_UNREADABLE => Some("輸入框讀不出來"),
+        CANNOT_WAKE => Some("叫了幾次都沒動"),
+        NOT_SUBMITTED => Some("字打了沒送出"),
+        _ => None,
+    }
+}
+
 /// How each squad stands: its captain, who works, who is quiet and for how long, what is wrong.
 fn squads(round: &Round, now: u64, width: usize) -> Vec<Line> {
     let mut out = vec![plain("■ 各小隊")];
@@ -743,14 +758,18 @@ fn squads(round: &Round, now: u64, width: usize) -> Vec<Line> {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for row in rows.iter().filter(|r| text(r, "squad") == squad) {
             let name = printable(text(row, "session"));
-            if let Some(what) = wrong(row) {
+            let wrong = wrong(row);
+            let said = wrong
+                .iter()
+                .cloned()
+                .chain(unwoken(row).map(|why| format!("叫不醒，{why}")));
+            for what in said {
                 out.push(alert(format!(
                     "    {name}（{}）：{what}",
                     printable(text(row, "host"))
                 )));
-                continue;
             }
-            if text(row, "run_state") != "running" {
+            if wrong.is_some() || text(row, "run_state") != "running" {
                 continue;
             }
             let model = registered_model(row);
@@ -1331,6 +1350,38 @@ mod tests {
             "    在跑，忙閒不明：cal",
         ] {
             assert!(all.contains(line), "{line}: {all}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_cannot_be_woken_is_said_and_still_listed() {
+        let mut r = quiet();
+        let at = |name: &str, wake: &str| {
+            let mut s = session(name, json!("tools"), "running", "idle");
+            s["actual"]["wake"] = json!(wake);
+            s
+        };
+        r.sessions = Ok(json!([
+            at("amy", "draft-stuck"),
+            at("bob", "box-unreadable"),
+            at("cal", "cannot-wake"),
+            at("dee", "not-submitted"),
+            at("eve", "woken"),
+        ]));
+        let all = shown(&r, 80);
+        let said: Vec<&String> = all.iter().filter(|l| l.contains("叫不醒")).collect();
+        assert_eq!(
+            said,
+            [
+                "    amy（boxa）：叫不醒，輸入框有沒送出的字",
+                "    bob（boxa）：叫不醒，輸入框讀不出來",
+                "    cal（boxa）：叫不醒，叫了幾次都沒動",
+                "    dee（boxa）：叫不醒，字打了沒送出",
+            ]
+        );
+        let all = all.join("\n");
+        for name in ["amy", "bob", "cal", "dee", "eve"] {
+            assert!(all.contains(&format!("{name} 10 分")), "{name}: {all}");
         }
     }
 }
